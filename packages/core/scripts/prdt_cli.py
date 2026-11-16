@@ -13263,9 +13263,11 @@ def _is_bundle_record(r):
 
 def bundle_record_warnings(trows):
     """T-1543 (T-1467 I1, design §4): the shape checks of the lane record (`bundles:`) and the
-    bundle record (`lane:`). Takes the scan_tickets rows. Version-keyed: a version with no lane
-    record (`bundles:` key) gets none of the checks below except lane+bundles on one ticket, so a
-    project that never wrote `bundles` sees nothing new."""
+    bundle record (`lane:`). Takes the scan_tickets rows. Version-keyed: the three `bundles:` shape
+    checks need a lane record (`bundles:` key) in the version; the done-without-`closed:` check runs for
+    every version of the lane-record era (v1.16 and later); lane+bundles on one ticket runs everywhere.
+    NOTE for I3/I5 readers: `ticket_records` rows in index.db can be stale until a reindex — read the
+    scan_tickets rows (or reindex first), never the table alone."""
     warns = []
     by_id = {}
     for r in trows:
@@ -13282,16 +13284,27 @@ def bundle_record_warnings(trows):
                             and r.get("status") in ("open", "done")
                             and not (isinstance(r.get("lane"), str) and r["lane"].strip())),
                            key=lambda r: _ticket_num_key(r["id"]))
+        bundles = {r["id"]: r for r in rows if _is_bundle_record(r)}
+        # The closed check keys on the lane-record ERA (v1.16 and later), not on a lane record being
+        # present: a v1.16 done bundle record without `closed:` is a real defect whether or not the
+        # version has a lane record. Legacy v0.5 `lane:` values (`patch` · `normal`) stay silent by the bound.
+        era = _version_id_canon(str(v).rsplit("/", 1)[-1])
+        if era is not None and era >= (1, 16):
+            for r in sorted(bundles.values(), key=lambda r: _ticket_num_key(r["id"])):
+                if r.get("status") == "done" and not (r.get("closed") or "").strip():
+                    warns.append(f"bundle: {safe_label(r['id'])} is a done bundle record without `closed:` — "
+                                 f"the lane's finish date is read from it; add `closed: <date>`")
         if not lane_recs:
             continue
-        bundles = {r["id"]: r for r in rows if _is_bundle_record(r)}
-        for r in sorted(bundles.values(), key=lambda r: _ticket_num_key(r["id"])):
-            if r.get("status") == "done" and not (r.get("closed") or "").strip():
-                warns.append(f"bundle: {safe_label(r['id'])} is a done bundle record without `closed:` — "
-                             f"the lane's finish date is read from it; add `closed: <date>`")
         holders = {}
         for lr in lane_recs:
-            for b in dict.fromkeys(lr["bundles"]):
+            seen_b = set()
+            for b in lr["bundles"]:
+                if b in seen_b:
+                    warns.append(f"bundles: {safe_label(lr['id'])} lists {safe_label(b)} more than once — "
+                                 f"keep one")
+                    continue
+                seen_b.add(b)
                 holders.setdefault(b, []).append(lr["id"])
                 if b in bundles:
                     continue
@@ -13321,7 +13334,13 @@ def carried_entry_warnings(trows):
     for r in sorted(trows, key=lambda r: _ticket_num_key(r["id"])):
         for e in r.get("carried") or []:
             m = _CARRIED_RE.match(e.strip())
-            if not m or (m.group(1) == "intake" and m.group(2) != "none"):
+            ok = bool(m)
+            if ok:
+                try:
+                    datetime.strptime(e.split()[2], "%Y-%m-%d")
+                except ValueError:
+                    ok = False
+            if not ok or (m.group(1) == "intake" and m.group(2) != "none"):
                 warns.append(f"carried: {safe_label(r['id'])} entry {safe_label(repr(e))} is not "
                              f"`<from-version> <intake|gate-met|ship-entry> <YYYY-MM-DD> "
                              f"<none|dependency|double-move|observation>` (intake takes `none`)")

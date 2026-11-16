@@ -98,11 +98,31 @@ print(json.dumps({"rows": {k: [v['bundles'], v['carried']] for k, v in rows.item
 })
 
 describe.skipIf(!CAN_RUN)('doctor checks', () => {
-  test('compat: no bundles/carried keys → no new line, even for a done bundle record without closed', () => {
-    ticket('v1.16', 'T-1', 'lane: L1 a\n', 'done')
+  test('compat: no bundles/carried keys → only genuine v1.16+ closed-less done bundle records are named', () => {
+    ticket('v0.5', 'T-PATCH-1', 'lane: normal\n', 'done')   // legacy lane: value, silent by the version bound
+    ticket('v1.16', 'T-1', 'lane: L1 a\nclosed: 2026-11-01\n', 'done')
+    ticket('v1.16', 'T-2', 'lane: L4 b\n', 'done')           // no lane record in this version — still named
     ticket('v1.17', 'T-10', 'lane: 묶음 1\n')
     ticket('v1.17', 'T-11', 'lane: 묶음 2\n', 'done')
-    expect(doctorLines()).toEqual([])
+    const l = doctorLines()
+    expect(l).toHaveLength(2)
+    expect(l.some(x => x.includes('T-2 is a done bundle record without `closed:`'))).toBe(true)
+    expect(l.some(x => x.includes('T-11 is a done bundle record without `closed:`'))).toBe(true)
+  })
+
+  test('a duplicate id inside one bundles: list is named', () => {
+    ticket('v1.17', 'T-10', 'lane: 묶음 1\n')
+    ticket('v1.17', 'T-20', 'bundles: [T-10, T-10]\n')
+    const l = doctorLines()
+    expect(l).toHaveLength(1)
+    expect(l[0]).toContain('T-20 lists T-10 more than once')
+  })
+
+  test('an impossible carried date is malformed', () => {
+    ticket('v1.17', 'T-10', 'carried: [v1.16 gate-met 2026-13-45 none, v1.16 gate-met 2026-02-28 none]\n')
+    const l = doctorLines()
+    expect(l).toHaveLength(1)
+    expect(l[0]).toContain('2026-13-45')
   })
 
   test('a clean lane record set is silent', () => {
