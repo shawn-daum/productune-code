@@ -16100,6 +16100,49 @@ def moment_fire_notes(droot):
     return out
 
 
+# T-1559 (T-1207 M9): an override line `- @<moment>: <text>` is carried at that moment. The hooks
+# (prdt-overrides-inject.sh / prdt-project-overrides-inject.sh) honor a mark only when a registered,
+# error-free moment names the file's persona; any other mark renders at session start as written and is
+# named here. The mark grammar below is the twin of PRDT_MARK_PY in both hooks (a test pins them).
+OVERRIDE_MARK_RE = re.compile(r"^[ \t]*[-*][ \t]+@([a-z0-9][a-z0-9-]{0,63}):(?:[ \t]+.*)?$")
+
+
+def _moment_personas(v):
+    t = v if isinstance(v, list) else re.split(r"[^a-z*]+", str(v or "").lower())
+    t = {str(x).strip().lower() for x in t if str(x).strip()}
+    return set(PERSONAS) if t & {"all", "any", "*"} else t
+
+
+def override_mark_warnings(root, droot):
+    """Violations-as-warnings: an override line marked for a moment no registered moment of that file's
+    persona answers to (a typo, a moment of another persona, a worker file's mark). The hook still renders
+    the line at session start — this row names it. Skipped without a readable registry; silent with none."""
+    moments = moment_registry(droot)
+    if moments is None:
+        return Skipped("moment registry unavailable — override marks cannot be checked")
+    if not moments:
+        return []
+    warns = []
+    for label, d in (("machine", prdt_home() / "overrides"), ("project", root / ".prdt" / "overrides")):
+        for persona in PERSONAS:
+            f = d / f"{persona}.md"
+            if not f.is_file():
+                continue
+            try:
+                lines = f.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                continue
+            known = {m.get("moment") for m in moments if isinstance(m, dict) and not m.get("errors")
+                     and persona in _moment_personas(m.get("persona"))}
+            for n, raw in enumerate(lines, 1):
+                m = OVERRIDE_MARK_RE.match(raw)
+                if m and m.group(1) not in known:
+                    warns.append(f"override: {label} {persona}.md L{n} is marked @{m.group(1)}, which no moment of "
+                                 f"{persona} answers to — the line is rendered at session start as written "
+                                 f"(typo? a moment of another persona? worker files carry no moments)")
+    return warns
+
+
 MOMENT_LOST_EXIT = 3   # `prdt moment mark --claim`: the mark already existed (prdt-user-prompt.sh reads it)
 
 
@@ -19586,6 +19629,7 @@ def cmd_doctor(_args):
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
         # T-1552: every registered moment names a hook that is installed + registered
         ("moment registry", FAMILY_DE, lambda: moment_hook_warnings(droot)),
+        ("override moment marks", FAMILY_DE, lambda: override_mark_warnings(root, droot)),
     ]
 
     records = [doctor_record(name, family, fn()) for name, family, fn in roster]
