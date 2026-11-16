@@ -132,4 +132,9 @@ describe.each([3, 4])('a lane of %i bundles', (n) => {
     expect(/\.lr-b \{[^}]*\}/.exec(html)![0]).toMatch(/display: flex; flex-wrap: nowrap/)
     expect(html).toMatch(/@media \(max-width: 600px\)[^\n]*\.lr-b, \.lr-b1 \{ flex-direction: column/)
   })
+  it('boxes keep a 120px minimum and the row scrolls sideways inside itself, stacked mobile resets both', () => {
+    expect(/\.lr-b:not\(\.lr-b1\) \{[^}]*\}/.exec(html)![0]).toContain('overflow-x: auto')
+    expect(/\.lr-b:not\(\.lr-b1\) > \.bd \{[^}]*\}/.exec(html)![0]).toContain('min-width: 120px')
+    expect(html).toMatch(/@media \(max-width: 600px\)[^\n]*\.lr-b:not\(\.lr-b1\) \{ overflow-x: visible[^\n]*\.lr-b:not\(\.lr-b1\) > \.bd \{ min-width: 0; \}/)
+  })
 })
