@@ -106,3 +106,102 @@ describe('prdt tickets --place (T-1497)', () => {
     expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json']).code).toBe(0)
   }, T)
 })
+
+// T-1562: a `place: deploy` decision records the confirmed commit in `target:`; check-place --target compares trees
+describe('prdt tickets target (T-1562)', () => {
+  const git = (cwd: string, args: string[]) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } })
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+    return r.stdout.trim()
+  }
+  // a code repo = the project root (legacy code layout); tickets and .prdt are ignored so a ticket never changes the tree
+  function repo() {
+    const p = project()
+    p.put('.gitignore', '.prdt/\ndocs/home/\n')
+    p.put('docs/RELEASES.md', '# Releases\n\n## v1.0 — base\n')
+    git(p.root, ['init', '-q', '-b', 'main']); git(p.root, ['add', '.gitignore', 'docs/RELEASES.md']); git(p.root, ['commit', '-q', '-m', 'base'])
+    git(p.root, ['checkout', '-q', '-b', 'dev'])
+    p.put('docs/RELEASES.md', '# Releases\n\n## v1.2 — shipped\n\n## v1.0 — base\n')
+    git(p.root, ['add', 'docs/RELEASES.md']); git(p.root, ['commit', '-q', '-m', 'docs: notes'])
+    const dev = git(p.root, ['rev-parse', 'HEAD'])
+    git(p.root, ['checkout', '-q', 'main']); git(p.root, ['merge', '-q', '--no-ff', '-m', 'Merge pull request #1', 'dev'])
+    const merge = git(p.root, ['rev-parse', 'HEAD'])
+    return { ...p, dev, merge }
+  }
+  const dec = (target: string, o: { status?: string; opts?: string; type?: string; place?: string } = {}) =>
+    `---\nid: T-9\nslug: dep\ntype: ${o.type ?? 'decision'}\nstatus: ${o.status ?? 'done'}\nassignee: user\nplace: ${o.place ?? 'deploy'}\ntarget: ${target}\ncreated: 2026-11-16\n---\n\n` +
+    `## problem\n\nx\n\n## options\n\n${o.opts ?? `| A | dev ${target.slice(0, 8)} | recommend |`}\n\n## related\n\n## acceptance\n\n- x\n\n## evidence\n\n## outcome\n\n사용자 「a」\nNotes: RELEASES.md#v1.2\n\n## log\n`
+  const chk = (p: any, sha: string) => cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', sha, '--json'])
+
+  test('PR-merge case: the merge commit and the dev commit share a tree; passes and returns the decision folder version', () => {
+    const p = repo()
+    expect(git(p.root, ['rev-parse', `${p.dev}^{tree}`])).toBe(git(p.root, ['rev-parse', `${p.merge}^{tree}`]))
+    expect(p.dev).not.toBe(p.merge)
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    for (const sha of [p.merge, p.dev]) {
+      const r = chk(p, sha)
+      expect(r.code).toBe(0)
+      expect(JSON.parse(r.out)).toMatchObject({ ok: true, ticket: 'T-9', version: 'v1.2', missing: null })
+    }
+  }, T)
+
+  test('a different tree is refused', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('x.txt', 'x'); git(p.root, ['add', 'x.txt']); git(p.root, ['commit', '-q', '-m', 'more'])
+    const r = chk(p, git(p.root, ['rev-parse', 'HEAD']))
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'tree-differs', ticket: 'T-9' })
+    expect(chk(p, 'deadbeef').code).toBe(1)
+    expect(JSON.parse(chk(p, 'deadbeef').out).missing).toBe('unknown-commit')
+  }, T)
+
+  test('an open decision, and one whose version has no RELEASES.md section at the target tree, are refused', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { status: 'open' }))
+    expect(JSON.parse(chk(p, p.merge).out)).toMatchObject({ ok: false, missing: 'not-closed' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    fs.rmSync(path.join(p.root, 'docs/home/tickets/v1.2/T-9.md'))
+    p.put('docs/home/tickets/v1.3/T-9.md', dec(p.dev).replace('v1.2', 'v1.3'))
+    expect(JSON.parse(chk(p, p.merge).out)).toMatchObject({ ok: false, missing: 'no-section', version: 'v1.3' })
+  }, T)
+
+  test('a used decision (its version tag exists on the remote) is refused; no tag there passes', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const bare = path.join(path.dirname(p.root), 'remote.git')
+    git(path.dirname(p.root), ['init', '-q', '--bare', bare])
+    git(p.root, ['remote', 'add', 'origin', bare])
+    expect(chk(p, p.merge).code).toBe(0)
+    git(p.root, ['tag', 'v1.2', p.dev]); git(p.root, ['push', '-q', 'origin', 'v1.2'])
+    const r = chk(p, p.merge)
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'used', ticket: 'T-9' })
+  }, T)
+
+  test('without --target, check-place behaves as before (needs --version)', () => {
+    const p = repo()
+    expect(cli(p, ['tickets', 'check-place', '--place', 'deploy']).code).not.toBe(0)
+    expect(JSON.parse(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'v1.2', '--json']).out)).toMatchObject({ ok: false, missing: 'no-ticket' })
+    expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'v1.2', '--target', 'abcdef1']).code).not.toBe(0)
+    expect(cli(p, ['tickets', 'check-place', '--place', 'build-entry', '--target', 'abcdef1']).code).not.toBe(0)
+  }, T)
+
+  test('fmt --check flags target on a non-deploy ticket, malformed, or absent from options; accepts a matching one', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-1.md', dec('abcdef1234', { type: 'impl' }))
+    p.put('docs/home/tickets/v1.2/T-2.md', dec('abcdef1234', { place: 'build-entry' }).replace('id: T-9', 'id: T-2'))
+    p.put('docs/home/tickets/v1.2/T-3.md', dec('XYZ').replace('id: T-9', 'id: T-3'))
+    p.put('docs/home/tickets/v1.2/T-4.md', dec('abcdef1234', { opts: '| A | other | recommend |' }).replace('id: T-9', 'id: T-4'))
+    p.put('docs/home/tickets/v1.2/T-5.md', dec('abcdef1234', { opts: '| A | dev abcdef1234 | recommend |' }).replace('id: T-9', 'id: T-5'))
+    p.put('docs/home/tickets/v1.2/T-6.md', dec('1234567', { opts: '| A | 1234567 | recommend |' }).replace('id: T-9', 'id: T-6'))
+    p.put('docs/home/tickets/v1.2/T-1.md', dec('abcdef1234', { type: 'impl' }).replace('id: T-9', 'id: T-1'))
+    const out = (id: string) => cli(p, ['tickets', 'fmt', id, '--check']).out
+    expect(out('T-1')).toContain('T-1: target: is for `type: decision` + `place: deploy` only')
+    expect(out('T-2')).toContain('T-2: target: is for `type: decision` + `place: deploy` only')
+    expect(out('T-3')).toContain('is not a commit hash')
+    expect(out('T-4')).toContain('is not written in `options`')
+    expect(out('T-5')).not.toContain('target:')
+    expect(out('T-6')).not.toContain('target:')
+  }, T)
+})

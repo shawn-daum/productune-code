@@ -6061,6 +6061,7 @@ def cmd_tickets_fmt(args, root):
                                         and TICKET_REQUEST_RE.match(fm["request"].strip())):
                 check_violations.append(f"request: {fm['request']!r} is not a request id (R-<digits>)")
             check_violations += ticket_place_problems(fm)  # T-1497
+            check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
             effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
@@ -6173,10 +6174,171 @@ def place_decision_check(root, place, version_id):
             "status": status, "dir": rel, "fact": fact}
 
 
+# ── T-1562: deploy `target:` — the commit the user confirmed, compared by tree ─────────────
+# A `place: deploy` decision records the confirmed commit in `target:` (7-40 hex, also written in its
+# `options` text, the table the user saw). `check-place --place deploy --target <sha>` passes when a closed
+# deploy decision's target has the SAME TREE as <sha> (a PR merge commit and the dev commit it merged
+# share a tree, v1.16.3: b3ae5df9 / 20daa514 → 09f37e33), returns the decision's own folder version
+# (never a version read from command text), reads that version's RELEASES.md section from the target
+# tree, and refuses a decision already used (its version tag exists on the remote — rule R1, T-1502).
+# Spec: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §1 · §2.4 · §6 I1.
+TARGET_HASH_RE = re.compile(r"[0-9a-f]{7,40}", re.ASCII)
+_TARGET_RANK = {"no-ticket": 0, "unknown-commit": 0, "tree-differs": 1, "not-closed": 2, "no-quote": 3,
+                "no-pointer": 4, "no-section": 5, "remote-unreadable": 6, "used": 7}
+
+
+def ticket_target_problems(fm, options_text):
+    """`target:` of one ticket → findings (none when no `target:`). Allowed only on `type: decision` +
+    `place: deploy`, 7-40 hex, and the same string written in the ticket's `options` text."""
+    if "target" not in fm:
+        return []
+    v = fm.get("target")
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        return ["target: is for `type: decision` + `place: deploy` only"]
+    if not (isinstance(v, str) and TARGET_HASH_RE.fullmatch(v.strip())):
+        return [f"target: {v!r} is not a commit hash (7-40 lowercase hex)"]
+    if v.strip() not in (options_text or ""):
+        return [f"target: {v.strip()} is not written in `options` (the table the user saw)"]
+    return []
+
+
+def _target_git(croot, args, timeout):
+    """(returncode, stdout) of one git run in `croot`; (None, '') when git cannot run or times out."""
+    try:
+        r = subprocess.run(["git", "-C", str(croot), *args], env=_scrubbed_git_env(), capture_output=True,
+                           text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return r.returncode, r.stdout
+
+
+def _target_tree(croot, sha):
+    rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", f"{sha}^{{tree}}"], 10)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def _target_tag_on_remote(croot, tag):
+    """True · False · None (the remote could not be read). No `origin` remote → False (nothing shipped there)."""
+    rc, _ = _target_git(croot, ["remote", "get-url", "origin"], 10)
+    if rc != 0:
+        return False
+    try:
+        net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
+    except ValueError:
+        net = 20
+    rc, out = _target_git(croot, ["ls-remote", "--tags", "origin", f"refs/tags/{tag}"], net)
+    if rc != 0:
+        return None
+    return bool(out.strip())
+
+
+def place_target_check(root, sha):
+    """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
+    → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
+    version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
+    (`sha` not in any code repo) · tree-differs · not-closed · no-quote · no-pointer · no-section
+    (RELEASES.md at the target tree) · used (the version tag is on the remote) · remote-unreadable."""
+    root = Path(root)
+    prods = project_products(root)
+    spaces = ([(p, root / "docs" / p / "tickets", p != prods[0]) for p in prods] if prods
+              else [(None, root / "docs" / "tickets", False)])
+    trees, any_known = {}, False
+    best = ("no-ticket", None, None, None, None, None)   # missing, tid, status, version, dir, detail
+
+    def consider(cand):
+        nonlocal best
+        if _TARGET_RANK[cand[0]] >= _TARGET_RANK[best[0]]:
+            best = cand
+    for prod, tbase, added in spaces:
+        croot = product_code_root(root, prod)
+        if prod not in trees:
+            trees[prod] = (_target_tree(croot, sha), croot)
+        want, _ = trees[prod]
+        if want:
+            any_known = True
+        for vdir in sorted(tbase.glob("v*")) if tbase.is_dir() else []:
+            if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)):
+                continue
+            bare = vdir.name
+            version = f"{prod}/{bare}" if added else bare
+            try:
+                rel = str(vdir.relative_to(root))
+            except ValueError:
+                rel = str(vdir)
+            for p in sorted(vdir.glob("T-*.md")):
+                try:
+                    text = p.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                fm, body = parse_frontmatter_text(text)
+                tgt = fm.get("target")
+                if fm.get("type") != "decision" or fm.get("place") != "deploy" or not isinstance(tgt, str) \
+                        or not TARGET_HASH_RE.fullmatch(tgt.strip()):
+                    continue
+                tid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
+                status = fm.get("status") if isinstance(fm.get("status"), str) else None
+                ctx = (tid, status, version, rel)
+                if not want or _target_tree(croot, tgt.strip()) != want:
+                    consider(("tree-differs",) + ctx + (None,))
+                    continue
+                if status != "done":
+                    consider(("not-closed",) + ctx + (None,))
+                elif not _dec_user_quote(_dec_section(body, "outcome")):
+                    consider(("no-quote",) + ctx + (None,))
+                elif not _releases_pointer(body, version):
+                    consider(("no-pointer",) + ctx + (None,))
+                else:
+                    rc, notes = _target_git(croot, ["show", f"{sha}:docs/RELEASES.md"], 10)
+                    if rc != 0 or bare not in _releases_tokens(notes):
+                        consider(("no-section",) + ctx + (None,))
+                        continue
+                    used = _target_tag_on_remote(croot, bare)
+                    if used is None:
+                        consider(("remote-unreadable",) + ctx + (None,))
+                    elif used:
+                        consider(("used",) + ctx + (None,))
+                    else:
+                        return {"ok": True, "place": "deploy", "target": sha, "version": version, "missing": None,
+                                "ticket": tid, "status": status, "dir": rel, "fact": ""}
+    miss, tid, status, version, rel, _ = best
+    if not any_known:   # the commit is in no code repo: that is the first fact, whatever tickets exist
+        miss = "unknown-commit"
+    bare = split_line_id(version)[1] if version else ""
+    fact = {
+        "no-ticket": "no `place: deploy` decision with a `target:` there",
+        "unknown-commit": f"commit {sha} is not in the code repository",
+        "tree-differs": f"{tid}: its `target:` has a different tree than {sha}",
+        "not-closed": f"{tid} still open",
+        "no-quote": f"{tid} `outcome` holds no user quote",
+        "no-pointer": f"{tid} body cites no `RELEASES.md` `## {bare}`",
+        "no-section": f"{tid} cites `RELEASES.md` `## {bare}`, but docs/RELEASES.md at {sha} has no `## {bare}`",
+        "remote-unreadable": f"{tid}: the remote could not be read to check whether tag {bare} is already there",
+        "used": f"{tid} already shipped as tag {bare} on the remote; open a new deploy decision",
+    }[miss]
+    return {"ok": False, "place": "deploy", "target": sha, "version": version, "missing": miss, "ticket": tid,
+            "status": status, "dir": rel, "fact": fact}
+
+
 def cmd_tickets_check_place(args, root):
     """`prdt tickets check-place --place P --version V [--json]` — exit 0 when `V` holds a closed
     decision for place P, else 1 with the missing fact (the caller's gate message)."""
     place, version = getattr(args, "place", None), getattr(args, "version", None)
+    target = getattr(args, "target", None)
+    if target is not None:   # T-1562: `--place deploy --target <sha>` — the commit the user confirmed, compared by tree
+        if place != "deploy" or version:
+            sys.exit("usage: prdt tickets check-place --place deploy --target <sha> [--json] (no --version)")
+        if not TARGET_HASH_RE.fullmatch(target):
+            sys.exit(f"prdt tickets check-place: target {safe_label(target)} is not a commit hash (7-40 hex)")
+        res = place_target_check(root, target)
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False))
+        elif res["ok"]:
+            print(f"{res['ticket']}: deploy decision closed for {res['version']} (target {target})")
+        else:
+            print(res["fact"])
+        if not res["ok"]:
+            sys.exit(1)
+        return
     if not place or not version:
         sys.exit("usage: prdt tickets check-place --place <place> --version [<product>/]v<N>.<m>[.<p>] [--json]")
     if not VERSION_ID_RE.fullmatch(split_line_id(version)[1]):
@@ -8676,6 +8838,12 @@ def _releases_sections(code_root_path):
         text = (Path(code_root_path) / "docs" / "RELEASES.md").read_text(encoding="utf-8")
     except OSError:
         return set()
+    return _releases_tokens(text)
+
+
+def _releases_tokens(text):
+    """The `## <version>` anchor tokens of RELEASES.md text (T-1562: shared by the work-copy and the
+    `git show <commit>:docs/RELEASES.md` readers)."""
     return {l[3:].split()[0] for l in text.splitlines()
             if l.startswith("## ") and l[3:].split()}
 
@@ -14630,7 +14798,7 @@ def wiki_version_edge_warnings(root, st):
 # `parent_ticket` 20 · `related_tickets` 2 · `blocks` 1 · `revises` 1 ·
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
-_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried"}
+_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target"}
 
 
 def _relation_shaped(value):
@@ -23107,6 +23275,7 @@ def main():
     p.add_argument("--deps", nargs="+", metavar="ID", help="new: `deps` ticket ids")
     p.add_argument("--check", action="store_true",
                    help="fmt: report violations and exit non-zero instead of writing")
+    p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")
     p.add_argument("--json", action="store_true", help="check-place: the result as one JSON object (T-1497)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "
                                                        "frontmatter, write nothing (T-1084)")
