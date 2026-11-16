@@ -15,6 +15,7 @@ export function buildLaneGraph({ lanes = [], schedule = {} } = {}) {
     lane_no: Number.isInteger(l.lane_no) ? l.lane_no : null,
     lane_pos: Number.isInteger(l.lane_pos) ? l.lane_pos : null,
     lane_record: l.lane_record || null,
+    gate: typeof l.gate_ticket === 'string' && l.gate_ticket ? l.gate_ticket : null,
     current: l.current === true,
     finished: l.finished === true,
     besteffort: l.besteffort === true,

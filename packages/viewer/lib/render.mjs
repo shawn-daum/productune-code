@@ -2767,65 +2767,128 @@ function splitBundleName(name) {
   return m ? { head: m[1], rest: m[2] } : { head: name, rest: '' }
 }
 
+// Two forms of one diagram (T-1572 QA r1): the WIDE form (one row per lane, bundles left → right, as the approved screen)
+// is shown only when the card holds it at full size; otherwise the STACKED form (each lane's bundles top → bottom, the
+// lane rows' own narrow-screen arrangement) — never a scaled-down or clipped picture. The choice is a container query on
+// `.dg-wrap` (TEMPLATE_CSS, one rule per column count up to DG_WIDE_COLS; more columns → always stacked).
 const DG = { gutter: 96, nodeW: 244, nodeH: 58, colPitch: 288, rowPitch: 76, top: 7, channel: 26, step: 7 }
+const DGS = { width: 264, labelH: 20, gap: 22, laneGap: 12, step: 6, chMin: 22, chMax: 46 }
+const DG_WIDE_COLS = 8
+const dgWideWidth = (cols) => DG.gutter + (cols - 1) * DG.colPitch + DG.nodeW
 
-/** The dependency block's SVG (lane rows) from `buildLaneGraph`'s output. */
+/** One bundle node: number + n/m, the lane-record title (자투리: its note), 「합격선 T-xxxx」; a node with a gate ticket opens it. */
+function dgNode(b, p, nodeW, cls) {
+  const { head, rest: title } = splitBundleName(b.name)
+  const rest = title || (b.besteffort && b.name === HOME.jatturi ? HOME.jatturiNote : '')
+  const gate = b.gate || ''
+  const y1 = rest || gate ? 19 : DG.nodeH / 2 + 4
+  const btn = gate ? ` ${ticketButtonAttrs(gate)} aria-label="${escapeHtml(HOME.depOpen(gate))}"` : ''
+  const gateSvg = gate ? `<text class="dg-g" x="12" y="${rest ? 50 : 38}"><tspan>${escapeHtml(HOME.depGate)}</tspan> <tspan class="dg-gid">${escapeHtml(gate)}</tspan></text>` : ''
+  return `<g class="${cls}${gate ? ' dg-btn' : ''}" transform="translate(${p.x},${p.y})"${btn}><title>${escapeHtml(b.name)}</title><rect class="dg-box" width="${nodeW}" height="${DG.nodeH}" rx="8"></rect><text class="dg-id" x="12" y="${y1}">${escapeHtml(fitText(head, nodeW - 24 - 44))}</text><text class="dg-c" x="${nodeW - 12}" y="${y1}" text-anchor="end">${b.done}/${b.total}</text>${rest ? `<text class="dg-t" x="12" y="35">${escapeHtml(fitText(rest, nodeW - 24))}</text>` : ''}${gateSvg}</g>`
+}
+
+/** The dependency block's two SVGs (wide · stacked) from `buildLaneGraph`'s output; `cols` picks the container rule. */
 function laneDiagramSvg(graph, dgId) {
   const rows = [...graph.lanes.map((l) => ({ label: l.no !== null ? HOME.depLane(l.no) : '', bundles: l.bundles })), ...graph.besteffort.map((n) => ({ label: n.name, bundles: [n] }))]
   const cols = Math.max(1, ...rows.map((r) => r.bundles.length))
-  const width = DG.gutter + (cols - 1) * DG.colPitch + DG.nodeW
-  const height = DG.top + (rows.length - 1) * DG.rowPitch + DG.nodeH + 2
-  const pos = new Map() // bundle name → {x, y, col}
-  rows.forEach((r, ri) => r.bundles.forEach((b, ci) => pos.set(b.name, { x: DG.gutter + ci * DG.colPitch, y: DG.top + ri * DG.rowPitch, col: ci })))
   const cpBundles = new Set(graph.criticalPath.map((n) => n.bundle).filter(Boolean))
-  const cy = (p) => p.y + DG.nodeH / 2
+  // a step of the schedule's critical path from one bundle into the next (T-1502 in 묶음 4 → T-1529 in 묶음 6)
+  const cpSteps = new Set(graph.criticalPath.slice(1).map((n, i) => `${graph.criticalPath[i].bundle}\u0000${n.bundle}`))
+  const nodeCls = (b) => `dg-n${cpBundles.has(b.name) ? ' dg-n-cp' : ''}${b.besteffort ? ' dg-n-j' : ''}${b.total > 0 && b.done === b.total ? ' dg-n-done' : ''}`
+  const orderPairs = rows.flatMap((r) => r.bundles.slice(1).map((b, i) => [r.bundles[i], b]))
+  const orderCls = (a, b) => (cpSteps.has(`${a.name}\u0000${b.name}`) ? ['dg-e dg-e-cp', 'ahc'] : ['dg-e', 'ah'])
+  const marker = (form, suffix, cls) => `<marker id="${dgId}-${form}${suffix}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8 z" class="${cls}"></path></marker>`
+  const svg = (form, width, height, body) =>
+    `<svg class="dg-svg dg-${form}" data-form="${form}" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHtml(HOME.depAria)}"><defs>${marker(form, 'ah', 'dg-ah')}${marker(form, 'ahc', 'dg-ah-cp')}${marker(form, 'ahw', 'dg-ah')}</defs>${body}</svg>`
+  const waitPath = (w, d, form) => `<path class="dg-e ${w.critical ? 'dg-e-cp' : 'dg-e-w'}" d="${d}" marker-end="url(#${dgId}-${form}${w.critical ? 'ahc' : 'ahw'})"></path>`
 
-  const labelSvg = rows.map((r, ri) => (r.label ? `<text class="dg-lane" x="0" y="${DG.top + ri * DG.rowPitch + DG.nodeH / 2 + 4}">${escapeHtml(r.label)}</text>` : '')).join('')
-  const nodeSvg = rows
-    .flatMap((r) => r.bundles)
-    .map((b) => {
-      const p = pos.get(b.name)
-      const cls = `dg-n${cpBundles.has(b.name) ? ' dg-n-cp' : ''}${b.besteffort ? ' dg-n-j' : ''}${b.total > 0 && b.done === b.total ? ' dg-n-done' : ''}`
-      const { head, rest } = splitBundleName(b.name)
-      const y1 = rest ? 19 : DG.nodeH / 2 + 4
-      return `<g class="${cls}" transform="translate(${p.x},${p.y})"><title>${escapeHtml(b.name)}</title><rect class="dg-box" width="${DG.nodeW}" height="${DG.nodeH}" rx="8"></rect><text class="dg-id" x="12" y="${y1}">${escapeHtml(fitText(head, DG.nodeW - 24 - 44))}</text><text class="dg-c" x="${DG.nodeW - 12}" y="${y1}" text-anchor="end">${b.done}/${b.total}</text>${rest ? `<text class="dg-t" x="12" y="38">${escapeHtml(fitText(rest, DG.nodeW - 24))}</text>` : ''}</g>`
+  // ---- wide: one row per lane
+  const wide = (() => {
+    const width = dgWideWidth(cols)
+    const height = DG.top + (rows.length - 1) * DG.rowPitch + DG.nodeH + 2
+    const pos = new Map()
+    rows.forEach((r, ri) => r.bundles.forEach((b, ci) => pos.set(b.name, { x: DG.gutter + ci * DG.colPitch, y: DG.top + ri * DG.rowPitch, col: ci })))
+    const cy = (p) => p.y + DG.nodeH / 2
+    const labels = rows.map((r, ri) => (r.label ? `<text class="dg-lane" x="0" y="${DG.top + ri * DG.rowPitch + DG.nodeH / 2 + 4}">${escapeHtml(r.label)}</text>` : '')).join('')
+    const nodes = rows.flatMap((r) => r.bundles).map((b) => dgNode(b, pos.get(b.name), DG.nodeW, nodeCls(b))).join('')
+    const order = orderPairs
+      .map(([a, b]) => {
+        const pa = pos.get(a.name)
+        const pb = pos.get(b.name)
+        const [cls, m] = orderCls(a, b)
+        return `<path class="${cls}" d="M${pa.x + DG.nodeW} ${cy(pa)} H${pb.x - 6}" marker-end="url(#${dgId}-w${m})"></path>`
+      })
+      .join('')
+    // waits between lanes: one edge per (waiting bundle, waited bundle) pair, one channel per edge in the gap left of the target
+    const used = new Map()
+    const waits = graph.waitGroups
+      .map((w) => {
+        const from = pos.get(w.depBundle)
+        const to = pos.get(w.bundle)
+        if (!from || !to) return ''
+        const k = used.get(to.col) || 0
+        used.set(to.col, k + 1)
+        const chx = to.x - DG.channel + Math.min(DG.step * k, DG.channel - 10)
+        const tail = `H${chx} V${cy(to)} H${to.x - 6}`
+        const d = from.col === to.col
+          ? `M${from.x} ${cy(from)} ${tail}`
+          : to.y > from.y
+            ? `M${from.x + DG.nodeW / 2} ${from.y + DG.nodeH} V${from.y + DG.nodeH + 9} ${tail}`
+            : `M${from.x + DG.nodeW / 2} ${from.y} V${from.y - 9} ${tail}`
+        return waitPath(w, d, 'w')
+      })
+      .join('')
+    return svg('w', width, height, labels + nodes + order + waits)
+  })()
+
+  // ---- stacked: lanes top → bottom, each lane's label over its bundles, waits in channels on the left
+  const stacked = (() => {
+    const n = graph.waitGroups.length
+    const left = Math.min(DGS.chMax, Math.max(DGS.chMin, 10 + DGS.step * n))
+    const lanesK = Math.floor((left - 10) / DGS.step) + 1
+    const nodeW = DGS.width - left
+    const pos = new Map()
+    const labels = []
+    let y = 2
+    rows.forEach((r, ri) => {
+      if (ri > 0) y += DGS.laneGap
+      if (r.label) {
+        labels.push(`<text class="dg-lane" x="${left}" y="${y + 13}">${escapeHtml(r.label)}</text>`)
+        y += DGS.labelH
+      }
+      r.bundles.forEach((b, i) => {
+        if (i > 0) y += DGS.gap
+        pos.set(b.name, { x: left, y })
+        y += DG.nodeH
+      })
     })
-    .join('')
+    const cy = (p) => p.y + DG.nodeH / 2
+    const nodes = rows.flatMap((r) => r.bundles).map((b) => dgNode(b, pos.get(b.name), nodeW, nodeCls(b))).join('')
+    const order = orderPairs
+      .map(([a, b]) => {
+        const pa = pos.get(a.name)
+        const pb = pos.get(b.name)
+        const [cls, m] = orderCls(a, b)
+        return `<path class="${cls}" d="M${left + 28} ${pa.y + DG.nodeH} V${pb.y - 6}" marker-end="url(#${dgId}-s${m})"></path>`
+      })
+      .join('')
+    const waits = graph.waitGroups
+      .map((w, k) => {
+        const from = pos.get(w.depBundle)
+        const to = pos.get(w.bundle)
+        if (!from || !to) return ''
+        const chx = left - 8 - DGS.step * (k % lanesK)
+        return waitPath(w, `M${from.x} ${cy(from) + 6} H${chx} V${cy(to)} H${to.x - 6}`, 's')
+      })
+      .join('')
+    return svg('s', DGS.width, y + 2, labels.join('') + nodes + order + waits)
+  })()
 
-  // solid → between neighbours of one lane
-  const orderSvg = rows
-    .flatMap((r) => r.bundles.slice(1).map((b, i) => [r.bundles[i], b]))
-    .map(([a, b]) => {
-      const pa = pos.get(a.name)
-      const pb = pos.get(b.name)
-      return `<path class="dg-e" d="M${pa.x + DG.nodeW} ${cy(pa)} H${pb.x - 6}" marker-end="url(#${dgId}-ah)"></path>`
-    })
-    .join('')
-
-  // waits between lanes: one edge per (waiting bundle, waited bundle) pair, the waited bundle → the waiting bundle,
-  // one channel per edge in the gap left of the target
-  const used = new Map() // target column → edges placed there
-  const waitSvg = graph.waitGroups
-    .map((w) => {
-      const from = pos.get(w.depBundle)
-      const to = pos.get(w.bundle)
-      if (!from || !to) return ''
-      const k = used.get(to.col) || 0
-      used.set(to.col, k + 1)
-      const chx = to.x - DG.channel + Math.min(DG.step * k, DG.channel - 10)
-      const tail = `H${chx} V${cy(to)} H${to.x - 6}`
-      const d = from.col === to.col
-        ? `M${from.x} ${cy(from)} ${tail}`
-        : to.y > from.y
-          ? `M${from.x + DG.nodeW / 2} ${from.y + DG.nodeH} V${from.y + DG.nodeH + 9} ${tail}`
-          : `M${from.x + DG.nodeW / 2} ${from.y} V${from.y - 9} ${tail}`
-      return `<path class="dg-e ${w.critical ? 'dg-e-cp' : 'dg-e-w'}" d="${d}" marker-end="url(#${dgId}-${w.critical ? 'ahc' : 'ahw'})"></path>`
-    })
-    .join('')
-
-  const marker = (suffix, cls) => `<marker id="${dgId}-${suffix}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8 z" class="${cls}"></path></marker>`
-  return `<svg class="dg-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHtml(HOME.depAria)}"><defs>${marker('ah', 'dg-ah')}${marker('ahc', 'dg-ah-cp')}${marker('ahw', 'dg-ah')}</defs>${labelSvg}${nodeSvg}${orderSvg}${waitSvg}</svg>`
+  return { cols, svg: wide + stacked }
 }
+
+/** TEMPLATE_CSS: the wide form wins once `.dg-wrap` holds it at full size (one rule per column count). */
+const DG_FORM_CSS = Array.from({ length: DG_WIDE_COLS }, (_, i) => `@container dg (min-width: ${dgWideWidth(i + 1)}px) { .dg-c${i + 1} > .dg-w { display: block; } .dg-c${i + 1} > .dg-s { display: none; } }`).join('\n')
 
 function depTicketButton(id) {
   return `<span class="mono dg-tid dg-btn" ${ticketButtonAttrs(id)} aria-label="${escapeHtml(HOME.depOpen(id))}">${escapeHtml(id)}</span>`
@@ -2849,7 +2912,7 @@ function waitGroups(graph) {
 const DEP_IDS_SHOWN = 4
 function depTicketList(ids) {
   const shown = ids.slice(0, DEP_IDS_SHOWN).map(depTicketButton).join(' · ')
-  return ids.length > DEP_IDS_SHOWN ? `${shown} ${escapeHtml(HOME.depMore(ids.length - DEP_IDS_SHOWN))}` : shown
+  return ids.length > DEP_IDS_SHOWN ? `${shown} <span class="dg-more">${escapeHtml(HOME.depMore(ids.length - DEP_IDS_SHOWN))}</span>` : shown
 }
 
 function homeDependency(data, currentTickets) {
@@ -2868,7 +2931,8 @@ function homeDependency(data, currentTickets) {
   const waits = graph.waitGroups
     .map((w) => `<li>${escapeHtml(HOME.depOwner(short(w.bundle), isJ.get(w.bundle) === true))} ${depTicketList(w.tickets)} ${escapeHtml(HOME.depWaitMid(short(w.depBundle), isJ.get(w.depBundle) === true))} ${depTicketList(w.deps)} ${escapeHtml(HOME.depWaitEnd)}</li>`)
   if (graph.criticalPath.length > 0) waits.push(`<li class="dg-cpl">${escapeHtml(HOME.depCpLine)} ${graph.criticalPath.map((n) => depTicketButton(n.id)).join(' → ')}</li>`)
-  return `<div class="cp-block">${head(HOME.depSub(graph.hasLanes ? graph.lanes.length : 0, bundleCount))}<div class="dg-wrap">${laneDiagramSvg(graph, dgId)}</div><div class="dg-legend">${legend.join('')}</div>${waits.length ? `<ul class="dg-waits">${waits.join('')}</ul>` : ''}</div>`
+  const dg = laneDiagramSvg(graph, dgId)
+  return `<div class="cp-block">${head(HOME.depSub(graph.hasLanes ? graph.lanes.length : 0, bundleCount))}<div class="dg-wrap dg-c${dg.cols}">${dg.svg}</div><div class="dg-legend">${legend.join('')}</div>${waits.length ? `<ul class="dg-waits">${waits.join('')}</ul>` : ''}</div>`
 }
 
 /**
@@ -3273,15 +3337,23 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .cp-went .cp-wid { flex: none; white-space: nowrap; }
 .cp-went .cp-wslug { min-width: 0; overflow-wrap: anywhere; }
 .cp-went.is-open { border-color: var(--text-primary); box-shadow: 0 0 0 1px var(--text-primary); }
-.dg-wrap { overflow-x: auto; min-width: 0; max-width: 100%; }
-.dg-svg { display: block; max-width: none; }
+.dg-wrap { container: dg / inline-size; overflow-x: auto; min-width: 0; max-width: 100%; }
+.dg-svg { display: block; max-width: 100%; height: auto; }
+.dg-w { display: none; }
+${DG_FORM_CSS}
 .dg-n .dg-box { fill: var(--bg-surface-base); stroke: var(--border-inline); stroke-width: 1; }
 .dg-n-cp .dg-box { stroke: var(--accent); stroke-width: 2; fill: color-mix(in srgb, var(--accent) 10%, var(--bg-surface-base)); }
 .dg-n-j .dg-box { stroke-dasharray: 4 3; }
 .dg-n-done .dg-box { fill: var(--bg-interaction-subtle); }
 .dg-id, .dg-c { font-family: var(--font-mono); font-size: 11px; font-weight: 700; fill: var(--text-primary); }
-.dg-t { font-family: var(--font-family); font-size: 10.5px; fill: var(--text-secondary); }
-.dg-n-done .dg-id, .dg-n-done .dg-c, .dg-n-done .dg-t { fill: var(--text-tertiary); }
+.dg-t { font-family: var(--font-family); font-size: 11px; fill: var(--text-secondary); }
+.dg-g { font-family: var(--font-family); font-size: 11px; fill: var(--text-tertiary); }
+.dg-gid { font-family: var(--font-mono); font-weight: 600; fill: var(--text-primary); }
+.dg-btn { cursor: pointer; }
+.dg-n.dg-btn:hover .dg-gid, .dg-n.is-open .dg-gid { text-decoration: underline; }
+.dg-n.dg-btn:focus { outline: none; }
+.dg-n.dg-btn:focus-visible .dg-box { stroke: var(--accent); stroke-width: 2; }
+.dg-n-done .dg-id, .dg-n-done .dg-c, .dg-n-done .dg-t, .dg-n-done .dg-gid { fill: var(--text-tertiary); }
 .dg-lane { font-family: var(--font-family); font-size: 12px; font-weight: 700; fill: var(--text-primary); }
 .dg-e { fill: none; stroke: var(--text-quaternary); stroke-width: 1.25; }
 .dg-e-cp { stroke: var(--accent); stroke-width: 2; }
@@ -3294,7 +3366,8 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .dg-legend .lg-cp { border-top-color: var(--accent); }
 .dg-legend .lg-w { border-top: 2px dashed var(--text-tertiary); }
 .dg-waits { margin: var(--space-8) 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-secondary); }
-.dg-waits li { padding: 2px 0; overflow-wrap: anywhere; }
+.dg-waits li { padding: 2px 0; }
+.dg-waits .dg-tid, .dg-waits .dg-more { white-space: nowrap; }
 .dg-tid { color: var(--text-primary); font-weight: 600; cursor: pointer; }
 .dg-tid:hover { text-decoration: underline; }
 .dg-tid:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

@@ -123,6 +123,7 @@ const HOME = {
   depWaitMid: (name, jatturi) => (jatturi ? `은 ${name}의` : `은 ${name} 의`),
   depWaitEnd: '을 기다려요.',
   depMore: (n) => `외 ${n}건`,
+  depGate: '합격선',
   depCpLine: '크리티컬 패스',
   depOpen: (id) => `${id} 상세 열기`,
 }

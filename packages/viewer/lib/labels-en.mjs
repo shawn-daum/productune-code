@@ -89,6 +89,7 @@ const HOME = {
   depWaitMid: (name) => `waits on ${name}'s`,
   depWaitEnd: '.',
   depMore: (n) => `+${n} more`,
+  depGate: 'Gate',
   depCpLine: 'Critical path',
   depOpen: (id) => `Open ${id} details`,
 }

@@ -732,6 +732,12 @@ export function scheduleFacts(s) {
   }
 }
 
+/** One `lanes_for` lane dict → the fields the viewer keeps (pure; exported for the test). `gate_ticket` is the lane's gate
+ *  ticket id as python linked it (T-1572: the dependency block's 「합격선 T-xxxx」) — carried only when python names one. */
+export function laneFacts(l) {
+  return { name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...(typeof l.gate_ticket === 'string' && l.gate_ticket ? { gate_ticket: l.gate_ticket } : {}), ...laneRecordFields(l) }
+}
+
 export function laneRecordFields(l) {
   const out = {}
   if (Number.isInteger(l.lane_no)) out.lane_no = l.lane_no
@@ -764,7 +770,7 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
     if (r.status !== 0) return []
     const lanes = JSON.parse(r.stdout)
     if (!Array.isArray(lanes)) return []
-    return lanes.map((l) => ({ name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...laneRecordFields(l) }))
+    return lanes.map(laneFacts)
   } catch {
     return []
   }
