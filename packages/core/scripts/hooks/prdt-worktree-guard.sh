@@ -197,7 +197,9 @@ esac
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in *push*|*merge*|*vercel*|*netlify*) route=1 ;; esac ;;
+      case "$EV" in *push*|*merge*|*vercel*|*netlify*) route=1 ;; esac
+      # T-1558: the git moment (add . / bare stash / commit message form / root status)
+      case "$EV" in *git\ *) route=1 ;; esac ;;
   esac
 fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
@@ -1639,6 +1641,96 @@ def deploy_shape(name, args, ecwd, heads):
     return None
 
 
+# T-1558 (T-1207 M8): the git moment. A git command that breaks a rule the discipline used to carry at
+# session start is denied HERE, at the act, with the rule in the deny text; `git status` at a meta-split
+# project root is allowed with a notice. Every other git command passes untouched — the allow side is the
+# risk (a false deny blocks every session), so each rule fires only on an exact shape and anything the
+# parser cannot read (a `$(…)` message with no heredoc body, a `-m` it cannot find) is allowed.
+GIT_NOTICES = []
+GIT_RULE_ADD = ("[prdt git] denied `git add {what}`: stage explicitly. Rule: stage explicitly — never "
+                "`git add .` / `git add -A`. Next: `git add <path> …` naming each file.")
+GIT_RULE_STASH = ("[prdt git] denied bare `git stash{what}`: the stash stack is shared across worktrees and "
+                  "sessions. Rule: never bare `git stash` / `git stash pop` — a WIP commit, or "
+                  "`git stash push -u -m <tag>` · `apply <sha>`.")
+GIT_RULE_MSG = ("[prdt git] denied `git commit`: message `{msg}` is outside the format. Rule: message "
+                "`feat:|fix:|refactor:|docs:|chore:|test: <what>`, plus `(T-NNN)` when a ticket applies; "
+                "refactor commits and behavior commits stay separate. Next: re-run with e.g. `fix: <what> (T-NNN)`.")
+GIT_NOTE_STATUS = ("[prdt git] root-level `git status` is a false signal on a meta-split project. Tracking · "
+                   "saving · state diagnosis: `prdt meta log` · `prdt doctor` first.")
+COMMIT_MSG_RE = re.compile(r"(?:feat|fix|refactor|docs|chore|test)(?:\([^)\n]+\))?!?: \S")
+COMMIT_AUTO_RE = re.compile(r"(?:Merge |Revert |fixup! |squash! |amend! )")
+
+
+def git_deny(msg):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+def commit_subject(rest, raw_cmd):
+    """First line of the first -m / --message value, or None when there is none or it cannot be read."""
+    val = None
+    for i, a in enumerate(rest):
+        if a == "--":
+            break
+        if a in ("-m", "--message") or re.fullmatch(r"-[a-zA-Z]*m", a):
+            val = rest[i + 1] if i + 1 < len(rest) else None
+            break
+        if a.startswith("--message="):
+            val = a.split("=", 1)[1]
+            break
+        if a.startswith("-m") and not a.startswith("--") and len(a) > 2:
+            val = a[2:]
+            break
+    if val is None:
+        return None
+    if "$" in val or "`" in val:
+        m = re.search(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", raw_cmd or "", re.S)
+        if not m:
+            return None
+        val = m.group(3)
+    for line in val.split("\n"):
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def git_rules(sub, rest, repo, raw_cmd):
+    if any(a in ("-h", "--help") for a in rest):
+        return
+    if sub == "add":
+        if any(a in ("-n", "--dry-run") for a in rest):
+            return
+        ops = [a for a in rest if not a.startswith("-")]
+        if any(re.fullmatch(r"-[a-zA-Z]*A[a-zA-Z]*", a) or a == "--all" for a in rest) and "--" not in rest[:0]:
+            git_deny(GIT_RULE_ADD.format(what="-A"))
+        if any(o in (".", "./") for o in ops):
+            git_deny(GIT_RULE_ADD.format(what="."))
+    elif sub == "stash":
+        pos = [a for a in rest if not a.startswith("-")]
+        if any(a in ("-m", "--message") or a.startswith("--message=") for a in rest):
+            return
+        if not pos:
+            git_deny(GIT_RULE_STASH.format(what=""))
+        if pos[0] == "pop":
+            git_deny(GIT_RULE_STASH.format(what=" pop"))
+    elif sub == "commit":
+        subj = commit_subject(rest, raw_cmd)
+        if subj and not COMMIT_MSG_RE.match(subj) and not COMMIT_AUTO_RE.match(subj):
+            git_deny(GIT_RULE_MSG.format(msg=subj[:60]))
+    elif sub == "status" and repo:
+        try:
+            rp = os.path.realpath(repo)
+            if (os.path.isfile(os.path.join(rp, ".prdt", "po-state.json"))
+                    and os.path.isfile(os.path.join(rp, ".prdt", "meta.git", "HEAD"))
+                    and GIT_NOTE_STATUS not in GIT_NOTICES):
+                GIT_NOTICES.append(GIT_NOTE_STATUS)
+        except Exception:
+            pass
+
+
+
 def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     """`sh` = PRDT_HOME / HOME as this shell expands `$VAR` / `~`; `ch` = as a
     child process sees them (exported). Both are mutated in place by a real
@@ -2090,9 +2182,13 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if under_ci(rp, code_abs) and not under_ci(rp, wt_abs) and not (legacy and any(
                         under_ci(rp, os.path.join(root, x)) for x in ("docs", ".prdt", "tracks"))):
                     deny(rp, f"Bash git {sub} in the shared checkout")
+            git_rules(sub, args[j + 1:], repo, raw_cmd)  # T-1558: after the shared-checkout deny
 
 
 run_command(cmd, cwd, 0, {}, {})
+if GIT_NOTICES:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "additionalContext": "\n".join(GIT_NOTICES)}}))
 out_open()
 PYEOF
 exit 0

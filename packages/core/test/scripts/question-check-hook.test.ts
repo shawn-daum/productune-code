@@ -532,6 +532,7 @@ test('hook-manifest registers it on PostToolUse (Bash) first and on Stop, matche
   expect(m.basenames).toContain('prdt-question-check.sh')
   const regs = m.registrations.filter((r: { hooks: string[] }) => r.hooks.includes('prdt-question-check.sh'))
   expect(regs).toEqual([
+    { event: 'PreToolUse', matcher: 'AskUserQuestion', hooks: ['prdt-question-check.sh'] }, // T-1558
     { event: 'Stop', hooks: ['prdt-question-check.sh'] },
     { event: 'PostToolUse', matcher: 'Bash', hooks: ['prdt-question-check.sh'] },
   ])
@@ -1479,5 +1480,22 @@ describe('T-1495 — the numbered-body shape rule (R4), no model', () => {
     const far = ['T-301 은 열려 있어요.', '', SHAPED].join('\n')
     expect(stop({ 'T-301': DEC() }, far, {}, {}, NOTHING).out).toBe('')
     expect(blockedLines(stop({ 'T-301': DEC('done') }, far, {}, {}, NOTHING).out)).toEqual([SHAPED_ASK_LINE + 2])
+  })
+})
+
+describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
+  const ask = (cwd: string, agent?: string) => runHook({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', cwd, tool_input: {}, ...(agent ? { agent_type: agent } : {}) })
+  test('denied for every persona inside a prdt project, rule in the text; silent outside', () => {
+    const proj = makeProject({} as Store)
+    for (const a of ['prdt-po', 'prdt-developer', 'prdt-qa', 'prdt-designer', undefined]) {
+      const j = JSON.parse(ask(proj.proj, a))
+      expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
+      expect(j.hookSpecificOutput.permissionDecisionReason).toContain('`needs_info` + `next_question`')
+    }
+    expect(ask(os.tmpdir())).toBe('')
+  })
+  test('manifest registers AskUserQuestion on PreToolUse', () => {
+    const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+    expect(m.registrations.some((r: any) => r.event === 'PreToolUse' && r.matcher === 'AskUserQuestion' && r.hooks.includes('prdt-question-check.sh'))).toBe(true)
   })
 })

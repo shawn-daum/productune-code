@@ -137,7 +137,7 @@ describe.skipIf(!PY)('T-779 — a worktree-dispatched worker cannot write the sh
       'echo oops >&2',
       'ls code 2>&1',
       'cp code/src/a.ts tracks/T-9/src/a.ts',
-      `cd ${wt} && git add -p && git commit -m x`,
+      `cd ${wt} && git add -p && git commit -m 'chore: x'`,
       `echo x > ${scratch}/out.txt`,
       'cat <<EOF > tracks/T-9/gen.ts\nsee code/src/a.ts > here\nEOF',
       'pnpm vitest run 2>/dev/null',
@@ -658,5 +658,46 @@ describe.skipIf(!PY)('T-834 — no worker writes the track records', () => {
     expect(denied(bash('touch code/x.ts'))).toContain('T-779')
     why(bash(`rm ${rec}`))
     expect(bash(`touch ${wt}/x.ts`)).toBe('')
+  })
+})
+
+// T-1558 (T-1207 M8) — the git moment: rule-carrying denies + the meta-split status notice, design cases G1-G3
+describe.skipIf(!PY)('T-1558 — git moment', () => {
+  beforeEach(() => mk())
+  const asPo = (command: string, cwd?: string) => run({ tool: 'Bash', input: { command }, cwd, aid: null, atype: null })
+  const asDev = (command: string) => run({ tool: 'Bash', input: { command } })
+  const metaSplit = () => { fs.mkdirSync(path.join(root, '.prdt', 'meta.git'), { recursive: true }); fs.writeFileSync(path.join(root, '.prdt', 'meta.git', 'HEAD'), 'ref: refs/heads/main') }
+
+  test('G1: git add . / -A / --all denied for PO and worker, rule in the text', () => {
+    for (const c of ['git add .', 'git add -A', 'git add -Av', 'git add --all', 'cd /tmp && git add .', 'git -C . add .']) {
+      expect(denied(asPo(c))).toContain('never `git add .` / `git add -A`')
+      expect(denied(asDev(c))).toContain('never `git add .` / `git add -A`')
+    }
+  })
+  test('G2: bare git stash / stash pop denied with the rule', () => {
+    for (const c of ['git stash', 'git stash -u', 'git stash pop', 'git stash pop stash@{1}'])
+      expect(denied(asPo(c))).toContain('never bare `git stash` / `git stash pop`')
+  })
+  test('G3: a commit message outside the format denied (inline and heredoc); conforming and generated ones pass', () => {
+    expect(denied(asPo('git commit -m "wip stuff"'))).toContain('feat:|fix:|refactor:|docs:|chore:|test: <what>')
+    expect(denied(asPo("git commit -am 'update'"))).toContain('outside the format')
+    expect(denied(asPo('git commit -m "$(cat <<\'EOF\'\nbad heredoc\n\nbody\nEOF\n)"'))).toContain('outside the format')
+    for (const c of ['git commit -m "fix: a thing (T-1)"', 'git commit -am "feat(x): y"', 'git commit -m "$(cat <<\'EOF\'\nchore: ok\n\nbody\nEOF\n)"',
+      'git commit --amend --no-edit', 'git commit -m "Merge branch x"', 'git commit -F msg.txt', 'git commit -m "$(cat msg.txt)"'])
+      expect(asPo(c)).toBe('')
+  })
+  test('the allow list is untouched', () => {
+    for (const c of ['git add a.ts b.ts', 'git add -u', 'git add -n .', 'git stash push -u -m tag', 'git stash apply abc123', 'git stash list',
+      'git stash drop stash@{0}', 'git log --oneline', 'git diff', 'git commit --amend', 'git status'])
+      expect(asPo(c)).toBe('')
+  })
+  test('status at a meta-split project root gets a notice, not a deny; elsewhere silent', () => {
+    expect(asPo('git status')).toBe('')
+    metaSplit()
+    const j = JSON.parse(asPo('git status'))
+    expect(j.hookSpecificOutput.permissionDecision).toBeUndefined()
+    expect(j.hookSpecificOutput.additionalContext).toContain('prdt meta log')
+    expect(j.hookSpecificOutput.additionalContext).toContain('prdt doctor')
+    expect(asPo('git status', code)).toBe('')
   })
 })
