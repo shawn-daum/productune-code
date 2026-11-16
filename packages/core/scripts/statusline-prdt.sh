@@ -188,25 +188,6 @@ STAGES = ("define", "build", "ship", "retro", "idle")
 ASSIGNEES = ("po", "designer", "developer", "qa", "user")
 VERSION_RE = re.compile(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z")
 TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
-# T-1514: the 자투리 record (`lane: 자투리`) — the rule is stated once in prdt_lanes.py
-# (`is_jatturi_record`), implemented here without that module: key `lane` exact at column 0,
-# the LAST `lane:` line wins, value = trim whitespace (ASCII + Unicode space separators), cut a
-# trailing `# comment`, trim, drop every leading/trailing quote char, trim; == 자투리.
-LANE_LINE_RE = re.compile(r"^lane:(.*)$", re.M)
-LANE_WS = " \t\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
-LANE_COMMENT_RE = re.compile(r"(?:^|[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000])#.*$")
-
-
-def jatturi_record_text(fm_text):
-    """True when the frontmatter text (between the `---` fences) holds the 자투리 record."""
-    hits = LANE_LINE_RE.findall(fm_text)
-    if not hits:
-        return False
-    v = hits[-1].strip(LANE_WS)
-    v = LANE_COMMENT_RE.sub("", v).strip(LANE_WS)
-    return v.strip("'\"").strip(LANE_WS) == "자투리"
-
-
 def token(raw, ok, absent=""):
     """The MATCHED token; `absent` when empty; `<withheld>` when off-shape. A
     withheld field says so on the line rather than being dropped — this is a
@@ -392,6 +373,23 @@ try:
     import prdt_lanes as _pl
 except Exception:
     _pl = None
+
+# T-1514 / T-1518: which tickets are 자투리 records is judged ONCE, in prdt_lanes.py
+# (`is_jatturi_record`); this script only takes the ids it returns (`jatturi_record_ids`) and
+# leaves them out of the version and stage counts. It never reads a `lane:` line itself.
+# Without python's prdt_lanes (module missing or throwing) nothing can be judged, so NOTHING is
+# excluded: the total then counts a 자투리 record ticket, one higher than the schedule and the
+# viewer show. That is the only difference, and it ends the moment the module loads.
+def jatturi_ids():
+    if _pl is None:
+        return set()
+    try:
+        return set(_pl.jatturi_record_ids(root))
+    except Exception:
+        return set()
+
+
+JATTURI_IDS = jatturi_ids()
 
 
 def stage_of_type(t):
@@ -590,7 +588,7 @@ def scan(base, row):
             if s not in ("done", "open"):
                 continue
             # T-1514: the `lane: 자투리` record is no work — never in the version or stage counts
-            if is_current and not jatturi_record_text(head.split("\n---", 1)[0]):
+            if is_current and fn[:-3] not in JATTURI_IDS:
                 row["vtotal"] += 1
                 row["vdone"] += s == "done"
                 stg = ticket_stage_of(row, head)

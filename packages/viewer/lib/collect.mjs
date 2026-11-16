@@ -725,6 +725,26 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
 }
 
 /**
+ * T-1518: the ids of the 자투리 record tickets — what `prdt_lanes.jatturi_record_ids` (the ONE judge) returns.
+ * The viewer never reads a `lane:` line itself; it subtracts these ids from its counts. Without python3 or the
+ * module nothing can be judged, so `[]` and nothing is excluded (a 자투리 record ticket then counts, one higher
+ * than the schedule shows; the statusline falls back the same way).
+ * @returns {string[]}
+ */
+export function collectJatturiRecords(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return []
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.jatturi_record_ids(sys.argv[1])))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
+    if (r.status !== 0) return []
+    const ids = JSON.parse(r.stdout)
+    return Array.isArray(ids) ? ids.filter((x) => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/**
  * T-1384: when po-state's stage changed during one product's open version — `prdt_lanes.stage_history`
  * ([[YYYY-MM-DD, stage], …] oldest-first, read from the meta repo's po-state history), the record the
  * stage bar places a ticket without its own `stage:` by. Read-only; any failure is `[]` (the type rule).
@@ -966,6 +986,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     prd: homePrd,
     tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
     lanes: collectLanes(repoRoot),
+    jatturiRecords: collectJatturiRecords(repoRoot),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
     wiki: collectWiki(repoRoot, layout),

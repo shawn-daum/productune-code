@@ -48,7 +48,6 @@ import { IDLE,
   IDENTITY,
   setViewerLang,
   lang as viewerLang,
-  JATTURI_LANE_RECORD,
 } from './labels.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
@@ -811,7 +810,7 @@ export function pageIdentityOf(data) {
   const toolVersion = data.toolVersion || ''
   const idle = stage === 'idle' || !version
   if (idle) return { project, version, stage, idle, toolVersion, card: null }
-  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isJatturiRecord(t))
+  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isJatturiRecord(data, t))
   const seg = stageSegments(currentTickets, data.stageHistory).find((x) => x.stage === stage)
   const stageDone = seg ? seg.tickets.filter((t) => t.done).length : 0
   const stageTotal = seg ? seg.tickets.length : 0
@@ -1298,10 +1297,10 @@ export const LINE_SECTIONED_STORES = ['home', 'prd', 'ticket', 'feature', 'artif
  */
 export function lineViews(data) {
   if (!Array.isArray(data.lines) || data.lines.length === 0) return []
-  const home = { line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
+  const home = { jatturiRecords: data.jatturiRecords, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
   return [
     home,
-    ...data.lines.map((l) => ({ line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
+    ...data.lines.map((l) => ({ jatturiRecords: data.jatturiRecords, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
   ]
 }
 
@@ -2595,19 +2594,14 @@ function homeEnvGroup(data, v, hasLines) {
  * @param {Array} currentTickets current-version tickets (any status)
  * @returns {{done: number, total: number}}
  */
-/** T-1514: the 자투리 lane record — the rule is stated once in prdt_lanes.py (`is_jatturi_record`); this is its
- *  JS twin: key `lane` exact (frontmatter.mjs, last duplicate wins), value = trim whitespace (ASCII + Unicode
- *  space separators), cut a trailing `# comment`, trim, drop every leading/trailing quote char, trim; === 자투리.
- *  Its `deps` are the 자투리 tickets; it is no work itself. */
-const LANE_WS = ' \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000'
-const LANE_TRIM_RE = new RegExp(`^[${LANE_WS}]+|[${LANE_WS}]+$`, 'g')
-const LANE_COMMENT_RE = new RegExp(`(?:^|[${LANE_WS}])#.*$`)
-export function isJatturiRecord(t) {
-  const lane = t && t.frontmatter ? t.frontmatter.lane : undefined
-  if (typeof lane !== 'string') return false
-  const trim = (v) => v.replace(LANE_TRIM_RE, '')
-  const v = trim(trim(lane).replace(LANE_COMMENT_RE, '')).replace(/^['"]+|['"]+$/g, '')
-  return trim(v) === JATTURI_LANE_RECORD
+/** T-1518: is this ticket a 자투리 lane record? The judge lives in prdt_lanes.py (`is_jatturi_record`); collect.mjs hands
+ *  its result here as `jatturiRecords` (ticket ids) and this only looks the id up — no `lane:` value is read, no rule
+ *  repeated. `source` = anything carrying `jatturiRecords` (`data`, a line view). No result (python3 absent) = nothing
+ *  excluded. A record is no work; its `deps` are the 자투리 tickets. */
+export function isJatturiRecord(source, t) {
+  const ids = source && Array.isArray(source.jatturiRecords) ? source.jatturiRecords : []
+  const id = t && t.frontmatter ? t.frontmatter.id : undefined
+  return typeof id === 'string' && ids.includes(id)
 }
 
 export function versionProgressCounts(currentTickets) {
@@ -2857,7 +2851,7 @@ function homeDeployHead(data) {
 
 function homeProgressBody(data) {
   // T-1514: the `lane: 자투리` record is no work — never a square, a count or a graph node
-  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isJatturiRecord(t))
+  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isJatturiRecord(data, t))
   return `<div class="dash-card">
 <div class="dash-card-title">${svgIcon(STORE_ICON_PATHS.home, 14)} <span>${HOME.working}</span></div>
 ${homeDeployHead(data)}
@@ -2904,7 +2898,7 @@ function idleLastVersionHtml(v) {
   const closed = lastClosedId(v)
   if (!closed) return ''
   // T-1524: the `lane: 자투리` record is no work — not in this card's count either
-  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isJatturiRecord(t))
+  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isJatturiRecord(v, t))
   const lanes = (Array.isArray(v.closedLanes) ? v.closedLanes : []).filter((l) => l.linked)
   const laneRows = lanes
     .map((l) => {

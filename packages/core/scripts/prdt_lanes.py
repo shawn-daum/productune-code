@@ -6,7 +6,7 @@ it (schedule · dispatch gate) and so does statusline-prdt.sh — python caches 
 module's bytecode (a main script gets no .pyc), so a lane read no longer compiles
 the whole CLI. Read-only: it writes nothing. Mirrored beside `prdt` by install.sh.
 """
-import json, math, os, re, stat, subprocess
+import json, math, os, re, stat, subprocess, unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1054,27 +1054,43 @@ def _lane_records(tickets, version):
             for t in sorted(recs, key=_ticket_num_key)]
 
 
-# THE 자투리-RECORD RULE (T-1514) — stated here once; three readers implement it identically:
-# this function, `JATTURI_RECORD_RE`/`jatturi_record_text` in statusline-prdt.sh (it runs without
-# this module) and `isJatturiRecord` in viewer/lib/render.mjs. gui/scripts/qa/jatturi-record-parity
-# .test.ts drives all three over one table (jatturi-record-table.json).
+# THE 자투리-RECORD JUDGE (T-1514, T-1518) — the ONE place a ticket is judged a 자투리 record.
+# The statusline (statusline-prdt.sh) and the viewer (viewer/lib/collect.mjs) never re-implement it:
+# they take `jatturi_record_ids` (the ids this judge returns) and subtract them from their counts.
+# Where python is absent the consumers cannot judge, so they exclude nothing (see each consumer).
 #   1. The key is exactly `lane` (lowercase, column 0, `lane:`); `Lane:` is another key.
 #   2. Duplicate `lane:` keys: the LAST one wins (an empty or list-valued last one = no record).
-#   3. Value: trim whitespace (ASCII space/tab + NBSP and the other Unicode space separators),
-#      cut a trailing comment (a `#` at the start or after whitespace, to the line end), trim,
-#      drop every leading/trailing quote char (`'` or `"`, matched or not), trim.
+#   3. Value: drop every leading/trailing whitespace, control or format character (Unicode
+#      categories Z*, Cc, Cf — NBSP, BOM, zero-width, U+001F ...), cut a trailing comment (a `#`
+#      at the start or after such a character, to the end), drop again, drop every leading/
+#      trailing quote char (`'` or `"`, matched or not), drop again.
 #   4. The result equals 자투리 → the 자투리 record. Never a gate, never work: no schedule
 #      row, no lane cell, no version total counts it, under any spelling that passes 1–4.
-_LANE_WS = " \t               　"
+#   5. A value that holds 자투리 but is NOT the record by 1–4 is a gate lane named by that text;
+#      `prdt doctor` names it (`jatturi_lookalike_warnings`) so a line meant as 자투리 is never silent.
+def _lane_edge(c):
+    return c in " \t" or unicodedata.category(c)[0] == "Z" or unicodedata.category(c) in ("Cc", "Cf")
+
+
+def _lane_strip(v):
+    i, j = 0, len(v)
+    while i < j and _lane_edge(v[i]):
+        i += 1
+    while j > i and _lane_edge(v[j - 1]):
+        j -= 1
+    return v[i:j]
 
 
 def jatturi_lane_value(v):
-    """Rule steps 3 of the 자투리-record rule: a `lane:` value's comparable text."""
+    """Rule step 3 of the 자투리-record judge: a `lane:` value's comparable text."""
     if not isinstance(v, str):
         return None
-    v = v.strip(_LANE_WS)
-    v = re.sub(r"(?:^|[ \t   -   　])#.*$", "", v).strip(_LANE_WS)
-    return v.strip("'\"").strip(_LANE_WS)
+    v = _lane_strip(v)
+    for k, c in enumerate(v):
+        if c == "#" and (k == 0 or _lane_edge(v[k - 1])):
+            v = _lane_strip(v[:k])
+            break
+    return _lane_strip(v.strip("'\""))
 
 
 def is_jatturi_record(row):
@@ -1082,6 +1098,22 @@ def is_jatturi_record(row):
     its `deps` are the tickets the user chose as 자투리."""
     lane = row.get("lane") if isinstance(row, dict) else None
     return jatturi_lane_value(lane) == LANE_BESTEFFORT_NAME
+
+
+def jatturi_record_ids(root):
+    """T-1518: sorted ids of every ticket md under `root` this judge calls a 자투리 record, any
+    status and version (ids are unique per project). The statusline and the viewer subtract exactly
+    these from their totals — the single read of the judge's result."""
+    return sorted((t for t, (r, _p) in _schedule_tickets(root).items() if is_jatturi_record(r)),
+                  key=_ticket_num_key)
+
+
+def jatturi_lookalike_warnings(tickets):
+    """T-1518: `lane:` values that contain 자투리 yet are not the record under the judge (a gate lane
+    named by that text) — [(ticket id, value)]. The only way such a line surfaces, since the judge
+    stays exact."""
+    return [(t, r["lane"]) for t, (r, _p) in tickets.items()
+            if isinstance(r.get("lane"), str) and LANE_BESTEFFORT_NAME in r["lane"] and not is_jatturi_record(r)]
 
 
 def _lane_longest_ending_at(ids, preds):
