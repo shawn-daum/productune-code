@@ -154,6 +154,8 @@ function cliHooksBlock(home: string): any {
       { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-wordlist-check.sh')] },
       // T-1471: prdt-prior-tickets.sh — its own Write|Edit|MultiEdit entry, after the word list's.
       { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-prior-tickets.sh')] },
+      // T-1556: the same script's second entry — a completed `prdt tickets new|fmt` Bash call.
+      { matcher: 'Bash', hooks: [h('prdt-prior-tickets.sh')] },
       // T-1025: prdt-user-prompt.sh's matcher-less PostToolUse entry (form=outline hot line).
       { hooks: [h('prdt-user-prompt.sh')] },
       // T-1389: the question check (Bash: the reply draft of `prdt wordlist check -`) and

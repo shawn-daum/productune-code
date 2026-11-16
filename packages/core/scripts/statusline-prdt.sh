@@ -1036,6 +1036,8 @@ def fit(build, tail=""):
 
 def lane_name(lane):
     """R11: the 합격선 name whole (words included); the 자투리 lane's fixed label."""
+    if lane.get("_group") is True:   # T-1545: a lane record's row
+        return L("lane.no", n=lane["lane_no"])
     if lane.get("default") is True:
         return L("lane.default")
     return L("lane.besteffort") if lane.get("besteffort") is True else (clean(lane.get("name"), cap=10**6) or "?")
@@ -1047,10 +1049,12 @@ def lane_text(lane, cap):
     beside `working`), then blockers. `lane: NAME  d/t` is never cut; to fit
     `cap` the working ids fold 3 → 2 → 1 + `+N` → persona off → ids as `+N` →
     one blocker id + `+N` (kind kept) → `…` cut."""
-    head = L("lane", name=lane_name(lane)) + "  "
+    group = lane.get("_group") is True
+    head = lane["_head"] if group else L("lane", name=lane_name(lane)) + "  "
     if not lane.get("linked"):
         return head + L("lane.unlinked")
-    head += f"{int(lane.get('done') or 0)}/{int(lane.get('total') or 0)}"
+    if not group:
+        head += f"{int(lane.get('done') or 0)}/{int(lane.get('total') or 0)}"
     work, nxt = _ids(lane.get("working")), _ids(lane.get("ready"))[:1]
     work_owner = lane.get("working_owner") if isinstance(lane.get("working_owner"), dict) else {}
     next_owner = lane.get("ready_owner") if isinstance(lane.get("ready_owner"), dict) else {}
@@ -1093,9 +1097,57 @@ def lane_text(lane, cap):
         cand = cells(lim, persona, blk)
         if dw(cand) <= cap:
             return cand
-    if dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
+    if (group and dw(head) >= cap) or dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
         return cand
     return head + cut_cols(cand[len(head):], max(cap - dw(head), 1))
+
+
+def short_bundle(name):
+    """T-1545: a later bundle shows its number only — `묶음 3 오버라이드…` → `묶음 3` (the first word
+    and the number after it; a name without one → its first word)."""
+    m = re.match(r"^(\S+\s+\d+)(?=\s|$)", name)
+    return m.group(1) if m else (name.split() or [name])[0]
+
+
+def group_lane_records(lanes):
+    """T-1545 (design §4): the module's flat bundle list → one row per lane record. Bundles carrying
+    `lane_no` fold into one `_group` row at the lane's first bundle; every other lane passes through.
+    Head = `레인 1 : 묶음 2 NAME d/t → 묶음 3 d/t` — only the current bundle (the first unfinished)
+    carries its name, a finished one `✓`; `다음` = the current bundle's head ticket."""
+    out, groups = [], {}
+    for x in lanes:
+        n = x.get("lane_no") if isinstance(x, dict) else None
+        if not isinstance(n, int) or isinstance(n, bool):
+            out.append(x)
+            continue
+        if n not in groups:
+            groups[n] = {"_group": True, "lane_no": n, "linked": True, "besteffort": False, "bundles": []}
+            out.append(groups[n])
+        groups[n]["bundles"].append(x)
+    for n, g in groups.items():
+        bs = g["bundles"]
+        cur = next((b for b in bs if b.get("current") is True), None)
+        g["finished"] = all(b.get("finished") is True for b in bs)
+        g["done"] = sum(int(b.get("done") or 0) for b in bs)
+        g["total"] = sum(int(b.get("total") or 0) for b in bs)
+        g["working"] = [t for b in bs for t in _ids(b.get("working"))]
+        g["working_owner"] = {k: v for b in bs if isinstance(b.get("working_owner"), dict)
+                              for k, v in b["working_owner"].items()}
+        g["ready"] = _ids(cur.get("ready")) if cur else []
+        g["ready_owner"] = cur.get("ready_owner") if cur and isinstance(cur.get("ready_owner"), dict) else {}
+        g["blockers"] = [x for b in bs for x in (b.get("blockers") if isinstance(b.get("blockers"), list) else [])]
+        parts = []
+        for b in bs:
+            nm = clean(b.get("name"), cap=10**6) or "?"
+            cnt = f"{int(b.get('done') or 0)}/{int(b.get('total') or 0)}"
+            if b.get("finished") is True:
+                parts.append(f"{short_bundle(nm)} ✓ {cnt}")
+            elif b is cur:
+                parts.append(f"{nm} {cnt}")
+            else:
+                parts.append(f"{short_bundle(nm)} {cnt}")
+        g["_head"] = L("lane.no", n=n) + " : " + " → ".join(parts)
+    return out
 
 
 def lane_block(lanes, cap):
@@ -1103,6 +1155,7 @@ def lane_block(lanes, cap):
     finished gate lane (never 자투리 · 기본 레인) is an `NAME d/t` entry the product's FIRST
     row carries as `done lanes: …`, table order; then one row per other lane,
     자투리 then 기본 레인 last (T-1514). The row cap (MAX_ROWS) counts these rows too (T-1330)."""
+    lanes = group_lane_records(lanes)
     done = [x for x in lanes if x.get("finished") is True and x.get("besteffort") is not True]
     ents = [clean(f"{lane_name(x)} {int(x.get('done') or 0)}/{int(x.get('total') or 0)}", cap=10**6) for x in done]
     out = [(x, lane_text(x, cap)) for x in lanes if not (x.get("finished") is True and x.get("besteffort") is not True)]
