@@ -8470,7 +8470,12 @@ def _prior_one(ev, f, root, with_notes):
     return [text] + notes, tid, closing
 
 
-_PRIOR_BASH_RE = re.compile(r"(?:^|[\s;&|/(])prdt\s+tickets\s+(new|fmt)\b([^;&|\n]*)")
+# A real call sits at a command position (line start, after `;` `&` `|` `(` `$(`), optionally behind env
+# assignments and a path to the binary. Heredoc bodies and quoted strings are blanked first, so a command that
+# only MENTIONS the text (echo, commit message, heredoc, a `--title '… --check …'` value) never matches.
+_PRIOR_BASH_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*/)?prdt\s+tickets\s+(new|fmt)(?=\s|$)([^;&|\n]*)")
+_PRIOR_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
+_PRIOR_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 _PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
 _PRIOR_BASH_MAX_IDS = 3
 
@@ -8481,11 +8486,13 @@ def _prior_bash_files(ev, root):
     writes nothing → no file."""
     tin = ev.get("tool_input") or {}
     cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    cmd = _PRIOR_QUOTED_RE.sub("''", _PRIOR_HEREDOC_RE.sub("", cmd))
     m = _PRIOR_BASH_RE.search(cmd)
     if not m:
         return []
     rest = m.group(2)
-    if re.search(r"(?:^|\s)--(?:dry-run|check)\b", rest):
+    # exact spellings only: the tickets parser sets allow_abbrev=False, so `--dry` / `--chec` are rejected by the CLI
+    if re.search(r"(?:^|\s)--(?:dry-run|check)(?=\s|$)", rest):
         return []
     resp = ev.get("tool_response")
     out = resp.get("stdout") if isinstance(resp, dict) else resp
@@ -23644,7 +23651,7 @@ def main():
                    help="T-1303: also link the release-notes view at VERSION's section of code/docs/RELEASES.md "
                         "(working tree, an uncommitted draft included); same as the target code/docs/RELEASES.md#VERSION")
     p.set_defaults(fn=cmd_viewer)
-    p = sub.add_parser("tickets", help="list tickets (--version --feature --status --assignee --ready --backlog) "
+    p = sub.add_parser("tickets", allow_abbrev=False, help="list tickets (--version --feature --status --assignee --ready --backlog) "
                                        "· --link T-NNN … prints paste-ready file:// links "
                                        "· new --type <design|impl|qa|ops|decision> --slug <slug> "
                                        "[--assignee --feature --prd-item --deps] scaffolds a frame ticket (T-685) "

@@ -225,6 +225,47 @@ describe('T-1556 Bash `prdt tickets new|fmt`', () => {
   })
 })
 
+describe('T-1556 Bash command filter', () => {
+  const q = (cmd: string, out = 'T-23: ok\n') => run(bashPayload(cmd, out, { session_id: 'sess-f' + Math.random() })).out
+  beforeAll(() => {
+    ticket('T-23', { slug: 'filt', type: 'impl', status: 'open', assignee: 'developer' }, '## problem\n\n`foo_subject`.')
+  })
+
+  test('--dry / --chec are not spellings the CLI accepts (allow_abbrev=False): the call exits 2 and writes nothing, so the hook never sees a completed write', () => {
+    const cli = path.join(__dirname, '..', '..', 'scripts', 'prdt_cli.py')
+    for (const flag of ['--dry', '--chec']) {
+      const r = spawnSync('python3', [cli, 'tickets', 'fmt', 'T-23', flag], { encoding: 'utf8', cwd: project })
+      expect(r.status).toBe(2)
+      expect(r.stderr).toMatch(/unrecognized arguments/)
+    }
+    // full spellings still parse (exit is the CLI's own judgment, never an argparse error)
+    const ok = spawnSync('python3', [cli, 'tickets', 'fmt', 'T-23', '--check'], { encoding: 'utf8', cwd: project })
+    expect(ok.stderr).not.toMatch(/unrecognized arguments/)
+    // the hook still treats the exact flags as no write
+    expect(q('prdt tickets fmt T-23 --dry-run')).toBe('')
+    expect(q('prdt tickets fmt T-23 --check')).toBe('')
+  })
+
+  test('text that only mentions the command (echo, commit message, heredoc) prints nothing', () => {
+    expect(q('echo "run prdt tickets fmt T-23 later"')).toBe('')
+    expect(q("git commit -m 'docs: prdt tickets fmt T-23'")).toBe('')
+    expect(q('cat <<EOF\nprdt tickets fmt T-23\nEOF')).toBe('')
+    expect(q('git commit -m "$(cat <<\'EOF\'\nfix: prdt tickets fmt T-23\nEOF\n)"')).toBe('')
+  })
+
+  test('command positions still fire: after cd &&, by path, behind env assignment', () => {
+    expect(context(q('cd /x && prdt tickets fmt T-23'))).toContain('[prdt fix history]')
+    expect(context(q('~/.prdt/bin/prdt tickets fmt T-23'))).toContain('[prdt fix history]')
+    expect(context(q('FOO=1 prdt tickets fmt T-23'))).toContain('[prdt fix history]')
+  })
+
+  test('a real write whose --title value mentions --check still prints', () => {
+    const f = ticket('T-24', { slug: 'titled', type: 'impl', status: 'open', assignee: 'developer' }, '## problem\n\n`foo_subject`.')
+    const out = `[T-24](file://${f})\n`
+    expect(context(q("prdt tickets new --type impl --slug titled --title 'drop --check flag'", out))).toContain('[prdt fix history]')
+  })
+})
+
 describe('T-1556 ticket moment', () => {
   const BODY = `---
 moment: ticket
