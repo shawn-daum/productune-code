@@ -453,6 +453,7 @@ const IDENTITY = {
   ticketBar: (done, total) => `티켓 완료 ${done}/${total}`,
   stage: { define: '기획', build: '개발', ship: '배포', retro: '회고', idle: '유휴' },
   // hover tooltips, worded as the approved mock (T-1165)
+  projectTitle: (project) => `${project} = .prdt/config.json slug`,
   idTitle: (project, version, stage) => `${project} = .prdt/config.json slug · ${version} = po-state.version · ${stage} = po-state.stage`,
   idIdleTitle: (project) => `${project} = .prdt/config.json slug · 쉬는 중 = po-state.stage 가 idle 이거나 버전이 없을 때`,
   cardTopTitle: (stageName, stage, done, total) => `${stageName} = po-state.stage(${stage})의 상태줄 표기 · ${done}/${total} = 이 버전 티켓 중 현재 단계에 속하는 티켓의 done / 전체 (상태줄 「단계: ${stageName} ${done}/${total}」, stageOfTicketType 규칙)`,

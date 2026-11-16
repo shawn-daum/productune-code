@@ -808,6 +808,12 @@ export function pageIdentityOf(data) {
   const version = data.currentVersion || ''
   const project = data.project || IDENTITY.tool
   const toolVersion = data.toolVersion || ''
+  // T-1519: a multi-product page names the project only on top; each product's card (keyed by its progress group key) sits under its own 진행 상황 item.
+  if (Array.isArray(data.lines) && data.lines.length > 0) {
+    const cards = {}
+    for (const v of lineViews(data)) cards[`${v.prefix}progress`] = pageIdentityOf({ ...lineData(data, v), lines: undefined }).card
+    return { project, version: '', stage: '', idle: false, multi: true, toolVersion, card: null, cards }
+  }
   const idle = stage === 'idle' || !version
   if (idle) return { project, version, stage, idle, toolVersion, card: null }
   const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isNotWork(data, t))
@@ -820,6 +826,7 @@ export function pageIdentityOf(data) {
 }
 
 function sidebarIdentityHtml(id) {
+  if (id.multi) return `<div class="sidebar-id" title="${escapeHtml(IDENTITY.projectTitle(id.project))}"><b>${escapeHtml(id.project)}</b></div>`
   const run = id.idle
     ? `<span class="sid-sep">·</span> <span class="sid-st">${escapeHtml(IDENTITY.idle)}</span>`
     : `<span class="sid-sep">·</span> <span class="sid-v">${escapeHtml(id.version)}</span> <span class="sid-st">${escapeHtml(id.stage)}</span>`
@@ -1415,7 +1422,9 @@ function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', d
           const crumbAttr = g.crumb ? ` data-crumb="${escapeHtml(g.crumb)}"` : ''
           const dim = g.dim ? ' nav-dim' : ''
           // T-1165: the progress card sits right under the home store's 진행 상황 item.
-          const card = !noCard && g.key === 'progress' && !cardPlaced ? ((cardPlaced = true), sidebarCardHtml(identity?.card, g.key)) : ''
+          const card = identity?.multi
+            ? (!noCard && Object.hasOwn(identity.cards, g.key) ? sidebarCardHtml(identity.cards[g.key], g.key) : '')
+            : !noCard && g.key === 'progress' && !cardPlaced ? ((cardPlaced = true), sidebarCardHtml(identity?.card, g.key)) : ''
           return `${head}<button type="button" class="nav-item nav-item-clickable${dim}${active}" data-group-select="${escapeHtml(g.key)}"${crumbAttr}><span>${escapeHtml(g.label)}</span>${countHtml}</button>${card}`
         })
         .join('\n')

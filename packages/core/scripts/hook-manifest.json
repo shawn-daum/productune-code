@@ -139,6 +139,11 @@
       "hooks": ["prdt-identity-guard.sh"]
     },
     {
+      "event": "PreToolUse",
+      "matcher": "AskUserQuestion",
+      "hooks": ["prdt-question-check.sh"]
+    },
+    {
       "event": "Stop",
       "hooks": ["prdt-question-check.sh"]
     },

@@ -317,6 +317,7 @@ const IDENTITY = {
   cardLabel: 'Version progress summary',
   ticketBar: (done, total) => `Tickets done ${done}/${total}`,
   stage: { define: 'define', build: 'build', ship: 'ship', retro: 'retro', idle: 'idle' },
+  projectTitle: (project) => `${project} = .prdt/config.json slug`,
   idTitle: (project, version, stage) => `${project} = .prdt/config.json slug · ${version} = po-state.version · ${stage} = po-state.stage`,
   idIdleTitle: (project) => `${project} = .prdt/config.json slug · idle = po-state.stage is idle or there is no version`,
   cardTopTitle: (stageName, stage, done, total) => `${stageName} = the status line's name for po-state.stage(${stage}) · ${done}/${total} = done / all of this version's tickets that belong to the current stage (status line "stage: ${stageName} ${done}/${total}", stageOfTicketType rule)`,
