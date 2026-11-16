@@ -7,7 +7,7 @@ md + frontmatter is the SoT; .prdt/index.db is a derived, rebuildable index.
 """
 # T-1170: this is the CLI body; the `prdt` launcher beside it runs it from the bytecode cache
 # in the launcher's own namespace (`__file__` / `__name__` are the launcher's). Never run it directly.
-import argparse, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
+import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16178,6 +16178,91 @@ def _track_run(cmd, cwd, label, env=None):
     return r.returncode
 
 
+def _track_run_tee(cmd, cwd, label, env=None):
+    """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
+    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end."""
+    print(f"{label}: {cmd}", flush=True)
+    bash = shutil.which("bash")
+    argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
+    tail = collections.deque(maxlen=5000)
+    p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                         text=True, errors="replace")
+    for line in p.stdout:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        tail.append(line)
+    return p.wait(), "".join(tail)
+
+
+# T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
+# by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
+# alone). When the run's own `[timeouts] … timeout deaths N … assertion failures 0` summary (T-649,
+# scripts/vitest-timeout-tally.ts) says every failure was a timeout death, the merge re-runs just those test
+# files, one at a time, before deciding: all green → proceed (retried files are named); any retry failure,
+# any assertion failure in the first run, or any failure the summary does not account for (vitest's own
+# "Test Files N failed" / "Tests M failed" totals must equal the tally's) → the merge fails as before.
+# A real assertion failure is never retried away; unknown shape → no retry.
+TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when every failure in a test run is a timeout death "
+                    "(`[timeouts] … assertion failures 0`), only those files are re-run, one at a time — all green "
+                    "merges, any failure or any assertion failure fails the merge")
+_RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _track_timeout_only_files(text):
+    """Failed test files when EVERY failure in `text` (a vitest run's output) is a timeout death, else None."""
+    text = _RE_ANSI.sub("", text or "")
+    m = None
+    for m in re.finditer(r"\[timeouts\] timeout deaths (\d+) \([^)]*\) · assertion failures (\d+)", text):
+        pass
+    if not m or int(m.group(2)) != 0 or int(m.group(1)) == 0:
+        return None
+    deaths = int(m.group(1))
+    rows = re.findall(r"^\[timeouts\]   (\S+) > .* — (?:subprocess|test|hook)$", text[m.end():], re.M)
+    files = list(dict.fromkeys(rows))
+    if len(rows) != deaths or not files:
+        return None
+    # vitest's own totals must match the tally: a file that failed to load, or a failure outside a test
+    # case, is in no tally row — such a run is not timeout-only
+    tf = re.findall(r"^\s*Test Files\s+(\d+) failed", text, re.M)
+    tt = re.findall(r"^\s*Tests\s+(\d+) failed", text, re.M)
+    if not tf or not tt or int(tf[-1]) != len(files) or int(tt[-1]) != deaths:
+        return None
+    if re.search(r"^\s*(?:Errors|Suites)\s+\d+ (?:error|failed)", text, re.M) or "Unhandled" in text:
+        return None
+    return files
+
+
+_TRACK_RETRY_RULE_SHOWN = []
+
+
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print):
+    """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against.
+    Returns the exit code the merge decides on."""
+    rc, text = runner(cmd, cwd, label, env)
+    if rc == 0:
+        return 0
+    files = _track_timeout_only_files(text)
+    if not files:
+        return rc
+    todo = []
+    for f in files:
+        hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
+        if hit is None:
+            return rc
+        todo.append((f, hit[0], hit[1]))
+    if not _TRACK_RETRY_RULE_SHOWN:
+        _TRACK_RETRY_RULE_SHOWN.append(1)
+        say(f"retry rule: {TRACK_RETRY_RULE}")
+    say(f"timeout deaths only — re-running {len(todo)} file(s) alone: {', '.join(f for f, _p, _v in todo)}")
+    for f, pkg, vbin in todo:
+        r, _t = runner(" ".join([shlex.quote(vbin), "run", shlex.quote(f)]), pkg, f"retry alone ({f})", env)
+        if r != 0:
+            say(f"retry of {f} failed (exit {r}) — the merge fails")
+            return r
+    say(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
+    return 0
+
+
 def _track_base(code, branch):
     r = _tgit(["config", "--get", f"branch.{branch}.prdtbase"], code)
     b = r.stdout.strip() if r.returncode == 0 else ""
@@ -17045,7 +17130,8 @@ def cmd_track_merge(args):
         if whole:
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
                          "track.test" if explicit else "--full" if full else lane_note)
-            rc = _track_run(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv)
+            rc = _track_run_retrying(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv,
+                                     vitests=[(p, v) for p in _track_vitest_pkgs(wt) for v in [_track_vitest_bin(p, wt)] if v])
             ran = f"tests `{test}`"
         else:
             if lane_note:
@@ -17095,7 +17181,7 @@ def cmd_track_merge(args):
                                        f"{branch} keeps the merge, fix it there and merge again")
                     ran_rel += [Path(f).resolve().relative_to(Path(wt).resolve()).as_posix() for f in files]
                     for cmd in steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else []):
-                        rc = _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv)
+                        rc = _track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)])
                         if rc != 0:
                             break
                     if rc != 0:
