@@ -597,8 +597,9 @@ def moment_registry():
             continue
         if not re.match(r"^[a-z0-9][a-z0-9-]{0,63}[.]md$", n):
             # never parsed or spliced: a name outside a-z 0-9 - (an undecodable
-            # byte included) would reach a label, a path and the JSON below
-            safe = n.encode("utf-8", "backslashreplace").decode("ascii", "backslashreplace")
+            # byte, a line break or any control character included) would reach a
+            # label, a path and the JSON below — escaped to one printable ASCII line
+            safe = n.encode("unicode_escape", "backslashreplace").decode("ascii")
             out.append({"moment": safe[:-3], "path": mdir + "/" + safe, "persona": None, "event": None, "hook": None,
                         "fires_on": None, "hot_for": {}, "menu_rows": None, "sections": [],
                         "errors": ["file name is not a moment name (a-z, 0-9, -) — not read"]})
