@@ -784,6 +784,80 @@ def deny_reason_envelope(reason):
                                    "permissionDecisionReason": reason}}
 
 
+# ── T-1554 (T-1207 M4): the return-queue ─────────────────────────────────────
+# The `return` moment's SoT (discipline/moments/return.md) reaches the PO when a
+# return ARRIVES. A background hand-back arrives as a UserPromptSubmit prompt;
+# a FOREGROUND one only as the Agent tool's result, where the PO's next
+# PostToolUse:Agent is the hook that can speak. SubagentStop may not print
+# additionalContext (it would resume the worker), so it leaves the facts in a
+# per-session queue — $PRDT_HOME/run/moments/<session_id>/return-queue, one JSON
+# line per returning worker {ts, agent_id, persona, verdict[, codes]}. This is
+# the ONE writer; the reader (M3, T-1553) de-duplicates by agent_id via its fired
+# mark, and PostToolUse:Agent (prdt-post-dispatch.sh) neither reads nor deletes.
+# Entries leave only through the cap below. Nothing here prints, and nothing runs
+# at all unless moments/return.md is installed: a machine without the moment file
+# keeps today's side effects. Any failure is swallowed (T-1552 lesson): the queue
+# is never worth the gate.
+RETURN_QUEUE_CAP = 32
+_QUEUE_SID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+_QUEUE_AID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
+
+
+def queue_return(verdict, agent_id, codes=None):
+    try:
+        import fcntl, stat
+        home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
+        disc = os.environ.get("PRDT_DISCIPLINE")
+        disc = disc if disc and os.path.isdir(disc) else os.path.join(home, "discipline")
+        if not os.path.isfile(os.path.join(disc, "moments", "return.md")):
+            return
+        sid = ev.get("session_id")
+        if not (isinstance(sid, str) and _QUEUE_SID_RE.match(sid)
+                and isinstance(agent_id, str) and _QUEUE_AID_RE.match(agent_id)):
+            return
+        if not os.path.isdir(home):
+            return
+        row = {"ts": now, "agent_id": agent_id, "persona": persona, "verdict": verdict}
+        if codes:
+            row["codes"] = [c for c in codes if isinstance(c, str)][:8]
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in ("run", "moments", sid):
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+            qfd = os.open("return-queue", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        finally:
+            os.close(fd)
+        try:
+            if not stat.S_ISREG(os.fstat(qfd).st_mode):
+                return
+            fcntl.flock(qfd, fcntl.LOCK_EX)
+            with os.fdopen(os.dup(qfd), "r", encoding="utf-8", errors="replace") as f:
+                old = f.read(1 << 20)
+            kept = []
+            for line in old.splitlines():
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(r, dict) and r.get("agent_id") != agent_id:
+                    kept.append(line)
+            kept.append(json.dumps(row))
+            data = ("\n".join(kept[-RETURN_QUEUE_CAP:]) + "\n").encode("utf-8")
+            os.ftruncate(qfd, 0)
+            os.lseek(qfd, 0, os.SEEK_SET)
+            os.write(qfd, data)
+        finally:
+            os.close(qfd)
+    except Exception:
+        pass
+
+
 # Fail OPEN on any surprise: a gate that misfires strands a dispatch, an advisory
 # that misses costs one notice. Nothing below may raise past this block.
 try:
@@ -862,9 +936,11 @@ try:
     if wt is None or not os.path.isfile(wt):
         sys.exit(0)                          # not a dispatched worker's return (T-696)
     if handback_delivered(wt):
+        queue_return("handback", agent_id)   # judged at PreToolUse; the PO holds the message
         sys.exit(0)                          # the PO holds the handback; this text never reaches it
     last = ev.get("last_assistant_message")
     if not isinstance(last, str):        # measured shape is a plain string; anything else: no judgment
+        queue_return("unjudged", agent_id)
         sys.exit(0)
     violations = [(c, d) for c, d in envelope_violations(last) if c in RETURN_FLAG_CODES]
     refire = ev.get("stop_hook_active") is True
@@ -876,6 +952,7 @@ try:
             except Exception:
                 pass
         append_inbox(last, agent_id)
+        queue_return("clean", agent_id)
         sys.exit(0)
     codes = [c for c, _d in violations]
     if not refire:
@@ -907,6 +984,7 @@ try:
         except Exception:
             pass
         append_inbox(last, agent_id)
+        queue_return("flagged", agent_id, codes)
 except SystemExit:
     raise
 except Exception:
