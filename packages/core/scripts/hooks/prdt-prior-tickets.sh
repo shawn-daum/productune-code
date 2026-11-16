@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # prdt — prior tickets at ticket-write time (T-1471).
-# Registered (hook-manifest.json) as PostToolUse, matcher `Write|Edit|MultiEdit`;
+# Registered (hook-manifest.json) as PostToolUse, matcher `Write|Edit|MultiEdit` and — T-1556 —
+# a second entry, matcher `Bash`, for the completed `prdt tickets new|fmt` calls (503 of the 551
+# ticket writes measured; Write/Edit are 48), so `[prdt fix history]` reaches the CLI writes too;
 # exercised by test/scripts/prdt-prior-tickets.test.ts spawning it.
 #
 # WHY (T-1469): the PO offered symptom-only options for a defect already
@@ -22,6 +24,12 @@
 # --hook`, the same code `prdt tickets prior <id>` runs. Any failure fails
 # OPEN: exit 0, no output.
 #
+# T-1556 (T-1207 M6): with discipline/moments/ticket.md installed, the same entry also carries the
+# ticket moment frame — its body once per session at the first ticket write (marked by `prdt moment
+# mark`'s O_EXCL claim), its `## Done` section on a close write. Frontmatter comes from the session-start
+# hook's `--plan` JSON (this hook's own directory, PRDT_PRIOR_HOOK_DIR). No moment file, or any failure
+# in the moment code → today's output.
+#
 # T-1440: the same entry carries the effect-check notices E3 · E1 after a close write of ANY ticket type
 # (`_effect_notice_lines`, run before the impl|decision filter); with prior rows they share one
 # additionalContext, one line each.
@@ -32,9 +40,11 @@ case "$payload" in
 esac
 case "$payload" in
   *'/tickets/'*'.md"'*) ;;
+  *'tickets'*'new'*|*'tickets'*'fmt'*) ;;   # a Bash `prdt tickets new|fmt` (the CLI judges the command itself)
   *) exit 0 ;;
 esac
 here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || exit 0
+export PRDT_PRIOR_HOOK_DIR="$here"
 prdt=""
 for c in "$here/../bin/prdt" "$here/../prdt" "${PRDT_HOME:-$HOME/.prdt}/bin/prdt"; do
   [ -f "$c" ] && { prdt="$c"; break; }
