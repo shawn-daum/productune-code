@@ -2,8 +2,10 @@
  * T-1577: `prdt track merge` re-runs timeout-only failures alone before deciding. A run qualifies only when
  * its LAST line is the tally reporter's `[timeouts] exit 1 is timeout deaths only` (printed after every
  * globalSetup verdict, scripts/vitest-timeout-tally.ts), its exit is 1, and it holds one tally / totals block.
- * A fake runner stands in for the test run in the shape cases; a real nested vitest run covers the reporter
- * and a globalSetup verdict that sets `process.exitCode = 1` with no failed test.
+ * A fake runner stands in for the test run in the shape cases; real nested vitest runs cover the reporter
+ * and every other exit-code writer it must not mistake for vitest's own failure write: a globalSetup
+ * teardown verdict, a globalSetup setup(), a config-module write, a reporter listed before the tally.
+ * Only a step that names its files may retry — the whole-package fallback's bare `vitest run` never does.
  */
 import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
@@ -18,7 +20,8 @@ const TALLY = path.resolve(CORE, '..', '..', 'scripts', 'vitest-timeout-tally.ts
 const VBIN = path.join(CORE, 'node_modules', '.bin', 'vitest')
 
 // argv: cli, pkg dir, scenario JSON. scenario = {first:[rc,text], retries:{file:rc}}, or {real:true} for the
-// real runner (`vitest run` in the pkg dir); prints a JSON result.
+// real runner (`vitest run [selected…]` in the pkg dir); `selected` = the files the step names (fake default:
+// both test files; [] = the whole-package fallback's bare `vitest run`); prints a JSON result.
 const PY = `
 import importlib.machinery, importlib.util, json, sys
 loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
@@ -37,8 +40,9 @@ def real(cmd, cwd, label, env=None):
     texts.append(m._RE_ANSI.sub("", text))
     return rc, text
 vbin = sc.get("vbin", "/bin/vitest")
-rc = m._track_run_retrying(vbin + " run", sys.argv[2], "t", vitests=[(sys.argv[2], vbin)],
-                           runner=real if sc.get("real") else fake, say=said.append)
+sel = sc.get("selected", [] if sc.get("real") else ["test/a.test.ts", "test/b.test.ts"])
+rc = m._track_run_retrying(" ".join([vbin, "run", *sel]), sys.argv[2], "t", vitests=[(sys.argv[2], vbin)],
+                           runner=real if sc.get("real") else fake, say=said.append, selected=sel)
 print(json.dumps({"rc": rc, "calls": calls, "said": said, "texts": texts}))
 `
 
@@ -148,6 +152,19 @@ describe('anything outside the timeout tally → no retry, the merge fails', () 
     noRetry(130, twoTimeouts())
   })
 
+  it('the whole-package fallback (bare `vitest run`, no file named) → never a retry', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 0, 'test/b.test.ts': 0 }, selected: [] })
+    expect(r.rc).toBe(1)
+    expect(r.calls).toEqual(['/bin/vitest run'])
+    expect(r.said).toEqual([])
+  })
+
+  it('a failed file the step did not name → no retry', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 0, 'test/b.test.ts': 0 }, selected: ['test/a.test.ts'] })
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+  })
+
   it('an exit line whose counts disagree with the tally → no retry', () => {
     noRetry(1, twoTimeouts().replace('only — 2 in 2', 'only — 3 in 2'))
     noRetry(1, twoTimeouts().replace('only — 2 in 2', 'only — 2 in 1'))
@@ -155,7 +172,9 @@ describe('anything outside the timeout tally → no retry, the merge fails', () 
 })
 
 // The real thing: a scratch package on vitest with the tally reporter, one test that times out on its first
-// run only (a marker file), and optionally a globalSetup verdict that sets process.exitCode = 1.
+// run only (a marker file), and one extra exit-code writer per case.
+type Writer = 'none' | 'teardown' | 'setup' | 'config' | 'reporterBefore'
+const SELECTED = ['t/ok.test.ts', 't/slow.test.ts']
 describe('on real vitest', () => {
   let scratch: string
   beforeAll(() => {
@@ -163,7 +182,7 @@ describe('on real vitest', () => {
   })
   afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }))
 
-  const makePkg = (name: string, verdict: boolean) => {
+  const makePkg = (name: string, writer: Writer) => {
     const dir = path.join(scratch, name)
     fs.mkdirSync(path.join(dir, 't'), { recursive: true })
     fs.writeFileSync(path.join(dir, 'first-run'), '')
@@ -189,15 +208,27 @@ test('slow on its first run', async () => {
 `,
     )
     fs.writeFileSync(
+      path.join(dir, 'setup-writer.ts'),
+      `export default function setup() {
+  process.stdout.write('setup-writer: exitCode = 1\\n')
+  process.exitCode = 1
+}
+`,
+    )
+    const globalSetup = writer === 'teardown' ? "['./verdict.ts']" : writer === 'setup' ? "['./setup-writer.ts']" : '[]'
+    const before = writer === 'reporterBefore'
+      ? "{ onTestRunEnd() { process.stdout.write('reporter-before: exitCode = 1\\n'); process.exitCode = 1 } }, "
+      : ''
+    fs.writeFileSync(
       path.join(dir, 'vitest.config.ts'),
       `import { TimeoutTallyReporter } from ${JSON.stringify(TALLY)}
-export default {
+${writer === 'config' ? "process.stdout.write('config-writer: exitCode = 1\\n')\nprocess.exitCode = 1\n" : ''}export default {
   test: {
     globals: true,
     include: ['t/*.test.ts'],
     testTimeout: 500,
-    reporters: ['default', new TimeoutTallyReporter({ describe: () => 'scratch', maxWorkers: () => 1 })],
-    globalSetup: ${verdict ? "['./verdict.ts']" : '[]'},
+    reporters: ['default', ${before}new TimeoutTallyReporter({ describe: () => 'scratch', maxWorkers: () => 1 })],
+    globalSetup: ${globalSetup},
   },
 }
 `,
@@ -206,8 +237,8 @@ export default {
   }
 
   it('timeout only → the reporter prints the exit line last, the file is re-run alone and merges', () => {
-    const dir = makePkg('plain', false)
-    const r = run({ real: true, vbin: VBIN }, dir)
+    const dir = makePkg('plain', 'none')
+    const r = run({ real: true, vbin: VBIN, selected: SELECTED }, dir)
     const first = r.texts[0].trim().split('\n')
     expect(first.at(-1)).toBe(EXIT(1, 1))
     expect(r.calls).toHaveLength(2)
@@ -216,15 +247,33 @@ export default {
     expect(r.rc).toBe(0)
   }, subprocessTimeout('cli') * 3)
 
-  it('a globalSetup verdict sets exitCode = 1 on top of the timeout → no exit line, no retry, rc 1', () => {
-    const dir = makePkg('verdict', true)
-    const r = run({ real: true, vbin: VBIN }, dir)
-    expect(r.texts[0]).toMatch(/Test Files\s+1 failed/)
-    expect(r.texts[0]).toContain('timeout deaths 1 (subprocess 0 · test 1 · hook 0) · assertion failures 0')
-    expect(r.texts[0]).toContain('T-450: the real home was mutated')
-    expect(r.texts[0]).not.toContain('[timeouts] exit 1')
+  it('timeout only under the whole-package fallback (bare `vitest run`) → exit line, but no retry, rc 1', () => {
+    const dir = makePkg('fallback', 'none')
+    const r = run({ real: true, vbin: VBIN, selected: [] }, dir)
+    expect(r.texts[0].trim().split('\n').at(-1)).toBe(EXIT(1, 1))
     expect(r.rc).toBe(1)
-    expect(r.calls).toHaveLength(1)
+    expect(r.calls).toEqual([`${VBIN} run`])
     expect(r.said).toEqual([])
   }, subprocessTimeout('cli') * 3)
+
+  // each extra writer: vitest still fails on the timeout, the exit is 1, and the reporter never vouches for it
+  const masked: Array<[Writer, string, string]> = [
+    ['teardown', 'a globalSetup teardown verdict', 'T-450: the real home was mutated'],
+    ['setup', 'a globalSetup setup()', 'setup-writer: exitCode = 1'],
+    ['config', 'a config-module-scope write', 'config-writer: exitCode = 1'],
+    ['reporterBefore', "a reporter listed before the tally reporter (its onTestRunEnd)", 'reporter-before: exitCode = 1'],
+  ]
+  for (const [writer, what, marker] of masked) {
+    it(`${what} sets exitCode = 1 on top of the timeout → no exit line, no retry, rc 1`, () => {
+      const dir = makePkg(writer, writer)
+      const r = run({ real: true, vbin: VBIN, selected: SELECTED }, dir)
+      expect(r.texts[0]).toMatch(/Test Files\s+1 failed/)
+      expect(r.texts[0]).toContain('timeout deaths 1 (subprocess 0 · test 1 · hook 0) · assertion failures 0')
+      expect(r.texts[0]).toContain(marker)
+      expect(r.texts[0]).not.toContain('[timeouts] exit 1')
+      expect(r.rc).toBe(1)
+      expect(r.calls).toHaveLength(1)
+      expect(r.said).toEqual([])
+    }, subprocessTimeout('cli') * 3)
+  }
 })

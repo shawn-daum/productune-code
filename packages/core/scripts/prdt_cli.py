@@ -16197,7 +16197,8 @@ def _track_run_tee(cmd, cwd, label, env=None):
 # T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
 # by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
 # alone). Only the relevant-tests path's own `vitest run <files>` step is eligible (never --test, track.test,
-# a whole-suite command or a package's extra steps). The positive signal is the run's LAST line,
+# a whole-suite command — the whole-package fallback's bare `vitest run` included — or a package's extra
+# steps): the caller passes the files the step named (`selected`), and every failed file must be one of them. The positive signal is the run's LAST line,
 # `[timeouts] exit 1 is timeout deaths only — …` (scripts/vitest-timeout-tally.ts), which the reporter prints
 # only after every globalSetup verdict (T-450 / T-703 / T-846) has run and nothing but vitest's timeout
 # failures set the exit code. With it, exit 1, exactly one tally / totals block, and vitest's
@@ -16253,14 +16254,16 @@ def _track_timeout_only_files(text, rc):
 _TRACK_RETRY_RULE_SHOWN = []
 
 
-def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print):
-    """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against.
-    Returns the exit code the merge decides on."""
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=()):
+    """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against;
+    `selected` = the test files `cmd` names, relative to its package — empty (a bare `vitest run`, the
+    whole package) → never retried. Returns the exit code the merge decides on."""
     rc, text = runner(cmd, cwd, label, env)
     if rc == 0:
         return 0
     files = _track_timeout_only_files(text, rc)
-    if not files:
+    named = {Path(f).as_posix() for f in selected}
+    if not files or not named or any(Path(f).as_posix() not in named for f in files):
         return rc
     todo = []
     for f in files:
@@ -17197,9 +17200,12 @@ def cmd_track_merge(args):
                             _track_die(f"the build of {label} failed on the merged tree — {base} is unchanged; "
                                        f"{branch} keeps the merge, fix it there and merge again")
                     ran_rel += [Path(f).resolve().relative_to(Path(wt).resolve()).as_posix() for f in files]
+                    # the whole-package fallback names no file: never a retry (whole-suite command)
+                    named = [] if pkg in fallback else [Path(f).relative_to(pkg).as_posix() for f in files]
                     for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
                         # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
-                        rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)])
+                        rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
+                                                  selected=named)
                               if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
                         if rc != 0:
                             break
