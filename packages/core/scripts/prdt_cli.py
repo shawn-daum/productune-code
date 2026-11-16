@@ -541,6 +541,9 @@ CREATE TABLE IF NOT EXISTS tickets (
 -- binds 11 positional values into `tickets`, and a 12th column made every row of a
 -- shared index.db fail to insert (a newer run poisoned the older one's index).
 CREATE TABLE IF NOT EXISTS ticket_also (id TEXT PRIMARY KEY, also TEXT);
+-- T-1543: `bundles:` / `carried:` — same reason as `ticket_also`: a side table, never new `tickets`
+-- columns (an older prdt binds 11 positional values into `tickets`). A row only when a key is present.
+CREATE TABLE IF NOT EXISTS ticket_records (id TEXT PRIMARY KEY, bundles TEXT, carried TEXT);
 CREATE TABLE IF NOT EXISTS wiki_pages (
   name TEXT PRIMARY KEY, title TEXT, type TEXT, status TEXT, version TEXT,
   links TEXT, path TEXT);
@@ -864,6 +867,7 @@ def tickets_version_dir(root, version_id):
 def reindex_tickets(root, con):
     con.execute("DELETE FROM tickets")
     con.execute("DELETE FROM ticket_also")
+    con.execute("DELETE FROM ticket_records")
     violations = []
     for row, p, problems in scan_tickets(root) or []:
         violations += [f"{row['path']}: {x}" for x in problems]
@@ -875,6 +879,10 @@ def reindex_tickets(root, con):
             if row["also"]:
                 con.execute("INSERT OR REPLACE INTO ticket_also VALUES (?,?)",
                             (row["id"], json.dumps(row["also"])))
+            if row["bundles"] is not None or row["carried"] is not None:
+                con.execute("INSERT OR REPLACE INTO ticket_records VALUES (?,?,?)",
+                            (row["id"], None if row["bundles"] is None else json.dumps(row["bundles"]),
+                             None if row["carried"] is None else json.dumps(row["carried"])))
         except sqlite3.IntegrityError as e:
             violations.append(f"{row['path']}: CHECK reject ({e})")
         except sqlite3.Error as e:
@@ -13244,6 +13252,82 @@ def jatturi_record_warnings(trows):
             for v, ids in sorted(by_v.items()) if len(ids) > 1]
 
 
+_CARRIED_RE = re.compile(r"^v\d+\.\d+ (intake|gate-met|ship-entry) \d{4}-\d{2}-\d{2} (none|dependency|double-move|observation)$")
+
+
+def _is_bundle_record(r):
+    """A bundle record: an open|done ticket with a `lane:` value that is not the 자투리 record."""
+    return (r.get("status") in ("open", "done") and isinstance(r.get("lane"), str)
+            and bool(r["lane"].strip()) and not is_jatturi_record(r))
+
+
+def bundle_record_warnings(trows):
+    """T-1543 (T-1467 I1, design §4): the shape checks of the lane record (`bundles:`) and the
+    bundle record (`lane:`). Takes the scan_tickets rows. Version-keyed: a version with no lane
+    record (`bundles:` key) gets none of the checks below except lane+bundles on one ticket, so a
+    project that never wrote `bundles` sees nothing new."""
+    warns = []
+    by_id = {}
+    for r in trows:
+        by_id.setdefault(r["id"], r)
+    by_v = {}
+    for r in trows:
+        by_v.setdefault(r.get("version") or "?", []).append(r)
+    for r in trows:
+        if r.get("bundles") is not None and isinstance(r.get("lane"), str) and r["lane"].strip():
+            warns.append(f"✗ bundles: {safe_label(r['id'])} has both `lane:` and `bundles:` — a lane "
+                         f"record carries `bundles:` only and a bundle record `lane:` only; drop one")
+    for v, rows in sorted(by_v.items()):
+        lane_recs = sorted((r for r in rows if r.get("bundles") is not None
+                            and r.get("status") in ("open", "done")
+                            and not (isinstance(r.get("lane"), str) and r["lane"].strip())),
+                           key=lambda r: _ticket_num_key(r["id"]))
+        if not lane_recs:
+            continue
+        bundles = {r["id"]: r for r in rows if _is_bundle_record(r)}
+        for r in sorted(bundles.values(), key=lambda r: _ticket_num_key(r["id"])):
+            if r.get("status") == "done" and not (r.get("closed") or "").strip():
+                warns.append(f"bundle: {safe_label(r['id'])} is a done bundle record without `closed:` — "
+                             f"the lane's finish date is read from it; add `closed: <date>`")
+        holders = {}
+        for lr in lane_recs:
+            for b in dict.fromkeys(lr["bundles"]):
+                holders.setdefault(b, []).append(lr["id"])
+                if b in bundles:
+                    continue
+                other = by_id.get(b)
+                if other is None:
+                    why = "is not a ticket"
+                elif (other.get("version") or "?") != v:
+                    why = f"is a ticket of another version ({safe_label(str(other.get('version')))})"
+                else:
+                    why = "is not a bundle record (no `lane:`, or a 자투리 record, or dropped)"
+                warns.append(f"bundles: {safe_label(lr['id'])} lists {safe_label(b)}, which {why} — skipped")
+        for b, ids in sorted(holders.items(), key=lambda kv: _ticket_num_key(kv[0])):
+            if len(ids) > 1 and b in bundles:
+                warns.append(f"bundles: {safe_label(b)} is in {len(ids)} lane records "
+                             f"({', '.join(safe_label(i) for i in ids)}) — the earlier lane keeps it")
+        for b in sorted(bundles, key=_ticket_num_key):
+            if b not in holders:
+                warns.append(f"bundles: bundle record {safe_label(b)} is in no lane record's `bundles:` — "
+                             f"it is drawn as its own lane after the last one")
+    return warns
+
+
+def carried_entry_warnings(trows):
+    """T-1543: each `carried:` entry is `<from-version> <when> <YYYY-MM-DD> <ground>` (design §2);
+    `intake` writes no ground, so `none`. Takes the scan_tickets rows."""
+    warns = []
+    for r in sorted(trows, key=lambda r: _ticket_num_key(r["id"])):
+        for e in r.get("carried") or []:
+            m = _CARRIED_RE.match(e.strip())
+            if not m or (m.group(1) == "intake" and m.group(2) != "none"):
+                warns.append(f"carried: {safe_label(r['id'])} entry {safe_label(repr(e))} is not "
+                             f"`<from-version> <intake|gate-met|ship-entry> <YYYY-MM-DD> "
+                             f"<none|dependency|double-move|observation>` (intake takes `none`)")
+    return warns
+
+
 def jatturi_lookalike_doctor_warnings(trows):
     """T-1518: a `lane:` value that holds 자투리 but is not the 자투리 record under the one judge
     (prdt_lanes.is_jatturi_record) reads as a gate lane named by that text — named here, so a
@@ -14527,7 +14611,7 @@ def wiki_version_edge_warnings(root, st):
 # `parent_ticket` 20 · `related_tickets` 2 · `blocks` 1 · `revises` 1 ·
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
-_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request"}
+_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried"}
 
 
 def _relation_shaped(value):
@@ -18597,6 +18681,8 @@ def cmd_doctor(_args):
         ("duplicate ticket id", FAMILY_PROJECT, lambda: duplicate_ticket_id_warnings(trows)),
         # T-1514: one 자투리 lane record per version — two hide which list the user chose.
         ("jatturi lane record", FAMILY_PROJECT, lambda: jatturi_record_warnings(trows) + jatturi_lookalike_doctor_warnings(trows)),
+        # T-1543: lane record `bundles:` / bundle record shape · `carried:` entry shape (design §4 · §2).
+        ("bundle records + carried", FAMILY_PROJECT, lambda: bundle_record_warnings(trows) + carried_entry_warnings(trows)),
         # T-1126: carve-out (2) switched off by a post-read check, or a result ref left undeleted.
         ("cloud tests", FAMILY_PROJECT, lambda: cloud_test_doctor_warnings(root)),
         # T-685: same `fmt_ticket_body` transform `tickets fmt --check` reads —

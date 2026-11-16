@@ -166,6 +166,12 @@ def _index_fields(fm, keys, problems):
 
 
 TICKET_INDEX_FIELDS = ("id", "slug", "type", "status", "assignee", "feature", "created", "closed", "lane", "gate")
+# T-1543 (T-1467 I1): list-valued record keys, read through `index_list` like `deps` (never through the
+# scalar `index_scalar` that TICKET_INDEX_FIELDS uses). `bundles` = a lane record's ordered bundle-record
+# ids; `carried` = one `<from> <when> <date> <ground>` entry per carry-over. Row value: the list when the
+# key is in the md (possibly empty), None when absent — a lane record is "has `bundles:`", so presence
+# must survive the index.
+TICKET_LIST_FIELDS = ("bundles", "carried")
 
 
 # ── T-1104: the docs-layout seam — every docs/ path reader goes through here ──
@@ -396,11 +402,21 @@ def _scan_ticket_dir(root, tdir, lines, prefix):
             problems.append(f"also: {also_shape} value is not a list or a product name — "
                             f"dropped (write `also: [other-product]`)")
         also = [str(a) for a in also if isinstance(a, str) and a]
+        listed = {}
+        for k in TICKET_LIST_FIELDS:
+            if k not in fm:
+                listed[k] = None
+                continue
+            vals, shape = index_list(fm.get(k))
+            if shape:
+                problems.append(f"{k}: {shape} value is not a list — dropped (write `{k}: [a, b]`)")
+            listed[k] = [str(v) for v in vals if isinstance(v, str) and v]
         row = {"id": f["id"] or p.stem, "slug": f["slug"], "type": f["type"],
                "status": f["status"], "assignee": norm_assignee(f["assignee"]),
                "feature": f["feature"], "deps": deps, "also": also,
                "created": f["created"], "closed": f["closed"],
                "lane": f["lane"], "gate": f["gate"],
+               "bundles": listed["bundles"], "carried": listed["carried"],
                "version": version, "path": (sp[len(root_prefix):] if (sp := str(p)).startswith(root_prefix) else str(p.relative_to(root)))}
         if row["type"] not in TICKET_TYPES:
             problems.append(f"type '{row['type']}' not in {'/'.join(TICKET_TYPES)}")
