@@ -18,6 +18,7 @@ import fs from 'fs'
 import path from 'path'
 import os from 'os'
 import { fileURLToPath } from 'url'
+import { createRequire } from 'module'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import {
   decideBootstrap,
@@ -40,9 +41,16 @@ afterEach(() => {
 })
 
 const APP_V = '0.5.0'
-// Real install.sh run: ~1.4 s alone, up to ~4.5 s while core vitest runs in parallel (`prdt track land`);
-// vitest's 5 s default timed out (T-849).
-const INSTALL_SH_TEST_TIMEOUT_MS = 15_000
+// Real install.sh run: ~7 s alone now (the mirror grew), several times that at a land's load. A fixed
+// 15 s literal overrode the load-scaled per-test budget (T-790/T-649) and died on "Test timed out in
+// 15000ms" in a 55-file land run while it passes alone (same cause as onboarding.rosterParity, T-1244).
+// Both numbers come from the one shared module, so the budget grows with load and stays hang detection.
+const timeouts = createRequire(import.meta.url)('../../../scripts/vitest-timeouts.cjs') as {
+  testTimeoutMs: () => number
+  subprocessMs: (tier: 'cli') => number
+}
+const INSTALL_SH_TEST_TIMEOUT_MS = timeouts.testTimeoutMs()
+const INSTALL_SH_SUBPROCESS_TIMEOUT_MS = timeouts.subprocessMs('cli')
 const paths = (over: Partial<{ appVersion: string }> = {}) => ({
   payloadRoot: PAYLOAD,
   homeDir: home,
@@ -274,7 +282,7 @@ test('T-431: runBootstrap leaves the same machine state as install.sh (mirror/ag
         PRDT_HOME: path.join(homeA, '.prdt'),
         CLAUDE_DIR: path.join(homeA, '.claude'),
       },
-      timeout: 60_000,
+      timeout: INSTALL_SH_SUBPROCESS_TIMEOUT_MS,
       stdio: 'ignore',
     })
     expect(runBootstrap({ payloadRoot: PAYLOAD, homeDir: homeB, appVersion: APP_V }).ok).toBe(true)
