@@ -647,6 +647,24 @@ describe('prdt track land', () => {
     expect(fs.existsSync(wt())).toBe(true)
   })
 
+  // T-1577: an explicit --test command is never retried, even when its output reads as timeout-only
+  test('an explicit --test whose output reads as timeout deaths only still fails, no retry', () => {
+    commit(wt(), 'c.txt', 'new\n', 'feat: c')
+    const before = git(code, 'rev-parse', 'dev')
+    const text = [
+      ' Test Files  1 failed | 1 passed (2)',
+      '      Tests  1 failed | 1 passed (2)',
+      '[timeouts] timeout deaths 1 (subprocess 0 · test 1 · hook 0) · assertion failures 0',
+      '[timeouts]   c.txt > x — test',
+      '[timeouts] exit 1 is timeout deaths only — 1 in 1 file(s); nothing else set the exit code',
+    ].join('\n')
+    const r = cli('track', 'land', 'T-1', '--test', `printf '%s\\n' '${text.replace(/\n/g, "' '")}'; exit 1`)
+    expect(r.status).toBe(1)
+    expect(r.err).toContain('tests failed on the merged tree — dev is unchanged')
+    expect(`${r.out}${r.err}`).not.toMatch(/retry rule|re-running/)
+    expect(git(code, 'rev-parse', 'dev')).toBe(before)
+  })
+
   // T-813: `--test '<cmd> | tail'` used to end with tail's exit code, so a
   // failing test landed as a pass — the command now runs under pipefail.
   test('a failing test piped into tail still fails the land; a passing piped one lands', () => {

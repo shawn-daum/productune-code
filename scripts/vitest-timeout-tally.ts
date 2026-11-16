@@ -26,12 +26,30 @@
  * either way. The floor that must survive every flag is the T-450 verdict in
  * vitest-real-home-verdict.ts, and this file does not touch it.
  *
+ * T-1577 — the EXIT line. `prdt track merge` re-runs timed-out files alone only
+ * when the run's non-zero exit comes from timeout deaths and nothing else. The
+ * tally above cannot say that: the globalSetup verdicts (T-450 / T-703 / T-846)
+ * and anything else set `process.exitCode = 1` AFTER this reporter's
+ * onTestRunEnd, in vitest's close(). So when the tally is timeout-only (deaths,
+ * no assertion failure, no unhandled error, no module- or suite-level error),
+ * the reporter swaps vitest's exit code 1 for a sentinel (97, still a failure)
+ * and checks it again in vitest's onClose callback, which runs after every
+ * globalSetup teardown. Still the sentinel = nobody else touched the exit code:
+ * it is put back to 1 and one last line is printed:
+ *
+ *   [timeouts] exit 1 is timeout deaths only — 3 in 2 file(s); nothing else set the exit code
+ *
+ * Any other writer (a verdict, an unhandled error, a signal) overwrites the
+ * sentinel and the line is not printed. A run that never reaches onClose exits
+ * 97 — a failure, never a pass. `process.exitCode` cannot be wrapped (Node
+ * defines it non-configurable), hence the sentinel.
+ *
  * The timeouts module is INJECTED (constructor argument) rather than required
  * here: the config file is bundled by esbuild, so a `createRequire` in this
  * module would resolve relative to the wrong file.
  */
 
-import type { Reporter, TestCase, TestModule } from 'vitest/node'
+import type { Reporter, TestCase, TestModule, TestRunEndReason, Vitest } from 'vitest/node'
 
 export type TimeoutKind = 'subprocess' | 'test' | 'hook'
 export type FailureKind = TimeoutKind | 'assertion'
@@ -65,20 +83,33 @@ interface Row {
   kind: FailureKind
 }
 
+/** Exit code held while the close-time verdicts run (see the T-1577 note above). */
+export const TIMEOUT_ONLY_PENDING = 97
+
 export class TimeoutTallyReporter implements Reporter {
   private readonly timeouts: TimeoutsModule
   private readonly out: (line: string) => void
+  private pending: { deaths: number; files: number } | null = null
 
   constructor(timeouts: TimeoutsModule, out: (line: string) => void = (l) => process.stdout.write(`${l}\n`)) {
     this.timeouts = timeouts
     this.out = out
   }
 
+  onInit(vitest: Vitest): void {
+    vitest.onClose(() => this.closeVerdict())
+  }
+
   onTestRunStart(): void {
+    this.pending = null
     this.out(`[timeouts] budget: ${this.timeouts.describe()} · maxWorkers ${this.timeouts.maxWorkers()}`)
   }
 
-  onTestRunEnd(testModules: ReadonlyArray<TestModule>): void {
+  onTestRunEnd(
+    testModules: ReadonlyArray<TestModule>,
+    unhandledErrors: ReadonlyArray<unknown> = [],
+    reason?: TestRunEndReason,
+  ): void {
     const rows: Row[] = []
     for (const mod of testModules) {
       for (const tc of mod.children.allTests('failed')) rows.push(this.row(mod, tc))
@@ -91,6 +122,27 @@ export class TimeoutTallyReporter implements Reporter {
         ` · assertion failures ${count('assertion')}`,
     )
     for (const r of rows) this.out(`[timeouts]   ${r.file} > ${r.name} — ${r.kind}`)
+    const outsideTests = testModules.some(
+      (mod) => mod.errors().length > 0 || [...mod.children.allSuites()].some((s) => s.errors().length > 0),
+    )
+    if (
+      reason === 'failed' && deaths > 0 && count('assertion') === 0 && unhandledErrors.length === 0 &&
+      !outsideTests && process.exitCode === 1
+    ) {
+      this.pending = { deaths, files: new Set(rows.map((r) => r.file)).size }
+      process.exitCode = TIMEOUT_ONLY_PENDING
+    }
+  }
+
+  /** vitest onClose: every globalSetup teardown has run. */
+  closeVerdict(): void {
+    const p = this.pending
+    this.pending = null
+    if (!p || process.exitCode !== TIMEOUT_ONLY_PENDING) return
+    process.exitCode = 1
+    this.out(
+      `[timeouts] exit 1 is timeout deaths only — ${p.deaths} in ${p.files} file(s); nothing else set the exit code`,
+    )
   }
 
   private row(mod: TestModule, tc: TestCase): Row {
