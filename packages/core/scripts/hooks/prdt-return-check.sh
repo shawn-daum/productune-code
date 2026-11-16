@@ -805,7 +805,7 @@ _QUEUE_AID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
 
 def queue_return(verdict, agent_id, codes=None):
     try:
-        import fcntl, stat
+        import fcntl
         home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
         disc = os.environ.get("PRDT_DISCIPLINE")
         disc = disc if disc and os.path.isdir(disc) else os.path.join(home, "discipline")
@@ -820,40 +820,35 @@ def queue_return(verdict, agent_id, codes=None):
         row = {"ts": now, "agent_id": agent_id, "persona": persona, "verdict": verdict}
         if codes:
             row["codes"] = [c for c in codes if isinstance(c, str)][:8]
-        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        # T-1554: every step goes through prdt_safe_fs (link-refusing walk, lock,
+        # in-place write). Not installed -> no queue, never a raw fallback.
+        sd = os.environ.get("PRDT_SAFE_DIR")
+        if not sd:
+            return
+        sys.path.insert(0, sd)
+        import prdt_safe_fs
+        dfd = prdt_safe_fs.open_dir(home, ("run", "moments", sid), create=True, mode=0o700)
         try:
-            for part in ("run", "moments", sid):
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.close(fd)
-                fd = nfd
-            qfd = os.open("return-queue", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            lfd = prdt_safe_fs.open_lock(dfd, "return-queue", 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX)
+                with os.fdopen(os.dup(lfd), "r", encoding="utf-8", errors="replace") as f:
+                    old = f.read(1 << 20)
+                kept = []
+                for line in old.splitlines():
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(r, dict) and r.get("agent_id") != agent_id:
+                        kept.append(line)
+                kept.append(json.dumps(row))
+                data = ("\n".join(kept[-RETURN_QUEUE_CAP:]) + "\n").encode("utf-8")
+                prdt_safe_fs.write_inplace(dfd, "return-queue", data, 0o600)
+            finally:
+                os.close(lfd)
         finally:
-            os.close(fd)
-        try:
-            if not stat.S_ISREG(os.fstat(qfd).st_mode):
-                return
-            fcntl.flock(qfd, fcntl.LOCK_EX)
-            with os.fdopen(os.dup(qfd), "r", encoding="utf-8", errors="replace") as f:
-                old = f.read(1 << 20)
-            kept = []
-            for line in old.splitlines():
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(r, dict) and r.get("agent_id") != agent_id:
-                    kept.append(line)
-            kept.append(json.dumps(row))
-            data = ("\n".join(kept[-RETURN_QUEUE_CAP:]) + "\n").encode("utf-8")
-            os.ftruncate(qfd, 0)
-            os.lseek(qfd, 0, os.SEEK_SET)
-            os.write(qfd, data)
-        finally:
-            os.close(qfd)
+            os.close(dfd)
     except Exception:
         pass
 
