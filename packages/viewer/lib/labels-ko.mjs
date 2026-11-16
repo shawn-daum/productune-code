@@ -99,6 +99,12 @@ const HOME = {
   stageDone: (done, total) => `티켓 완료 ${done}/${total}`,
   scope: '스코프',
   laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
+  laneNo: (n) => `레인 ${n}`,
+  laneEnd: '끝 ✓',
+  jatturi: '자투리',
+  jatturiNote: '합격선을 막지 않는 티켓',
+  defaultNote: (done, total, open) => `기본 레인 ${done}/${total} · 레인 기록에 없는 열린 티켓 ${open}`,
   scopeSub: (n) => `이번 버전 PRD ${n}항목`,
   waitDec: '결정사항',
   waitDecEmpty: '기다리는 결정이 없어요.',

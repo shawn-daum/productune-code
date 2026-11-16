@@ -48,14 +48,17 @@ test.skipIf(!hasJq())('PostToolUse carries the pre-existing Agent entry and BOTH
   const wordlist = entries.filter((e) => e.matcher === 'Write|Edit|MultiEdit')[1]
   expect(wordlist?.hooks?.[0]?.command).toContain('prdt-wordlist-check.sh')
   // T-1389: plus the question check (Bash, after auto-open's Bash entry) and the matcher-less lane check.
-  const question = entries.filter((e) => e.matcher === 'Bash')[1]
+  // T-1556: prdt-prior-tickets.sh's Bash entry sits between auto-open's and the question check's.
+  const priorBash = entries.filter((e) => e.matcher === 'Bash')[1]
+  expect(priorBash?.hooks?.[0]?.command).toContain('prdt-prior-tickets.sh')
+  const question = entries.filter((e) => e.matcher === 'Bash')[2]
   expect(question?.hooks?.[0]?.command).toContain('prdt-question-check.sh')
   const lane = entries.filter((e) => e.matcher === undefined)[1]
   expect(lane?.hooks?.[0]?.command).toContain('prdt-lane-check.sh')
   // T-1471: plus prdt-prior-tickets.sh as its OWN Write|Edit|MultiEdit entry, after the word list's.
   const prior = entries.filter((e) => e.matcher === 'Write|Edit|MultiEdit')[2]
   expect(prior?.hooks?.[0]?.command).toContain('prdt-prior-tickets.sh')
-  expect(entries.length).toBe(8)
+  expect(entries.length).toBe(9)
 })
 
 test.skipIf(!hasJq())('re-running install.sh is idempotent (single auto-open entry per matcher, single command each)', () => {

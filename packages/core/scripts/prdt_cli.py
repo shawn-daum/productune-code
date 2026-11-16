@@ -8423,32 +8423,24 @@ def _prior_seen_path(session):
     return prdt_home() / "run" / "prior-tickets" / f"{s}.json" if s.strip("._") else None
 
 
-def _prior_hook():
-    """PostToolUse payload on stdin → additionalContext listing the prior
-    tickets of the ticket just written, or nothing. PO only. Fails open."""
+def _prior_one(ev, f, root, with_notes):
+    """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
+    `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
+    this write sets `status: done`. Any failure → whatever lines were built so far."""
     notes = []
+    tid, closing = None, False
     try:
-        ev = json.loads(sys.stdin.read() or "{}")
-        if ev.get("agent_type") != "prdt-po" or ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
-            return
-        fp = (ev.get("tool_input") or {}).get("file_path") or ""
-        if not re.search(r"(^|/)[A-Z][A-Z0-9]*-\d+\.md$", fp):
-            return
-        f = Path(fp)
-        if not f.is_absolute():
-            f = Path(ev.get("cwd") or os.getcwd()) / f
-        root = _wordlist_project_root(f.parent)
-        if not root or not f.is_file() or "tickets" not in f.resolve().relative_to(root).parts:
-            return
         text = f.read_text(encoding="utf-8", errors="replace")
         fm, _ = parse_frontmatter_text(text)
         tid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else f.stem
-        notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
+        closing = bool(fm.get("status") == "done" and _EFFECT_DONE_RE.search(_effect_written_text(ev)))
+        if with_notes:
+            notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
         if fm.get("type") not in _PRIOR_TYPES:
-            return _prior_emit(notes)
+            return notes, tid, closing
         a, rows = prior_tickets(root, tid, text)
         if not rows:
-            return _prior_emit(notes)
+            return notes, tid, closing
         seen_p = _prior_seen_path(ev.get("session_id"))
         seen = {}
         if seen_p is not None:
@@ -8460,7 +8452,7 @@ def _prior_hook():
         already = set(seen.get(tid) or [])
         rows = [r for r in rows if r[0] not in already]
         if not rows:
-            return _prior_emit(notes)
+            return notes, tid, closing
         shown = rows[:_PRIOR_HOOK_MAX_ROWS]
         if seen_p is not None:
             try:
@@ -8470,12 +8462,184 @@ def _prior_hook():
             except OSError:
                 pass
     except Exception:
-        return _prior_emit(notes)
+        return notes, tid, closing
     items = [_prior_row(r)[2:] for r in shown]
     if len(rows) > len(shown):
         items.append(PRIOR_TICKETS_MORE.format(k=len(rows) - len(shown), tid=one_line(tid)))
     text = PRIOR_TICKETS_HEAD % (_prior_anchor_names(a), "; ".join(items))
-    _prior_emit([text] + notes)
+    return [text] + notes, tid, closing
+
+
+# A real call sits at a command position (line start, after `;` `&` `|` `(` `$(`), optionally behind env
+# assignments and a path to the binary. Heredoc bodies and quoted strings are blanked first, so a command that
+# only MENTIONS the text (echo, commit message, heredoc, a `--title '… --check …'` value) never matches.
+_PRIOR_BASH_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*/)?prdt\s+tickets\s+(new|fmt)(?=\s|$)([^;&|\n]*)")
+_PRIOR_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
+_PRIOR_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+_PRIOR_BASH_MAX_IDS = 3
+
+
+def _prior_bash_files(ev, root):
+    """A completed Bash `prdt tickets new|fmt` call → the ticket files it wrote or normalized: `new` names
+    its id in the `[T-N](file://…)` link it prints, `fmt` takes ids as arguments. A dry run or `--check`
+    writes nothing → no file."""
+    tin = ev.get("tool_input") or {}
+    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    cmd = _PRIOR_QUOTED_RE.sub("''", _PRIOR_HEREDOC_RE.sub("", cmd))
+    m = _PRIOR_BASH_RE.search(cmd)
+    if not m:
+        return []
+    rest = m.group(2)
+    # exact spellings only: the tickets parser sets allow_abbrev=False, so `--dry` / `--chec` are rejected by the CLI
+    if re.search(r"(?:^|\s)--(?:dry-run|check)(?=\s|$)", rest):
+        return []
+    resp = ev.get("tool_response")
+    out = resp.get("stdout") if isinstance(resp, dict) else resp
+    out = out if isinstance(out, str) else ""
+    if m.group(1) == "new":
+        ids = re.findall(r"\[([A-Z][A-Z0-9]*-\d+)\]\(", out)[:1]
+    else:
+        ids = [t for t in rest.split() if _PRIOR_TID_RE.match(t)][:_PRIOR_BASH_MAX_IDS]
+    files = []
+    for tid in ids:
+        for c in sorted(root.glob(f"docs/**/{tid}.md")):
+            if c.is_file() and "tickets" in c.resolve().relative_to(root).parts:
+                files.append(c)
+                break
+    return files
+
+
+_PRIOR_MOMENT = "ticket"
+_PRIOR_MOMENT_HOOK = "prdt-prior-tickets.sh"
+
+
+def _prior_moment_text(ev, tid, closing):
+    """T-1556 (T-1207 M6): the `ticket` moment frame, when `discipline/moments/ticket.md` is installed.
+    Its body (every section the PO's session start does not already carry) rides the session's FIRST
+    ticket write, once — claimed with `moment_mark` (O_EXCL, atomic) after the frame is built; its
+    `## Done` section rides a close write, once per ticket per session. Frontmatter comes from the
+    session-start hook's `--plan` JSON, never parsed here. Any failure → [] (today's output)."""
+    try:
+        droot = discipline_root()
+        mfile = droot / "moments" / f"{_PRIOR_MOMENT}.md" if droot else None
+        sid = ev.get("session_id")
+        if mfile is None or not mfile.is_file() or not isinstance(sid, str) or not MOMENT_SID_RE.match(sid):
+            return []
+        mark = prdt_home() / "run" / "moments" / sid / _PRIOR_MOMENT
+        try:
+            os.stat(mark, follow_symlinks=False)
+            first = False
+        except FileNotFoundError:
+            first = True
+        done_key = f"moment-done:{tid}"
+        seen_p = _prior_seen_path(sid)
+        seen = {}
+        if closing and seen_p is not None:
+            try:
+                seen = json.loads(seen_p.read_text(encoding="utf-8"))
+                seen = seen if isinstance(seen, dict) else {}
+            except (OSError, ValueError):
+                seen = {}
+        want_done = bool(closing and tid and not seen.get(done_key))
+        if not first and not want_done:
+            return []
+        start = os.environ.get("PRDT_PRIOR_HOOK_DIR") or str(prdt_home() / "hooks")
+        r = subprocess.run(["bash", os.path.join(start, "prdt-session-start.sh"), "--plan", "po"],
+                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        plan = json.loads(r.stdout)
+        if r.returncode != 0 or not isinstance(plan, dict) or plan.get("legacy") or plan.get("moments_error"):
+            return []
+        ent = next((m for m in plan.get("moments") or [] if isinstance(m, dict) and m.get("moment") == _PRIOR_MOMENT), None)
+        hooks = [h.strip() for h in re.split(r"[·,]", ent.get("hook") or "")] if ent and isinstance(ent.get("hook"), str) else []
+        who = ent.get("persona") if ent else None
+        who = [who] if isinstance(who, str) else who
+        if not ent or ent.get("errors") or _PRIOR_MOMENT_HOOK not in hooks or not isinstance(who, list) or "po" not in who:
+            return []
+        have = {str(h).strip().lower() for h in (ent.get("hot") or [])}   # already in the PO's session start
+        raw = mfile.read_text(encoding="utf-8")
+        lines = raw.split("\n")
+        body_at = 0
+        if lines and lines[0].strip() == "---":
+            body_at = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+        secs, cur = [], None   # [heading-key, [lines]]; key None = text before the first `## `
+        for ln in lines[body_at:]:
+            if ln.startswith("## "):
+                cur = [ln[3:].strip().lower(), [ln.rstrip()]]; secs.append(cur)
+            else:
+                if cur is None:
+                    cur = [None, []]; secs.append(cur)
+                cur[1].append(ln.rstrip())
+        def block(sel):
+            out = []
+            for key, body in secs:
+                if sel(key):
+                    while body and not body[-1].strip():
+                        body.pop()
+                    t = "\n".join(body).strip("\n")
+                    if t:
+                        out.append(t)
+            return out
+        parts = block(lambda k: k != "done" and k not in have) if first else []
+        done = block(lambda k: k == "done" and k not in have) if want_done else []
+        if parts and not moment_mark(_PRIOR_MOMENT, sid, claim=True):
+            parts = []   # a parallel call claimed the first arrival
+        if done and seen_p is not None:
+            seen[done_key] = 1
+            try:
+                seen_p.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(seen_p, json.dumps(seen))
+            except OSError:
+                pass
+        parts += done
+        return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
+    except Exception:
+        return []
+
+
+def _prior_hook():
+    """PostToolUse payload on stdin → additionalContext listing the prior
+    tickets of the ticket just written, or nothing. PO only. Fails open.
+    Write|Edit|MultiEdit of a ticket file, or a completed Bash `prdt tickets new|fmt`
+    (T-1556: the CLI is 503 of 551 ticket writes); with moments/ticket.md installed the
+    ticket moment frame follows the history line."""
+    lines, written = [], []   # written: [(tid, closing)]
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+        if ev.get("agent_type") != "prdt-po":
+            return
+        tool = ev.get("tool_name")
+        if tool in ("Write", "Edit", "MultiEdit"):
+            fp = (ev.get("tool_input") or {}).get("file_path") or ""
+            if not re.search(r"(^|/)[A-Z][A-Z0-9]*-\d+\.md$", fp):
+                return
+            f = Path(fp)
+            if not f.is_absolute():
+                f = Path(ev.get("cwd") or os.getcwd()) / f
+            root = _wordlist_project_root(f.parent)
+            if not root or not f.is_file() or "tickets" not in f.resolve().relative_to(root).parts:
+                return
+            files, with_notes = [f], True
+        elif tool == "Bash":
+            root = _wordlist_project_root(Path(ev.get("cwd") or os.getcwd()))
+            if not root:
+                return
+            files, with_notes = _prior_bash_files(ev, root), False
+        else:
+            return
+        for f in files:
+            got, tid, closing = _prior_one(ev, f, root, with_notes)
+            lines += got
+            written.append((tid, closing))
+    except Exception:
+        pass
+    if written:
+        try:
+            for tid, closing in written[:1]:
+                lines += _prior_moment_text(ev, tid, closing)
+        except Exception:
+            pass
+    _prior_emit(lines)
 
 
 def _prior_emit(lines):
@@ -15936,23 +16100,28 @@ def moment_fire_notes(droot):
     return out
 
 
-def cmd_moment(args):
-    """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
-    a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
-    (symlink-safe, state_write). An existing mark is kept (first arrival wins);
-    exit 0 either way, so a hook never fails on it."""
-    name, sid = args.name or "", args.session or ""
-    if not MOMENT_NAME_RE.match(name):
-        sys.exit(f"prdt moment: `{name}` is not a moment name (a-z, 0-9, -)")
-    if not MOMENT_SID_RE.match(sid):
-        sys.exit("prdt moment: --session takes the hook payload's session_id (A-Z a-z 0-9 _ -)")
+class MomentMarkError(Exception):
+    """A mark that could not be recorded; `cmd_moment` turns it into the CLI's exit message."""
+
+
+def moment_mark(name, sid, claim=False):
+    """Record a moment's first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
+    (symlink-safe). An existing mark is kept (first arrival wins). Returns True
+    when THIS call created the mark. `claim=True` creates it O_EXCL, so of N
+    parallel callers exactly one gets True (T-1556: a stat-then-rename mark let
+    two parallel tool calls both see "absent" and both fire the frame); the
+    plain path keeps `state_write`. Raises MomentMarkError."""
+    if not MOMENT_NAME_RE.match(name or ""):
+        raise MomentMarkError(f"prdt moment: `{name}` is not a moment name (a-z, 0-9, -)")
+    if not MOMENT_SID_RE.match(sid or ""):
+        raise MomentMarkError("prdt moment: --session takes the hook payload's session_id (A-Z a-z 0-9 _ -)")
     home = prdt_home()
     if not home.is_dir():
-        sys.exit(f"prdt moment: {home} does not exist — nothing installed to mark under")
+        raise MomentMarkError(f"prdt moment: {home} does not exist — nothing installed to mark under")
     droot = discipline_root()
     if not droot or not (droot / "moments" / f"{name}.md").is_file():
-        sys.exit(f"prdt moment: no moment file registers `{name}` "
-                 f"({(droot / 'moments') if droot else 'no discipline root'}) — nothing marked")
+        raise MomentMarkError(f"prdt moment: no moment file registers `{name}` "
+                              f"({(droot / 'moments') if droot else 'no discipline root'}) — nothing marked")
     target = home / "run" / "moments" / sid / name
     # 0700 at every level, the same as session start creates them (run/ is private)
     try:
@@ -15968,19 +16137,42 @@ def cmd_moment(args):
         finally:
             os.close(dfd)
     except OSError:
-        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+        raise MomentMarkError(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
     fd, _bad = state_open_dir(home, ("run", "moments", sid), create=False)
     if fd is None:
-        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+        raise MomentMarkError(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n"
     try:
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        st = None
+        if claim:
+            try:
+                nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            except FileExistsError:
+                return False
+            try:
+                os.write(nfd, stamp.encode("ascii"))
+            finally:
+                os.close(nfd)
+            return True
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            pass
     finally:
         os.close(fd)
-    if st is not None:
-        return
-    state_write(home, target, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n", mode=0o600)
+    state_write(home, target, stamp, mode=0o600)
+    return True
+
+
+def cmd_moment(args):
+    """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
+    a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
+    (symlink-safe, state_write). An existing mark is kept (first arrival wins);
+    exit 0 either way, so a hook never fails on it."""
+    try:
+        moment_mark(args.name or "", args.session or "")
+    except MomentMarkError as e:
+        sys.exit(str(e))
 
 
 def discipline_line_caps(droot):
@@ -23459,7 +23651,7 @@ def main():
                    help="T-1303: also link the release-notes view at VERSION's section of code/docs/RELEASES.md "
                         "(working tree, an uncommitted draft included); same as the target code/docs/RELEASES.md#VERSION")
     p.set_defaults(fn=cmd_viewer)
-    p = sub.add_parser("tickets", help="list tickets (--version --feature --status --assignee --ready --backlog) "
+    p = sub.add_parser("tickets", allow_abbrev=False, help="list tickets (--version --feature --status --assignee --ready --backlog) "
                                        "· --link T-NNN … prints paste-ready file:// links "
                                        "· new --type <design|impl|qa|ops|decision> --slug <slug> "
                                        "[--assignee --feature --prd-item --deps] scaffolds a frame ticket (T-685) "
