@@ -18801,7 +18801,12 @@ def cmd_deploy(args):
 # `<oid>:refs/heads/main`; merge: `gh pr merge --match-head-commit <oid>`) and `refs/tags/<version>` on main's
 # commit — no force, `--no-follow-tags`, the repo's own pre-push policy left in force. This command is the tool
 # the PO runs AFTER the user's deploy consent in the session; it is never that consent.
-_SHIP_NET_S = 120
+def _ship_net_s():
+    """Network step timeout (s): PRDT_DEPLOY_NET_TIMEOUT_S, default 120."""
+    try:
+        return float(os.environ.get("PRDT_DEPLOY_NET_TIMEOUT_S") or 0) or 120
+    except ValueError:
+        return 120
 
 
 def _ship_die(action, msg):
@@ -18814,8 +18819,25 @@ def _ship_git(croot, args, timeout=30):
     try:
         return subprocess.run(["git", "-C", str(croot), *args], env=env, capture_output=True, text=True,
                               errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:   # returncode None = timed out: a send's outcome is unknown
+        return subprocess.CompletedProcess(args, None, "", f"timed out after {timeout:g}s")
     except (OSError, subprocess.SubprocessError) as e:
         return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def _ship_unknown(act, tid, what, r):
+    """A send that timed out: origin may or may not have taken it. Re-running resumes from what landed."""
+    _ship_die(act, f"{what} {_ship_tail(r)} — outcome unknown, origin may have moved; re-run "
+                   f"`prdt deploy {act} {tid}` (it resumes from what landed)")
+
+
+def _ship_gh_repo(croot):
+    """`<host>/<owner>/<name>` of origin's configured URL (https · ssh:// · scp form), or None."""
+    r = _ship_git(croot, ["config", "--get", "remote.origin.url"])
+    url = r.stdout.strip() if r.returncode == 0 else ""
+    m = (re.fullmatch(r"(?:https?|ssh|git)://(?:[^@/]+@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?/([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url)
+         or re.fullmatch(r"(?:[^@/:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url))
+    return "/".join(m.groups()) if m else None
 
 
 def _ship_tail(r):
@@ -18845,7 +18867,10 @@ def _ship_decision(root, tid):
 
 def _ship_entered(root, version_id):
     """(True, '') when `version_id` (the decision's folder version) has entered ship: po-state's stage is
-    `ship` at that very version, or the wiki log holds an `N/A-skip <version>` line; else (False, log path)."""
+    `ship` at that very version, or a wiki log line records that version's readiness skip itself —
+    `<version> readiness N/A-skip` (log.md 2026-11-10 `v1.16.2 readiness N/A-skip`). A line that only holds the
+    version and some `N/A-skip` (a `security N/A-skip` inside `readiness v1.2:`, `define N/A-skip` of
+    v1.2.1, `(v1.2 처럼)`) does not count; else (False, log path)."""
     prods = project_products(root)
     pref, bare = split_line_id(version_id)
     line = pref if (pref and prods and pref != prods[0]) else None
@@ -18853,12 +18878,12 @@ def _ship_entered(root, version_id):
     if stage == "ship" and vid == version_id:
         return True, ""
     log = shared_docs_dir(root) / "wiki" / "log.md"
-    vre = re.compile(re.escape(bare) + r"(?![0-9.]*[0-9])")
+    vre = re.compile(r"(?<![\w.(/-])" + re.escape(bare) + r"\s+readiness\s+N/A-skip(?![\w-])")
     try:
         text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    if any("N/A-skip" in ln and vre.search(ln) for ln in text.splitlines()):
+    if any(vre.search(ln) for ln in text.splitlines()):
         return True, ""
     return False, docs_rel(root, log)
 
@@ -18866,7 +18891,7 @@ def _ship_entered(root, version_id):
 def _ship_remote_heads(croot, act, names):
     """{name: oid} of `refs/heads/<name>` on origin (absent ones left out), read by `ls-remote` and fetched so
     each oid is a local commit object. Dies when origin cannot be read or moved while being read."""
-    r = _ship_git(croot, ["ls-remote", "--heads", "origin", *[f"refs/heads/{n}" for n in names]], _SHIP_NET_S)
+    r = _ship_git(croot, ["ls-remote", "--heads", "origin", *[f"refs/heads/{n}" for n in names]], _ship_net_s())
     if r.returncode != 0:
         _ship_die(act, f"origin could not be read ({_ship_tail(r)}) — nothing sent")
     heads = {}
@@ -18876,7 +18901,7 @@ def _ship_remote_heads(croot, act, names):
             heads[parts[1][len("refs/heads/"):]] = parts[0]
     if heads:
         f = _ship_git(croot, ["fetch", "--no-tags", "--quiet", "origin", *[f"refs/heads/{n}" for n in heads]],
-                      _SHIP_NET_S)
+                      _ship_net_s())
         if f.returncode != 0:
             _ship_die(act, f"fetch from origin failed ({_ship_tail(f)}) — nothing sent")
     for n, oid in heads.items():
@@ -18885,7 +18910,7 @@ def _ship_remote_heads(croot, act, names):
     return heads
 
 
-def _ship_tag(croot, act, tag, commit, sent):
+def _ship_tag(croot, act, tid, tag, commit, sent):
     """Create the lightweight tag `tag` on `commit` (an existing local one must already point there) and push
     `<commit>:refs/tags/<tag>` to origin. `sent` names what already went out, for the failure line."""
     have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
@@ -18896,7 +18921,9 @@ def _ship_tag(croot, act, tag, commit, sent):
         t = _ship_git(croot, ["tag", tag, commit])
         if t.returncode != 0:
             _ship_die(act, f"{sent}; tag {tag} could not be created ({_ship_tail(t)}) — no tag sent")
-    p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{commit}:refs/tags/{tag}"], _SHIP_NET_S)
+    p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{commit}:refs/tags/{tag}"], _ship_net_s())
+    if p.returncode is None:
+        _ship_unknown(act, tid, f"{sent}; tag {tag} push", p)
     if p.returncode != 0:
         _ship_die(act, f"{sent}; tag {tag} push refused ({_ship_tail(p)})")
 
@@ -18930,7 +18957,7 @@ def cmd_deploy_ship(args):
     entered, log = _ship_entered(root, version)
     if not entered:
         _ship_die(act, f"{version} has not entered ship: po-state stage is not `ship` at {version}, and {log} has "
-                       f"no `N/A-skip {tag}` line — nothing sent")
+                       f"no `{tag} readiness N/A-skip` line — nothing sent")
     croot = product_code_root(root, prod)
     oid, _why = _target_oid(croot, tgt)
     tree = _target_tree(croot, oid) if oid else None
@@ -18938,12 +18965,21 @@ def cmd_deploy_ship(args):
         _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
     if _ship_git(croot, ["remote", "get-url", "origin"]).returncode != 0:
         _ship_die(act, f"{croot} has no `origin` remote — nothing sent")
-    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{tree}}"])
-    if have.returncode == 0 and have.stdout.strip() != tree:
-        _ship_die(act, f"local tag {tag} has tree {have.stdout.strip()[:8]}, not {tid}'s target tree {tree[:8]} — nothing sent")
     heads = _ship_remote_heads(croot, act, ["main"] if act == "push" else ["main", "dev"])
     mo = heads.get("main")
-    if mo and _target_tree(croot, mo) == tree:
+    resume = bool(mo) and _target_tree(croot, mo) == tree
+    # The tag step puts <tag> on the commit main ends at, and accepts an existing local <tag> only there. Check
+    # that same key here, before anything is sent, so a stray local tag never stops a run after main moved
+    # (QA: a local tag on the dev commit has the target tree but is not the merge commit). A user's tag is
+    # never moved or deleted by this command.
+    final = mo if resume else (oid if act == "push" else None)
+    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+    if have.returncode == 0 and have.stdout.strip() != final:
+        why = (f"this run tags {final[:8]}" if final else
+               "a PR merge makes a new commit, so an existing tag cannot be the one main ends at")
+        _ship_die(act, f"local tag {tag} points at {have.stdout.strip()[:8]}; {why} — nothing sent "
+                       f"(the tag is left as it is)")
+    if resume:
         # T-1563 resume: an earlier run landed main (merge or push) and stopped before its tag reached origin
         # (place_target_check above already refused once the tag is there, R1). main holds the target content,
         # so the one step left is the tag on main's commit — no main push, no gh call.
@@ -18952,7 +18988,9 @@ def cmd_deploy_ship(args):
         if mo and mo != oid and _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
             _ship_die(act, f"origin/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the push would not "
                            f"fast-forward — nothing sent")
-        p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{oid}:refs/heads/main"], _SHIP_NET_S)
+        p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{oid}:refs/heads/main"], _ship_net_s())
+        if p.returncode is None:
+            _ship_unknown(act, tid, "main push", p)
         if p.returncode != 0:
             _ship_die(act, f"main push refused ({_ship_tail(p)}) — nothing sent")
         main_now, how = oid, f"pushed {oid[:8]} to main"
@@ -18968,18 +19006,26 @@ def cmd_deploy_ship(args):
         gh = shutil.which("gh")
         if not gh:
             _ship_die(act, "gh (GitHub CLI) not found — nothing sent")
+        # gh acts on the repository of the origin checked above, never one named by GH_REPO or a GIT_* variable
+        repo = _ship_gh_repo(croot)
+        if not repo:
+            _ship_die(act, "origin's URL names no <host>/<owner>/<repo> for gh — nothing sent")
+        gh_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "GH_REPO"}
 
         def run_gh(a):
+            t = _ship_net_s()
             try:
-                return subprocess.run([gh, *a], cwd=str(croot), capture_output=True, text=True, errors="replace",
-                                      timeout=_SHIP_NET_S, stdin=subprocess.DEVNULL)
+                return subprocess.run([gh, *a], cwd=str(croot), env=gh_env, capture_output=True, text=True,
+                                      errors="replace", timeout=t, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return subprocess.CompletedProcess(a, None, "", f"timed out after {t:g}s")
             except (OSError, subprocess.SubprocessError) as e:
                 return subprocess.CompletedProcess(a, 1, "", str(e))
         # dev is the residence branch and the PR's head. `gh pr merge` is run without --delete-branch, so gh
         # itself deletes nothing; but a repo with "automatically delete head branches" on would have GitHub
         # delete dev at merge. Refuse (fail closed when the setting cannot be read) rather than warn: a
         # deleted dev is noticed only after the deploy, and no warning can undo it.
-        d = run_gh(["repo", "view", "--json", "deleteBranchOnMerge"])
+        d = run_gh(["repo", "view", repo, "--json", "deleteBranchOnMerge"])
         try:
             autodel = json.loads(d.stdout).get("deleteBranchOnMerge") if d.returncode == 0 else None
         except (ValueError, AttributeError):
@@ -18991,7 +19037,7 @@ def cmd_deploy_ship(args):
                                            f"({_ship_tail(d)})")
             _ship_die(act, f"{why} — nothing sent")
         r = run_gh(["pr", "list", "--base", "main", "--head", "dev", "--state", "open",
-                    "--json", "number,headRefOid", "--limit", "100"])
+                    "--json", "number,headRefOid", "--limit", "100", f"--repo={repo}"])
         try:
             rows = json.loads(r.stdout) if r.returncode == 0 else None
         except ValueError:
@@ -19003,7 +19049,9 @@ def cmd_deploy_ship(args):
         if len(nums) != 1:
             _ship_die(act, f"{len(nums)} open dev→main pull requests have head {oid[:8]} (one needed) — nothing sent")
         n = nums[0]
-        m = run_gh(["pr", "merge", str(n), "--merge", "--match-head-commit", oid])
+        m = run_gh(["pr", "merge", str(n), "--merge", "--match-head-commit", oid, f"--repo={repo}"])
+        if m.returncode is None:
+            _ship_unknown(act, tid, f"gh pr merge #{n}", m)
         if m.returncode != 0:
             _ship_die(act, f"gh pr merge #{n} refused ({_ship_tail(m)}) — nothing sent")
         main_now = _ship_remote_heads(croot, act, ["main"]).get("main")
@@ -19013,7 +19061,7 @@ def cmd_deploy_ship(args):
             _ship_die(act, f"{sent}, but origin/main {main_now[:8] if main_now else 'absent'} has tree "
                            f"{got[:8] if got else '?'}, not {tid}'s target tree {tree[:8]} — no tag sent")
         how = f"merged PR #{n} (main {main_now[:8]})"
-    _ship_tag(croot, act, tag, main_now, f"{how}")
+    _ship_tag(croot, act, tid, tag, main_now, f"{how}")
     print(f"{tid}: {version} shipped — {how}, tree {tree[:8]}; tag {tag} on {main_now[:8]} pushed")
     rec = f"prdt deploy record{'' if not prod else ' ' + prod} --version {tag}"
     print(f"Next: live-verify, then `{rec}`")

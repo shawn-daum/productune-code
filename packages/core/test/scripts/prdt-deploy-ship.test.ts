@@ -26,7 +26,8 @@ function git(cwd: string, args: string[], env: Record<string, string> = {}) {
 // repo's dev is not SHA (GitHub's --match-head-commit), else merges dev into main there with --no-ff.
 const GH_STUB = `#!/bin/bash
 set -u
-echo "$*" >> "$GH_STUB_LOG"
+echo "$* GH_REPO=\${GH_REPO:-unset}" >> "$GH_STUB_LOG"
+[ -n "\${GH_STUB_SLEEP:-}" ] && [ "$1 $2" = "pr merge" ] && sleep "$GH_STUB_SLEEP"
 if [ "$1 $2" = "pr list" ]; then cat "$GH_STUB_LIST"; exit 0; fi
 if [ "$1 $2" = "repo view" ]; then
   [ "\${GH_STUB_AUTODEL:-false}" = unreadable ] && { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
@@ -47,15 +48,15 @@ fi
 exit 2
 `
 
-const dec = (target: string, o: { status?: string; type?: string; place?: string; id?: string } = {}) =>
+const dec = (target: string, o: { status?: string; type?: string; place?: string; id?: string; ver?: string } = {}) =>
   `---\nid: ${o.id ?? 'T-9'}\nslug: dep\ntype: ${o.type ?? 'decision'}\nstatus: ${o.status ?? 'done'}\nassignee: user\n` +
   `place: ${o.place ?? 'deploy'}\ntarget: ${target}\ncreated: 2026-11-16\n---\n\n## problem\n\nx\n\n## options\n\n` +
   `| A | dev ${target} | recommend |\n\n## related\n\n## acceptance\n\n- x\n\n## evidence\n\n## outcome\n\n사용자 「a」\n` +
-  `Notes: RELEASES.md#v1.2\n\n## log\n`
+  `Notes: RELEASES.md#${o.ver ?? 'v1.2'}\n\n## log\n`
 
 // A project whose root is the code repo (tickets, .prdt and docs/_shared ignored, so no ticket changes the tree):
 // main = base, dev = base + RELEASES.md `## v1.2` (the target), both pushed to a scratch bare `origin`.
-function setup(stage = 'ship', version = 'v1.2') {
+function setup(stage = 'ship', version = 'v1.2', rel = 'v1.2') {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1563-')))
   const root = path.join(tmp, 'proj')
   const put = (rel: string, body: string) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body) }
@@ -68,13 +69,16 @@ function setup(stage = 'ship', version = 'v1.2') {
   git(root, ['init', '-q', '-b', 'main']); git(root, ['add', '.gitignore', 'docs/RELEASES.md']); git(root, ['commit', '-q', '-m', 'base'])
   const base = git(root, ['rev-parse', 'HEAD'])
   git(root, ['checkout', '-q', '-b', 'dev'])
-  put('docs/RELEASES.md', '# Releases\n\n## v1.2 — shipped\n\n## v1.0 — base\n')
+  put('docs/RELEASES.md', `# Releases\n\n## ${rel} — shipped\n\n## v1.0 — base\n`)
   git(root, ['add', 'docs/RELEASES.md']); git(root, ['commit', '-q', '-m', 'docs: v1.2 notes'])
   const dev = git(root, ['rev-parse', 'HEAD'])
   const bare = path.join(tmp, 'remote.git')
   git(tmp, ['init', '-q', '--bare', '-b', 'main', bare])
   git(root, ['remote', 'add', 'origin', bare])
   git(root, ['push', '-q', 'origin', 'main', 'dev'])
+  // origin is configured as a GitHub URL (what gh's --repo is derived from); git reaches the bare repo through insteadOf
+  git(root, ['config', 'remote.origin.url', 'https://github.com/acme/home.git'])
+  git(root, ['config', `url.${bare}.insteadOf`, 'https://github.com/acme/home.git'])
   const home = path.join(tmp, 'home'); fs.mkdirSync(home)
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin)
   fs.writeFileSync(path.join(bin, 'gh'), GH_STUB, { mode: 0o755 })
@@ -166,9 +170,21 @@ describe('prdt deploy push (T-1563)', () => {
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('v1.2 has not entered ship')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.base)
-    p.put('docs/_shared/wiki/log.md', '# log\n\n- 2026-11-17 N/A-skip v1.20 readiness\n')   // another version's line
-    expect(cli(p, ['deploy', 'push', 'T-9']).code).not.toBe(0)
-    p.put('docs/_shared/wiki/log.md', '# log\n\n- 2026-11-17 N/A-skip v1.2 readiness (patch)\n')
+    // real log.md lines 10 · 13 · 15 (verbatim), another version's skip, a comparison in parentheses: none is v1.2's own skip
+    for (const line of [
+      '- 2026-07-16 readiness v1.2: review ✓(C1·C2 must-fix → T-370 패치·QA PASS) · ds ✓(위반 7건 → T-368 패치) · security N/A-skip(판단: injection·파괴적 git·env 오염은 QA grill 3라운드 커버, auth/PII/자동 push surface 없음) · prd ✓(잔여 = T-362 dogfood, ship 작업 자체)',
+      '- 2026-07-16 v1.2.1 개시 (shawn 승인): 타기기 meta 부트스트랩 도구화 T-374 단건 — define N/A-skip (스코프 = T-374 + PRD §v1.2 연장, 별도 PRD 작업 불요 판단)',
+      '- 2026-07-16 v1.2.1 ship: T-374 QA PASS(28체크) → CLI 재배포 → backup repo 7개 생성(shawn-kim-axz/<name>-meta, private) → 전 repo 메타 push → productune 코드 push. readiness N/A-skip(단건 패치, QA 적대검증으로 대체 판단).',
+      '- 2026-11-17 PO: v1.2.1 readiness N/A-skip (patch)',
+      '- 2026-11-17 PO: v1.3 readiness N/A-skip (v1.2 처럼)',
+      '- 2026-11-17 PO: (v1.2 readiness N/A-skip 은 하지 않음)',
+    ]) {
+      p.put('docs/_shared/wiki/log.md', `# log\n\n${line}\n`)
+      const r2 = cli(p, ['deploy', 'push', 'T-9'])
+      expect(r2.code, line).not.toBe(0)
+      expect(r2.err).toContain('no `v1.2 readiness N/A-skip` line')
+    }
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- 2026-11-17 PO: v1.2 readiness N/A-skip (patch)\n')
     const ok = cli(p, ['deploy', 'push', 'T-9'])
     expect(ok.code).toBe(0)
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
@@ -195,7 +211,7 @@ describe('prdt deploy push (T-1563)', () => {
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     fail(['deploy', 'push', 'T-9', '--version', 'v1.3'], 'takes only <T-NNN>')
     git(p.root, ['tag', 'v1.2', p.base])   // a local tag of this version on a commit of another tree
-    fail(['deploy', 'push', 'T-9'], 'local tag v1.2 has tree')
+    fail(['deploy', 'push', 'T-9'], 'local tag v1.2 points at')
   }, T)
 })
 
@@ -291,7 +307,7 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     git(p.root, ['tag', '-f', 'v1.2', p.base])   // the leftover local tag moved to another tree
     const bad = cli(p, ['deploy', 'merge', 'T-9'])
     expect(bad.code).not.toBe(0)
-    expect(bad.err).toContain('local tag v1.2 has tree')
+    expect(bad.err).toContain('local tag v1.2 points at')
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
     git(p.root, ['tag', '-d', 'v1.2'])
     const ok = cli(p, ['deploy', 'merge', 'T-9'])
@@ -336,5 +352,63 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     expect(merges(p)).toBe(0)
     expect(remoteRefs(p)).toBe(before)
     expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('delete-branch')
+  }, T)
+})
+
+describe('prdt deploy QA round 1 (T-1563)', () => {
+  test('real log.md line 1241 (`v1.16.2 readiness N/A-skip`) counts as v1.16.2 ship entry while po-state is another version', () => {
+    const p = setup('build', 'v1.17', 'v1.16.2')
+    p.put('docs/home/tickets/v1.16.2/T-9.md', dec(p.dev, { ver: 'v1.16.2' }))
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- 2026-11-10 PO: v1.16.2 readiness N/A-skip (패치: 마지막 QA 전체 229/4685 · live-verify 5/5 가 대신함), 단계 ship. 배포 진행 (션님 「진행하자그럼」): dev → main PR · 태그 v1.16.2 push.\n')
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(remoteRef(p, 'refs/tags/v1.16.2')).toBe(p.dev)
+  }, T)
+
+  test('merge: a local version tag on the dev commit (same tree, v1.16.3 shape) refuses before any gh call and stays put; push accepts it', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    git(p.root, ['tag', 'v1.2', p.dev])
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('local tag v1.2 points at')
+    expect(r.err).toContain('a PR merge makes a new commit')
+    expect(r.err).toContain('nothing sent')
+    expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+    expect(remoteRefs(p)).toBe(before)
+    expect(git(p.root, ['rev-parse', 'refs/tags/v1.2'])).toBe(p.dev)   // never moved or deleted
+    const ok = cli(p, ['deploy', 'push', 'T-9'])   // push ends main at the dev commit: that tag is the final one
+    expect(ok.code).toBe(0)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+  }, T)
+
+  test('gh runs against origin: --repo from origin URL, GH_REPO and GIT_* never reach it', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const r = cli(p, ['deploy', 'merge', 'T-9'], { GH_REPO: 'evil/other', GIT_DIR: '/nonexistent' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const log = fs.readFileSync(p.ghLog, 'utf8')
+    expect(log).toContain('repo view github.com/acme/home --json deleteBranchOnMerge GH_REPO=unset')
+    expect(log).toContain('--repo=github.com/acme/home GH_REPO=unset')
+    expect(log).toContain(`pr merge 7 --merge --match-head-commit ${p.dev} --repo=github.com/acme/home GH_REPO=unset`)
+    expect(log).not.toContain('evil')
+  }, T)
+
+  test('a send that times out says the outcome is unknown and to re-run, not "nothing sent"', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'), '#!/bin/sh\n[ -n "${HOOK_SLEEP:-}" ] && sleep "$HOOK_SLEEP"\nexit 0\n', { mode: 0o755 })
+    const t = cli(p, ['deploy', 'push', 'T-9'], { HOOK_SLEEP: '15', PRDT_DEPLOY_NET_TIMEOUT_S: '4' })
+    expect(t.code).not.toBe(0)
+    expect(t.err).toContain('main push timed out after 4s — outcome unknown')
+    expect(t.err).toContain('re-run `prdt deploy push T-9`')
+    expect(t.err).not.toContain('nothing sent')
+    const g = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_SLEEP: '15', PRDT_DEPLOY_NET_TIMEOUT_S: '4' })
+    expect(g.code).not.toBe(0)
+    expect(g.err).toContain('gh pr merge #7 timed out after 4s — outcome unknown')
+    expect(g.err).not.toContain('nothing sent')
   }, T)
 })
