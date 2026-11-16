@@ -780,6 +780,20 @@ M5_DISC="$M5_HOME/discipline"
 M5_ON_D=""; M5_ON_R=""
 [ -f "$M5_DISC/moments/dispatch.md" ] && M5_ON_D=1
 [ -f "$M5_DISC/moments/rule-text.md" ] && M5_ON_R=1
+# Round 2: a file that merely exists is not enough — the moment registry (the
+# session-start hook's own parser, `--plan`) must read it with no errors and no
+# registry-wide fault; anything else (hook absent, plan unreadable, errors) turns
+# that backstop OFF, so a broken moment file never makes a new decision.
+if [ -n "$M5_ON_D$M5_ON_R" ]; then
+  M5_SS="${BASH_SOURCE[0]%/*}/prdt-session-start.sh"
+  M5_OK=""
+  [ -f "$M5_SS" ] && M5_OK="$(env -u PRDT_DISCIPLINE PRDT_HOME="$M5_HOME" bash "$M5_SS" --plan po </dev/null 2>/dev/null | jq -r '
+    if (type == "object") and (.moments_error == null) and ((.moments | type) == "array")
+    then [.moments[] | select((.errors | type) == "array" and (.errors | length) == 0) | .moment | strings] | join(" ")
+    else "" end' 2>/dev/null)"
+  case " $M5_OK " in *" dispatch "*) ;; *) M5_ON_D="" ;; esac
+  case " $M5_OK " in *" rule-text "*) ;; *) M5_ON_R="" ;; esac
+fi
 if [ -n "$M5_ON_D$M5_ON_R" ]; then
   M5_RAW="$(printf '%s' "$EV" | jq -r '
     (.tool_input // {}) as $ti
@@ -927,10 +941,14 @@ sys.stdout.write(text)
         case "$M5_FLOOR" in 1) M5_TO=haiku ;; 2) M5_TO=sonnet ;; *) M5_TO=opus ;; esac
         M5_USER=""
         case "$M5_TP" in
-          /*) [ -f "$M5_TP" ] && M5_USER="$(grep -F '<local-command-stdout>Set model to' "$M5_TP" 2>/dev/null | tail -n 1 | jq -r '
-                select(.type == "user") | (.message.content // "")
-                | (if type == "array" then (map(.text? // "") | join("")) elif type == "string" then . else "" end)
-                | select(startswith("<local-command-stdout>Set model to"))
+          # Every line holding the marker is parsed and only a `user` record whose
+          # whole string content STARTS with it counts; the last such record wins.
+          # A later quote of the marker (tool_result, assistant text, a hand-back)
+          # is skipped, never taken as "the last line" (T-1555 round 2, QA row 3).
+          /*) [ -f "$M5_TP" ] && M5_USER="$(grep -F '<local-command-stdout>Set model to' "$M5_TP" 2>/dev/null | jq -rn '
+                [inputs? | select(type == "object" and .type == "user")
+                 | (.message.content // null) | strings
+                 | select(startswith("<local-command-stdout>Set model to"))] | last // ""
                 | ascii_downcase | (capture("(?<m>haiku|sonnet|opus|fable)").m // "")' 2>/dev/null)" ;;
         esac
         if [ "$M5_USER" != "$M5_MODEL" ]; then

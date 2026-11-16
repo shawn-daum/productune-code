@@ -65,6 +65,7 @@ const CAPS = { load_ratio: 100000, mem_free_pct_min: 0, inflight_max: 100000, su
 function makeHome(moments: Record<string, string>): string {
   const home = tmp('prdt-t1555-home-')
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
+  fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))   // the registry (--plan) needs it
   fs.rmSync(path.join(home, 'discipline', 'moments'), { recursive: true, force: true })
   if (Object.keys(moments).length) {
     fs.mkdirSync(path.join(home, 'discipline', 'moments'), { recursive: true })
@@ -218,6 +219,21 @@ describe('T-1555 A: the `dispatch` frame, once per session', () => {
   })
 })
 
+describe('T-1555 round 2: a moment file the registry reads with errors makes no new decision', () => {
+  test('dispatch.md with a frontmatter error: no frame deny, no raise; rule-text.md likewise', () => {
+    const broken = DISPATCH_MD.replace('moment: dispatch', 'moment: dispatcher')
+    const home = makeHome({ 'dispatch.md': broken, 'rule-text.md': RULE_MD.replace('hook: prdt-user-prompt.sh · prdt-dispatch-gate.sh\n', '') })
+    const proj = makeProject({ 'docs/productune/tickets/v1.17/T-9002.md':
+      ['---', 'id: T-9002', 'slug: rt-broken', 'type: design', 'status: open', 'feature: discipline', '---', '', '## problem', '', '- x', ''].join('\n') })
+    const h = hso(run(home, { cwd: proj, sid: 's-r2', model: 'haiku', risk: ['x'] }))
+    expect(h.permissionDecision).toBeUndefined()
+    expect(h.updatedInput).toBeUndefined()
+    expect(fs.existsSync(path.join(home, 'run', 'moments', 's-r2', 'dispatch'))).toBe(false)
+    const d = hso(run(home, { cwd: proj, sid: 's-r2', sub: 'prdt-designer', model: 'opus', slug: 'rt-broken', extra: '\nTicket: T-9002' }))
+    expect(d.permissionDecision).toBeUndefined()
+  })
+})
+
 describe('T-1555 C: a model below the menu floor is raised with updatedInput', () => {
   const home = makeHome({ 'dispatch.md': DISPATCH_MD })
   const SID = 's-c'
@@ -266,6 +282,14 @@ describe('T-1555 C: a model below the menu floor is raised with updatedInput', (
     expect(model({ model: 'haiku', risk: ['auth'] }, proj)).toBe('opus')
     fs.writeFileSync(t, [line('Sonnet 4.6'), line('Opus 5.5')].join('\n') + '\n')
     expect(model({ model: 'sonnet', risk: ['auth'] }, proj)).toBe('opus')
+    // round 2 (QA row 3): later lines QUOTING the marker never hide the real pick
+    fs.writeFileSync(t, [line('Opus 5.5'), line('Sonnet 4.6'),
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: '<local-command-stdout>Set model to `Haiku`' }] } }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '<local-command-stdout>Set model to `Haiku`' }] } }),
+      JSON.stringify({ type: 'user', message: { content: 'hand-back quoting <local-command-stdout>Set model to `Haiku`' } }),
+      'not json <local-command-stdout>Set model to `Haiku`'].join('\n') + '\n')
+    expect(model({ model: 'sonnet', risk: ['auth'] }, proj)).toBe(null)
+    expect(model({ model: 'haiku', risk: ['auth'] }, proj)).toBe('opus')
     // the same text inside an assistant record is not the user's pick
     fs.writeFileSync(t, JSON.stringify({ type: 'assistant', message: { content: '<local-command-stdout>Set model to `Sonnet`' } }) + '\n')
     expect(model({ model: 'sonnet', risk: ['auth'] }, proj)).toBe('opus')
