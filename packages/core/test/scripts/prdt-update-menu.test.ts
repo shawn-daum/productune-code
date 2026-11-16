@@ -11,8 +11,13 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+
+// T-1518: slow for a real reason: each test forks a real pty running `prdt update` (git clone + keystroke pacing sleeps), ~2-9 s alone. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `doctor` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('doctor'), hookTimeout: subprocessTimeout('doctor') })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -119,6 +124,7 @@ function makeMismatchedUpstreamCase(): { origin: string; clone: string } {
 const DRIVER = `
 import os, pty, sys, json, select, time, signal, termios
 clone, home, keys_json, cli, cols = sys.argv[1:6]
+wait_s = float(sys.argv[6])  # load-scaled pty wait cap (was a literal 15)
 keys = json.loads(keys_json)
 child_code = (
   "import importlib.util, importlib.machinery\\n"
@@ -134,9 +140,9 @@ if pid == 0:
     os.execvp("python3", ["python3", "-c", child_code])
 buf = b""
 extra = {}
-def pump(until, timeout=15):
+def pump(until, timeout=None):
     global buf
-    end = time.time() + timeout
+    end = time.time() + (wait_s if timeout is None else timeout)
     while time.time() < end and until not in buf:
         r, _, _ = select.select([fd], [], [], 0.1)
         if r:
@@ -161,7 +167,7 @@ for k in keys:
     else:
         os.write(fd, k.encode())
         time.sleep(0.15)
-end = time.time() + 15
+end = time.time() + wait_s
 while time.time() < end:
     r, _, _ = select.select([fd], [], [], 0.1)
     if r:
@@ -187,7 +193,7 @@ function runPty(clone: string, keys: Key[], cols = 120): { out: string; status: 
   fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
   fs.writeFileSync(path.join(home, '.prdt', 'user-lang'), 'ko\n') // T-1281: a stored chat language → cmd_update asks nothing first
-  const raw = execFileSync('python3', ['-c', DRIVER, clone, home, JSON.stringify(keys), PRDT_CLI, String(cols)], {
+  const raw = execFileSync('python3', ['-c', DRIVER, clone, home, JSON.stringify(keys), PRDT_CLI, String(cols), String(subprocessTimeout('quick') * 3 / 1000)], {
     encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
   })
   return { ...JSON.parse(raw.trim().split('\n').pop() as string), home }

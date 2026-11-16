@@ -338,7 +338,7 @@ describe.skipIf(!PYTHON3)('prdt resource up|down|ls|register-stop (T-591/T-680)'
       const bytes = fs.existsSync(counter) ? fs.readFileSync(counter, 'utf-8').length : 0
       expect(bytes).toBe(1)
     }
-  }, 60000)
+  }, subprocessTimeout('doctor')) // T-1518: was a fixed 60000 literal — 20 trials x 4 CLI runs, scaled with load like every other budget
 
   test('a failed stop leaves the resource visible as prdt-owned in ls with the failure surfaced, and doctor reports it too (T-680 S4)', () => {
     registerStop('flaky', 'sh -c "exit 3"')

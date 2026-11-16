@@ -35,9 +35,14 @@ import { copyPrdtCli } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { freshInstall, hasJq } from '../helpers/install-fixture'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+
+// T-1518: slow for a real reason: freshInstall() runs the real install.sh (~7 s alone), then init + doctor ×2 + the printed repair, all in one test; beforeAll builds a git history. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `doctor` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('doctor'), hookTimeout: subprocessTimeout('doctor') })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const REAL_PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
