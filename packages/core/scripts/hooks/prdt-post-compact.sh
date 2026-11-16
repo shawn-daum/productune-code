@@ -9,4 +9,7 @@
 # compact matcher alongside it, in the same order as the startup matcher — before
 # that, a compaction brought the discipline set back while audience-mode, plan-tier
 # and BOTH override layers stayed gone for the rest of the session.
-exec "$(cd "$(dirname "$0")" && pwd)/prdt-session-start.sh"
+# T-1552: `--compact` tells the SoT this is a compaction — a moment is "first
+# arrival per session, compact resets", so it clears the session's moment marks
+# ($PRDT_HOME/run/moments/<sid>/) before rendering. The payload is unchanged.
+exec "$(cd "$(dirname "$0")" && pwd)/prdt-session-start.sh" --compact

@@ -15810,6 +15810,146 @@ def discipline_delivery_summary(droot):
             f"measured Claude Code 2.1.260) · {slots} part slots (hook files)")
 
 
+# ── T-1552: moment registry (T-1207 M2) ────────────────────────────────────────
+# `discipline/moments/<moment>.md` — a frame the hook its frontmatter names
+# renders on the moment's first arrival in a session. The REGISTRY is parsed by
+# prdt-session-start.sh alone (it decides what each session start carries) and
+# reported in its `--plan` JSON as `moments`; doctor reads it from there, the
+# same no-second-parser rule as the delivery plan above. Fire evidence:
+# `$PRDT_HOME/run/moments/<session_id>/` is created by session start part 1 while
+# any moment is installed, emptied on compact, and holds one file per moment the
+# session's hooks marked (`prdt moment mark`).
+MOMENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MOMENT_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MOMENT_RECENT_SESSIONS = 20   # "recent" = the newest this many session dirs …
+MOMENT_RECENT_DAYS = 14       # … touched within this many days
+
+
+def moment_registry(droot):
+    """The registered moments as the bound hook's plan reports them; None when
+    the plan is unavailable or predates the registry (no `moments` key)."""
+    if not droot or _session_start_hook_path() is None:
+        return None
+    plan = discipline_delivery_plan(droot, DISCIPLINE_PERSONAS[0])
+    if not plan or plan.get("legacy") or not isinstance(plan.get("moments"), list):
+        return None
+    return plan["moments"]
+
+
+def _moment_pairs(m):
+    """[(event, hook basename)] a moment names. `event` / `hook` may list several
+    values joined by ` · ` with a parenthesised note (`PreToolUse (backstop)`):
+    equal counts pair by position, one hook serves every event, otherwise each
+    hook is paired with no event (None — registered on any event will do)."""
+    def split(v):
+        return [x.strip().split()[0] for x in str(v or "").split("·") if x.strip()]
+    evs, hooks = split(m.get("event")), [h.rsplit("/", 1)[-1] for h in split(m.get("hook"))]
+    if len(evs) == len(hooks):
+        return list(zip(evs, hooks))
+    if len(hooks) == 1:
+        return [(e, hooks[0]) for e in evs] or [(None, hooks[0])]
+    return [(None, h) for h in hooks]
+
+
+def moment_hook_warnings(droot):
+    """Violations: a moment file the registry could not read whole (its errors
+    as the hook parsed them), or a moment whose hook is not installed — absent
+    from the hooks mirror, or not registered in settings.json on the event the
+    moment names. A moment whose hook never runs is a frame no session gets."""
+    moments = moment_registry(droot)
+    if moments is None:
+        return Skipped("moment registry unavailable — the bound session-start hook predates it (T-1552) "
+                       "or its plan could not be read (see `discipline delivery`)")
+    if not moments:
+        return []
+    warns = []
+    for m in moments:
+        for e in m.get("errors") or []:
+            warns.append(f"moments: {m.get('path')}: {e}")
+    hooks_dir = prdt_home() / "hooks"
+    if not hooks_dir.is_dir():
+        return warns or Skipped(f"no install mirror at {hooks_dir} — moment hooks cannot be checked")
+    settings = read_json(claude_settings_path())
+    per_event = {}
+    if isinstance(settings, dict) and isinstance(settings.get("hooks"), dict):
+        for event, entries in settings["hooks"].items():
+            for entry in entries if isinstance(entries, list) else []:
+                for h in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
+                    cmd = h.get("command") if isinstance(h, dict) else None
+                    if isinstance(cmd, str):
+                        per_event.setdefault(str(event), []).append(cmd)
+    for m in moments:
+        for ev, hook in _moment_pairs(m):
+            if not (hooks_dir / hook).is_file():
+                warns.append(f"moments: `{m['moment']}` names hook {hook}, which is not installed in {hooks_dir} — "
+                             f"that moment's frame reaches no session")
+                continue
+            cmds = per_event.get(ev, []) if ev else [c for cs in per_event.values() for c in cs]
+            if not any(hook in c for c in cmds):
+                warns.append(f"moments: `{m['moment']}` names hook {hook} on {ev or 'its event'}, but "
+                             f"{claude_settings_path()} registers it there nowhere — that moment's frame "
+                             f"reaches no session; re-run install.sh")
+    return warns
+
+
+def moment_fire_notes(droot):
+    """Informational, never a warning: a registered moment with no mark in any
+    recent session dir. Says nothing without a recent session to count."""
+    moments = moment_registry(droot)
+    run = prdt_home() / "run" / "moments"
+    if not moments or not run.is_dir() or run.is_symlink():
+        return []
+    cutoff = datetime.now(timezone.utc).timestamp() - MOMENT_RECENT_DAYS * 86400
+    sessions = []
+    try:
+        for d in run.iterdir():
+            if MOMENT_SID_RE.match(d.name) and d.is_dir() and not d.is_symlink():
+                mt = d.stat().st_mtime
+                if mt >= cutoff:
+                    sessions.append((mt, d))
+    except OSError:
+        return []
+    sessions = [d for _, d in sorted(sessions, reverse=True)[:MOMENT_RECENT_SESSIONS]]
+    if not sessions:
+        return []
+    out = []
+    for m in moments:
+        name = m.get("moment") or ""
+        if not any((d / name).is_file() for d in sessions):
+            out.append(f"doctor: moment `{name}` has not fired in the last {len(sessions)} session(s) "
+                       f"({run}, {MOMENT_RECENT_DAYS} days) — informational; hook {m.get('hook')}, "
+                       f"fires_on {m.get('fires_on')}")
+    return out
+
+
+def cmd_moment(args):
+    """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
+    a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
+    (symlink-safe, state_write). An existing mark is kept (first arrival wins);
+    exit 0 either way, so a hook never fails on it."""
+    name, sid = args.name or "", args.session or ""
+    if not MOMENT_NAME_RE.match(name):
+        sys.exit(f"prdt moment: `{name}` is not a moment name (a-z, 0-9, -)")
+    if not MOMENT_SID_RE.match(sid):
+        sys.exit("prdt moment: --session takes the hook payload's session_id (A-Z a-z 0-9 _ -)")
+    home = prdt_home()
+    if not home.is_dir():
+        sys.exit(f"prdt moment: {home} does not exist — nothing installed to mark under")
+    target = home / "run" / "moments" / sid / name
+    fd, _bad = state_open_dir(home, ("run", "moments", sid), create=True)
+    if fd is None:
+        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        st = None
+    finally:
+        os.close(fd)
+    if st is not None:
+        return
+    state_write(home, target, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n", mode=0o600)
+
+
 def discipline_line_caps(droot):
     """Line counts are an EDITORIAL guide since T-577 (bytes gate delivery, see
     `discipline_delivery_warnings`): reported as an Advisory, never a mismatch."""
@@ -19085,6 +19225,8 @@ def cmd_doctor(_args):
         # what actually reaches a session: parts needed vs hook slots registered (T-577)
         ("discipline delivery", FAMILY_DE, lambda: discipline_delivery_warnings(droot)),
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
+        # T-1552: every registered moment names a hook that is installed + registered
+        ("moment registry", FAMILY_DE, lambda: moment_hook_warnings(droot)),
     ]
 
     records = [doctor_record(name, family, fn()) for name, family, fn in roster]
@@ -19095,6 +19237,8 @@ def cmd_doctor(_args):
     summary = discipline_delivery_summary(droot)
     if summary:
         print(summary)
+    for line in moment_fire_notes(droot):   # T-1552: informational, not counted
+        print(line)
     for line in doctor_verdict_lines(records):
         print(line)
     print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")
@@ -23233,6 +23377,13 @@ def main():
     p.add_argument("--new-pattern", action="store_true",
                    help="record: this persona's complaint is a different behaviour from its existing patterns")
     p.set_defaults(fn=cmd_feedback)
+    p = sub.add_parser("moment", help="mark <moment> --session <sid>: a hook records a moment's first arrival "
+                                      "in this session ($PRDT_HOME/run/moments/<sid>/<moment>, T-1552); "
+                                      "an existing mark is kept")
+    p.add_argument("action", choices=["mark"])
+    p.add_argument("name")
+    p.add_argument("--session", required=True)
+    p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
                                      "never hand-maintained")
@@ -23591,6 +23742,8 @@ def main():
     # T-977: `wordlist` is read-only and its `hook` action runs on every docs
     # write — same no-side-effect boundary as a hook's own call.
     hook_call = hook_call or args.cmd == "wordlist"
+    # T-1552: `moment mark` is a hook's own call on a moment's first arrival.
+    hook_call = hook_call or args.cmd == "moment"
     # T-785 F3 / code review #1: the update nudge must be a full no-op — no
     # daily-slot write, no network check, same as `hook_call` above — from any
     # call a hook shells out to (the auto-open hook's own `prdt viewer
