@@ -76,6 +76,9 @@
 #         (it always runs the parent's model). Workflow-tool agents never reach
 #         this hook (measured, same harness: their spawn raises PreToolUse
 #         `Workflow` + SubagentStart `workflow-subagent`, no PreToolUse `Agent`).
+#   M5    (T-1555, T-1207 M5) the `dispatch` / `rule-text` moment backstops —
+#         every one OFF until its moment file is installed under
+#         `$PRDT_HOME/discipline/moments/`; see "T-1555" below.
 #   NOT HERE — the return/envelope side (slice 3), and the three binary
 #         candidates held under doctrine #5 for zero observed violations
 #         (AskUserQuestion in a worker · worker↔worker calls · discipline-path
@@ -739,6 +742,206 @@ if [ -n "$WANT_TICKET" ]; then
           exit 0
         fi ;;
     esac
+  fi
+fi
+
+# ── T-1555 (T-1207 M5): the `dispatch` and `rule-text` moment backstops ──────
+# Design: docs/productune/artifacts/v1.17/discipline-situation-routing.md (the
+# `dispatch` · `rule-text` rows and "rules needed before writing"). The early
+# moment hook renders the `dispatch` frame right after a ticket/track/schedule
+# command and marks it in $PRDT_HOME/run/moments/<sid>/dispatch (T-1552); this
+# gate is the backstop for the session that never got it, plus the tier floor:
+#   A  a `prdt-*` dispatch with no `dispatch` mark this session is DENIED ONCE,
+#      the reason carrying the frame (sections hot for po left out: the PO's
+#      session start already has them) and the dispatched persona's menu. The
+#      gate marks the moment BEFORE denying (via `prdt moment mark`, the M2
+#      writer); a mark it cannot confirm means no deny — never a deny loop.
+#   B  (`rule-text` installed) a `prdt-designer` dispatch on a rule-text ticket
+#      (frontmatter `feature: discipline`, or its body or `[ctx].change_meta.files`
+#      naming `discipline/` · `overrides/` · `agents/*.md` · `scripts/hooks/*.sh`)
+#      with no user quote under `### 확인` in `## problem` is DENIED. Designer
+#      only, as the design row says: wording for hook-injected text is the
+#      designer's `inject-edit`; a developer's hook-code ticket is not rule text.
+#   C  an explicit `tool_input.model` below the dispatched persona's menu floor
+#      for its `change_meta` is raised to that floor with `updatedInput` (the
+#      T-1171 mechanism; no permissionDecision, no text). Floor = the menu's
+#      lowest floor, and when `risk_flags` is non-empty developer `plan-first` /
+#      qa `grill`, a rule-text designer dispatch `inject-edit` — read from
+#      `$PRDT_HOME/discipline/<persona>/playbooks/_index.md`, never hard-coded.
+#      Never raised past opus (a fable floor is plan-gated, dispatch-failure
+#      playbook). Untouched: no model (the tier is not visible here) · the
+#      session's last user `/model` (`<local-command-stdout>Set model to …`
+#      in the transcript) naming the requested model — the user's pick wins.
+# FAIL OPEN, all of it (T-1552 lesson): no moment file → none of this runs and
+# every decision is the pre-T-1555 one; any unreadable input or failed step →
+# no deny, no raise.
+M5_HOME="${PRDT_HOME:-$HOME/.prdt}"
+M5_DISC="$M5_HOME/discipline"
+M5_ON_D=""; M5_ON_R=""
+[ -f "$M5_DISC/moments/dispatch.md" ] && M5_ON_D=1
+[ -f "$M5_DISC/moments/rule-text.md" ] && M5_ON_R=1
+if [ -n "$M5_ON_D$M5_ON_R" ]; then
+  M5_RAW="$(printf '%s' "$EV" | jq -r '
+    (.tool_input // {}) as $ti
+    | if (.hook_event_name != "PreToolUse") or (.tool_name != "Agent") or (($ti | type) != "object") then empty
+      elif ((($ti.subagent_type // "") | type) != "string") or ((($ti.subagent_type // "") | test("^prdt-(designer|developer|qa)$")) | not) then empty
+      elif ($ti.prompt | type) != "string" then empty
+      else
+        ([$ti.prompt | split("\n")[] | select(test("^\\[ctx\\] \\{"))] | first) as $l
+        | (if $l == null then null else (try ($l | sub("^\\[ctx\\] "; "") | fromjson) catch null) end) as $c
+        | (if ($c | type) == "object" and (($c.change_meta // null) | type) == "object" then $c.change_meta else {} end) as $cm
+        | [ ($ti.subagent_type | sub("^prdt-"; "")),
+            (($ti.model // "") | if type == "string" and test("^(haiku|sonnet|opus|fable)$") then . else "" end),
+            (if (($cm.risk_flags // null) | type) == "array" and ($cm.risk_flags | length) > 0 then "1" else "" end),
+            (if (($cm.files // null) | type) == "array"
+                and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides)/|(^|/)agents/[^/]+\\.md$|(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
+             then "1" else "" end),
+            ((.transcript_path // "") | if type == "string" then gsub("[\u0000-\u001f\u007f]"; "") else "" end)
+          ] | join("\t")
+      end' 2>/dev/null)"
+  if [ -n "$M5_RAW" ]; then
+    # Split by hand: `read` with IFS=TAB collapses empty fields (TAB is IFS whitespace).
+    M5_P="${M5_RAW%%$'\t'*}"; M5_R="${M5_RAW#*$'\t'}"
+    M5_MODEL="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_RISK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_FRULE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
+    M5_CLI=""
+    M5_HD="${BASH_SOURCE[0]%/*}"; [ "$M5_HD" = "${BASH_SOURCE[0]}" ] && M5_HD="."
+    if [ -f "$M5_HD/../bin/prdt" ]; then M5_CLI="$M5_HD/../bin/prdt"; elif [ -f "$M5_HD/../prdt" ]; then M5_CLI="$M5_HD/../prdt"; fi
+    M5_MENU="$M5_DISC/$M5_P/playbooks/_index.md"
+
+    # A — the `dispatch` frame, once per session.
+    if [ -n "$M5_ON_D" ] && [[ "$SID" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && [ -n "$M5_CLI" ]; then
+      M5_MARK="$M5_HOME/run/moments/$SID/dispatch"
+      if [ ! -e "$M5_MARK" ] && [ ! -L "$M5_MARK" ]; then
+        M5_FRAME="$(python3 -I -c '
+import re, sys
+path, menu, persona = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path, encoding="utf-8").read().split("\n")
+if not lines or lines[0].strip() != "---":
+    sys.exit(1)
+end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+hot = set()
+for ln in lines[1:end]:
+    k, _, v = ln.partition(":")
+    if k.strip() == "hot_for":
+        for m in re.finditer(r"([^{},\s][^{}:,]*?)\s*:\s*\[([^\]]*)\]", v):
+            if "po" in [w.strip().strip("\"\x27") for w in m.group(2).split(",")]:
+                hot.add(m.group(1).strip().strip("\"\x27").lower())
+out, keep = [], True
+for ln in lines[end + 1:]:
+    if ln.startswith("## "):
+        keep = ln[3:].strip().lower() not in hot
+    if keep:
+        out.append(ln.rstrip())
+text = "\n".join(out).strip("\n")
+if not text.strip():
+    sys.exit(1)
+try:
+    rows = [ln for ln in open(menu, encoding="utf-8").read().split("\n") if ln.startswith("|")]
+except OSError:
+    rows = []
+if rows:
+    text += "\n\nprdt-%s playbook menu:\n%s" % (persona, "\n".join(rows))
+b = text.encode("utf-8")
+if len(b) > 12000:
+    text = b[:12000].decode("utf-8", "ignore") + "\n… (cut; the rest: %s)" % path
+sys.stdout.write(text)
+' "$M5_DISC/moments/dispatch.md" "$M5_MENU" "$M5_P" 2>/dev/null)"
+        if [ -n "$M5_FRAME" ]; then
+          PRDT_META_BACKUP=0 python3 "$M5_CLI" moment mark dispatch --session "$SID" >/dev/null 2>&1
+          if [ -f "$M5_MARK" ] && [ ! -L "$M5_MARK" ]; then
+            jq -nc --arg f "$M5_FRAME" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+              permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: the `dispatch` frame had not reached this session. Write the dispatch by it, then re-dispatch; this deny comes once per session.\n\n" + $f)}}' 2>/dev/null && exit 0
+          fi
+        fi
+      fi
+    fi
+
+    # Rule-text ticket? (feeds B, and C's designer floor)
+    M5_TICKET=""
+    if [ -n "$WANT_TICKET" ] && [ -n "$T_DIR" ] && [ -d "$T_DIR" ]; then   # T_HITS was set by the T-1151 lookup above
+      case "${T_HITS:-}" in ''|*$'\n'*) ;; *) [ -f "$T_HITS" ] && M5_TICKET="$T_HITS" ;; esac
+    fi
+    M5_RULE="$M5_FRULE"
+    M5_TV=""
+    if [ "$M5_P" = "designer" ] && [ -n "$M5_TICKET" ]; then
+      # "<rule 0|1> <confirm-quote 0|1>"
+      M5_TV="$(awk '
+        BEGIN { fm = 0; inprob = 0; kind = ""; rule = 0; cq = 0; fence = 0 }
+        NR == 1 && /^---[ \t]*$/ { fm = 1; next }
+        fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
+                  if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) rule = 1
+                  next }
+        {
+          if ($0 ~ /(^|[^A-Za-z0-9_.-])(discipline\/|overrides\/|agents\/[A-Za-z0-9_.*-]+\.md|scripts\/hooks\/[A-Za-z0-9_.*-]+\.sh)/) rule = 1
+          if ($0 ~ /^[ \t]*(```|~~~)/) { fence = !fence; next }
+          if (fence) next
+          l = $0
+          if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
+          if (!inprob) next
+          if (l ~ /^###[ \t]/) { kind = (tolower(l) ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) ? "c" : ""; next }
+          if (kind != "c" || l ~ /^#/) next
+          gsub(/`[^`]*`/, " ", l)
+          gsub(/\*"/, "\001", l); gsub(/"\*/, "\002", l)
+          gsub(/“/, "\001", l);  gsub(/”/, "\002", l)
+          gsub(/「/, "\001", l);  gsub(/」/, "\002", l)
+          if (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/) cq = 1
+        }
+        END { print rule " " cq }
+      ' "$M5_TICKET" 2>/dev/null)"
+      case "$M5_TV" in "1 "*) M5_RULE=1 ;; esac
+    fi
+
+    # B — a rule-text designer dispatch needs the user's `### 확인`.
+    if [ -n "$M5_ON_R" ] && [ "$M5_TV" = "1 0" ]; then
+      M5_ID="${M5_TICKET##*/}"; M5_ID="${M5_ID%.md}"
+      [[ "$M5_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || M5_ID="this ticket"
+      jq -nc --arg id "$M5_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+        permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
+          + " changes rule text (`feature: discipline`, or it names `discipline/` · `overrides/` · `agents/*.md` · `scripts/hooks/*.sh`) but has no user quote under `### 확인` in `## problem`."
+          + "\nNext: show the user the As-Is · To-Be lines, end your turn; quote their reply under `### 확인` (*\"…\"* · “…” · 「…」), then re-dispatch.")}}' 2>/dev/null && exit 0
+    fi
+
+    # C — raise an explicit model below the menu floor.
+    if [ -n "$M5_ON_D" ] && [ -n "$M5_MODEL" ] && [ -f "$M5_MENU" ]; then
+      M5_ROWS="$(awk -F'|' 'NF >= 5 { n = $2; f = $(NF-1); gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", f)
+                   sub(/\/.*/, "", f); if (f ~ /^(haiku|sonnet|opus|fable)$/) print n " " f }' "$M5_MENU" 2>/dev/null)"
+      m5_rank() { case "$1" in haiku) M5_RK=1 ;; sonnet) M5_RK=2 ;; opus) M5_RK=3 ;; fable) M5_RK=4 ;; *) M5_RK=0 ;; esac; }
+      M5_FLOOR=0; M5_MIN=0; M5_WANTPB=""
+      case "$M5_P" in
+        developer) [ -n "$M5_RISK" ] && M5_WANTPB="plan-first" ;;
+        qa)        [ -n "$M5_RISK" ] && M5_WANTPB="grill" ;;
+        designer)  [ -n "$M5_RULE" ] && M5_WANTPB="inject-edit" ;;
+      esac
+      while read -r M5_N M5_F; do
+        [ -n "$M5_N" ] || continue
+        m5_rank "$M5_F"
+        if [ "$M5_MIN" -eq 0 ] || [ "$M5_RK" -lt "$M5_MIN" ]; then M5_MIN=$M5_RK; fi
+        [ "$M5_N" = "$M5_WANTPB" ] && M5_FLOOR=$M5_RK
+      done <<< "$M5_ROWS"
+      [ "$M5_MIN" -gt "$M5_FLOOR" ] && M5_FLOOR=$M5_MIN
+      [ "$M5_FLOOR" -gt 3 ] && M5_FLOOR=3
+      m5_rank "$M5_MODEL"
+      if [ "$M5_RK" -gt 0 ] && [ "$M5_RK" -lt "$M5_FLOOR" ]; then
+        case "$M5_FLOOR" in 1) M5_TO=haiku ;; 2) M5_TO=sonnet ;; *) M5_TO=opus ;; esac
+        M5_USER=""
+        case "$M5_TP" in
+          /*) [ -f "$M5_TP" ] && M5_USER="$(grep -F '<local-command-stdout>Set model to' "$M5_TP" 2>/dev/null | tail -n 1 | jq -r '
+                select(.type == "user") | (.message.content // "")
+                | (if type == "array" then (map(.text? // "") | join("")) elif type == "string" then . else "" end)
+                | select(startswith("<local-command-stdout>Set model to"))
+                | ascii_downcase | (capture("(?<m>haiku|sonnet|opus|fable)").m // "")' 2>/dev/null)" ;;
+        esac
+        if [ "$M5_USER" != "$M5_MODEL" ]; then
+          M5_G="$(printf '%s' "$EV" | jq -c --arg m "$M5_TO" --arg g "$GATE" '
+            (.tool_input + {model: $m}) as $u
+            | (if $g == "" then {hookSpecificOutput: {hookEventName: "PreToolUse"}} else ($g | fromjson) end)
+            | .hookSpecificOutput.updatedInput = $u' 2>/dev/null)"
+          if [ -n "$M5_G" ]; then GATE="$M5_G"; WANT_MODEL="$M5_TO"; fi
+        fi
+      fi
+    fi
   fi
 fi
 else   # T-893 report mode: no dispatch to judge
