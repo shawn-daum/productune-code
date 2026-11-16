@@ -16100,6 +16100,9 @@ def moment_fire_notes(droot):
     return out
 
 
+MOMENT_LOST_EXIT = 3   # `prdt moment mark --claim`: the mark already existed (prdt-user-prompt.sh reads it)
+
+
 class MomentMarkError(Exception):
     """A mark that could not be recorded; `cmd_moment` turns it into the CLI's exit message."""
 
@@ -16168,11 +16171,16 @@ def cmd_moment(args):
     """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
     a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
     (symlink-safe, state_write). An existing mark is kept (first arrival wins);
-    exit 0 either way, so a hook never fails on it."""
+    exit 0 either way, so a hook never fails on it. `--claim` (T-1553) creates the
+    mark O_EXCL (moment_mark claim=True): exit 0 only for the one call that created
+    it, MOMENT_LOST_EXIT when it already existed — a lost claim, told apart from a
+    refusal (exit 1, the message on stderr)."""
     try:
-        moment_mark(args.name or "", args.session or "")
+        made = moment_mark(args.name or "", args.session or "", claim=bool(getattr(args, "claim", False)))
     except MomentMarkError as e:
         sys.exit(str(e))
+    if getattr(args, "claim", False) and not made:
+        sys.exit(MOMENT_LOST_EXIT)
 
 
 def discipline_line_caps(droot):
@@ -23734,6 +23742,9 @@ def main():
     p.add_argument("action", choices=["mark"])
     p.add_argument("name")
     p.add_argument("--session", required=True)
+    p.add_argument("--claim", action="store_true",
+                   help="create the mark O_EXCL: exit 0 only when THIS call made it, "
+                        "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "

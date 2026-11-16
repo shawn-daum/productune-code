@@ -5,13 +5,14 @@
  * PRDT_HOME; the real `prdt moment mark` writes the per-session marks.
  *
  * The guard: with NO moment file installed the hook's output is byte-identical to
- * the hook at dev 9dca3812 (user prompt · task-notification · hand-back).
+ * the hook at dev defbce20 (user prompt · task-notification · hand-back · relayed
+ * hand-back · Agent result).
  */
 
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 
 vi.setConfig({ testTimeout: 60000 })
@@ -19,7 +20,9 @@ vi.setConfig({ testTimeout: 60000 })
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
 const FIX = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-m1')
-const BASE_REF = '9dca3812'
+const BASE_REF = 'defbce20'
+const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
+const RELAY = 'Another Claude session sent a message:\n'
 const SID = 'sess-m3-0001'
 
 const MARKERS: Record<string, string> = {
@@ -173,6 +176,95 @@ describe('return', () => {
   })
 })
 
+describe('return: relay prefix and the return-queue (T-1553 round 2)', () => {
+  beforeEach(() => setup(['return', 'reply', 'stage', 'dispatch', 'rule-text']))
+  const qdir = () => path.join(home, 'run', 'moments', SID)
+  const writeQueue = (rows: string[]) => {
+    fs.mkdirSync(qdir(), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(qdir(), 'return-queue'), rows.join('\n') + '\n', { mode: 0o600 })
+  }
+  test('a hand-back behind the cross-session relay line fires like the bare shape', () => {
+    const c = ups(RELAY + '<agent-message from="a2f0">\n[Subagent hand-back] The text below is the final report</agent-message>')
+    expect(has(c, 'return')).toBe(true)
+    expect(marked('return')).toBe(true)
+  })
+  test('a relayed cross-session message (another session, not a worker) is deliberately not a return', () => {
+    expect(has(ups(RELAY + '<cross-session-message from="s1" from-name="x">hi</cross-session-message>'), 'return')).toBe(false)
+    expect(has(ups('Another Claude session sent a message: hello'), 'return')).toBe(false)
+    expect(marked('return')).toBe(false)
+  })
+  test('a queued return fires on the next plain prompt, once; an empty or garbage queue does not', () => {
+    writeQueue(['not json', '{"x":1}'])
+    expect(has(ups('go on'), 'return')).toBe(false)
+    writeQueue([JSON.stringify({ ts: 't', agent_id: 'a9', persona: 'developer', verdict: 'clean' })])
+    expect(has(ups('go on'), 'return')).toBe(true)
+    expect(has(ups('and again'), 'return')).toBe(false)
+  })
+  test('a queued foreground return fires on PostToolUse:Agent', () => {
+    expect(has(post('Agent', { prompt: 'x' }, { status: 'completed' }), 'return')).toBe(false)
+    writeQueue([JSON.stringify({ ts: 't', agent_id: 'a8', persona: 'qa', verdict: 'clean' })])
+    expect(has(post('Agent', { prompt: 'x' }, { status: 'completed' }), 'return')).toBe(true)
+  })
+  test('a queue lock held by the writer is waited on ~1s at most, then the moment is skipped', async () => {
+    writeQueue([JSON.stringify({ ts: 't', agent_id: 'a7', persona: 'qa', verdict: 'clean' })])
+    const holder = spawn('python3', ['-c', 'import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR)\nfcntl.flock(fd,fcntl.LOCK_EX)\nprint("L",flush=True)\ntime.sleep(60)',
+      path.join(qdir(), 'return-queue')], { stdio: ['ignore', 'pipe', 'ignore'] })
+    try {
+      await new Promise<void>((res, rej) => { holder.stdout!.once('data', () => res()); holder.once('exit', () => rej(new Error('holder died'))) })
+      const t0 = Date.now()
+      const c = ups('go on')
+      const took = Date.now() - t0
+      expect(c).toContain('[prdt state] stage=build')
+      expect(has(c, 'return')).toBe(false)
+      expect(marked('return')).toBe(false)
+      expect(took).toBeLessThan(15000)   // a blocking flock would sit out the holder's 60 s
+    } finally { holder.kill() }
+    expect(has(ups('go on'), 'return')).toBe(true)
+  })
+})
+
+describe('claim and budget (T-1553 round 2)', () => {
+  test('`prdt moment mark --claim`: 0 for the call that made the mark, 3 for a lost claim, 1 for a refusal', () => {
+    setup(['reply'])
+    const mark = (name: string, sid: string) => spawnSync('python3', [PRDT_CLI, 'moment', 'mark', name, '--session', sid, '--claim'], {
+      encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0' },
+    }).status
+    expect(mark('reply', 'c1')).toBe(0)
+    expect(mark('reply', 'c1')).toBe(3)
+    expect(mark('nosuch', 'c1')).toBe(1)
+  })
+  test('parallel first fires of one moment render it exactly once', async () => {
+    setup(['reply', 'stage', 'dispatch', 'rule-text', 'return'])
+    const ev = JSON.stringify({ session_id: 'par-1', cwd: proj, hook_event_name: 'PostToolUse', agent_type: 'prdt-po',
+      tool_name: 'Bash', tool_input: { command: 'prdt wordlist check x' }, tool_response: '', tool_use_id: 't' })
+    const one = () => new Promise<string>((res) => {
+      const ch = spawn('bash', [HOOK], { env: { ...process.env, PRDT_HOME: home }, stdio: ['pipe', 'pipe', 'ignore'] })
+      let out = ''
+      ch.stdout!.on('data', (d) => { out += d })
+      ch.on('close', () => res(out))
+      ch.stdin!.end(ev)
+    })
+    const outs = await Promise.all(Array.from({ length: 6 }, one))
+    expect(outs.filter((o) => ctx(o).includes('[prdt moment reply]'))).toHaveLength(1)
+    expect(outs.every((o) => ctx(o).includes('[prdt reply]'))).toBe(true)
+  })
+  test('marks share one budget: a CLI that hangs costs the run ~4s total, not per moment', () => {
+    setup(['dispatch', 'rule-text', 'reply', 'stage', 'return'])
+    const kit = path.join(tmp, 'kit')
+    fs.mkdirSync(path.join(kit, 'hooks'), { recursive: true })
+    fs.copyFileSync(HOOK, path.join(kit, 'hooks', 'prdt-user-prompt.sh'))
+    fs.writeFileSync(path.join(kit, 'prdt'), 'import time\ntime.sleep(60)\n')
+    writeTicket('T-9', 'open', 'feature: discipline\n', 'x')
+    const t0 = Date.now()
+    const out = run({ hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: 'prdt tickets fmt T-9' }, tool_response: '', tool_use_id: 't' }, {}, path.join(kit, 'hooks', 'prdt-user-prompt.sh'))
+    const took = Date.now() - t0
+    expect(ctx(out)).toContain('[prdt reply]')
+    expect(ctx(out)).not.toContain('[prdt moment')
+    expect(took).toBeLessThan(9000)   // per-call 10 s timeouts made this 20 s (dispatch + rule-text)
+  })
+})
+
 describe('scoping, refusals, failure', () => {
   test('a moment for another persona is not injected; a hot-for-po section is left to session start', () => {
     setup([])
@@ -215,7 +307,7 @@ describe('scoping, refusals, failure', () => {
   })
 })
 
-describe('no moment file installed — byte-identical to dev 9dca3812', () => {
+describe('no moment file installed — byte-identical to dev defbce20', () => {
   const baseScript = (): string | null => {
     try {
       return execFileSync('git', ['-C', CORE_ROOT, 'show', `${BASE_REF}:packages/core/scripts/hooks/prdt-user-prompt.sh`],
@@ -226,6 +318,8 @@ describe('no moment file installed — byte-identical to dev 9dca3812', () => {
     { hook_event_name: 'UserPromptSubmit', prompt: 'hello there' },
     { hook_event_name: 'UserPromptSubmit', prompt: '<task-notification><task-id>x</task-id></task-notification>' },
     { hook_event_name: 'UserPromptSubmit', prompt: '<agent-message from="a1">[Subagent hand-back] {"persona":"qa"}</agent-message>' },
+    { hook_event_name: 'UserPromptSubmit', prompt: RELAY + '<agent-message from="a1">\n[Subagent hand-back] {"persona":"qa"}</agent-message>' },
+    { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Agent', tool_input: { prompt: 'x' }, tool_response: { status: 'completed' }, tool_use_id: 't' },
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt wordlist check x' }, tool_response: '', tool_use_id: 't' },
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt tickets fmt T-1' }, tool_response: '', tool_use_id: 't' },
   ]

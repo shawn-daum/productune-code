@@ -52,6 +52,14 @@ esac
 # resolver hook next to this file — the mirror dir, so both come from one install.
 PRDT_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 export PRDT_HOOK_DIR
+# T-1553: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or a source
+# checkout one level up from hooks/) — the moment stage-state write goes through
+# it; empty when absent, and the `stage` moment then stays silent.
+PRDT_SAFE_DIR=""
+for _d in "$PRDT_HOOK_DIR/../bin" "$PRDT_HOOK_DIR/.."; do
+  [ -f "$_d/prdt_safe_fs.py" ] && { PRDT_SAFE_DIR="$(cd -P -- "$_d" 2>/dev/null && pwd -P)"; break; }
+done
+export PRDT_SAFE_DIR
 printf '%s' "$EVENT_JSON" | python3 -I -c "$(sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d')"
 exit 0
 # The heredoc below is never executed (`exit 0` above): it only keeps the python
@@ -832,6 +840,14 @@ def post_tool_main():
 # it, so the next arrival renders again) — `stage` alone re-arrives whenever the
 # stage key changes. The mark is written FIRST and a refusal (exit != 0: no such
 # moment file, bad session id, no run dir) keeps the moment silent.
+# Round 2 (QA round 1): the once-per-session moments CLAIM their mark
+# (`prdt moment mark --claim`, dev's moment_mark claim=True, O_EXCL): of N hook
+# runs racing on one first arrival exactly one gets exit 0 and renders; the
+# others get MOMENT_LOST_EXIT (a distinct code, not an error) and stay silent.
+# Every mark call and the return-queue lock wait share ONE deadline per hook run
+# (MOMENT_BUDGET_S); past it the remaining moments are skipped and the hook's
+# other output stands. The CLI runs with PRDT_META_BACKUP=0 (contracts §Git: a
+# per-turn hook never triggers the meta backup tick).
 # Fail closed (the M2 rule): ANY failure in this code returns "" — the prompt and
 # its existing [prdt …] lines are never touched by a moment. With no moment file
 # installed the function returns "" before reading anything else, so the hook's
@@ -844,8 +860,18 @@ MOMENT_STAGES = ("define", "build", "ship", "retro", "idle")
 MOMENT_VERSION_RE = re.compile(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z")
 MOMENT_TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
 MOMENT_READ_MAX = 65536
-MOMENT_MARK_TIMEOUT_S = 10
+MOMENT_BUDGET_S = 4.0        # all moment marks + queue lock wait in one hook run, together
+MOMENT_LOST_EXIT = 3         # `prdt moment mark --claim`: the mark already existed (lost claim)
+MOMENT_LOCK_WAIT_S = 1.0     # return-queue lock: bounded LOCK_NB retry, then skip
+MOMENT_LOCK_STEP_S = 0.05
 MOMENT_RESP_MAX = 20000
+# a cross-session relay wraps the hand-back: "Another Claude session sent a
+# message:\n<agent-message from=…>" (1 061 of 1 084 relayed prompts measured on
+# this machine, 2026-11-17, are hand-backs in that shape). The prefix is dropped
+# before the shape check; a `<cross-session-message …>` after it is another
+# SESSION talking, not a worker's return, and is deliberately not a `return`.
+MOMENT_RELAY_PREFIX = re.compile(r"\AAnother Claude session sent a message:[ \t]*\r?\n?")
+MOMENT_QUEUE_FILE = "return-queue"   # T-1554's writer, prdt-return-check.sh
 MOMENT_STAGE_FILE = "stage-state"   # in the session's mark dir; emptied with the marks
 MOMENT_REPLY_CMD = re.compile(r"\bprdt\s+wordlist\s+check\b")
 MOMENT_DISPATCH_CMD = re.compile(
@@ -919,14 +945,66 @@ def _moment_cli():
     return None
 
 
-def _moment_mark(name, sid):
+def _moment_left(deadline):
+    return deadline - time.monotonic()
+
+
+def _moment_mark(name, sid, deadline, claim=True):
+    """'claimed' (this run recorded the first arrival — render), 'lost' (the mark
+    already existed: a parallel run claimed it), 'error' (refused, no CLI, timed
+    out) or 'budget' (the run's moment deadline is spent — nothing called)."""
     cli = _moment_cli()
     if not cli:
+        return "error"
+    left = _moment_left(deadline)
+    if left <= 0.05:
+        return "budget"
+    env = dict(os.environ, PRDT_META_BACKUP="0")
+    argv = [sys.executable, cli, "moment", "mark", name, "--session", sid] + (["--claim"] if claim else [])
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=left, env=env)
+    except subprocess.TimeoutExpired:
+        return "budget"
+    if r.returncode == 0:
+        return "claimed"
+    return "lost" if r.returncode == MOMENT_LOST_EXIT else "error"
+
+
+def _moment_return_queued(sid, deadline):
+    """True when the session's return-queue holds at least one row. Read under a
+    SHARED lock taken with a bounded non-blocking retry (MOMENT_LOCK_WAIT_S, and
+    never past the run's deadline); a lock held past that, an absent queue, a
+    link anywhere on the path or any read failure → False (skip, never wait)."""
+    import fcntl
+    d = _moment_dir(sid)
+    if os.path.islink(d) or not os.path.isdir(d):
         return False
-    r = subprocess.run([sys.executable, cli, "moment", "mark", name, "--session", sid],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       timeout=MOMENT_MARK_TIMEOUT_S)
-    return r.returncode == 0
+    try:
+        fd = os.open(os.path.join(d, MOMENT_QUEUE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        stop = min(time.monotonic() + MOMENT_LOCK_WAIT_S, deadline)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if stop - time.monotonic() < MOMENT_LOCK_STEP_S:
+                    return False
+                time.sleep(MOMENT_LOCK_STEP_S)
+        data = os.read(fd, 1 << 20).decode("utf-8", "replace")
+    finally:
+        os.close(fd)   # closing drops the lock
+    for line in data.splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("agent_id"), str):
+            return True
+    return False
 
 
 def _moment_stage_read(sid):
@@ -940,16 +1018,24 @@ def _moment_stage_read(sid):
         return None
 
 
+def _moment_safe_fs():
+    """prdt_safe_fs (link-refusing walk + atomic write), or None when not installed."""
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return None
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    import prdt_safe_fs
+    return prdt_safe_fs
+
+
 def _moment_stage_write(sid, key):
-    d = _moment_dir(sid)
-    if os.path.islink(d) or not os.path.isdir(d):
-        return
-    fd = os.open(os.path.join(d, MOMENT_STAGE_FILE),
-                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    sfs = _moment_safe_fs()
+    dfd = sfs.open_dir(_moment_home(), ("run", "moments", sid), create=False)
     try:
-        os.write(fd, (key + "\n").encode("utf-8"))
+        sfs.write_atomic(dfd, MOMENT_STAGE_FILE, (key + "\n").encode("utf-8"), 0o600)
     finally:
-        os.close(fd)
+        os.close(dfd)
 
 
 def _moment_open_count(root):
@@ -1025,16 +1111,26 @@ def _moment_ticket_text(ev_, cmd, path):
     return ""
 
 
+def _moment_is_handback(prompt):
+    """A worker's return as a prompt: `<agent-message from=…`, bare or behind the
+    cross-session relay line (MOMENT_RELAY_PREFIX)."""
+    if not isinstance(prompt, str):
+        return False
+    return MOMENT_RELAY_PREFIX.sub("", prompt, count=1).startswith("<agent-message from=")
+
+
 def _moment_candidates(evname):
-    """Moments this event may carry, in order: [(name, always_check_mark)]."""
+    """Moments this event may carry, in order. `return?` = the return moment,
+    due only when the session's return-queue holds a row (read later, under the
+    run's deadline, and only while `return` is not yet marked)."""
     out = []
     if evname == "UserPromptSubmit":
         out.append("stage")
-        prompt = ev.get("prompt")
-        if isinstance(prompt, str) and prompt.startswith("<agent-message from="):
-            out.append("return")
+        out.append("return" if _moment_is_handback(ev.get("prompt")) else "return?")
         return out
     tool = ev.get("tool_name")
+    if tool == "Agent":
+        out.append("return?")   # a foreground return reaches the PO only as this tool's result
     ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
     cmd = ti.get("command") if tool == "Bash" and isinstance(ti.get("command"), str) else ""
     path = ti.get("file_path") if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str) else ""
@@ -1060,18 +1156,25 @@ def moment_ctx(evname):
             return ""
         if evname == "UserPromptSubmit" and ev.get("agent_type") not in (None, "", "prdt-po"):
             return ""
+        deadline = time.monotonic() + MOMENT_BUDGET_S
         out = []
         ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
         cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
         path = ti.get("file_path") if isinstance(ti.get("file_path"), str) else ""
         for name in _moment_candidates(evname):
+            if _moment_left(deadline) <= 0.05:
+                break   # budget spent: the remaining moments are skipped
             try:
                 key = None
+                queued = name.endswith("?")
+                name = name.rstrip("?")
                 if name == "stage":
                     key = _moment_stage_key()
-                    if key is None or _moment_stage_read(sid) == key:
+                    if key is None or _moment_stage_read(sid) == key or _moment_safe_fs() is None:
                         continue
                 elif os.path.lexists(os.path.join(_moment_dir(sid), name)):
+                    continue
+                if queued and not _moment_return_queued(sid, deadline):
                     continue
                 if name == "rule-text":
                     tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
@@ -1079,7 +1182,11 @@ def moment_ctx(evname):
                             or MOMENT_RULE_BODY.search(tt)):
                         continue
                 body = _moment_file(name)
-                if not body or not _moment_mark(name, sid):
+                if not body:
+                    continue
+                # stage re-arrives on every key change, so its mark only records
+                # that it fired (exit 0 either way); the others claim it once
+                if _moment_mark(name, sid, deadline, claim=(name != "stage")) != "claimed":
                     continue
                 if key is not None:
                     _moment_stage_write(sid, key)
