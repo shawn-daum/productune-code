@@ -439,7 +439,7 @@ HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 SLOTS=1
 for _w in "$HOOK_DIR"/prdt-session-start-p[0-9]*.sh; do [ -e "$_w" ] && SLOTS=$((SLOTS + 1)); done
 
-PRDT_PARTS_PY='import sys, os, json
+PRDT_PARTS_PY='import sys, os, json, re
 mode, persona, agent, part, slots, budget, threshold, doctrine, contracts, disc, onboard_reserve = sys.argv[1:12]
 part, slots, budget, threshold, onboard_reserve = int(part), int(slots), int(budget), int(threshold), int(onboard_reserve)
 BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85  "
@@ -470,6 +470,7 @@ for label, path in docs:
 # for this persona, leaves the set exactly as it was. Parsed HERE only: --plan
 # reports the registry (`moments`) and prdt doctor reads it from there.
 PERSONAS = ("po", "designer", "developer", "qa")
+FLOW_MAX_DEPTH = 8   # the schema needs 2 ({section: [persona]}); a cap keeps recursion bounded
 def flow(s):
     # YAML flow subset: [a, b] · {k: [a, b], k2: v} · quoted or bare scalars
     pos = [0]
@@ -496,8 +497,10 @@ def flow(s):
         if not v:
             raise ValueError("empty scalar at column %d" % (st + 1))
         return v
-    def val():
+    def val(depth=0):
         c = peek()
+        if c in "[{" and depth >= FLOW_MAX_DEPTH:
+            raise ValueError("nested deeper than %d levels" % FLOW_MAX_DEPTH)
         if c in "[{":
             close = "]" if c == "[" else "}"
             pos[0] += 1
@@ -507,13 +510,13 @@ def flow(s):
                 return out
             while True:
                 if c == "[":
-                    out.append(val())
+                    out.append(val(depth + 1))
                 else:
                     k = scalar(":,}")
                     if peek() != ":":
                         raise ValueError("key %s without a value" % k)
                     pos[0] += 1
-                    out[k] = val()
+                    out[k] = val(depth + 1)
                 d = peek(); pos[0] += 1
                 if d == close:
                     return out
@@ -588,7 +591,20 @@ def moment_registry():
         names = sorted(n for n in os.listdir(mdir) if n.endswith(".md") and not n.startswith("."))
     except OSError:
         return []
-    return [moment_entry(n, mdir + "/" + n) for n in names if os.path.isfile(mdir + "/" + n)]
+    out = []
+    for n in names:
+        if not os.path.isfile(mdir + "/" + n):
+            continue
+        if not re.match(r"^[a-z0-9][a-z0-9-]{0,63}[.]md$", n):
+            # never parsed or spliced: a name outside a-z 0-9 - (an undecodable
+            # byte included) would reach a label, a path and the JSON below
+            safe = n.encode("utf-8", "backslashreplace").decode("ascii", "backslashreplace")
+            out.append({"moment": safe[:-3], "path": mdir + "/" + safe, "persona": None, "event": None, "hook": None,
+                        "fires_on": None, "hot_for": {}, "menu_rows": None, "sections": [],
+                        "errors": ["file name is not a moment name (a-z, 0-9, -) — not read"]})
+            continue
+        out.append(moment_entry(n, mdir + "/" + n))
+    return out
 def hot_text(ent, who):
     keys = {k.lower() for k, ps in ent["hot_for"].items() if who in ps}
     secs = [sec for sec in ent["sections"] if sec[0][3:].strip().lower() in keys]
@@ -600,13 +616,24 @@ def hot_text(ent, who):
             body.pop()
         bodies.append("\n".join(body))
     return heads, "\n\n".join(bodies)
-moments = moment_registry()
-spliced = []
-for ent in moments:
-    heads, text = hot_text(ent, persona)
-    ent["hot"], ent["bytes"] = heads, nbytes(text)
-    if text.strip():
-        spliced.append(("moment " + ent["moment"], ent["path"], text))
+# Fail closed to the no-moment set: ANY exception in the moment code (not only
+# the parse errors recorded per file) leaves moments=[] — the session start then
+# renders exactly as with no moment file — and the cause rides --plan
+# (`moments_error`) for prdt doctor. Moments must never cost the discipline set.
+moments_error = None
+try:
+    if os.environ.get("PRDT_TEST_MOMENT_FAULT") == "1":
+        raise RuntimeError("injected fault (PRDT_TEST_MOMENT_FAULT, tests only)")
+    moments = moment_registry()
+    spliced = []
+    for ent in moments:
+        heads, text = hot_text(ent, persona)
+        ent["hot"], ent["bytes"] = heads, nbytes(text)
+        if text.strip():
+            spliced.append(("moment " + ent["moment"], ent["path"], text))
+except Exception as e:
+    moments, spliced = [], []
+    moments_error = "%s: %s" % (e.__class__.__name__, str(e)[:200])
 if spliced:
     at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "contracts"), len(loaded))
     loaded[at:at] = spliced
@@ -805,7 +832,8 @@ if mode == "plan":
            # this persona carries at session start (empty = left out), `bytes` theirs
            "moments": [{"moment": m["moment"], "path": shown(m["path"]), "persona": m["persona"], "event": m["event"],
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
-                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"]} for m in moments]}
+                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"]} for m in moments],
+           "moments_error": moments_error}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):

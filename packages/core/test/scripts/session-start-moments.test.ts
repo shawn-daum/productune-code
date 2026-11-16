@@ -106,11 +106,11 @@ function slotCount(hooksDir = HOOKS): number {
 }
 
 /** Raw stdout of one part slot, exactly as the harness receives it. */
-function rawPart(home: string, persona: Persona, part: number, opts: { hook?: string; event?: string; sid?: string } = {}): string {
+function rawPart(home: string, persona: Persona, part: number, opts: { hook?: string; event?: string; sid?: string; env?: Record<string, string> } = {}): string {
   return execFileSync('bash', [opts.hook ?? SESSION_HOOK, '--part', String(part)], {
     input: JSON.stringify({ hook_event_name: opts.event ?? 'SubagentStart', agent_type: `prdt-${persona}`,
       cwd: os.tmpdir(), session_id: opts.sid ?? SID }),
-    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0', PRDT_VIEWER_ENSURE: '0', PRDT_LAYOUT_PROPOSAL: '0' },
+    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0', PRDT_VIEWER_ENSURE: '0', PRDT_LAYOUT_PROPOSAL: '0', ...(opts.env ?? {}) },
     timeout: subprocessTimeout('hook'),
   })
 }
@@ -122,9 +122,9 @@ function allRaw(home: string, persona: Persona, hook = SESSION_HOOK, event = 'Su
 function context(raw: string): string {
   return raw.trim() ? JSON.parse(raw).hookSpecificOutput.additionalContext : ''
 }
-function plan(home: string, persona: Persona): any {
+function plan(home: string, persona: Persona, extra: Record<string, string> = {}): any {
   return JSON.parse(execFileSync('bash', [SESSION_HOOK, '--plan', persona], {
-    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, ...extra }, stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('hook'),
   }))
 }
@@ -185,6 +185,35 @@ describe.skipIf(!READY)('moment registry (T-1552)', () => {
       expect(errs.d).toMatch(/frontmatter hot_for/)
       // the parts still render
       expect(context(rawPart(h, 'developer', 1))).toMatch(/^\[prdt discipline — prdt-developer session start · part 1\//)
+    } finally { fs.rmSync(h, { recursive: true, force: true }) }
+  })
+
+  test('round 2: ANY exception in the moment code falls back to the no-moment set; deep nesting is a recorded error', () => {
+    const h = mkHome('prdt-t1552-fault-')
+    const mdir = path.join(h, 'discipline', 'moments')
+    try {
+      const parts = (env: Record<string, string> = {}) => {
+        const out: string[] = []
+        for (let n = 1; n <= slotCount() + 1; n++) out.push(rawPart(h, 'developer', n, { env }))
+        return out
+      }
+      const bare = parts()
+      // ~1000-deep flow value: the QA RecursionError repro — now a capped-depth parse error
+      const deep = '['.repeat(1000) + 'developer' + ']'.repeat(1000)
+      installMoments(h, { 'ticket.md': TICKET, 'deep.md': `---\nmoment: deep\nevent: Stop\nhook: x.sh\nhot_for: {shared: ${deep}}\n---\n## Shared\n- s\n` })
+      const p = plan(h, 'developer')
+      expect(p.moments_error).toBeNull()
+      expect(p.moments.find((m: any) => m.moment === 'deep').errors.join(' ')).toMatch(/nested deeper than \d+ levels/)
+      const withDeep = parts().map(context).join('\n')
+      expect(withDeep).toContain('----- BEGIN moment ticket -----')   // the good file still splices
+      // a non-ValueError anywhere in the moment code (injected RuntimeError):
+      // every part renders exactly as with no moment file, the cause rides --plan
+      const faulted = parts({ PRDT_TEST_MOMENT_FAULT: '1' })
+      expect(faulted.filter((x) => x.trim()).length).toBeGreaterThan(1)
+      expect(faulted).toEqual(bare)
+      const fp = plan(h, 'developer', { PRDT_TEST_MOMENT_FAULT: '1' })
+      expect(fp.moments).toEqual([])
+      expect(fp.moments_error).toMatch(/^RuntimeError: injected fault/)
     } finally { fs.rmSync(h, { recursive: true, force: true }) }
   })
 
@@ -315,6 +344,15 @@ describe.skipIf(!READY)('per-session moment marks (T-1552)', () => {
     fs.writeFileSync(f, 'FIRST\n')
     expect(mark('ticket', SID).status).toBe(0)
     expect(fs.readFileSync(f, 'utf8')).toBe('FIRST\n')
+    expect(fs.statSync(path.join(runDir(), SID)).mode & 0o777).toBe(0o700)
+    // round 2: a name no moment file registers is refused, nothing marked
+    const unk = mark('not-registered', SID)
+    expect(unk.status).not.toBe(0)
+    expect(unk.stderr).toMatch(/no moment file registers `not-registered`/)
+    expect(fs.existsSync(path.join(runDir(), SID, 'not-registered'))).toBe(false)
+    // the CLI creates the session dir 0700 too (same as session start)
+    expect(mark('ticket', 'cli-made-sid').status).toBe(0)
+    for (const d of [path.join(runDir(), 'cli-made-sid')]) expect(fs.statSync(d).mode & 0o777).toBe(0o700)
     expect(mark('Bad Name', SID).status).not.toBe(0)
     expect(mark('ticket', '../escape').status).not.toBe(0)
   })

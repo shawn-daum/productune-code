@@ -15828,12 +15828,17 @@ MOMENT_RECENT_DAYS = 14       # … touched within this many days
 def moment_registry(droot):
     """The registered moments as the bound hook's plan reports them; None when
     the plan is unavailable or predates the registry (no `moments` key)."""
+    plan = _moment_plan(droot)
+    return plan["moments"] if plan else None
+
+
+def _moment_plan(droot):
     if not droot or _session_start_hook_path() is None:
         return None
     plan = discipline_delivery_plan(droot, DISCIPLINE_PERSONAS[0])
     if not plan or plan.get("legacy") or not isinstance(plan.get("moments"), list):
         return None
-    return plan["moments"]
+    return plan
 
 
 def _moment_pairs(m):
@@ -15856,7 +15861,13 @@ def moment_hook_warnings(droot):
     as the hook parsed them), or a moment whose hook is not installed — absent
     from the hooks mirror, or not registered in settings.json on the event the
     moment names. A moment whose hook never runs is a frame no session gets."""
-    moments = moment_registry(droot)
+    plan = _moment_plan(droot)
+    if plan and plan.get("moments_error"):
+        # the hook fell back to the no-moment set: every moment frame is off
+        return [f"moments: the session-start hook could not read the moment registry "
+                f"({plan['moments_error']}) — it delivers the set WITHOUT any moment section; "
+                f"fix the file under {droot / 'moments'}"]
+    moments = plan["moments"] if plan else None
     if moments is None:
         return Skipped("moment registry unavailable — the bound session-start hook predates it (T-1552) "
                        "or its plan could not be read (see `discipline delivery`)")
@@ -15935,8 +15946,27 @@ def cmd_moment(args):
     home = prdt_home()
     if not home.is_dir():
         sys.exit(f"prdt moment: {home} does not exist — nothing installed to mark under")
+    droot = discipline_root()
+    if not droot or not (droot / "moments" / f"{name}.md").is_file():
+        sys.exit(f"prdt moment: no moment file registers `{name}` "
+                 f"({(droot / 'moments') if droot else 'no discipline root'}) — nothing marked")
     target = home / "run" / "moments" / sid / name
-    fd, _bad = state_open_dir(home, ("run", "moments", sid), create=True)
+    # 0700 at every level, the same as session start creates them (run/ is private)
+    try:
+        dfd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in ("run", "moments", sid):
+                try:
+                    os.mkdir(part, 0o700, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                os.close(dfd); dfd = nfd
+        finally:
+            os.close(dfd)
+    except OSError:
+        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+    fd, _bad = state_open_dir(home, ("run", "moments", sid), create=False)
     if fd is None:
         sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
     try:
