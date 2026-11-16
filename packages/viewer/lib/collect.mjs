@@ -739,6 +739,7 @@ export function laneRecordFields(l) {
   if (typeof l.lane_record === 'string' && l.lane_record) out.lane_record = l.lane_record
   else if ('lane_record' in l && Number.isInteger(l.lane_no)) out.lane_record = null
   if (typeof l.current === 'boolean') out.current = l.current
+  if (typeof l.finished === 'boolean') out.finished = l.finished
   return out
 }
 

@@ -41,10 +41,8 @@ function project(withRecords: boolean): string {
 }
 
 describe('with lane records', () => {
-  // collect.mjs (T-1571) passes the compute_lanes keys; stubbed here with the values compute_lanes gives this fixture
-  const data = collectAll(project(true)) as { lanes: Array<Record<string, unknown>> }
-  const keys: Record<string, [number, number, boolean, boolean]> = { '묶음 2 첫째 묶음': [1, 1, true, false], '묶음 3 둘째 묶음': [1, 2, false, true], '묶음 5 셋째 묶음': [2, 1, true, false] }
-  data.lanes = data.lanes.map((l) => (keys[String(l.name)] ? { ...l, lane_no: keys[String(l.name)][0], lane_pos: keys[String(l.name)][1], finished: keys[String(l.name)][2], current: keys[String(l.name)][3] } : l))
+  // collect.mjs passes the compute_lanes keys (lane_no · lane_pos · current · finished) — nothing stubbed here
+  const data = collectAll(project(true))
   const html = page(data)
   const scope = /<div class="sc-e sc-lanes">[\s\S]*?<\/div><\/div><p class="e-note">[^<]*<\/p><\/div>|<div class="sc-e sc-lanes">[\s\S]*?(?=<div class="sc-waits-row">)/.exec(html)?.[0] ?? ''
   const rows = [...scope.matchAll(/<div class="lr[^"]*" data-lane-no="(\d+)">([\s\S]*?)(?=<div class="lr[ "]|<p class="e-note"|<\/div><\/div><\/div>$|$)/g)]
@@ -85,18 +83,53 @@ describe('with lane records', () => {
   it('light · dark · 390 px: only token colours, grid cells can shrink, mobile stacks the bundles', () => {
     const css = /\.lr \{[^}]*\}/.exec(html)![0]
     expect(css).not.toMatch(/#[0-9a-f]{3,6}\b/i)
-    expect(/\.lr-b \{[^}]*\}/.exec(html)![0]).toContain('minmax(0, 1fr)')
+    expect(/\.lr-b > \.bd \{[^}]*\}/.exec(html)![0]).toContain('min-width: 0')
+    // a queued (dashed) border takes the tertiary text colour (≥3:1 non-text contrast in both themes), not the faint item border
+    expect(/\.bd-queued \{[^}]*\}/.exec(html)![0]).toContain('border-color: var(--text-tertiary)')
     expect(html).toMatch(/@media \(max-width: 600px\) \{ \.lr \{ grid-template-columns: minmax\(0, 1fr\)/)
     expect(/\.bd-t \{[^}]*\}/.exec(html)![0]).toContain('overflow-wrap: anywhere')
   })
 })
 
-describe('without lane records, or lane keys not passed', () => {
-  const html = page(collectAll(project(true)))
+describe('without lane records', () => {
+  const html = page(collectAll(project(false)))
   it('the scope block is the one-row-per-lane block of T-1415', () => {
     expect(html).toContain('<div class="sc-e">')
     expect(html).not.toContain('class="sc-e sc-lanes"')
     expect(html).not.toContain('data-lane-no=')
     expect([...html.matchAll(/class="e-row"/g)].length).toBeGreaterThanOrEqual(3)
+  })
+})
+
+// a lane with 3 or 4 bundles: one nowrap row, every → sits between two boxes, never first / last / inside a box
+function longLane(n: number): string {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1546-n-')))
+  fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
+  fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'demo' }))
+  fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: VERSION, current_task: null }))
+  fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'docs', 'prd', 'PRD.md'), `# PRD\n\n## ${VERSION} — round\n\n### 항목\n\n#### a1 — a\n`)
+  const dir = path.join(root, 'docs', 'tickets', VERSION)
+  fs.mkdirSync(dir, { recursive: true })
+  const ids: string[] = []
+  for (let i = 1; i <= n; i++) {
+    ticket(dir, `T-${i}1`, 'open')
+    ticket(dir, `T-${i}0${i}`, 'open', `deps: [T-${i}1]\nlane: 묶음 ${i} 이름${i}\ngate: docs/g${i}.md\n`)
+    ids.push(`T-${i}0${i}`)
+  }
+  ticket(dir, 'T-900', 'open', `bundles: [${ids.join(', ')}]\n`)
+  return root
+}
+
+describe.each([3, 4])('a lane of %i bundles', (n) => {
+  const html = page(collectAll(longLane(n)))
+  const row = /<div class="lr[^"]*" data-lane-no="1">[\s\S]*?<div class="lr-b">([\s\S]*?)<\/div><\/div>(?=<\/div>|<div class="lr)/.exec(html)?.[1] ?? ''
+  it('renders n boxes joined by n-1 arrows, alternating, none first or last', () => {
+    const seq = [...row.matchAll(/data-lane-bundle="|class="lr-ar"/g)].map((m) => (m[0].startsWith('data') ? 'B' : 'A')).join('')
+    expect(seq).toBe(Array.from({ length: n }, () => 'B').join('A'))
+  })
+  it('PC keeps one row (no wrap), mobile stacks', () => {
+    expect(/\.lr-b \{[^}]*\}/.exec(html)![0]).toMatch(/display: flex; flex-wrap: nowrap/)
+    expect(html).toMatch(/@media \(max-width: 600px\)[^\n]*\.lr-b, \.lr-b1 \{ flex-direction: column/)
   })
 })
