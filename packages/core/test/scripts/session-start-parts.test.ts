@@ -22,7 +22,13 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe } from 'vitest'
+import { subprocessTimeout } from '../helpers/subprocess-timeout'
+
+// T-1518: each test spawns the real session-start hook once per slot (5-6 bash runs, ~3 s alone). A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `cli` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('cli') })
+import { test, expect, describe, vi } from 'vitest'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')

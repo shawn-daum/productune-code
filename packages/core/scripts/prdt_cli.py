@@ -46,6 +46,7 @@ from prdt_lanes import (
     lanes_for,
     real_lanes,
     is_jatturi_record,
+    jatturi_lookalike_warnings,
     line_product,
     PRD_H4_RE,
     PRD_ITEM_KEY_RE,
@@ -13243,6 +13244,16 @@ def jatturi_record_warnings(trows):
             for v, ids in sorted(by_v.items()) if len(ids) > 1]
 
 
+def jatturi_lookalike_doctor_warnings(trows):
+    """T-1518: a `lane:` value that holds 자투리 but is not the 자투리 record under the one judge
+    (prdt_lanes.is_jatturi_record) reads as a gate lane named by that text — named here, so a
+    line meant as 자투리 is never a silent gate. Takes the scan_tickets rows."""
+    tickets = {r["id"]: (r, None) for r in trows if r.get("status") in ("open", "done")}
+    return [f"lane: {safe_label(t)} has lane value {safe_label(repr(v))}, which holds 자투리 but is "
+            f"not the 자투리 record — it counts as a gate lane; write `lane: 자투리` alone"
+            for t, v in sorted(jatturi_lookalike_warnings(tickets), key=lambda x: _ticket_num_key(x[0]))]
+
+
 def duplicate_ticket_id_warnings(tickets):
     """Standard doctor warnings — non-blocking, never a gate.
 
@@ -18585,7 +18596,7 @@ def cmd_doctor(_args):
         # so it is the one input in which this violation cannot be seen.
         ("duplicate ticket id", FAMILY_PROJECT, lambda: duplicate_ticket_id_warnings(trows)),
         # T-1514: one 자투리 lane record per version — two hide which list the user chose.
-        ("jatturi lane record", FAMILY_PROJECT, lambda: jatturi_record_warnings(trows)),
+        ("jatturi lane record", FAMILY_PROJECT, lambda: jatturi_record_warnings(trows) + jatturi_lookalike_doctor_warnings(trows)),
         # T-1126: carve-out (2) switched off by a post-read check, or a result ref left undeleted.
         ("cloud tests", FAMILY_PROJECT, lambda: cloud_test_doctor_warnings(root)),
         # T-685: same `fmt_ticket_body` transform `tickets fmt --check` reads —

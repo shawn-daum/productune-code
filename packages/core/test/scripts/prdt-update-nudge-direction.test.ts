@@ -24,12 +24,17 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 // T-1100: remote_ahead's git calls cap at 2 s; under machine load that returns None.
 // Child processes inherit this load-scaled budget (default stays 2 s in production).
 process.env.PRDT_REMOTE_AHEAD_TIMEOUT_S = String(subprocessTimeout('quick') / 1000)
+
+// T-1518: each test starts python3 + a real git clone/fetch (and some a real pty), several per test. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `cli` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('cli') })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -185,7 +190,7 @@ describe.skipIf(!PYTHON3)('T-456 · degrade paths stay silent (None)', () => {
     git(clone, 'remote', 'set-url', 'origin', path.join(tmpRoot, 'gone.git'))
     const t0 = Date.now()
     expect(aheadOf(clone)).toBeNull()
-    expect(Date.now() - t0).toBeLessThan(20000) // python start-up dominates; the git side is 2s-capped
+    expect(Date.now() - t0).toBeLessThan(subprocessTimeout('quick') * 4) // 20 s at scale 1; python start-up dominates; the git side is 2s-capped
   })
 
   test('not a git repo', () => {
@@ -809,7 +814,7 @@ import os, pty, sys, select, time
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(sys.argv[1], sys.argv[1:])
-buf, sent, end = b"", False, time.time() + 40
+buf, sent, end = b"", False, time.time() + ${subprocessTimeout('quick') * 8 / 1000}  # 40 s at scale 1, load-scaled (T-1518)
 while time.time() < end:
     if select.select([fd], [], [], 0.1)[0]:
         try:

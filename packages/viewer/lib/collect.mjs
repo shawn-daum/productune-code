@@ -725,6 +725,26 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
 }
 
 /**
+ * T-1518: the ticket FILES the schedule counts as work — `prdt_lanes.work_ticket_paths` (the ONE judge: first file
+ * per id, open|done, not a 자투리 record), as repo-relative paths. The viewer reads no `lane:` and no id for this; it
+ * counts a ticket only when its `rel` is listed. Without python3 or the module nothing can be asked: `null`, nothing
+ * is excluded (a 자투리 record ticket then counts, above the schedule; the statusline falls back the same way).
+ * @returns {string[] | null}
+ */
+export function collectWorkPaths(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return null
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.work_ticket_paths(sys.argv[1])))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
+    if (r.status !== 0) return null
+    const paths = JSON.parse(r.stdout)
+    return Array.isArray(paths) ? paths.filter((x) => typeof x === 'string') : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * T-1384: when po-state's stage changed during one product's open version — `prdt_lanes.stage_history`
  * ([[YYYY-MM-DD, stage], …] oldest-first, read from the meta repo's po-state history), the record the
  * stage bar places a ticket without its own `stage:` by. Read-only; any failure is `[]` (the type rule).
@@ -966,6 +986,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     prd: homePrd,
     tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
     lanes: collectLanes(repoRoot),
+    workPaths: collectWorkPaths(repoRoot),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
     wiki: collectWiki(repoRoot, layout),
