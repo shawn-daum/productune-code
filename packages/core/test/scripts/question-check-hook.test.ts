@@ -532,6 +532,7 @@ test('hook-manifest registers it on PostToolUse (Bash) first and on Stop, matche
   expect(m.basenames).toContain('prdt-question-check.sh')
   const regs = m.registrations.filter((r: { hooks: string[] }) => r.hooks.includes('prdt-question-check.sh'))
   expect(regs).toEqual([
+    { event: 'PreToolUse', matcher: 'AskUserQuestion', hooks: ['prdt-question-check.sh'] }, // T-1558
     { event: 'Stop', hooks: ['prdt-question-check.sh'] },
     { event: 'PostToolUse', matcher: 'Bash', hooks: ['prdt-question-check.sh'] },
   ])
@@ -1479,5 +1480,46 @@ describe('T-1495 — the numbered-body shape rule (R4), no model', () => {
     const far = ['T-301 은 열려 있어요.', '', SHAPED].join('\n')
     expect(stop({ 'T-301': DEC() }, far, {}, {}, NOTHING).out).toBe('')
     expect(blockedLines(stop({ 'T-301': DEC('done') }, far, {}, {}, NOTHING).out)).toEqual([SHAPED_ASK_LINE + 2])
+  })
+})
+
+describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
+  const ask = (cwd: string, agent?: string) => runHook({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', cwd, tool_input: {}, ...(agent ? { agent_type: agent } : {}) })
+  test('denied for every persona inside a prdt project, rule in the text; silent outside', () => {
+    const proj = makeProject({} as Store)
+    for (const a of ['prdt-po', 'prdt-developer', 'prdt-qa', 'prdt-designer', undefined]) {
+      const j = JSON.parse(ask(proj.proj, a))
+      expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
+      expect(j.hookSpecificOutput.permissionDecisionReason).toContain('`needs_info` + `next_question`')
+    }
+    expect(ask(os.tmpdir())).toBe('')
+  })
+  test('denied from cwd inside a tracks/T-NNN worktree for every persona; silent for a track outside a project; other walks keep the boundary', () => {
+    const proj = makeProject({} as Store)
+    const track = path.join(proj.proj, 'tracks', 'T-1558')
+    const sub = path.join(track, 'packages')
+    fs.mkdirSync(sub, { recursive: true })
+    fs.writeFileSync(path.join(track, '.git'), 'gitdir: /nowhere\n')
+    const plain = JSON.parse(ask(proj.proj, 'prdt-po')).hookSpecificOutput.permissionDecisionReason
+    for (const cwd of [track, sub]) {
+      for (const a of ['prdt-po', 'prdt-developer', 'prdt-qa', 'prdt-designer', 'general-purpose', undefined]) {
+        const j = JSON.parse(ask(cwd, a))
+        expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
+        expect(j.hookSpecificOutput.permissionDecisionReason).toBe(plain)
+      }
+    }
+    // outside any project: a bare track-shaped worktree stays silent
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-track-out-'))
+    const t2 = path.join(out, 'tracks', 'T-1558')
+    fs.mkdirSync(t2, { recursive: true })
+    fs.writeFileSync(path.join(t2, '.git'), 'gitdir: /nowhere\n')
+    expect(ask(t2, 'prdt-developer')).toBe('')
+    fs.rmSync(out, { recursive: true, force: true })
+    // boundary unchanged for the PO Stop path: a track cwd is still not the project root
+    expect(runHook({ hook_event_name: 'Stop', agent_type: 'prdt-po', cwd: track })).toBe('')
+  })
+  test('manifest registers AskUserQuestion on PreToolUse', () => {
+    const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+    expect(m.registrations.some((r: any) => r.event === 'PreToolUse' && r.matcher === 'AskUserQuestion' && r.hooks.includes('prdt-question-check.sh'))).toBe(true)
   })
 })
