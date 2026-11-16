@@ -6183,8 +6183,8 @@ def place_decision_check(root, place, version_id):
 # tree, and refuses a decision already used (its version tag exists on the remote — rule R1, T-1502).
 # Spec: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §1 · §2.4 · §6 I1.
 TARGET_HASH_RE = re.compile(r"[0-9a-f]{7,40}", re.ASCII)
-_TARGET_RANK = {"no-ticket": 0, "unknown-commit": 0, "tree-differs": 1, "not-closed": 2, "no-quote": 3,
-                "no-pointer": 4, "no-section": 5, "remote-unreadable": 6, "used": 7}
+_TARGET_RANK = {"no-ticket": 0, "unknown-commit": 0, "tree-differs": 1, "ambiguous-or-ref": 1, "not-closed": 2,
+                "no-quote": 3, "no-options": 3, "no-pointer": 4, "no-section": 5, "remote-unreadable": 6, "used": 7}
 
 
 def ticket_target_problems(fm, options_text):
@@ -6212,8 +6212,32 @@ def _target_git(croot, args, timeout):
     return r.returncode, r.stdout
 
 
-def _target_tree(croot, sha):
-    rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", f"{sha}^{{tree}}"], 10)
+def _target_oid(croot, hexv):
+    """(full commit oid | None, why) of a hex value read as an OBJECT ID only — never a tag or branch that
+    happens to share its name (`git rev-parse <hex>` prefers refs over short object ids, QA d-v117-t1562-qa1).
+    why: ok · unknown (no object) · ambiguous-or-ref (several commits share the prefix, or only a ref / a
+    non-commit object answers to it). The resolved oid must start with `hexv`."""
+    if len(hexv) == 40:
+        rc, out = _target_git(croot, ["cat-file", "-t", hexv], 10)
+        return (hexv, "ok") if rc == 0 and out.strip() == "commit" else (None, "unknown")
+    rc, out = _target_git(croot, [f"rev-parse", f"--disambiguate={hexv}"], 10)
+    commits = []
+    for oid in out.split() if rc == 0 else []:
+        r2, t = _target_git(croot, ["cat-file", "-t", oid], 10)
+        if r2 == 0 and t.strip() == "commit" and oid.startswith(hexv):
+            commits.append(oid)
+    if len(commits) == 1:
+        return commits[0], "ok"
+    if len(commits) > 1:
+        return None, "ambiguous-or-ref"
+    # no commit object by that prefix: a ref (or a non-commit object) answering to it is refused, not followed
+    rc, _ = _target_git(croot, ["rev-parse", "--verify", "-q", hexv], 10)
+    return (None, "ambiguous-or-ref") if rc == 0 else (None, "unknown")
+
+
+def _target_tree(croot, oid):
+    """Tree id of a FULL commit oid (never a name)."""
+    rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", f"{oid}^{{tree}}"], 10)
     return out.strip() if rc == 0 and out.strip() else None
 
 
@@ -6236,13 +6260,16 @@ def place_target_check(root, sha):
     """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
     → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
     version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
-    (`sha` not in any code repo) · tree-differs · not-closed · no-quote · no-pointer · no-section
-    (RELEASES.md at the target tree) · used (the version tag is on the remote) · remote-unreadable."""
+    (`sha` not in any code repo) · ambiguous-or-ref (a hex that is not one unique commit object id: a ref
+    name, a shared prefix) · tree-differs · not-closed · no-quote · no-options (`target:` hex absent from the
+    ticket's `options` text) · no-pointer · no-section (RELEASES.md at the target tree) · used (the version
+    tag is on the remote) · remote-unreadable. Several unused passing decisions on one tree → the highest
+    version (numeric order: v1.10 after v1.9) wins."""
     root = Path(root)
     prods = project_products(root)
     spaces = ([(p, root / "docs" / p / "tickets", p != prods[0]) for p in prods] if prods
               else [(None, root / "docs" / "tickets", False)])
-    trees, any_known = {}, False
+    resolved, any_known, passing, ambiguous = {}, False, [], False
     best = ("no-ticket", None, None, None, None, None)   # missing, tid, status, version, dir, detail
 
     def consider(cand):
@@ -6251,11 +6278,14 @@ def place_target_check(root, sha):
             best = cand
     for prod, tbase, added in spaces:
         croot = product_code_root(root, prod)
-        if prod not in trees:
-            trees[prod] = (_target_tree(croot, sha), croot)
-        want, _ = trees[prod]
+        if prod not in resolved:
+            oid, why = _target_oid(croot, sha)
+            resolved[prod] = (oid, _target_tree(croot, oid) if oid else None, why)
+        soid, want, swhy = resolved[prod]
         if want:
             any_known = True
+        elif swhy == "ambiguous-or-ref":
+            ambiguous = True
         for vdir in sorted(tbase.glob("v*")) if tbase.is_dir() else []:
             if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)):
                 continue
@@ -6278,17 +6308,23 @@ def place_target_check(root, sha):
                 tid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
                 status = fm.get("status") if isinstance(fm.get("status"), str) else None
                 ctx = (tid, status, version, rel)
-                if not want or _target_tree(croot, tgt.strip()) != want:
+                toid, twhy = _target_oid(croot, tgt.strip())
+                if twhy == "ambiguous-or-ref":
+                    consider(("ambiguous-or-ref",) + ctx + (None,))
+                    continue
+                if not want or not toid or _target_tree(croot, toid) != want:
                     consider(("tree-differs",) + ctx + (None,))
                     continue
                 if status != "done":
                     consider(("not-closed",) + ctx + (None,))
                 elif not _dec_user_quote(_dec_section(body, "outcome")):
                     consider(("no-quote",) + ctx + (None,))
+                elif tgt.strip() not in (_dec_section(body, "options") or _dec_section(body, "대안")):
+                    consider(("no-options",) + ctx + (None,))
                 elif not _releases_pointer(body, version):
                     consider(("no-pointer",) + ctx + (None,))
                 else:
-                    rc, notes = _target_git(croot, ["show", f"{sha}:docs/RELEASES.md"], 10)
+                    rc, notes = _target_git(croot, ["show", f"{soid}:docs/RELEASES.md"], 10)
                     if rc != 0 or bare not in _releases_tokens(notes):
                         consider(("no-section",) + ctx + (None,))
                         continue
@@ -6298,16 +6334,21 @@ def place_target_check(root, sha):
                     elif used:
                         consider(("used",) + ctx + (None,))
                     else:
-                        return {"ok": True, "place": "deploy", "target": sha, "version": version, "missing": None,
-                                "ticket": tid, "status": status, "dir": rel, "fact": ""}
+                        passing.append((_version_id_canon(bare) or (), {
+                            "ok": True, "place": "deploy", "target": sha, "version": version, "missing": None,
+                            "ticket": tid, "status": status, "dir": rel, "fact": ""}))
+    if passing:
+        return max(passing, key=lambda c: c[0])[1]
     miss, tid, status, version, rel, _ = best
     if not any_known:   # the commit is in no code repo: that is the first fact, whatever tickets exist
-        miss = "unknown-commit"
+        miss = "ambiguous-or-ref" if ambiguous else "unknown-commit"
     bare = split_line_id(version)[1] if version else ""
     fact = {
         "no-ticket": "no `place: deploy` decision with a `target:` there",
         "unknown-commit": f"commit {sha} is not in the code repository",
+        "ambiguous-or-ref": f"a hash is not one unique commit object id (a tag or branch named like it, or two commits share the prefix): {sha} or the target of {tid}; use the full 40-hex",
         "tree-differs": f"{tid}: its `target:` has a different tree than {sha}",
+        "no-options": f"{tid} `options` does not write its `target:` hash",
         "not-closed": f"{tid} still open",
         "no-quote": f"{tid} `outcome` holds no user quote",
         "no-pointer": f"{tid} body cites no `RELEASES.md` `## {bare}`",

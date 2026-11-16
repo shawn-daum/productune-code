@@ -121,7 +121,7 @@ describe('prdt tickets target (T-1562)', () => {
     p.put('docs/RELEASES.md', '# Releases\n\n## v1.0 — base\n')
     git(p.root, ['init', '-q', '-b', 'main']); git(p.root, ['add', '.gitignore', 'docs/RELEASES.md']); git(p.root, ['commit', '-q', '-m', 'base'])
     git(p.root, ['checkout', '-q', '-b', 'dev'])
-    p.put('docs/RELEASES.md', '# Releases\n\n## v1.2 — shipped\n\n## v1.0 — base\n')
+    p.put('docs/RELEASES.md', '# Releases\n\n## v1.2 — shipped\n\n## v1.9 — a\n\n## v1.10 — b\n\n## v1.0 — base\n')
     git(p.root, ['add', 'docs/RELEASES.md']); git(p.root, ['commit', '-q', '-m', 'docs: notes'])
     const dev = git(p.root, ['rev-parse', 'HEAD'])
     git(p.root, ['checkout', '-q', 'main']); git(p.root, ['merge', '-q', '--no-ff', '-m', 'Merge pull request #1', 'dev'])
@@ -130,7 +130,7 @@ describe('prdt tickets target (T-1562)', () => {
   }
   const dec = (target: string, o: { status?: string; opts?: string; type?: string; place?: string } = {}) =>
     `---\nid: T-9\nslug: dep\ntype: ${o.type ?? 'decision'}\nstatus: ${o.status ?? 'done'}\nassignee: user\nplace: ${o.place ?? 'deploy'}\ntarget: ${target}\ncreated: 2026-11-16\n---\n\n` +
-    `## problem\n\nx\n\n## options\n\n${o.opts ?? `| A | dev ${target.slice(0, 8)} | recommend |`}\n\n## related\n\n## acceptance\n\n- x\n\n## evidence\n\n## outcome\n\n사용자 「a」\nNotes: RELEASES.md#v1.2\n\n## log\n`
+    `## problem\n\nx\n\n## options\n\n${o.opts ?? `| A | dev ${target} | recommend |`}\n\n## related\n\n## acceptance\n\n- x\n\n## evidence\n\n## outcome\n\n사용자 「a」\nNotes: RELEASES.md#v1.2\n\n## log\n`
   const chk = (p: any, sha: string) => cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', sha, '--json'])
 
   test('PR-merge case: the merge commit and the dev commit share a tree; passes and returns the decision folder version', () => {
@@ -154,6 +154,56 @@ describe('prdt tickets target (T-1562)', () => {
     expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'tree-differs', ticket: 'T-9' })
     expect(chk(p, 'deadbeef').code).toBe(1)
     expect(JSON.parse(chk(p, 'deadbeef').out).missing).toBe('unknown-commit')
+  }, T)
+
+  // QA d-v117-t1562-qa1: `git rev-parse <short hex>` prefers a same-named tag or branch over the object id
+  function other(p: any) {   // a commit with a different tree than dev
+    p.put('x.txt', 'x'); git(p.root, ['add', 'x.txt']); git(p.root, ['commit', '-q', '-m', 'more'])
+    return git(p.root, ['rev-parse', 'HEAD'])
+  }
+  test('a tag or a branch named like the stored short target does not stand for it', () => {
+    for (const kind of ['tag', 'branch']) {
+      const p = repo()
+      p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev.slice(0, 8)))
+      const x = other(p)
+      git(p.root, kind === 'tag' ? ['tag', p.dev.slice(0, 8), x] : ['branch', p.dev.slice(0, 8), x])
+      const r = chk(p, x)
+      expect(r.code).toBe(1)
+      expect(JSON.parse(r.out).ok).toBe(false)
+      expect(chk(p, p.merge).code).toBe(0)   // the real object id still answers
+    }
+  }, T)
+
+  test('a tag named like the --target argument does not stand for it', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const x = other(p)
+    git(p.root, ['tag', x.slice(0, 8), p.dev])   // the name points at dev, whose tree the decision matches
+    const r = chk(p, x.slice(0, 8))
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'tree-differs' })
+    // a hex that no object answers to, only a ref: refused, not followed
+    git(p.root, ['tag', 'abcdef12', p.dev])
+    const r2 = chk(p, 'abcdef12')
+    expect(r2.code).toBe(1)
+    expect(JSON.parse(r2.out)).toMatchObject({ ok: false, missing: 'ambiguous-or-ref' })
+  }, T)
+
+  test('check-place refuses a decision whose target is not written in its options', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { opts: '| A | some other commit | recommend |' }))
+    const r = chk(p, p.merge)
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'no-options', ticket: 'T-9' })
+  }, T)
+
+  test('several unused passing decisions: the highest version wins by number (v1.10 after v1.9)', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.9/T-9.md', dec(p.dev).replace('RELEASES.md#v1.2', 'RELEASES.md#v1.9'))
+    p.put('docs/home/tickets/v1.10/T-10.md', dec(p.dev).replace('id: T-9', 'id: T-10').replace('RELEASES.md#v1.2', 'RELEASES.md#v1.10'))
+    const r = chk(p, p.merge)
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: true, version: 'v1.10', ticket: 'T-10' })
   }, T)
 
   test('an open decision, and one whose version has no RELEASES.md section at the target tree, are refused', () => {
