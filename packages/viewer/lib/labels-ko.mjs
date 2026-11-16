@@ -105,21 +105,20 @@ const HOME = {
   waitReq: '요청사항',
   waitReqEmpty: '지금 할 일이 없어요.',
   dependency: 'dependency',
-  beforeBuild: 'Build 진입 전',
-  notConnected: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 Build 진입 때 생겨요. 지금은 「크리티컬 패스」만 보여요.',
-  notConnectedBuilt: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 아직 없어요. 지금은 「크리티컬 패스」만 보여요.',
-  // The screen set draws no state for "no open ticket at all"; this line is a
-  // developer-written gap, reported in T-881 unresolved for the designer.
+  // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: '열린 티켓이 없어요.',
-  chipMain: '메인 패스',
-  chipCritical: '크리티컬 패스',
-  chipGate: '합격선',
-  chipRider: '라이더',
-  chipTurn: '사용자를 기다림',
-  legendMainCritical: '메인 패스 · 크리티컬 패스',
-  legendRider: '메인 패스 밖에서 남는 자리에 맡기는 티켓',
-  legendDone: '끝난 티켓',
-  nodeOpen: (id) => `${id} 상세 열기`,
+  depSub: (lanes, bundles) => (lanes > 0 ? `레인 ${lanes} · 묶음 ${bundles} · 순서와 기다림` : `묶음 ${bundles} · 순서와 기다림`),
+  depLane: (n) => `레인 ${n}`,
+  depAria: '레인 · 묶음 순서와 기다림',
+  depLegCp: '크리티컬 패스',
+  depLegOrder: '한 레인 안의 묶음 순서',
+  depLegWait: '다른 레인의 티켓을 기다림',
+  depOwner: (name, jatturi) => (jatturi ? `${name}의` : `${name} 의`),
+  depWaitMid: (name, jatturi) => (jatturi ? `은 ${name}의` : `은 ${name} 의`),
+  depWaitEnd: '을 기다려요.',
+  depMore: (n) => `외 ${n}건`,
+  depCpLine: '크리티컬 패스',
+  depOpen: (id) => `${id} 상세 열기`,
 }
 
 // T-795: the progress matrix's per-item row labels no longer live here as a

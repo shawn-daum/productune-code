@@ -51,7 +51,8 @@ import { IDLE,
 } from './labels.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
-import { HOME_STAGES, stageSegments, buildHomeGraph, layoutHomeGraph, waitLists, compareTicketIds, NODE_W, NODE_H } from './home-graph.mjs'
+import { HOME_STAGES, stageSegments, waitLists, compareTicketIds } from './home-graph.mjs'
+import { buildLaneGraph } from './lane-graph.mjs'
 import { disciplineLoadCard, DISCIPLINE_LOAD_CSS, disciplineLoadScript } from './discipline-load.mjs'
 import { renderPrdReading, openDecisionTickets, answeredDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
 
@@ -1342,7 +1343,7 @@ function productRowsOf(data, selected) {
 
 /** `data` with tickets · PRD · version · stage scoped to one line. */
 function lineData(data, v) {
-  return { ...data, tickets: v.tickets, prd: v.prd, lanes: v.lanes, stageHistory: v.stageHistory || [], currentVersion: v.currentVersion, poState: { ...(data.poState || {}), stage: v.stage }, dgId: v.line ? `home-dg-${v.line}` : undefined, project: v.name || data.project, deployed: v.deployed || null, productRows: productRowsOf(data, v), listPrefix: v.prefix, allLineTickets: allLineTickets(data) }
+  return { ...data, tickets: v.tickets, prd: v.prd, lanes: v.lanes, schedule: v.schedule, stageHistory: v.stageHistory || [], currentVersion: v.currentVersion, poState: { ...(data.poState || {}), stage: v.stage }, dgId: v.line ? `home-dg-${v.line}` : undefined, project: v.name || data.project, deployed: v.deployed || null, productRows: productRowsOf(data, v), listPrefix: v.prefix, allLineTickets: allLineTickets(data) }
 }
 
 /** Flattens per-line `{groups, defaultKey}` into one group list: keys prefixed `<line>/` (home line bare), the first group of each line carrying the section head. `defaultKey` = the home line's default. */
@@ -2699,8 +2700,9 @@ function homeWaits(data) {
   return `<div class="sc-waits">${block(HOME.waitDec, dec, HOME.waitDecEmpty)}${block(HOME.waitReq, req, HOME.waitReqEmpty)}</div>`
 }
 
-// ---- dependency diagram ----
-const DG_ID = 'home-dg'
+// ---- dependency block (T-1572, option A of the v1.17 screen set) ----
+// Lane rows of bundle nodes, solid → inside a lane, waits between lanes, the critical path in the accent colour.
+// The shapes come from lane-graph.mjs (the schedule's own critical path and waits) — nothing is computed here.
 function textWidth(str) {
   let w = 0
   for (const ch of str) w += /[\u0000-ÿ]/.test(ch) ? 5.4 : 10.5
@@ -2715,127 +2717,115 @@ function fitText(str, max) {
   }
   return out + '…'
 }
-/** How far a wrapped chip row may run past a box's right edge — the column gap is 28px. */
-const CHIP_OVERHANG = 20
-function chipWidth(label) {
-  let w = 14
-  for (const ch of label) w += ch === ' ' ? 3 : 9
-  return w
-}
-function diagramChip(kind, label, x, y) {
-  const w = chipWidth(label)
-  return `<rect class="dg-chip dg-chip-${kind}" height="15" rx="7.5" width="${w}" x="${x.toFixed(1)}" y="${y.toFixed(1)}"></rect><text class="dg-chip-t dg-chip-t-${kind}" text-anchor="middle" x="${(x + w / 2).toFixed(1)}" y="${(y + 10.5).toFixed(1)}">${escapeHtml(label)}</text>`
-}
-function diagramRole(role, x, y) {
-  const w = Number((5.4 * role.length + 8).toFixed(1))
-  const rx = x + NODE_W - 5 - w
-  const cls = ['po', 'designer', 'developer', 'qa', 'user'].includes(role) ? role : 'other'
-  return `<rect class="dg-role-bg dg-role-${cls}" height="13" rx="6.5" width="${w}" x="${rx.toFixed(1)}" y="${y + 4}"></rect><text class="dg-role dg-role-${cls}" text-anchor="middle" x="${(rx + w / 2).toFixed(1)}" y="${y + 13.5}">${escapeHtml(role)}</text>`
+
+/** 「묶음 4 Define 의 …」 → the bundle number and the lane-record title; any other name stays whole in the first line. */
+function splitBundleName(name) {
+  const m = /^(묶음\s*\d+)\s+(\S[\s\S]*)$/.exec(name)
+  return m ? { head: m[1], rest: m[2] } : { head: name, rest: '' }
 }
 
-/** The ticket diagram's markup, and which legend entries it needs. */
-function dependencyDiagram(graph, layout, DG_ID = 'home-dg') {
-  const nodes = layout.nodes
-  const firstBy = (pred, key) => nodes.filter(pred).sort(key)[0]
-  const topLeft = (a, b) => a.y - b.y || a.x - b.x
-  const leftTop = (a, b) => a.x - b.x || a.y - b.y
-  const spineFirst = graph.cpIsSpine || graph.spine.size > 0 ? firstBy((n) => n.sp, topLeft) : null
-  const cpFirst = graph.cpIsSpine ? null : firstBy((n) => n.cp && !n.sp, leftTop)
-  const uses = { gate: false, rider: false, turn: false, done: false }
-  const marker = (suffix) =>
-    `<marker id="${DG_ID}${suffix}" markerheight="6" markerunits="userSpaceOnUse" markerwidth="6" orient="auto" refx="9" refy="5" viewBox="0 0 10 10"><path class="dg-ah${suffix ? `-${suffix.slice(1)}` : ''}" d="M0,0 L10,5 L0,10 z"></path></marker>`
-  const edgeSvg = layout.edges
-    .map((e) => {
-      const kind = e.sp ? 'sp' : e.cp ? 'cp' : ''
-      return `<path class="dg-e${kind ? ` dg-e-${kind}` : ''}" d="${e.d}" marker-end="url(#${DG_ID}${kind ? `-${kind}` : ''})"></path>`
+const DG = { gutter: 96, nodeW: 244, nodeH: 58, colPitch: 288, rowPitch: 76, top: 7, channel: 26, step: 7 }
+
+/** The dependency block's SVG (lane rows) from `buildLaneGraph`'s output. */
+function laneDiagramSvg(graph, dgId) {
+  const rows = [...graph.lanes.map((l) => ({ label: l.no !== null ? HOME.depLane(l.no) : '', bundles: l.bundles })), ...graph.besteffort.map((n) => ({ label: n.name, bundles: [n] }))]
+  const cols = Math.max(1, ...rows.map((r) => r.bundles.length))
+  const width = DG.gutter + (cols - 1) * DG.colPitch + DG.nodeW
+  const height = DG.top + (rows.length - 1) * DG.rowPitch + DG.nodeH + 2
+  const pos = new Map() // bundle name → {x, y, col}
+  rows.forEach((r, ri) => r.bundles.forEach((b, ci) => pos.set(b.name, { x: DG.gutter + ci * DG.colPitch, y: DG.top + ri * DG.rowPitch, col: ci })))
+  const cpBundles = new Set(graph.criticalPath.map((n) => n.bundle).filter(Boolean))
+  const cy = (p) => p.y + DG.nodeH / 2
+
+  const labelSvg = rows.map((r, ri) => (r.label ? `<text class="dg-lane" x="0" y="${DG.top + ri * DG.rowPitch + DG.nodeH / 2 + 4}">${escapeHtml(r.label)}</text>` : '')).join('')
+  const nodeSvg = rows
+    .flatMap((r) => r.bundles)
+    .map((b) => {
+      const p = pos.get(b.name)
+      const cls = `dg-n${cpBundles.has(b.name) ? ' dg-n-cp' : ''}${b.besteffort ? ' dg-n-j' : ''}${b.total > 0 && b.done === b.total ? ' dg-n-done' : ''}`
+      const { head, rest } = splitBundleName(b.name)
+      const y1 = rest ? 19 : DG.nodeH / 2 + 4
+      return `<g class="${cls}" transform="translate(${p.x},${p.y})"><title>${escapeHtml(b.name)}</title><rect class="dg-box" width="${DG.nodeW}" height="${DG.nodeH}" rx="8"></rect><text class="dg-id" x="12" y="${y1}">${escapeHtml(fitText(head, DG.nodeW - 24 - 44))}</text><text class="dg-c" x="${DG.nodeW - 12}" y="${y1}" text-anchor="end">${b.done}/${b.total}</text>${rest ? `<text class="dg-t" x="12" y="38">${escapeHtml(fitText(rest, DG.nodeW - 24))}</text>` : ''}</g>`
     })
     .join('')
-  const nodeSvg = nodes
-    .map((n) => {
-      const cls = `dg-n${n.sp ? ' dg-n-sp' : n.cp ? ' dg-n-cp' : ''}${n.gate ? ' dg-n-gate' : ''}${n.done ? ' dg-n-done' : ''}`
-      const chips = []
-      // Chips sit on the row above the box. State chips (사용자를 기다림 · 합격선 · 라이더) and the
-      // route label (메인 패스 / 크리티컬 패스) share it: label left, state chips right-aligned
-      // when they all fit; otherwise they flow left to right from the box's left edge, 사용자를
-      // 기다림 first, and what does not fit moves up one row — never over another chip.
-      const state = []
-      if (n.waits) { state.push(['turn', HOME.chipTurn]); uses.turn = true }
-      if (n.gate) { state.push(['gate', HOME.chipGate]); uses.gate = true }
-      if (n.rider) { state.push(['rider', HOME.chipRider]); uses.rider = true }
-      if (n.done) uses.done = true
-      let label = null
-      if (spineFirst && n.id === spineFirst.id) label = ['sp', HOME.chipMain]
-      else if (cpFirst && n.id === cpFirst.id) label = ['cp', HOME.chipCritical]
-      const rightW = state.reduce((s, [, l]) => s + chipWidth(l) + 4, -4)
-      const leftW = label ? chipWidth(label[1]) : 0
-      if (!label || state.length === 0 || leftW + rightW + 4 <= NODE_W) {
-        let right = n.x + NODE_W
-        for (const [kind, l] of state) {
-          const w = chipWidth(l)
-          chips.push(diagramChip(kind, l, right - w, n.y - 15))
-          right -= w + 4
-        }
-        if (label) chips.push(diagramChip(label[0], label[1], n.x, n.y - 15))
-      } else {
-        // The gap between rows fits two chip rows, never three. When wrapping inside the box's own
-        // width would take a third row, the rows may run past the box's right edge (into the column
-        // gap, short of the next box) so they stay at two.
-        const order = [...state, label]
-        const flow = (limit) => {
-          const placed = []
-          let x = n.x
-          let row = 0
-          for (const [kind, l] of order) {
-            const w = chipWidth(l)
-            if (x > n.x && x + w > limit) { row += 1; x = n.x }
-            placed.push([kind, l, x, row])
-            x += w + 4
-          }
-          return { placed, rows: row + 1 }
-        }
-        let flowed = flow(n.x + NODE_W)
-        if (flowed.rows > 2) {
-          const wide = flow(n.x + NODE_W + CHIP_OVERHANG)
-          if (wide.rows < flowed.rows) flowed = wide
-        }
-        for (const [kind, l, x, row] of flowed.placed) chips.push(diagramChip(kind, l, x, n.y - 15 - row * 17))
-      }
-      const idText = `${n.id}${n.done ? ' ✓' : ''}`
-      return (
-        `<g class="dg-a dg-btn" ${ticketButtonAttrs(n.id)} aria-label="${escapeHtml(HOME.nodeOpen(n.id))}"><title>${escapeHtml(`${n.id} ${n.name}`.trim())}</title>` +
-        `<g class="${cls}"><rect class="dg-box" height="${NODE_H}" rx="8" width="${NODE_W}" x="${n.x}" y="${n.y}"></rect>` +
-        `<text class="dg-id" x="${n.x + 8}" y="${n.y + 14}">${escapeHtml(idText)}</text>` +
-        `<text class="dg-t" x="${n.x + 8}" y="${n.y + 31}">${escapeHtml(fitText(n.name, NODE_W - 16))}</text>` +
-        `${diagramRole(n.assignee, n.x, n.y)}</g>${chips.join('')}</g>`
-      )
+
+  // solid → between neighbours of one lane
+  const orderSvg = rows
+    .flatMap((r) => r.bundles.slice(1).map((b, i) => [r.bundles[i], b]))
+    .map(([a, b]) => {
+      const pa = pos.get(a.name)
+      const pb = pos.get(b.name)
+      return `<path class="dg-e" d="M${pa.x + DG.nodeW} ${cy(pa)} H${pb.x - 6}" marker-end="url(#${dgId}-ah)"></path>`
     })
     .join('')
-  const svg = `<svg class="dg" height="${layout.height}" style="width:${layout.width}px;height:${layout.height}px;max-width:none" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}"><defs>${marker('')}${marker('-cp')}${marker('-sp')}</defs>${edgeSvg}${nodeSvg}</svg>`
-  const sw = (cls) => `<i class="lg ${cls}"></i>`
-  const legend = []
-  if (graph.spine.size > 0 && graph.connected) {
-    legend.push(graph.cpIsSpine ? `<span>${sw('lg-sp')}${HOME.legendMainCritical}</span>` : `<span>${sw('lg-sp')}${HOME.chipMain}</span><span>${sw('lg-cp')}${HOME.chipCritical}</span>`)
-  } else {
-    legend.push(`<span>${sw('lg-cp')}${HOME.chipCritical}</span>`)
+
+  // waits between lanes: one edge per (waiting bundle, waited bundle) pair, the waited bundle → the waiting bundle,
+  // one channel per edge in the gap left of the target
+  const used = new Map() // target column → edges placed there
+  const waitSvg = graph.waitGroups
+    .map((w) => {
+      const from = pos.get(w.depBundle)
+      const to = pos.get(w.bundle)
+      if (!from || !to) return ''
+      const k = used.get(to.col) || 0
+      used.set(to.col, k + 1)
+      const chx = to.x - DG.channel + Math.min(DG.step * k, DG.channel - 10)
+      const tail = `H${chx} V${cy(to)} H${to.x - 6}`
+      const d = from.col === to.col
+        ? `M${from.x} ${cy(from)} ${tail}`
+        : to.y > from.y
+          ? `M${from.x + DG.nodeW / 2} ${from.y + DG.nodeH} V${from.y + DG.nodeH + 9} ${tail}`
+          : `M${from.x + DG.nodeW / 2} ${from.y} V${from.y - 9} ${tail}`
+      return `<path class="dg-e ${w.critical ? 'dg-e-cp' : 'dg-e-w'}" d="${d}" marker-end="url(#${dgId}-${w.critical ? 'ahc' : 'ahw'})"></path>`
+    })
+    .join('')
+
+  const marker = (suffix, cls) => `<marker id="${dgId}-${suffix}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8 z" class="${cls}"></path></marker>`
+  return `<svg class="dg-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHtml(HOME.depAria)}"><defs>${marker('ah', 'dg-ah')}${marker('ahc', 'dg-ah-cp')}${marker('ahw', 'dg-ah')}</defs>${labelSvg}${nodeSvg}${orderSvg}${waitSvg}</svg>`
+}
+
+function depTicketButton(id) {
+  return `<span class="mono dg-tid dg-btn" ${ticketButtonAttrs(id)} aria-label="${escapeHtml(HOME.depOpen(id))}">${escapeHtml(id)}</span>`
+}
+
+/** The wait pairs of a lane graph: every wait of one (waiting bundle, waited bundle) pair becomes one group; critical when one of its waits is two neighbours on the schedule's critical path. */
+function waitGroups(graph) {
+  const cpIndex = new Map(graph.criticalPath.map((n, i) => [n.id, i]))
+  const groups = new Map()
+  for (const w of graph.waits) {
+    const key = `${w.bundle}\u0000${w.depBundle}`
+    if (!groups.has(key)) groups.set(key, { bundle: w.bundle, depBundle: w.depBundle, tickets: [], deps: [], critical: false })
+    const g = groups.get(key)
+    if (!g.tickets.includes(w.ticket)) g.tickets.push(w.ticket)
+    if (!g.deps.includes(w.dep)) g.deps.push(w.dep)
+    if (cpIndex.has(w.dep) && cpIndex.has(w.ticket) && cpIndex.get(w.ticket) === cpIndex.get(w.dep) + 1) g.critical = true
   }
-  if (uses.gate) legend.push(`<span><span class="lgc lgc-gate">${HOME.chipGate}</span></span>`)
-  if (uses.done) legend.push(`<span>${sw('lg-done')}${HOME.legendDone}</span>`)
-  if (uses.rider) legend.push(`<span><span class="lgc lgc-rider">${HOME.chipRider}</span> ${HOME.legendRider}</span>`)
-  if (uses.turn) legend.push(`<span><span class="lgr">user</span><span class="lgc lgc-turn">${HOME.chipTurn}</span></span>`)
-  return `<div class="dg-wrap">${svg}</div><div class="dg-legend">${legend.join('')}</div>`
+  return [...groups.values()]
+}
+
+const DEP_IDS_SHOWN = 4
+function depTicketList(ids) {
+  const shown = ids.slice(0, DEP_IDS_SHOWN).map(depTicketButton).join(' · ')
+  return ids.length > DEP_IDS_SHOWN ? `${shown} ${escapeHtml(HOME.depMore(ids.length - DEP_IDS_SHOWN))}` : shown
 }
 
 function homeDependency(data, currentTickets) {
-  const dgId = data.dgId || DG_ID
-  const graph = buildHomeGraph({ tickets: currentTickets, gatePath: data.prd.gatePathAlt ? [data.prd.gatePath, data.prd.gatePathAlt] : data.prd.gatePath || '' })
-  const drawable = graph.connected && graph.spine.size > 0
-  const stage = data.poState?.stage
-  const sub = !graph.connected && stage === 'define' && graph.nodes.length > 0 ? ` <span class="cp-sub">${HOME.beforeBuild}</span>` : ''
-  const head = `<div class="cp-h">${HOME.dependency}${sub}</div>`
-  const notice = graph.connected || graph.nodes.length === 0 ? '' : `<div class="cp-spine-none">${stage === 'define' ? HOME.notConnected : HOME.notConnectedBuilt}</div>`
-  if (graph.nodes.length === 0) return `<div class="cp-block">${head}${notice}<p class="cp-empty">${HOME.dependencyEmpty}</p></div>`
-  void drawable
-  return `<div class="cp-block">${head}${notice}${dependencyDiagram(graph, layoutHomeGraph(graph), dgId)}</div>`
+  const head = (sub) => `<div class="cp-h">${HOME.dependency}${sub ? ` <span class="cp-sub">${sub}</span>` : ''}</div>`
+  const open = currentTickets.some((t) => t.frontmatter.status === 'open')
+  const lanes = Array.isArray(data.lanes) ? data.lanes : []
+  const graph = buildLaneGraph({ lanes, schedule: data.schedule || {} })
+  graph.waitGroups = waitGroups(graph)
+  const bundleCount = graph.lanes.reduce((n, l) => n + l.bundles.length, 0)
+  if (!open || bundleCount + graph.besteffort.length === 0) return `<div class="cp-block">${head('')}<p class="cp-empty">${HOME.dependencyEmpty}</p></div>`
+  const dgId = data.dgId || 'home-dg'
+  const isJ = new Map([...graph.lanes.flatMap((l) => l.bundles), ...graph.besteffort].map((b) => [b.name, b.besteffort]))
+  const short = (name) => (isJ.get(name) ? name : splitBundleName(name).head)
+  const sw = (cls) => `<i class="${cls}"></i>`
+  const legend = [`<span>${sw('lg-cp')}${HOME.depLegCp}</span>`, `<span>${sw('lg-ar')}${HOME.depLegOrder}</span>`, `<span>${sw('lg-w')}${HOME.depLegWait}</span>`]
+  const waits = graph.waitGroups
+    .map((w) => `<li>${escapeHtml(HOME.depOwner(short(w.bundle), isJ.get(w.bundle) === true))} ${depTicketList(w.tickets)} ${escapeHtml(HOME.depWaitMid(short(w.depBundle), isJ.get(w.depBundle) === true))} ${depTicketList(w.deps)} ${escapeHtml(HOME.depWaitEnd)}</li>`)
+  if (graph.criticalPath.length > 0) waits.push(`<li class="dg-cpl">${escapeHtml(HOME.depCpLine)} ${graph.criticalPath.map((n) => depTicketButton(n.id)).join(' → ')}</li>`)
+  return `<div class="cp-block">${head(HOME.depSub(graph.hasLanes ? graph.lanes.length : 0, bundleCount))}<div class="dg-wrap">${laneDiagramSvg(graph, dgId)}</div><div class="dg-legend">${legend.join('')}</div>${waits.length ? `<ul class="dg-waits">${waits.join('')}</ul>` : ''}</div>`
 }
 
 /**
@@ -3204,70 +3194,33 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .cp-went .cp-wid { flex: none; white-space: nowrap; }
 .cp-went .cp-wslug { min-width: 0; overflow-wrap: anywhere; }
 .cp-went.is-open { border-color: var(--text-primary); box-shadow: 0 0 0 1px var(--text-primary); }
-.cp-spine-none { font-size: 12px; color: var(--text-primary); background: var(--bg-interaction-subtle); border: 1px dashed var(--border-inline); border-radius: var(--radius-8); padding: var(--space-6) var(--space-10); margin: 0 0 var(--space-12); }
-.dg { display: block; overflow: visible; }
 .dg-wrap { overflow-x: auto; min-width: 0; max-width: 100%; }
+.dg-svg { display: block; max-width: none; }
 .dg-n .dg-box { fill: var(--bg-surface-base); stroke: var(--border-inline); stroke-width: 1; }
-.dg-n-sp .dg-box { fill: color-mix(in srgb, var(--accent) 22%, var(--bg-surface-base)); stroke: var(--accent); stroke-width: 2; }
-.dg-n-cp .dg-box { fill: var(--bg-surface-base); stroke: var(--text-quaternary); stroke-width: 1.5; }
-.dg-n-gate .dg-box { stroke: var(--status-done); stroke-width: 2; fill: color-mix(in srgb, var(--status-done) 14%, var(--bg-surface-base)); }
-.dg-n-done .dg-box { fill: var(--bg-interaction-subtle); stroke: var(--text-quaternary); stroke-dasharray: 3 2; }
-.dg-id { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; fill: var(--text-secondary); }
-.dg-n-sp .dg-id { fill: color-mix(in srgb, var(--accent) 50%, var(--text-primary)); }
-.dg-n-sp .dg-t { font-weight: 600; }
-.dg-t { font-family: var(--font-family); font-size: 10.5px; fill: var(--text-primary); }
-.dg-n-done .dg-t, .dg-n-done .dg-id { fill: var(--text-tertiary); }
-.dg-btn { cursor: pointer; }
-.dg-btn:hover .dg-box { stroke-width: 2.5; }
-.dg-btn:focus { outline: none; }
-.dg-btn:focus-visible .dg-box { stroke: var(--accent); stroke-width: 2.5; }
-.dg-btn.is-open .dg-box { stroke: var(--text-primary); stroke-width: 2.5; }
-.dg-e { fill: none; stroke: var(--text-quaternary); stroke-width: 1; }
-.dg-e-sp { stroke: var(--accent); stroke-width: 1.25; }
-.dg-e-cp { stroke: var(--text-tertiary); stroke-width: 1; }
+.dg-n-cp .dg-box { stroke: var(--accent); stroke-width: 2; fill: color-mix(in srgb, var(--accent) 10%, var(--bg-surface-base)); }
+.dg-n-j .dg-box { stroke-dasharray: 4 3; }
+.dg-n-done .dg-box { fill: var(--bg-interaction-subtle); }
+.dg-id, .dg-c { font-family: var(--font-mono); font-size: 11px; font-weight: 700; fill: var(--text-primary); }
+.dg-t { font-family: var(--font-family); font-size: 10.5px; fill: var(--text-secondary); }
+.dg-n-done .dg-id, .dg-n-done .dg-c, .dg-n-done .dg-t { fill: var(--text-tertiary); }
+.dg-lane { font-family: var(--font-family); font-size: 12px; font-weight: 700; fill: var(--text-primary); }
+.dg-e { fill: none; stroke: var(--text-quaternary); stroke-width: 1.25; }
+.dg-e-cp { stroke: var(--accent); stroke-width: 2; }
+.dg-e-w { stroke-dasharray: 4 3; stroke: var(--text-tertiary); }
 .dg-ah { fill: var(--text-quaternary); }
-.dg-ah-cp { fill: var(--text-tertiary); }
-.dg-ah-sp { fill: var(--accent); }
-.dg-chip-t { font-family: var(--font-family); font-size: 9.5px; font-weight: 600; }
-.dg-chip-sp { fill: var(--accent); }
-.dg-chip-t-sp { fill: var(--accent-contrast); }
-.dg-chip-cp { fill: var(--bg-surface-base); stroke: var(--text-quaternary); stroke-width: 1; }
-.dg-chip-t-cp { fill: var(--text-secondary); }
-.dg-chip-gate { fill: color-mix(in srgb, var(--status-done) 22%, var(--bg-surface-base)); stroke: var(--status-done); stroke-width: 1.5; }
-.dg-chip-t-gate { fill: var(--text-primary); }
-.dg-chip-rider { fill: var(--bg-interaction-neutral); }
-.dg-chip-t-rider { fill: var(--text-primary); }
-.dg-chip-turn { fill: color-mix(in srgb, var(--status-review) 18%, var(--bg-surface-base)); stroke: var(--status-review); }
-.dg-chip-t-turn { fill: var(--text-primary); }
-.dg-role { font-family: var(--font-mono); font-size: 9px; font-weight: 600; }
-.dg-role-bg { stroke: none; }
-.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 14%, transparent); }
-.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 14%, transparent); }
-.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 14%, transparent); }
-.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 14%, transparent); }
-.dg-n-sp text.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 60%, var(--text-primary)); }
-.dg-role-user { fill: var(--bg-surface-base); }
-.dg-role-bg.dg-role-user { fill: var(--text-primary); }
-.dg-role-other { fill: var(--text-secondary); }
-.dg-role-bg.dg-role-other { fill: var(--bg-interaction-neutral); }
+.dg-ah-cp { fill: var(--accent); }
 .dg-legend { display: flex; flex-wrap: wrap; gap: var(--space-6) var(--space-16); font-size: 11px; color: var(--text-tertiary); margin: var(--space-10) 0 0; align-items: center; }
 .dg-legend span { display: inline-flex; align-items: center; gap: var(--space-6); }
-.lg { display: inline-block; width: 18px; height: 10px; border-radius: 3px; border: 1px solid var(--border-inline); background: var(--bg-surface-base); }
-.lg.lg-sp { border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--bg-surface-base)); }
-.lg.lg-cp { border: 1.5px solid var(--text-quaternary); background: var(--bg-surface-base); }
-.lg.lg-done { border: 1px dashed var(--text-quaternary); background: var(--bg-interaction-subtle); }
-.lgc { font-size: 10px; font-weight: 600; border-radius: var(--radius-100); padding: 0 7px; line-height: 15px; color: var(--text-primary); }
-.lgc-rider { background: var(--bg-interaction-neutral); }
-.lgc-gate { border: 1.5px solid var(--status-done); background: color-mix(in srgb, var(--status-done) 22%, var(--bg-surface-base)); }
-.lgc-turn { border: 1px solid var(--status-review); background: color-mix(in srgb, var(--status-review) 18%, var(--bg-surface-base)); }
-.lgr { font-family: var(--font-mono); font-size: 9px; font-weight: 600; border-radius: var(--radius-100); padding: 0 6px; line-height: 13px; margin-right: 4px; color: var(--bg-surface-base); background: var(--text-primary); }
+.dg-legend i { display: inline-block; width: 22px; height: 0; border-top: 2px solid var(--text-quaternary); }
+.dg-legend .lg-cp { border-top-color: var(--accent); }
+.dg-legend .lg-w { border-top: 2px dashed var(--text-tertiary); }
+.dg-waits { margin: var(--space-8) 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-secondary); }
+.dg-waits li { padding: 2px 0; overflow-wrap: anywhere; }
+.dg-tid { color: var(--text-primary); font-weight: 600; cursor: pointer; }
+.dg-tid:hover { text-decoration: underline; }
+.dg-tid:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dg-tid.is-open { text-decoration: underline; }
+.dg-cpl .dg-tid { color: var(--accent); }
 /* T-796: role pills read lowercase everywhere (the base .pill uppercases); the user pill is a solid ink chip. */
 .pill-user-ink { background: var(--text-primary); color: var(--bg-surface-base); }
 .pill[class*="pill-role-"], .pill-user-ink { text-transform: none; letter-spacing: 0; font-family: var(--font-mono); }
@@ -3405,9 +3358,6 @@ details.v-fold[open] summary { color: var(--text-primary); }
    under their text; the sheet's approved step is --bg-surface-onlayer (text-secondary 7.1:1, tertiary 5.8:1). */
 :root[data-theme="dark"] .pill-neutral, :root[data-theme="dark"] .pill-type, :root[data-theme="dark"] .pill-heading-1,
 :root[data-theme="dark"] .pill-heading-2, :root[data-theme="dark"] .pill-heading-3, :root[data-theme="dark"] .pill-status-todo { background: var(--bg-surface-onlayer); }
-/* T-887 (viewer-polish sheet): dark rider chip + legend fill = the sheet value, a token mix of 75% neutral and 25% onlayer (no literal). */
-:root[data-theme="dark"] .lgc-rider { background: color-mix(in srgb, var(--bg-interaction-neutral) 75%, var(--bg-surface-onlayer)); }
-:root[data-theme="dark"] .dg-chip-rider { fill: color-mix(in srgb, var(--bg-interaction-neutral) 75%, var(--bg-surface-onlayer)); }
 /* docs/design.md 8.4 Banner: severity tint + a full 1px border, no side stripe (T-756). */
 .notice { display: flex; gap: 10px; align-items: flex-start; position: relative;
   background: color-mix(in srgb, var(--health-info) 10%, var(--bg-surface-onlayer));
