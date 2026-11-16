@@ -53,7 +53,7 @@ import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
 import { HOME_STAGES, stageSegments, buildHomeGraph, layoutHomeGraph, waitLists, compareTicketIds, NODE_W, NODE_H } from './home-graph.mjs'
 import { disciplineLoadCard, DISCIPLINE_LOAD_CSS, disciplineLoadScript } from './discipline-load.mjs'
-import { renderPrdReading, openDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
+import { renderPrdReading, openDecisionTickets, answeredDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
 
 function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -2149,6 +2149,7 @@ function prdOpenBody(prd, repoRootHref, { tickets, currentVersion, idPrefix, lin
     body: prd.current.body,
     currentVersion,
     decisionTickets: openDecisionTickets(tickets),
+    answeredTickets: answeredDecisionTickets(tickets, currentVersion, sameVersion),
     idPrefix,
     deps: { md: (t) => md(t, sourceDir, repoRootHref, { discipline: true }), inline: inlineMd, esc: escapeHtml, sameVersion, ticketPill: ticketRolePill },
     ...(line ? { line } : {}),

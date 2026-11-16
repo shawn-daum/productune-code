@@ -119,10 +119,11 @@ function whatTable(text) {
  * The numbered questions of a §Open Questions body, grouped by the bold line above each list.
  * A group whose title matches `reviewGroup` is the collapsed 「화면 승인 때 볼 것」 one.
  * Numbering follows markdown: a list starts at its first item's number, then counts up.
- * @returns {{ main: {n:number,text:string}[], review: {n:number,text:string}[] }}
+ * A group whose title matches `answeredGroup` (「답이 난 것」) is answered, never open: it is kept apart and counts nowhere.
+ * @returns {{ main: {n:number,text:string}[], review: {n:number,text:string}[], answered: {n:number,text:string}[] }}
  */
 export function parseQuestions(text) {
-  const out = { main: [], review: [] }
+  const out = { main: [], review: [], answered: [] }
   let bucket = out.main
   let last = null
   let n = 0
@@ -130,7 +131,7 @@ export function parseQuestions(text) {
   for (const line of String(text ?? '').split('\n')) {
     const bold = BOLD_LINE_RE.exec(line.trim())
     if (bold) {
-      bucket = L.reviewGroup.test(bold[1]) ? out.review : out.main
+      bucket = L.answeredGroup.test(bold[1]) ? out.answered : L.reviewGroup.test(bold[1]) ? out.review : out.main
       last = null
       inList = false
       continue
@@ -151,7 +152,7 @@ export function parseQuestions(text) {
     last = null
     inList = false
   }
-  for (const q of [...out.main, ...out.review]) q.text = plainInline(q.text)
+  for (const q of [...out.main, ...out.review, ...out.answered]) q.text = plainInline(q.text)
   return out
 }
 
@@ -169,6 +170,29 @@ export function openDecisionTickets(tickets) {
   return all
     .filter((t) => t.frontmatter?.type === 'decision' && t.frontmatter?.status === 'open' && t.frontmatter?.id)
     .map((t) => ({ id: String(t.frontmatter.id), name: String(t.frontmatter.title || t.frontmatter.slug || t.frontmatter.id), assignee: String(t.frontmatter.assignee || '') }))
+    .sort(ticketOrder)
+}
+
+/**
+ * This version's answered decisions (`type: decision`, `status: done`, bucket = the open version), one line each:
+ * the ticket title plus the first line of `outcome` (`### what` when present). Only tickets that hold a body count.
+ * @param {{included: object[]}} tickets
+ * @param {string} currentVersion
+ * @param {(a:string,b:string)=>boolean} sameVersion
+ * @returns {{id:string,name:string,answer:string}[]}
+ */
+export function answeredDecisionTickets(tickets, currentVersion, sameVersion) {
+  const clean = (t) => plainInline(t.replace(/^\s*[-*]\s+/, '').replace(/^what:\s*/i, '').trim())
+  return (tickets?.included ?? [])
+    .filter((t) => t.frontmatter?.type === 'decision' && t.frontmatter?.status === 'done' && t.frontmatter?.id && t.bucket !== 'backlog' && sameVersion(String(t.bucket ?? ''), currentVersion))
+    .map((t) => {
+      const sec = /^## outcome[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(t.body ?? '')
+      const outcome = sec ? sec[1] : ''
+      const what = /^### what[ \t]*\n([\s\S]*?)(?=^#{2,3} |(?![\s\S]))/m.exec(outcome)
+      const pick = (txt) => (txt ?? '').split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#')) ?? ''
+      const answer = clean(pick(what ? what[1] : outcome))
+      return { id: String(t.frontmatter.id), name: String(t.frontmatter.title || t.frontmatter.slug || t.frontmatter.id), answer }
+    })
     .sort(ticketOrder)
 }
 
@@ -283,10 +307,11 @@ function tagTables(html) {
  * @param {string} args.body PRD.md body (standing head + the open `## v<N>.<m>`)
  * @param {string} args.currentVersion
  * @param {{id:string,name:string,assignee:string}[]} args.decisionTickets
+ * @param {{id:string,name:string,answer:string}[]} [args.answeredTickets]
  * @param {string} args.idPrefix unique per rendered copy (the same PRD can sit in two panes)
  * @param {{md:(t:string)=>string, inline:(t:string)=>string, esc:(s:string)=>string, sameVersion:(a:string,b:string)=>boolean, ticketPill:(assignee:string)=>string}} args.deps
  */
-export function renderPrdReading({ body, currentVersion, decisionTickets, idPrefix, deps, line = null }) {
+export function renderPrdReading({ body, currentVersion, decisionTickets, answeredTickets = [], idPrefix, deps, line = null }) {
   const { md, inline, esc, sameVersion, ticketPill } = deps
   const tree = parsePrdTree(body)
   const noHeadings = !tree.title && tree.sections.length === 0
@@ -416,6 +441,8 @@ export function renderPrdReading({ body, currentVersion, decisionTickets, idPref
   const tButton = (t) =>
     `<button type="button" class="pr-dent" data-detail-kind="ticket" data-detail-id="${esc(t.id)}"><span class="n">${esc(t.id)}</span><span>${esc(t.name)}</span><span style="margin-left:auto">${ticketPill(t.assignee)}</span></button>`
   let box = `<div class="pr-decide-h">${esc(L.decideHeading)} <span class="ol-badge mono">${decideN}</span></div>`
+  const aButton = (t) =>
+    `<button type="button" class="pr-dent" data-detail-kind="ticket" data-detail-id="${esc(t.id)}"><span class="n">${esc(t.id)}</span><span>${esc(t.name)}${t.answer ? ` — ${esc(t.answer)}` : ''}</span></button>`
   if (decideN === 0 && questions.review.length === 0) {
     box += `<p class="pr-none">${esc(L.noDecide)}</p>`
   } else {
@@ -429,6 +456,10 @@ export function renderPrdReading({ body, currentVersion, decisionTickets, idPref
     if (questions.review.length) {
       box += `<details class="pr-dsub"><summary>${esc(L.reviewQuestions(questions.review.length))}</summary><div class="pr-dlist">${questions.review.map(qButton).join('')}</div></details>`
     }
+  }
+
+  if (answeredTickets.length) {
+    box += `<details class="pr-dsub"><summary>${esc(L.answeredQuestions(answeredTickets.length))}</summary><div class="pr-dlist">${answeredTickets.map(aButton).join('')}</div></details>`
   }
 
   // outline
