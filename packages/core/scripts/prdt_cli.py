@@ -6257,8 +6257,9 @@ def _target_tag_on_remote(croot, tag):
     return bool(out.strip())
 
 
-def place_target_check(root, sha):
+def place_target_check(root, sha, only=None):
     """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
+    `only` (a ticket id, T-1563 `prdt deploy merge|push`) = read that one decision and no other.
     → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
     version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
     (`sha` not in any code repo) · ambiguous-or-ref (a hex that is not one unique commit object id: a ref
@@ -6307,6 +6308,8 @@ def place_target_check(root, sha):
                         or not TARGET_HASH_RE.fullmatch(tgt.strip()):
                     continue
                 tid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
+                if only is not None and tid != only:
+                    continue
                 status = fm.get("status") if isinstance(fm.get("status"), str) else None
                 ctx = (tid, status, version, rel)
                 toid, twhy = _target_oid(croot, tgt.strip())
@@ -18713,7 +18716,10 @@ def _deploy_defaults(root, product, version, ref):
 
 
 def cmd_deploy(args):
-    """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`."""
+    """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`;
+    `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563)."""
+    if args.action in ("merge", "push"):
+        return cmd_deploy_ship(args)
     root = Path(require_root())
     prods = project_products(root)
     slug = _resource_project_slug(root)
@@ -18783,6 +18789,215 @@ def cmd_deploy(args):
         except (OSError, UnicodeError, StateLinkError) as e:
             _deploy_die(f"could not write {shown} ({e})")
     print(f"deployed: {before} → {version} · {at} · {ref} ({shown})")
+
+
+# ── `prdt deploy merge|push <T-NNN>` (T-1563): ship exactly the commit the deploy decision recorded ──
+# Spec: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §2.1 · §6 I2. <T-NNN> only picks
+# the decision; what goes out is its `target:` read as ONE commit object id (never a ref name), passed by
+# `place_target_check` (closed · user quote · in `options` · RELEASES.md section at the target tree · version tag
+# not yet on the remote = R1). The version is the decision's FOLDER, and ship entry is read for that version
+# (po-state stage ship at it, or an `N/A-skip <version>` log line), never po-state's open version. Remote values
+# are read with `ls-remote` after a fetch, never from local ref files. The refs sent: `main` (push:
+# `<oid>:refs/heads/main`; merge: `gh pr merge --match-head-commit <oid>`) and `refs/tags/<version>` on main's
+# commit — no force, `--no-follow-tags`, the repo's own pre-push policy left in force. This command is the tool
+# the PO runs AFTER the user's deploy consent in the session; it is never that consent.
+_SHIP_NET_S = 120
+
+
+def _ship_die(action, msg):
+    sys.exit(f"prdt deploy {action}: {msg}")
+
+
+def _ship_git(croot, args, timeout=30):
+    env = _scrubbed_git_env()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        return subprocess.run(["git", "-C", str(croot), *args], env=env, capture_output=True, text=True,
+                              errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def _ship_tail(r):
+    """Last non-empty output line of a failed run, as a safe label."""
+    lines = [ln for ln in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if ln.strip()]
+    return safe_label(lines[-1].strip(), limit=160, ellipsis=True) if lines else f"exit {r.returncode}"
+
+
+def _ship_decision(root, tid):
+    """[(path, frontmatter)] of every ticket in a version folder whose id is `tid`."""
+    prods = project_products(root)
+    bases = [root / "docs" / p / "tickets" for p in prods] if prods else [root / "docs" / "tickets"]
+    hits = []
+    for base in bases:
+        for vdir in sorted(base.glob("v*")) if base.is_dir() else []:
+            if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)):
+                continue
+            for p in sorted(vdir.glob("T-*.md")):
+                try:
+                    fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+                if (fm.get("id") if isinstance(fm.get("id"), str) else p.stem) == tid:
+                    hits.append((p, fm))
+    return hits
+
+
+def _ship_entered(root, version_id):
+    """(True, '') when `version_id` (the decision's folder version) has entered ship: po-state's stage is
+    `ship` at that very version, or the wiki log holds an `N/A-skip <version>` line; else (False, log path)."""
+    prods = project_products(root)
+    pref, bare = split_line_id(version_id)
+    line = pref if (pref and prods and pref != prods[0]) else None
+    stage, vid, _ = line_state(read_json(root / ".prdt" / "po-state.json"), line)
+    if stage == "ship" and vid == version_id:
+        return True, ""
+    log = shared_docs_dir(root) / "wiki" / "log.md"
+    vre = re.compile(re.escape(bare) + r"(?![0-9.]*[0-9])")
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if any("N/A-skip" in ln and vre.search(ln) for ln in text.splitlines()):
+        return True, ""
+    return False, docs_rel(root, log)
+
+
+def _ship_remote_heads(croot, act, names):
+    """{name: oid} of `refs/heads/<name>` on origin (absent ones left out), read by `ls-remote` and fetched so
+    each oid is a local commit object. Dies when origin cannot be read or moved while being read."""
+    r = _ship_git(croot, ["ls-remote", "--heads", "origin", *[f"refs/heads/{n}" for n in names]], _SHIP_NET_S)
+    if r.returncode != 0:
+        _ship_die(act, f"origin could not be read ({_ship_tail(r)}) — nothing sent")
+    heads = {}
+    for ln in r.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1] in {f"refs/heads/{n}" for n in names}:
+            heads[parts[1][len("refs/heads/"):]] = parts[0]
+    if heads:
+        f = _ship_git(croot, ["fetch", "--no-tags", "--quiet", "origin", *[f"refs/heads/{n}" for n in heads]],
+                      _SHIP_NET_S)
+        if f.returncode != 0:
+            _ship_die(act, f"fetch from origin failed ({_ship_tail(f)}) — nothing sent")
+    for n, oid in heads.items():
+        if _ship_git(croot, ["cat-file", "-e", f"{oid}^{{commit}}"]).returncode != 0:
+            _ship_die(act, f"origin/{n} moved while it was read ({oid[:8]} not fetched) — nothing sent; re-run")
+    return heads
+
+
+def _ship_tag(croot, act, tag, commit, sent):
+    """Create the lightweight tag `tag` on `commit` (an existing local one must already point there) and push
+    `<commit>:refs/tags/<tag>` to origin. `sent` names what already went out, for the failure line."""
+    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+    if have.returncode == 0 and have.stdout.strip() != commit:
+        _ship_die(act, f"{sent}; local tag {tag} points at {have.stdout.strip()[:8]}, not main {commit[:8]} — "
+                       f"no tag sent")
+    if have.returncode != 0:
+        t = _ship_git(croot, ["tag", tag, commit])
+        if t.returncode != 0:
+            _ship_die(act, f"{sent}; tag {tag} could not be created ({_ship_tail(t)}) — no tag sent")
+    p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{commit}:refs/tags/{tag}"], _SHIP_NET_S)
+    if p.returncode != 0:
+        _ship_die(act, f"{sent}; tag {tag} push refused ({_ship_tail(p)})")
+
+
+def cmd_deploy_ship(args):
+    """`prdt deploy merge|push <T-NNN>` — send the commit recorded on that closed `place: deploy` decision."""
+    act = args.action
+    root = Path(require_root())
+    if args.ref is not None or args.version is not None or args.at is not None:
+        _ship_die(act, "takes only <T-NNN>, the deploy decision (--ref/--version/--at belong to `record`) — nothing sent")
+    tid = args.product
+    if not (isinstance(tid, str) and TICKET_ID_RE.fullmatch(tid)):
+        _ship_die(act, f"usage: prdt deploy {act} <T-NNN> (the closed `place: deploy` decision) — nothing sent")
+    found = _ship_decision(root, tid)
+    if not found:
+        _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
+    if len(found) > 1:
+        _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    _path, fm = found[0]
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        _ship_die(act, f"{tid} is not a `type: decision` + `place: deploy` ticket — nothing sent")
+    tgt = fm.get("target")
+    if not (isinstance(tgt, str) and TARGET_HASH_RE.fullmatch(tgt.strip())):
+        _ship_die(act, f"{tid} records no `target:` commit (7-40 hex) — nothing sent")
+    tgt = tgt.strip()
+    chk = place_target_check(root, tgt, only=tid)
+    if not chk["ok"]:
+        _ship_die(act, f"{chk['fact']} — nothing sent")
+    version = chk["version"]
+    prod, tag = split_line_id(version)
+    entered, log = _ship_entered(root, version)
+    if not entered:
+        _ship_die(act, f"{version} has not entered ship: po-state stage is not `ship` at {version}, and {log} has "
+                       f"no `N/A-skip {tag}` line — nothing sent")
+    croot = product_code_root(root, prod)
+    oid, _why = _target_oid(croot, tgt)
+    tree = _target_tree(croot, oid) if oid else None
+    if not tree:
+        _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
+    if _ship_git(croot, ["remote", "get-url", "origin"]).returncode != 0:
+        _ship_die(act, f"{croot} has no `origin` remote — nothing sent")
+    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{tree}}"])
+    if have.returncode == 0 and have.stdout.strip() != tree:
+        _ship_die(act, f"local tag {tag} has tree {have.stdout.strip()[:8]}, not {tid}'s target tree {tree[:8]} — nothing sent")
+    if act == "push":
+        heads = _ship_remote_heads(croot, act, ["main"])
+        mo = heads.get("main")
+        if mo and mo != oid and _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
+            _ship_die(act, f"origin/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the push would not "
+                           f"fast-forward — nothing sent")
+        p = _ship_git(croot, ["push", "--no-follow-tags", "origin", f"{oid}:refs/heads/main"], _SHIP_NET_S)
+        if p.returncode != 0:
+            _ship_die(act, f"main push refused ({_ship_tail(p)}) — nothing sent")
+        main_now, how = oid, f"pushed {oid[:8]} to main"
+    else:
+        heads = _ship_remote_heads(croot, act, ["main", "dev"])
+        do, mo = heads.get("dev"), heads.get("main")
+        if do != oid:
+            _ship_die(act, f"origin/dev is {do[:8] if do else 'absent'}, not {tid}'s target {oid[:8]} — nothing sent")
+        if not mo:
+            _ship_die(act, "origin has no main to merge into — nothing sent")
+        if _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
+            _ship_die(act, f"origin/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the merge tree would "
+                           f"differ from the target tree — nothing sent")
+        gh = shutil.which("gh")
+        if not gh:
+            _ship_die(act, "gh (GitHub CLI) not found — nothing sent")
+
+        def run_gh(a):
+            try:
+                return subprocess.run([gh, *a], cwd=str(croot), capture_output=True, text=True, errors="replace",
+                                      timeout=_SHIP_NET_S, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as e:
+                return subprocess.CompletedProcess(a, 1, "", str(e))
+        r = run_gh(["pr", "list", "--base", "main", "--head", "dev", "--state", "open",
+                    "--json", "number,headRefOid", "--limit", "100"])
+        try:
+            rows = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            rows = None
+        if not isinstance(rows, list):
+            _ship_die(act, f"gh pr list failed ({_ship_tail(r)}) — nothing sent")
+        nums = [x.get("number") for x in rows if isinstance(x, dict) and x.get("headRefOid") == oid
+                and isinstance(x.get("number"), int) and not isinstance(x.get("number"), bool)]
+        if len(nums) != 1:
+            _ship_die(act, f"{len(nums)} open dev→main pull requests have head {oid[:8]} (one needed) — nothing sent")
+        n = nums[0]
+        m = run_gh(["pr", "merge", str(n), "--merge", "--match-head-commit", oid])
+        if m.returncode != 0:
+            _ship_die(act, f"gh pr merge #{n} refused ({_ship_tail(m)}) — nothing sent")
+        main_now = _ship_remote_heads(croot, act, ["main"]).get("main")
+        sent = f"PR #{n} merged into main"
+        if not main_now or _target_tree(croot, main_now) != tree:
+            got = _target_tree(croot, main_now) if main_now else None
+            _ship_die(act, f"{sent}, but origin/main {main_now[:8] if main_now else 'absent'} has tree "
+                           f"{got[:8] if got else '?'}, not {tid}'s target tree {tree[:8]} — no tag sent")
+        how = f"merged PR #{n} (main {main_now[:8]})"
+    _ship_tag(croot, act, tag, main_now, f"{how}")
+    print(f"{tid}: {version} shipped — {how}, tree {tree[:8]}; tag {tag} on {main_now[:8]} pushed")
+    rec = f"prdt deploy record{'' if not prod else ' ' + prod} --version {tag}"
+    print(f"Next: live-verify, then `{rec}`")
 
 
 def cmd_schedule_record(_args):
@@ -24028,9 +24243,15 @@ def main():
                                       "the only writer of a product's deployed-version record — rewrites the "
                                       "`deployed:` line of docs/<product>/DEPLOY.md frontmatter, nothing else; "
                                       "version = po-state, at = today (Asia/Seoul), ref = tag named like the "
-                                      "version else main's short hash")
-    p.add_argument("action", choices=("record",))
-    p.add_argument("product", nargs="?", help="product name (default: the first product)")
+                                      "version else main's short hash. "
+                                      "deploy merge|push <T-NNN> (T-1563): send the `target:` commit of that closed "
+                                      "`place: deploy` decision to main (merge = its dev→main PR via "
+                                      "`gh pr merge --match-head-commit`; push = `<commit>:refs/heads/main`) and tag "
+                                      "main's commit with the decision folder's version — run only after the user's "
+                                      "deploy consent in the session")
+    p.add_argument("action", choices=("record", "merge", "push"))
+    p.add_argument("product", nargs="?", metavar="product|T-NNN",
+                   help="record: product name (default: the first product) · merge/push: the deploy decision ticket")
     p.add_argument("--ref", help="tag or commit name to record (default: tag <version>, else main's short hash)")
     p.add_argument("--version", help="version id to record (default: the product's po-state version)")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
