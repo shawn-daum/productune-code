@@ -816,9 +816,279 @@ def post_tool_main():
             ctx += "\n" + LANG_MIDTURN_NOTICE % lang
     except Exception:
         pass
+    mctx = moment_ctx("PostToolUse")
+    if mctx:
+        ctx += "\n" + mctx
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
+
+
+# ── T-1553 (T-1207 M3): the situation moments ─────────────────────────────────
+# `discipline/moments/<moment>.md` (the T-1552 registry) names this hook for
+# reply · stage · dispatch · rule-text · return. When the moment arrives and its
+# file is installed, the file's body rides this hook's additionalContext, once per
+# session (the per-session mark `prdt moment mark` writes; a compaction empties
+# it, so the next arrival renders again) — `stage` alone re-arrives whenever the
+# stage key changes. The mark is written FIRST and a refusal (exit != 0: no such
+# moment file, bad session id, no run dir) keeps the moment silent.
+# Fail closed (the M2 rule): ANY failure in this code returns "" — the prompt and
+# its existing [prdt …] lines are never touched by a moment. With no moment file
+# installed the function returns "" before reading anything else, so the hook's
+# output is byte-identical to the one before this ticket.
+MOMENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
+MOMENT_SID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+# the PostToolUse path exits before the module-level STAGES · VERSION_RE · TICKET_RE
+# below exist, so the moment code carries its own copies (same shapes)
+MOMENT_STAGES = ("define", "build", "ship", "retro", "idle")
+MOMENT_VERSION_RE = re.compile(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z")
+MOMENT_TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
+MOMENT_READ_MAX = 65536
+MOMENT_MARK_TIMEOUT_S = 10
+MOMENT_RESP_MAX = 20000
+MOMENT_STAGE_FILE = "stage-state"   # in the session's mark dir; emptied with the marks
+MOMENT_REPLY_CMD = re.compile(r"\bprdt\s+wordlist\s+check\b")
+MOMENT_DISPATCH_CMD = re.compile(
+    r"\bprdt\s+(?:tickets\s+(?:new|fmt|options)|track\s+open|schedule|wiki\s+refs|dispatch\s+caps)\b")
+MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
+MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
+MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
+
+
+def _moment_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def _moment_disc():
+    d = os.environ.get("PRDT_DISCIPLINE")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.join(_moment_home(), "discipline")
+
+
+def _moment_file(name):
+    """(persona list, body) of `moments/<name>.md` for PO, or None: absent,
+    unreadable, no frontmatter, `moment:` not naming the file, persona not po,
+    or nothing left once the sections session start already carries for po are
+    dropped."""
+    if not MOMENT_NAME_RE.match(name):
+        return None
+    path = os.path.join(_moment_disc(), "moments", name + ".md")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        text = f.read(MOMENT_READ_MAX).decode("utf-8", "replace")
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 3)
+    if end < 0:
+        return None
+    fm = {}
+    for ln in text[4:end].split("\n"):
+        m = re.match(r"\A([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)\Z", ln)
+        if m:
+            fm[m.group(1)] = m.group(2).strip()
+    if fm.get("moment") != name:
+        return None
+    if "po" not in re.findall(r"[a-z]+", fm.get("persona", "")):
+        return None
+    hot = set()   # `hot_for: {shared: [po, …]}` — headings whose section po's session start carries
+    for k, ps in re.findall(r"([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]", fm.get("hot_for", "")):
+        if "po" in re.findall(r"[a-z]+", ps):
+            hot.add(k.lower())
+    out, skip = [], False
+    for ln in text[end + 5:].split("\n"):
+        if ln.startswith("## "):
+            skip = ln[3:].strip().lower() in hot
+        if not skip:
+            out.append(ln)
+    body = "\n".join(out).strip()
+    return body or None
+
+
+def _moment_dir(sid):
+    return os.path.join(_moment_home(), "run", "moments", sid)
+
+
+def _moment_cli():
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    for c in (os.path.join(hd, "..", "bin", "prdt"), os.path.join(hd, "..", "prdt"),
+              os.path.join(_moment_home(), "bin", "prdt")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _moment_mark(name, sid):
+    cli = _moment_cli()
+    if not cli:
+        return False
+    r = subprocess.run([sys.executable, cli, "moment", "mark", name, "--session", sid],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       timeout=MOMENT_MARK_TIMEOUT_S)
+    return r.returncode == 0
+
+
+def _moment_stage_read(sid):
+    try:
+        fd = os.open(os.path.join(_moment_dir(sid), MOMENT_STAGE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, 128).decode("utf-8", "replace").strip()
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+
+
+def _moment_stage_write(sid, key):
+    d = _moment_dir(sid)
+    if os.path.islink(d) or not os.path.isdir(d):
+        return
+    fd = os.open(os.path.join(d, MOMENT_STAGE_FILE),
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, (key + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _moment_open_count(root):
+    """Open tickets across every tickets home; None when any read fails."""
+    n = 0
+    try:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = [os.path.join(tickets_root, v) for v in sorted(os.listdir(tickets_root))
+                         if MOMENT_VERSION_RE.match(v) and os.path.isdir(os.path.join(tickets_root, v))]
+            except FileNotFoundError:
+                continue
+            for vd in vdirs:
+                for fn in os.listdir(vd):
+                    if not (fn.endswith(".md") and MOMENT_TICKET_RE.match(fn[:-3])):
+                        continue
+                    with open(os.path.join(vd, fn), errors="replace") as f:
+                        head = f.read(600)
+                    ms = re.search(r"^status:\s*(\S+)", head, re.M)
+                    if ms and ms.group(1) == "open":
+                        n += 1
+    except Exception:
+        return None
+    return n
+
+
+def _moment_stage_key():
+    """Stage key the `stage` moment compares against the session's last one:
+    the po-state stage, `|no-open` appended while no ticket is open."""
+    with open(state_path) as f:
+        st_ = json.load(f)
+    stg = st_.get("stage") if isinstance(st_, dict) else None
+    if stg not in MOMENT_STAGES:
+        return None
+    n = _moment_open_count(os.path.dirname(os.path.dirname(state_path)))
+    return stg + ("|no-open" if n == 0 else "")
+
+
+def _moment_tool_text(ev_):
+    """The tool's response as one bounded string."""
+    r = ev_.get("tool_response")
+    if not isinstance(r, str):
+        r = json.dumps(r, ensure_ascii=False) if r is not None else ""
+    return r[:MOMENT_RESP_MAX]
+
+
+def _moment_ticket_text(ev_, cmd, path):
+    """Text of the ticket a dispatch-moment tool call touched, '' when none found."""
+    root = os.path.dirname(os.path.dirname(state_path))
+    if path:
+        try:
+            with open(path, errors="replace") as f:
+                return f.read(MOMENT_READ_MAX)
+        except OSError:
+            ti = ev_.get("tool_input")
+            c = ti.get("content") or ti.get("new_string") if isinstance(ti, dict) else None
+            return c if isinstance(c, str) else ""
+    ids = []
+    for t in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\b", (cmd or "") + "\n" + _moment_tool_text(ev_)):
+        if t not in ids and MOMENT_TICKET_RE.match(t):
+            ids.append(t)
+    for tid in ids[:5]:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = sorted(v for v in os.listdir(tickets_root) if MOMENT_VERSION_RE.match(v))
+            except OSError:
+                continue
+            for v in vdirs:
+                p = os.path.join(tickets_root, v, tid + ".md")
+                if os.path.isfile(p):
+                    with open(p, errors="replace") as f:
+                        return f.read(MOMENT_READ_MAX)
+    return ""
+
+
+def _moment_candidates(evname):
+    """Moments this event may carry, in order: [(name, always_check_mark)]."""
+    out = []
+    if evname == "UserPromptSubmit":
+        out.append("stage")
+        prompt = ev.get("prompt")
+        if isinstance(prompt, str) and prompt.startswith("<agent-message from="):
+            out.append("return")
+        return out
+    tool = ev.get("tool_name")
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    cmd = ti.get("command") if tool == "Bash" and isinstance(ti.get("command"), str) else ""
+    path = ti.get("file_path") if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str) else ""
+    if cmd and MOMENT_REPLY_CMD.search(cmd):
+        out.append("reply")
+    if (path and path.endswith("/.prdt/po-state.json")) or (cmd and "po-state" in cmd):
+        out.append("stage")
+    if (cmd and MOMENT_DISPATCH_CMD.search(cmd)) or (path and MOMENT_TICKET_PATH.search(path)):
+        out.append("dispatch")
+        out.append("rule-text")
+    return out
+
+
+def moment_ctx(evname):
+    """The moment frames this event carries, joined, '' for none or on any failure."""
+    try:
+        mdir = os.path.join(_moment_disc(), "moments")
+        if not os.path.isdir(mdir) or not any(n.endswith(".md") and not n.startswith(".")
+                                              for n in os.listdir(mdir)):
+            return ""
+        sid = ev.get("session_id")
+        if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
+            return ""
+        if evname == "UserPromptSubmit" and ev.get("agent_type") not in (None, "", "prdt-po"):
+            return ""
+        out = []
+        ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+        cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
+        path = ti.get("file_path") if isinstance(ti.get("file_path"), str) else ""
+        for name in _moment_candidates(evname):
+            try:
+                key = None
+                if name == "stage":
+                    key = _moment_stage_key()
+                    if key is None or _moment_stage_read(sid) == key:
+                        continue
+                elif os.path.lexists(os.path.join(_moment_dir(sid), name)):
+                    continue
+                if name == "rule-text":
+                    tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
+                    if not (re.search(r"^feature:\s*discipline\s*$", tt[:1500], re.M)
+                            or MOMENT_RULE_BODY.search(tt)):
+                        continue
+                body = _moment_file(name)
+                if not body or not _moment_mark(name, sid):
+                    continue
+                if key is not None:
+                    _moment_stage_write(sid, key)
+                out.append("[prdt moment %s]\n%s" % (name, body))
+            except Exception:
+                continue
+        return "\n".join(out)
+    except Exception:
+        return ""
 
 
 # project root: walk the WHOLE ancestor chain from the event cwd and take the
@@ -1495,6 +1765,10 @@ if os.path.exists(flags_path):
             "(per-prompt cap, or a queue entry whose shape did not match — `.prdt/` is "
             "project-local, so an off-shape entry is dropped rather than rendered)."
         )
+
+_moment_text = moment_ctx("UserPromptSubmit")
+if _moment_text:
+    lines.append(_moment_text)
 
 print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
