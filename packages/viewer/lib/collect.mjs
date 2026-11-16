@@ -575,7 +575,7 @@ export function isContainedArtifactPath(repoRoot, bucket, relPath, artifactsRoot
 /**
  * @returns {{ entries: Array<{fields:object, inlined:boolean, body?:string}> }}
  */
-export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot)) {
+export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot), { line = null } = {}) {
   // T-1104: `docs/<product>/artifacts` in the product layout.
   const artifactsRel = layout.relDir('artifacts')
   const manifestPath = path.join(repoRoot, artifactsRel, 'manifest.json')
@@ -606,7 +606,9 @@ export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot)) 
       if (isMd && !unreadable) body = fs.readFileSync(relFsPath, 'utf8')
     }
     entries.push({
-      fields,
+      // T-1576: an added product's own manifest (product layout) is keyed `<line>/<bucket>`, the same key a legacy release line's rows already carry in the home manifest.
+      fields: line ? { ...fields, bucket: `${line}/${bucket}` } : fields,
+      ...(line ? { ownManifest: true } : {}),
       diskRel: `${artifactsRel}/${bucket}/${fields.path}`,
       inlined: isMd && body !== undefined,
       bytes,
@@ -992,7 +994,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     wiki: collectWiki(repoRoot, layout),
     features: collectFeatures(repoRoot, layout),
     featureTaxonomy: collectFeatureTaxonomy(repoRoot),
-    artifacts: collectArtifacts(repoRoot, layout),
+    artifacts: collectAllArtifacts(repoRoot, layout, lineNames),
     releases: collectReleases(repoRoot),
     toolVersion: collectToolVersion(toolRoot),
     discipline: collectDiscipline(repoRoot, disciplineRoot === undefined ? undefined : { disciplineRoot }),
@@ -1006,6 +1008,20 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     projectRoot: realRootOrNull(repoRoot),
     editors: { vscode: detectVsCode() },
   }
+}
+
+/** T-1576: the home product's artifacts, plus — in the product layout, where each product keeps its own `docs/<product>/artifacts` — every added product's, under `<line>/` bucket keys. */
+function collectAllArtifacts(repoRoot, layout, lineNames) {
+  const home = collectArtifacts(repoRoot, layout)
+  if (layout.layout !== 'product') return home
+  const entries = [...home.entries]
+  const files = new Set(home.files)
+  for (const name of lineNames) {
+    const own = collectArtifacts(repoRoot, createDocsLayout(repoRoot, name), { line: name })
+    entries.push(...own.entries)
+    for (const f of own.files) files.add(f)
+  }
+  return { entries, files: [...files].sort() }
 }
 
 function realRootOrNull(repoRoot) {
