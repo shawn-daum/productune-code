@@ -374,22 +374,23 @@ try:
 except Exception:
     _pl = None
 
-# T-1514 / T-1518: which tickets are 자투리 records is judged ONCE, in prdt_lanes.py
-# (`is_jatturi_record`); this script only takes the ids it returns (`jatturi_record_ids`) and
-# leaves them out of the version and stage counts. It never reads a `lane:` line itself.
-# Without python's prdt_lanes (module missing or throwing) nothing can be judged, so NOTHING is
-# excluded: the total then counts a 자투리 record ticket, one higher than the schedule and the
-# viewer show. That is the only difference, and it ends the moment the module loads.
-def jatturi_ids():
+# T-1514 / T-1518: which ticket FILES count as work is judged ONCE, in prdt_lanes.py
+# (`work_ticket_paths`: first file per id, open|done, not a 자투리 record); this script counts a file
+# in the version and stage totals only when its path is listed. It reads no `id:` and no `lane:`.
+# Without python's prdt_lanes (module missing or throwing) nothing can be asked, so WORK_PATHS is
+# None and NOTHING is excluded: the total then counts a 자투리 record ticket (and a shadowed
+# duplicate), above the schedule and the viewer. That is the only difference, and it ends the
+# moment the module loads.
+def work_paths():
     if _pl is None:
-        return set()
+        return None
     try:
-        return set(_pl.jatturi_record_ids(root))
+        return set(_pl.work_ticket_paths(root))
     except Exception:
-        return set()
+        return None
 
 
-JATTURI_IDS = jatturi_ids()
+WORK_PATHS = work_paths()
 
 
 def stage_of_type(t):
@@ -588,7 +589,7 @@ def scan(base, row):
             if s not in ("done", "open"):
                 continue
             # T-1514: the `lane: 자투리` record is no work — never in the version or stage counts
-            if is_current and fn[:-3] not in JATTURI_IDS:
+            if is_current and (WORK_PATHS is None or os.path.relpath(os.path.join(dpath, fn), root) in WORK_PATHS):
                 row["vtotal"] += 1
                 row["vdone"] += s == "done"
                 stg = ticket_stage_of(row, head)

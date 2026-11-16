@@ -810,7 +810,7 @@ export function pageIdentityOf(data) {
   const toolVersion = data.toolVersion || ''
   const idle = stage === 'idle' || !version
   if (idle) return { project, version, stage, idle, toolVersion, card: null }
-  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isJatturiRecord(data, t))
+  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isNotWork(data, t))
   const seg = stageSegments(currentTickets, data.stageHistory).find((x) => x.stage === stage)
   const stageDone = seg ? seg.tickets.filter((t) => t.done).length : 0
   const stageTotal = seg ? seg.tickets.length : 0
@@ -1297,10 +1297,10 @@ export const LINE_SECTIONED_STORES = ['home', 'prd', 'ticket', 'feature', 'artif
  */
 export function lineViews(data) {
   if (!Array.isArray(data.lines) || data.lines.length === 0) return []
-  const home = { jatturiRecords: data.jatturiRecords, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
+  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
   return [
     home,
-    ...data.lines.map((l) => ({ jatturiRecords: data.jatturiRecords, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
+    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
   ]
 }
 
@@ -2594,14 +2594,16 @@ function homeEnvGroup(data, v, hasLines) {
  * @param {Array} currentTickets current-version tickets (any status)
  * @returns {{done: number, total: number}}
  */
-/** T-1518: is this ticket a 자투리 lane record? The judge lives in prdt_lanes.py (`is_jatturi_record`); collect.mjs hands
- *  its result here as `jatturiRecords` (ticket ids) and this only looks the id up — no `lane:` value is read, no rule
- *  repeated. `source` = anything carrying `jatturiRecords` (`data`, a line view). No result (python3 absent) = nothing
- *  excluded. A record is no work; its `deps` are the 자투리 tickets. */
-export function isJatturiRecord(source, t) {
-  const ids = source && Array.isArray(source.jatturiRecords) ? source.jatturiRecords : []
-  const id = t && t.frontmatter ? t.frontmatter.id : undefined
-  return typeof id === 'string' && ids.includes(id)
+/** T-1518: is this open|done ticket left out of the work count? The judge lives in prdt_lanes.py
+ *  (`work_ticket_paths`: first file per id, open|done, not a 자투리 record); collect.mjs hands its result here as
+ *  `workPaths` (repo-relative paths) and this only looks the ticket's file up by `rel` — no `lane:` value and no id is
+ *  read, no rule repeated. `source` = anything carrying `workPaths` (`data`, a line view). No result (python3 absent)
+ *  = nothing excluded. A 자투리 record is no work; its `deps` are the 자투리 tickets. */
+export function isNotWork(source, t) {
+  const paths = source && Array.isArray(source.workPaths) ? source.workPaths : null
+  if (!paths) return false
+  const status = t && t.frontmatter ? t.frontmatter.status : undefined
+  return (status === 'open' || status === 'done') && !paths.includes(t.rel)
 }
 
 export function versionProgressCounts(currentTickets) {
@@ -2851,7 +2853,7 @@ function homeDeployHead(data) {
 
 function homeProgressBody(data) {
   // T-1514: the `lane: 자투리` record is no work — never a square, a count or a graph node
-  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isJatturiRecord(data, t))
+  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isNotWork(data, t))
   return `<div class="dash-card">
 <div class="dash-card-title">${svgIcon(STORE_ICON_PATHS.home, 14)} <span>${HOME.working}</span></div>
 ${homeDeployHead(data)}
@@ -2898,7 +2900,7 @@ function idleLastVersionHtml(v) {
   const closed = lastClosedId(v)
   if (!closed) return ''
   // T-1524: the `lane: 자투리` record is no work — not in this card's count either
-  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isJatturiRecord(v, t))
+  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isNotWork(v, t))
   const lanes = (Array.isArray(v.closedLanes) ? v.closedLanes : []).filter((l) => l.linked)
   const laneRows = lanes
     .map((l) => {

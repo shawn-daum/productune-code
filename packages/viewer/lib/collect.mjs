@@ -725,22 +725,22 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
 }
 
 /**
- * T-1518: the ids of the 자투리 record tickets — what `prdt_lanes.jatturi_record_ids` (the ONE judge) returns.
- * The viewer never reads a `lane:` line itself; it subtracts these ids from its counts. Without python3 or the
- * module nothing can be judged, so `[]` and nothing is excluded (a 자투리 record ticket then counts, one higher
- * than the schedule shows; the statusline falls back the same way).
- * @returns {string[]}
+ * T-1518: the ticket FILES the schedule counts as work — `prdt_lanes.work_ticket_paths` (the ONE judge: first file
+ * per id, open|done, not a 자투리 record), as repo-relative paths. The viewer reads no `lane:` and no id for this; it
+ * counts a ticket only when its `rel` is listed. Without python3 or the module nothing can be asked: `null`, nothing
+ * is excluded (a 자투리 record ticket then counts, above the schedule; the statusline falls back the same way).
+ * @returns {string[] | null}
  */
-export function collectJatturiRecords(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
-  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return []
-  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.jatturi_record_ids(sys.argv[1])))'
+export function collectWorkPaths(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return null
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.work_ticket_paths(sys.argv[1])))'
   try {
     const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
-    if (r.status !== 0) return []
-    const ids = JSON.parse(r.stdout)
-    return Array.isArray(ids) ? ids.filter((x) => typeof x === 'string') : []
+    if (r.status !== 0) return null
+    const paths = JSON.parse(r.stdout)
+    return Array.isArray(paths) ? paths.filter((x) => typeof x === 'string') : null
   } catch {
-    return []
+    return null
   }
 }
 
@@ -986,7 +986,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     prd: homePrd,
     tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
     lanes: collectLanes(repoRoot),
-    jatturiRecords: collectJatturiRecords(repoRoot),
+    workPaths: collectWorkPaths(repoRoot),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
     wiki: collectWiki(repoRoot, layout),
