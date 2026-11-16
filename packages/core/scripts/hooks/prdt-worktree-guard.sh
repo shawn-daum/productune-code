@@ -199,7 +199,8 @@ if [ "$route" = 0 ]; then
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
       case "$EV" in *push*|*merge*|*vercel*|*netlify*) route=1 ;; esac
       # T-1558: the git moment (add . / bare stash / commit message form / root status)
-      case "$EV" in *git\ *) route=1 ;; esac ;;
+      # word-start `git ` only (not `digit `, `legit `); a JSON `\n` / `\t` escape before it counts as a boundary
+      case "$EV" in *'\n'git\ *|*'\t'git\ *|*[!A-Za-z0-9_.-]git\ *) route=1 ;; esac ;;
   esac
 fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
@@ -1647,11 +1648,12 @@ def deploy_shape(name, args, ecwd, heads):
 # risk (a false deny blocks every session), so each rule fires only on an exact shape and anything the
 # parser cannot read (a `$(…)` message with no heredoc body, a `-m` it cannot find) is allowed.
 GIT_NOTICES = []
+GIT_MSG_SEEN = {}
 GIT_RULE_ADD = ("[prdt git] denied `git add {what}`: stage explicitly. Rule: stage explicitly — never "
                 "`git add .` / `git add -A`. Next: `git add <path> …` naming each file.")
 GIT_RULE_STASH = ("[prdt git] denied bare `git stash{what}`: the stash stack is shared across worktrees and "
-                  "sessions. Rule: never bare `git stash` / `git stash pop` — a WIP commit, or "
-                  "`git stash push -u -m <tag>` · `apply <sha>`.")
+                  "sessions. Rule: never bare `git stash` / `git stash pop` — a WIP commit (e.g. "
+                  "`chore: wip`), or `git stash push -u -m <tag>` · `apply <sha>`.")
 GIT_RULE_MSG = ("[prdt git] denied `git commit`: message `{msg}` is outside the format. Rule: message "
                 "`feat:|fix:|refactor:|docs:|chore:|test: <what>`, plus `(T-NNN)` when a ticket applies; "
                 "refactor commits and behavior commits stay separate. Next: re-run with e.g. `fix: <what> (T-NNN)`.")
@@ -1686,7 +1688,15 @@ def commit_subject(rest, raw_cmd):
     if val is None:
         return None
     if "$" in val or "`" in val:
-        m = re.search(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", raw_cmd or "", re.S)
+        # bind to THIS commit's own `-m "$(cat <<TAG … TAG)"`: the n-th message opened by `$(` / backtick in the
+        # command, n = how many such commits were judged before (a later commit never reads an earlier heredoc)
+        n = GIT_MSG_SEEN.get(raw_cmd, 0)
+        GIT_MSG_SEEN[raw_cmd] = n + 1
+        opens = list(re.finditer(r"(?<![\w-])(?:-[a-zA-Z]*m|--message)(?:=|[ \t]+)?[\"']?(?:\$\(|`)", raw_cmd or ""))
+        if n >= len(opens):
+            return None
+        m = re.match(r"[ \t]*cat[ \t]+<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b",
+                     (raw_cmd or "")[opens[n].end():], re.S)
         if not m:
             return None
         val = m.group(3)
@@ -1698,6 +1708,10 @@ def commit_subject(rest, raw_cmd):
 
 def git_rules(sub, rest, repo, raw_cmd):
     if any(a in ("-h", "--help") for a in rest):
+        return
+    # the rules bind prdt projects only: the target repo (after -C / --work-tree) must sit under a
+    # `.prdt/po-state.json` root; a scratch repo or any other repo — and a target that cannot be resolved — passes
+    if not repo or find_root(repo) is None:
         return
     if sub == "add":
         if any(a in ("-n", "--dry-run") for a in rest):

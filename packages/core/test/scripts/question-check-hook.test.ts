@@ -1494,6 +1494,30 @@ describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
     }
     expect(ask(os.tmpdir())).toBe('')
   })
+  test('denied from cwd inside a tracks/T-NNN worktree for every persona; silent for a track outside a project; other walks keep the boundary', () => {
+    const proj = makeProject({} as Store)
+    const track = path.join(proj.proj, 'tracks', 'T-1558')
+    const sub = path.join(track, 'packages')
+    fs.mkdirSync(sub, { recursive: true })
+    fs.writeFileSync(path.join(track, '.git'), 'gitdir: /nowhere\n')
+    const plain = JSON.parse(ask(proj.proj, 'prdt-po')).hookSpecificOutput.permissionDecisionReason
+    for (const cwd of [track, sub]) {
+      for (const a of ['prdt-po', 'prdt-developer', 'prdt-qa', 'prdt-designer', 'general-purpose', undefined]) {
+        const j = JSON.parse(ask(cwd, a))
+        expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
+        expect(j.hookSpecificOutput.permissionDecisionReason).toBe(plain)
+      }
+    }
+    // outside any project: a bare track-shaped worktree stays silent
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-track-out-'))
+    const t2 = path.join(out, 'tracks', 'T-1558')
+    fs.mkdirSync(t2, { recursive: true })
+    fs.writeFileSync(path.join(t2, '.git'), 'gitdir: /nowhere\n')
+    expect(ask(t2, 'prdt-developer')).toBe('')
+    fs.rmSync(out, { recursive: true, force: true })
+    // boundary unchanged for the PO Stop path: a track cwd is still not the project root
+    expect(runHook({ hook_event_name: 'Stop', agent_type: 'prdt-po', cwd: track })).toBe('')
+  })
   test('manifest registers AskUserQuestion on PreToolUse', () => {
     const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
     expect(m.registrations.some((r: any) => r.event === 'PreToolUse' && r.matcher === 'AskUserQuestion' && r.hooks.includes('prdt-question-check.sh'))).toBe(true)

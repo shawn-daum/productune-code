@@ -325,7 +325,7 @@ def read_event():
     return ev if isinstance(ev, dict) else None
 
 
-def project_root(cwd):
+def project_root(cwd, cross_tracks=False):
     # OUTERMOST dir holding .prdt/po-state.json, physical path first (T-484/T-493),
     # the same walk prdt-user-prompt.sh and prdt-post-dispatch.sh make.
     d = os.path.realpath(cwd or os.getcwd())
@@ -334,7 +334,8 @@ def project_root(cwd):
         if os.path.isfile(os.path.join(d, ".prdt", "po-state.json")):
             root = d
         # T-1112: a track worktree (tracks/T-NNN, .git is a file) is a project boundary
-        if (os.path.isfile(os.path.join(d, ".git")) and os.path.basename(os.path.dirname(d)) == "tracks"
+        # T-1558: only the AskUserQuestion deny (cross_tracks) walks on through it, so workers in a worktree get the rule
+        if (not cross_tracks and os.path.isfile(os.path.join(d, ".git")) and os.path.basename(os.path.dirname(d)) == "tracks"
                 and re.match(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z", os.path.basename(d))):  # T-1298: T-NNN or T-<PREFIX>-<n>
             root = None
             break
@@ -1170,7 +1171,7 @@ def main():
     event = ev.get("hook_event_name")
     if event == "PreToolUse":
         # T-1558: no persona calls AskUserQuestion — deny with the rule, inside a prdt project only
-        if ev.get("tool_name") == "AskUserQuestion" and project_root(ev.get("cwd")):
+        if ev.get("tool_name") == "AskUserQuestion" and project_root(ev.get("cwd"), cross_tracks=True):
             sys.stdout.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": ASK_TOOL_DENY}}))

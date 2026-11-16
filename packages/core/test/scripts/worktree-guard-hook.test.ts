@@ -669,7 +669,7 @@ describe.skipIf(!PY)('T-1558 — git moment', () => {
   const metaSplit = () => { fs.mkdirSync(path.join(root, '.prdt', 'meta.git'), { recursive: true }); fs.writeFileSync(path.join(root, '.prdt', 'meta.git', 'HEAD'), 'ref: refs/heads/main') }
 
   test('G1: git add . / -A / --all denied for PO and worker, rule in the text', () => {
-    for (const c of ['git add .', 'git add -A', 'git add -Av', 'git add --all', 'cd /tmp && git add .', 'git -C . add .']) {
+    for (const c of ['git add .', 'git add -A', 'git add -Av', 'git add --all', 'cd code && git add .', 'git -C . add .']) {
       expect(denied(asPo(c))).toContain('never `git add .` / `git add -A`')
       expect(denied(asDev(c))).toContain('never `git add .` / `git add -A`')
     }
@@ -685,6 +685,41 @@ describe.skipIf(!PY)('T-1558 — git moment', () => {
     for (const c of ['git commit -m "fix: a thing (T-1)"', 'git commit -am "feat(x): y"', 'git commit -m "$(cat <<\'EOF\'\nchore: ok\n\nbody\nEOF\n)"',
       'git commit --amend --no-edit', 'git commit -m "Merge branch x"', 'git commit -F msg.txt', 'git commit -m "$(cat msg.txt)"'])
       expect(asPo(c)).toBe('')
+  })
+  test('stash deny text names the WIP-commit form the format rule allows', () => {
+    expect(denied(asPo('git stash'))).toContain('`chore: wip`')
+  })
+  test('scope: a scratch repo or any other repo is never denied; another prdt project is', () => {
+    const other = path.join(sb, 'other'); const proj2 = path.join(sb, 'proj2')
+    for (const d of [other, path.join(proj2, '.prdt')]) fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(proj2, '.prdt', 'po-state.json'), '{}')
+    for (const r of [scratch, other]) {
+      for (const c of [`git -C ${r} commit -m "wip stuff"`, `cd ${r} && git commit -m "wip stuff"`, `git -C ${r} add .`, `git -C ${r} stash`,
+        `git --work-tree=${r} commit -m "wip stuff"`])
+        expect(asPo(c)).toBe('')
+    }
+    expect(asPo('git commit -m "wip stuff"', scratch)).toBe('')
+    expect(asPo('git add .', other)).toBe('')
+    expect(denied(asPo(`git -C ${proj2} commit -m "wip stuff"`))).toContain('outside the format')
+    expect(denied(asPo('git commit -m "wip stuff"', path.join(root, 'tracks', 'T-9')))).toContain('outside the format')
+  })
+  test('commit subject binds to its own -m heredoc; generated prefixes pass, lowercase merge:/revert: denied', () => {
+    const hd = (tag: string, body: string) => `git commit -m "$(cat <<'${tag}'\n${body}\n${tag}\n)"`
+    // false deny: an earlier unrelated heredoc must not be read as the message
+    expect(asPo(`cat <<'X' > f.txt\nnot a message\nX\n${hd('EOF', 'fix: ok')}`)).toBe('')
+    // two commits: the second is the bad one (false allow before), and the reverse
+    expect(denied(asPo(`${hd('A', 'fix: ok')} && ${hd('B', 'wip bad')}`))).toContain('outside the format')
+    expect(denied(asPo(`${hd('A', 'wip bad')} && ${hd('B', 'fix: ok')}`))).toContain('outside the format')
+    expect(asPo(`${hd('A', 'fix: ok')} && ${hd('B', 'chore: ok')}`)).toBe('')
+    // a non-heredoc $(…) commit before a heredoc one does not shift the binding
+    expect(denied(asPo(`git commit -m "$(cat msg.txt)" && ${hd('B', 'wip bad')}`))).toContain('outside the format')
+    for (const m of ['Merge branch x', 'Revert "x"', 'fixup! a', 'squash! a', 'amend! a']) expect(asPo(`git commit -m '${m}'`)).toBe('')
+    for (const m of ['merge: x', 'revert: x']) expect(denied(asPo(`git commit -m '${m}'`))).toContain('outside the format')
+  })
+  test('pre-filter: word-start git routes, "digit " / "legit " do not', () => {
+    expect(asPo('echo digit add . legit stash')).toBe('')
+    expect(denied(asPo('cd code && git add .'))).toContain('stage explicitly')
+    expect(denied(asPo('echo a\ngit add .'))).toContain('stage explicitly')
   })
   test('the allow list is untouched', () => {
     for (const c of ['git add a.ts b.ts', 'git add -u', 'git add -n .', 'git stash push -u -m tag', 'git stash apply abc123', 'git stash list',
