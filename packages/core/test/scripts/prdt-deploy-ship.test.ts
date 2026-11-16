@@ -28,6 +28,10 @@ const GH_STUB = `#!/bin/bash
 set -u
 echo "$*" >> "$GH_STUB_LOG"
 if [ "$1 $2" = "pr list" ]; then cat "$GH_STUB_LIST"; exit 0; fi
+if [ "$1 $2" = "repo view" ]; then
+  [ "\${GH_STUB_AUTODEL:-false}" = unreadable ] && { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
+  echo "{\\"deleteBranchOnMerge\\":\${GH_STUB_AUTODEL:-false}}"; exit 0
+fi
 if [ "$1 $2" = "pr merge" ]; then
   [ -n "\${GH_STUB_FAIL:-}" ] && { echo "GraphQL: Pull request is not mergeable" >&2; exit 1; }
   head=$(git --git-dir="$GH_STUB_BARE" rev-parse refs/heads/dev)
@@ -261,5 +265,76 @@ describe('prdt deploy merge (T-1563)', () => {
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('is not an ancestor of')
     expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+  }, T)
+})
+
+// A deploy that stopped half way: main landed, the tag did not. The re-run sends the tag only.
+describe('prdt deploy resume and the dev branch (T-1563)', () => {
+  const HOOK = '#!/bin/sh\nwhile read l ls r rs; do\n  case "$r" in\n' +
+    '    refs/tags/*) [ -n "${BLOCK_TAGS:-}" ] && { echo "tag push blocked" >&2; exit 1; } ;;\n' +
+    '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; } ;;\n' +
+    '  esac\ndone\nexit 0\n'
+  const hook = (p: P) => fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'), HOOK, { mode: 0o755 })
+  const merges = (p: P) => fs.readFileSync(p.ghLog, 'utf8').split('\n').filter(l => l.startsWith('pr merge')).length
+
+  test('merge: PR merged but tag refused → re-run tags main only (no gh merge); a local tag on another tree refuses; then R1', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    hook(p)
+    const r = cli(p, ['deploy', 'merge', 'T-9'], { BLOCK_TAGS: '1' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('merged PR #7 (main')
+    expect(r.err).toContain('tag v1.2 push refused')
+    const main = remoteRef(p, 'refs/heads/main')!
+    expect(tree(p, main)).toBe(tree(p, p.dev))
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
+    git(p.root, ['tag', '-f', 'v1.2', p.base])   // the leftover local tag moved to another tree
+    const bad = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(bad.code).not.toBe(0)
+    expect(bad.err).toContain('local tag v1.2 has tree')
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
+    git(p.root, ['tag', '-d', 'v1.2'])
+    const ok = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    expect(ok.out).toContain('resumed: tag only')
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(main)
+    expect(remoteRef(p, 'refs/heads/main')).toBe(main)
+    expect(merges(p)).toBe(1)
+    const again = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(again.code).not.toBe(0)
+    expect(again.err).toContain('T-9 already shipped as tag v1.2 on the remote')
+  }, T)
+
+  test('push: main landed but tag refused → re-run sends the tag only, no main push (passes a main-blocking policy)', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    hook(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1', ALLOW_MAIN_PUSH: '1', BLOCK_TAGS: '1' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('tag v1.2 push refused')
+    expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
+    const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1' })   // a main push now would be blocked
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    expect(ok.out).toContain('resumed: tag only')
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+  }, T)
+
+  test('merge refuses when the repo auto-deletes head branches (dev would go) or the setting cannot be read', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_AUTODEL: 'true' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('merging the dev→main PR would delete dev')
+    expect(r.err).toContain('nothing sent')
+    const u = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_AUTODEL: 'unreadable' })
+    expect(u.code).not.toBe(0)
+    expect(u.err).toContain('setting could not be read (HTTP 403: Resource not accessible)')
+    expect(merges(p)).toBe(0)
+    expect(remoteRefs(p)).toBe(before)
+    expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('delete-branch')
   }, T)
 })

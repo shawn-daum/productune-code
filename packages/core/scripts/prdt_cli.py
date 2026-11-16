@@ -18941,9 +18941,14 @@ def cmd_deploy_ship(args):
     have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{tree}}"])
     if have.returncode == 0 and have.stdout.strip() != tree:
         _ship_die(act, f"local tag {tag} has tree {have.stdout.strip()[:8]}, not {tid}'s target tree {tree[:8]} — nothing sent")
-    if act == "push":
-        heads = _ship_remote_heads(croot, act, ["main"])
-        mo = heads.get("main")
+    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" else ["main", "dev"])
+    mo = heads.get("main")
+    if mo and _target_tree(croot, mo) == tree:
+        # T-1563 resume: an earlier run landed main (merge or push) and stopped before its tag reached origin
+        # (place_target_check above already refused once the tag is there, R1). main holds the target content,
+        # so the one step left is the tag on main's commit — no main push, no gh call.
+        main_now, how = mo, f"main {mo[:8]} already holds the target tree (resumed: tag only)"
+    elif act == "push":
         if mo and mo != oid and _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
             _ship_die(act, f"origin/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the push would not "
                            f"fast-forward — nothing sent")
@@ -18952,8 +18957,7 @@ def cmd_deploy_ship(args):
             _ship_die(act, f"main push refused ({_ship_tail(p)}) — nothing sent")
         main_now, how = oid, f"pushed {oid[:8]} to main"
     else:
-        heads = _ship_remote_heads(croot, act, ["main", "dev"])
-        do, mo = heads.get("dev"), heads.get("main")
+        do = heads.get("dev")
         if do != oid:
             _ship_die(act, f"origin/dev is {do[:8] if do else 'absent'}, not {tid}'s target {oid[:8]} — nothing sent")
         if not mo:
@@ -18971,6 +18975,21 @@ def cmd_deploy_ship(args):
                                       timeout=_SHIP_NET_S, stdin=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError) as e:
                 return subprocess.CompletedProcess(a, 1, "", str(e))
+        # dev is the residence branch and the PR's head. `gh pr merge` is run without --delete-branch, so gh
+        # itself deletes nothing; but a repo with "automatically delete head branches" on would have GitHub
+        # delete dev at merge. Refuse (fail closed when the setting cannot be read) rather than warn: a
+        # deleted dev is noticed only after the deploy, and no warning can undo it.
+        d = run_gh(["repo", "view", "--json", "deleteBranchOnMerge"])
+        try:
+            autodel = json.loads(d.stdout).get("deleteBranchOnMerge") if d.returncode == 0 else None
+        except (ValueError, AttributeError):
+            autodel = None
+        if autodel is not False:
+            why = ("the repository deletes head branches on merge, so merging the dev→main PR would delete dev; "
+                   "turn off \"Automatically delete head branches\" in the repository settings"
+                   if autodel is True else f"the repository's delete-head-branch setting could not be read "
+                                           f"({_ship_tail(d)})")
+            _ship_die(act, f"{why} — nothing sent")
         r = run_gh(["pr", "list", "--base", "main", "--head", "dev", "--state", "open",
                     "--json", "number,headRefOid", "--limit", "100"])
         try:
