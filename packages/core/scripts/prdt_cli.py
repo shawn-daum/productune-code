@@ -22087,27 +22087,14 @@ def _wordlist_hook(root_hint):
                                              "additionalContext": text}}, ensure_ascii=False))
 
 
-def moment_file_sections(path):
-    """The `## ` sections (a list of lines each, heading first) after a moment
-    file's frontmatter — the same split `prdt-session-start.sh` makes."""
-    lines = Path(path).read_bytes().decode("utf-8").split("\n")
-    end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
-    secs, cur = [], None
-    for ln in lines[end + 1:]:
-        if ln.startswith("## "):
-            cur = [ln.rstrip()]; secs.append(cur)
-        elif cur is not None:
-            cur.append(ln.rstrip())
-    return secs
-
-
 _DOCS_WRITE_MOMENT = "docs-write"
 
 
 def _docs_write_moment(ev, root_hint):
     """T-1557 (T-1207 M7): the `docs-write` moment file's frame, once per session
     on the first Write/Edit under docs/** (tickets excluded — the ticket moment),
-    marked via `prdt moment mark`. None when no moment file is installed, the
+    claimed with `moment_mark(claim=True)` (O_EXCL: parallel first writes render it
+    once). The file is read by the session-start `--plan` registry only. None when no moment file is installed, the
     payload is not a first docs write, the writer's persona is not the moment's
     (the moment's `hot_for` sections already ride the other personas' session
     start), or the mark could not be written."""
@@ -22136,31 +22123,27 @@ def _docs_write_moment(ev, root_hint):
     who = agent[len("prdt-"):] if agent.startswith("prdt-") else ""
     if who not in DISCIPLINE_PERSONAS:
         return None
-    # cheap prefilter only (the plan below is the authority): a persona the file does
-    # not name never pays the plan run, and no mark exists for it to skip on.
-    if not re.search(r"(?m)^persona:[ \t]*[\"']?%s[\"']?[ \t]*$" % re.escape(who), mfile.read_bytes().decode("utf-8", "replace")):
-        return None
     mark = prdt_home() / "run" / "moments" / sid / _DOCS_WRITE_MOMENT
     try:
         os.lstat(mark)
         return None   # first arrival already rendered this session
     except FileNotFoundError:
         pass
-    # ONE reading of the moment file's frontmatter: the session-start hook's own
-    # `--plan` registry entry (moment · persona · hot_for · errors), never a second
-    # parser here. Only the `## ` section split below is read from the file.
+    # The ONE reader of the moment file is the session-start hook's `--plan` registry
+    # entry (moment · persona · hot · errors · sections); nothing here parses the file.
     plan = discipline_delivery_plan(droot, who)
     ent = next((m for m in (plan or {}).get("moments") or [] if m.get("moment") == _DOCS_WRITE_MOMENT), None)
-    if not ent or ent.get("errors") or ent.get("persona") != who:
+    if not ent or ent.get("errors") or ent.get("persona") != who or not isinstance(ent.get("sections"), list):
         return None
     hot = {str(h).lower() for h in ent.get("hot") or []}   # sections already hot for this persona
-    body = "\n\n".join("\n".join(sec).rstrip() for sec in moment_file_sections(mfile)
-                        if sec[0][3:].strip().lower() not in hot)
+    body = "\n\n".join("\n".join(sec).rstrip() for sec in ent["sections"]
+                        if sec and sec[0][3:].strip().lower() not in hot)
     if not body.strip():
         return None
     try:
-        cmd_moment(argparse.Namespace(name=_DOCS_WRITE_MOMENT, session=sid))
-    except SystemExit:
+        if not moment_mark(_DOCS_WRITE_MOMENT, sid, claim=True):
+            return None   # a parallel first write claimed the arrival (O_EXCL): it renders, this one stays silent
+    except MomentMarkError:
         return None   # unmarked would refire on every write: fall back to today's output
     return f"[prdt moment {_DOCS_WRITE_MOMENT}]\n{body}"
 

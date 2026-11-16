@@ -13,7 +13,7 @@ import path from 'path'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
@@ -865,63 +865,67 @@ describe('T-1557 — the docs-write moment rides prdt-wordlist-check.sh (T-1207 
   })
 })
 
-describe('T-1557 parity — the docs-write frame and the session-start --plan registry read moment files alike', () => {
-  const SESSION_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh')
-  const SCRIPTS = path.join(CORE_ROOT, 'scripts')
-  const PERSONAS = ['po', 'designer', 'developer', 'qa']
-  const good = fs.readFileSync(path.join(CORE_ROOT, 'test', 'fixtures', 'moments-docs-write.md'), 'utf-8')
-  const m1 = (name: string, persona: string, hot: string) =>
-    `---\nmoment: ${name}\npersona: ${persona}\nevent: PostToolUse\nhook: x.sh\nfires_on: "x"\nhot_for: ${hot}\n---\n## Skill\n- S\n\n## Shared\n- SH one\n- SH two\n\n## Done\n- D\n\n\n`
-  const cases: Record<string, string> = {
-    'docs-write': good,
-    'ticket': m1('ticket', 'po', '{shared: [designer, developer, qa], done: [designer, developer, qa]}'),
-    'dispatch': m1('dispatch', 'po', '{shared: [qa]}'),
-    'nohot': m1('nohot', 'po', '{}'),
-    'other-persona': m1('other-persona', 'developer', '{shared: [po]}'),
-    'nofm': 'no frontmatter\n## Skill\n- s\n',
-    'deep': `---\nmoment: deep\npersona: po\nevent: Stop\nhook: x.sh\nhot_for: {shared: ${'['.repeat(1000)}developer${']'.repeat(1000)}}\n---\n## Shared\n- s\n`,
-    'unterminated': '---\nmoment: unterminated\npersona: po\nevent: Stop\nhook: y.sh\nhot_for: {shared: [developer\n---\n## Shared\n- s\n',
-    'misnamed': m1('other', 'po', '{shared: [qa]}'),
-    'ghost-section': m1('ghost-section', 'po', '{missing: [qa]}'),
+describe('T-1557 — one parser, one claim, dev-identical without a moment file', () => {
+  const FILE = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-docs-write.md')
+  const BASE_REF = '39769da3'
+  const run = (payload: object, cliDir = path.join(prdtHome, 'bin')) => {
+    const r = spawnSync('python3', [path.join(cliDir, 'prdt'), 'wordlist', 'hook'], {
+      cwd: project, env: env(), input: JSON.stringify(payload), encoding: 'utf-8', timeout: subprocessTimeout('hook'),
+    })
+    return r.stdout ?? ''
   }
-  test('per file and persona: plan.hot headings are among our sections and plan.bytes equals our hot text bytes; any plan error → no frame', () => {
-    const h = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1557-parity-'))
-    try {
-      fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(h, 'discipline'), { recursive: true })
-      fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(h, 'doctrine.md'))
-      const md = path.join(h, 'discipline', 'moments')
-      fs.rmSync(md, { recursive: true, force: true })
-      fs.mkdirSync(md, { recursive: true })
-      for (const [n, body] of Object.entries(cases)) fs.writeFileSync(path.join(md, `${n}.md`), body)
-      fs.writeFileSync(path.join(md, 'Bad Name.md'), good)   // bad name: the plan reports it unread
-      const ours = (file: string) => JSON.parse(execFileSync('python3', ['-I', '-c',
-        'import sys,json; sys.path.insert(0, sys.argv[1]); import prdt_cli as c\n' +
-        'try: s=c.moment_file_sections(sys.argv[2])\nexcept Exception: s=None\n' +
-        'print(json.dumps(s))', SCRIPTS, file], { encoding: 'utf-8', timeout: subprocessTimeout('cli') }))
-      let compared = 0
-      for (const persona of PERSONAS) {
-        const plan = JSON.parse(execFileSync('bash', [SESSION_HOOK, '--plan', persona], {
-          encoding: 'utf-8', env: { ...process.env, PRDT_HOME: h }, stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
-        }))
-        expect(plan.moments_error).toBeNull()
-        for (const m of plan.moments) {
-          const file = path.join(md, path.basename(m.path))
-          if (m.errors.length) continue   // the frame uses the plan entry only when errors is empty — nothing to compare
-          const secs: string[][] | null = ours(file)
-          expect(secs, `${m.moment} parses for us`).not.toBeNull()
-          const heads = secs!.map((x) => x[0].slice(3).trim().toLowerCase())
-          for (const hh of m.hot) expect(heads, `${m.moment}/${persona}: plan.hot ${hh}`).toContain(String(hh).toLowerCase())
-          const hotText = secs!.filter((x) => m.hot.map((q: string) => q.toLowerCase()).includes(x[0].slice(3).trim().toLowerCase()))
-            .map((x) => { const b = [...x]; while (b.length && !b[b.length - 1].trim()) b.pop(); return b.join('\n') }).join('\n\n')
-          expect(Buffer.byteLength(hotText), `${m.moment}/${persona}: hot bytes`).toBe(m.bytes)
-          compared++
-        }
-        // the malformed cases the plan flags
-        const bad = Object.fromEntries(plan.moments.map((m: any) => [m.moment, m.errors.length > 0]))
-        for (const n of ['nofm', 'deep', 'unterminated', 'misnamed', 'ghost-section']) expect(bad[n === 'misnamed' ? 'misnamed' : n], n).toBe(true)
-        expect(plan.moments.some((m: any) => /Bad Name|Bad\\x20Name/.test(m.moment) && m.errors.length > 0)).toBe(true)
-      }
-      expect(compared).toBe(20)
-    } finally { fs.rmSync(h, { recursive: true, force: true }) }
+  const ev = (file: string, sid: string, agent = 'prdt-po') => ({
+    hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: project, session_id: sid, agent_type: agent,
+    tool_input: { file_path: file }, tool_response: {},
+  })
+  const mdir = () => path.join(prdtHome, 'discipline', 'moments')
+  const install = () => { fs.mkdirSync(mdir(), { recursive: true }); fs.copyFileSync(FILE, path.join(mdir(), 'docs-write.md')) }
+  beforeAll(() => {
+    fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(prdtHome, 'discipline'), { recursive: true })
+    fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(prdtHome, 'doctrine.md'))
+    fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh'), path.join(prdtHome, 'hooks', 'prdt-session-start.sh'))
+  })
+  afterAll(() => { fs.rmSync(mdir(), { recursive: true, force: true }) })
+
+  test('no moment file: hook output is byte-identical to dev 39769da3 (hit · clean · ticket · non-docs)', () => {
+    fs.rmSync(mdir(), { recursive: true, force: true })
+    const base = path.join(sandbox, 'base-bin')
+    fs.mkdirSync(base, { recursive: true })
+    copyPrdtCli(PRDT_CLI, path.join(base, 'prdt'))
+    fs.writeFileSync(path.join(base, 'prdt_cli.py'),
+      execFileSync('git', ['show', `${BASE_REF}:packages/core/scripts/prdt_cli.py`], { cwd: CORE_ROOT, maxBuffer: 1 << 28 }))
+    const files = [write('docs/artifacts/v1.0/b1.html', '<p>상태: 모름</p>\n'), write('docs/wiki/b2.md', 'ok\n'),
+      write('docs/tickets/v1.0/T-901.md', 'ok\n'), write('src-note.md', 'ok\n')]
+    for (const f of files) expect(run(ev(f, 's-b'))).toBe(run(ev(f, 's-b'), base))
+  })
+
+  test('the frame is the --plan registry entry\'s sections minus its hot sections — the moment file is not parsed here', () => {
+    install()
+    const plan = JSON.parse(execFileSync('bash', [path.join(prdtHome, 'hooks', 'prdt-session-start.sh'), '--plan', 'po'], {
+      encoding: 'utf-8', env: env(), stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
+    }))
+    const ent = plan.moments.find((m: any) => m.moment === 'docs-write')
+    const want = ent.sections.map((x: string[]) => x.join('\n').trimEnd()).join('\n\n')
+    const out = JSON.parse(run(ev(write('docs/wiki/p1.md', 'ok\n'), 's-plan'))).hookSpecificOutput.additionalContext
+    expect(out).toBe(`[prdt moment docs-write]\n${want}`)
+    const src = fs.readFileSync(PRDT_CLI.replace(/prdt$/, 'prdt_cli.py'), 'utf-8')
+    expect(src).not.toContain('def moment_file_sections')
+  })
+
+  test('parallel first docs writes: exactly one renders the frame (claim, exit 0 / 3)', async () => {
+    install()
+    const f = write('docs/wiki/race.md', 'ok\n')
+    const spawnOne = () => new Promise<string>((resolve) => {
+      const c = spawn('python3', [path.join(prdtHome, 'bin', 'prdt'), 'wordlist', 'hook'], { cwd: project, env: env() })
+      let o = ''
+      c.stdout.on('data', (d) => { o += d })
+      c.on('close', () => resolve(o))
+      c.stdin.end(JSON.stringify(ev(f, 's-race')))
+    })
+    const outs = await Promise.all(Array.from({ length: 6 }, spawnOne))
+    expect(outs.filter((o) => o.includes('[prdt moment docs-write]')).length).toBe(1)
+    expect(fs.readFileSync(path.join(prdtHome, 'run', 'moments', 's-race', 'docs-write'), 'utf-8')).toMatch(/^\d{4}-/)
+    const cli = (extra: string[]) => spawnSync('python3', [path.join(prdtHome, 'bin', 'prdt'), 'moment', 'mark', 'docs-write', '--session', 's-race', ...extra], { env: env() }).status
+    expect(cli(['--claim'])).toBe(3)
   })
 })

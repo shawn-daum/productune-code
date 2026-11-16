@@ -830,10 +830,13 @@ if mode == "plan":
                            for p in parts[slots:] for pc in p],
            "oversized": oversized,
            # T-1552 moments column: every registered moment, `hot` = the sections
-           # this persona carries at session start (empty = left out), `bytes` theirs
+           # this persona carries at session start (empty = left out), `bytes` theirs;
+           # `sections` = the `## ` sections as this parser split them (T-1557: a
+           # hook rendering a moment reads its frame from here, never a second parse)
            "moments": [{"moment": m["moment"], "path": shown(m["path"]), "persona": m["persona"], "event": m["event"],
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
-                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"]} for m in moments],
+                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
+                        "sections": m["sections"]} for m in moments],
            "moments_error": moments_error}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
