@@ -4,7 +4,8 @@
 // the generated page.
 import { describe, it, expect } from 'vitest'
 import { renderPage, TEMPLATE_CSS, buildAnchors } from '@productune/viewer/lib/render.mjs'
-import { collectPrdGatePath } from '@productune/viewer/lib/collect.mjs'
+import { collectPrdGatePath, laneRecordFields, scheduleFacts } from '@productune/viewer/lib/collect.mjs'
+import { buildLaneGraph } from '@productune/viewer/lib/lane-graph.mjs'
 import { buildHomeGraph, findGateTicket, layoutHomeGraph, waitLists, stageSegments, stageOfTicketType, NODE_W } from '@productune/viewer/lib/home-graph.mjs'
 
 type T = { id: string; type?: string; status?: string; assignee?: string; deps?: string[]; prd_item?: string; body?: string }
@@ -365,5 +366,60 @@ describe('home scope: one line per lane, lane numbers only (T-1415, shape E)', (
   it('drops the item rows, the 「PRD 항목 밖 티켓」 row, the decision note and every explanatory line', () => {
     const s = scope([tk({ id: 'T-1', prd_item: 'v1.12#a' }), tk({ id: 'T-2', prd_item: 'nope' }), tk({ id: 'T-3', type: 'decision' })])
     for (const gone of ['PRD 항목 밖 티켓', '결정 ', '형식이 틀린', '형식 고치기', '레인 숫자 =', '항목별 숫자', 'sc-why', 'sc-sep', 'sc-grp']) expect(s).not.toContain(gone)
+  })
+})
+
+describe('lane graph — bundle nodes, cross-lane waits, critical path (T-1571, T-1520 V1)', () => {
+  // v1.17 shape: three lane records over bundles 2-6 (flat bundle list as compute_lanes returns it, T-1545), plus a 자투리.
+  const b = (name: string, lane_no: number, lane_pos: number, current: boolean, tickets: string[], lane_record: string) => ({ name, lane_no, lane_pos, lane_record, current, besteffort: false, linked: true, done: 0, total: tickets.length, tickets })
+  const lanes = [
+    b('묶음 3', 1, 2, false, ['T-1534', 'T-1535'], 'T-1560'),
+    b('묶음 2', 1, 1, true, ['T-1413', 'T-1414'], 'T-1560'),
+    b('묶음 6', 2, 2, false, ['T-1538'], 'T-1561'),
+    b('묶음 4', 2, 1, true, ['T-1507', 'T-1515', 'T-1518', 'T-1536'], 'T-1561'),
+    b('묶음 5', 3, 1, true, ['T-1537'], 'T-1562'),
+    { name: '자투리', besteffort: true, linked: true, done: 0, total: 1, tickets: ['T-1526'] },
+  ]
+  // `prdt schedule --json` shape (rows carry waits_on, the schedule's open deps; critical_path from python)
+  const row = (id: string, waits_on: string[] = []) => ({ id, slug: `slug-${id}`, state: waits_on.length ? 'blocked' : 'ready', waits_on })
+  const schedule = {
+    critical_path: ['T-1413', 'T-1507', 'T-1515', 'T-1536'],
+    cp_length: 4,
+    rows: [row('T-1413'), row('T-1507', ['T-1413']), row('T-1515', ['T-1507']), row('T-1518'), row('T-1536', ['T-1515', 'T-1518']), row('T-1526', ['T-1518']), row('T-1414'), row('T-1534'), row('T-1535'), row('T-1538'), row('T-1537')],
+  }
+  const g = buildLaneGraph({ lanes, schedule: scheduleFacts(schedule) })
+  it('bundle nodes sit per lane in lane_pos order, a 자투리 apart', () => {
+    expect(g.hasLanes).toBe(true)
+    expect(g.lanes.map((l) => [l.no, l.record, l.bundles.map((x) => x.name)])).toEqual([
+      [1, 'T-1560', ['묶음 2', '묶음 3']], [2, 'T-1561', ['묶음 4', '묶음 6']], [3, 'T-1562', ['묶음 5']],
+    ])
+    expect(g.lanes[0].bundles[0].current).toBe(true)
+    expect(g.lanes[0].bundles[1].current).toBe(false)
+    expect(g.besteffort.map((x) => x.name)).toEqual(['자투리'])
+  })
+  it('cross-lane waits: T-1507 waits T-1413, T-1526 waits T-1518 — a dep inside the same lane is no wait', () => {
+    expect(g.waits).toEqual([
+      { ticket: 'T-1507', bundle: '묶음 4', dep: 'T-1413', depBundle: '묶음 2' },
+      { ticket: 'T-1526', bundle: '자투리', dep: 'T-1518', depBundle: '묶음 4' },
+    ])
+  })
+  it('critical path = the schedule\'s critical_path, each id placed in its bundle', () => {
+    expect(g.criticalPath.map((n) => n.id)).toEqual(['T-1413', 'T-1507', 'T-1515', 'T-1536'])
+    expect(g.criticalPath.map((n) => n.bundle)).toEqual(['묶음 2', '묶음 4', '묶음 4', '묶음 4'])
+  })
+  it('the path and waits are the schedule\'s: a changed schedule changes them, nothing is recomputed; no lane record → hasLanes false, one lane per bundle', () => {
+    const g2 = buildLaneGraph({ lanes, schedule: scheduleFacts({ critical_path: ['T-1507'], cp_length: 1, rows: [row('T-1507'), row('T-1526', ['T-1518'])] }) })
+    expect(g2.waits.map((w) => w.ticket)).toEqual(['T-1526'])
+    expect(g2.criticalPath.map((n) => n.id)).toEqual(['T-1507'])
+    const g3 = buildLaneGraph({ lanes: [{ name: 'A', done: 0, total: 1, tickets: ['T-1'] }, { name: 'B', done: 0, total: 1, tickets: ['T-2'] }], schedule: scheduleFacts({ critical_path: ['T-1', 'T-2'], rows: [row('T-1'), row('T-2', ['T-1'])] }) })
+    expect(g3.hasLanes).toBe(false)
+    expect(g3.lanes.map((l) => l.bundles[0].name)).toEqual(['A', 'B'])
+    expect(g3.waits).toHaveLength(1)
+    expect(buildLaneGraph({ lanes, schedule: scheduleFacts(null) }).criticalPath).toEqual([])
+  })
+  it('collect carries lane_no / lane_pos / lane_record / current, and nothing extra when absent', () => {
+    expect(laneRecordFields({ lane_no: 2, lane_pos: 1, lane_record: 'T-1561', current: true })).toEqual({ lane_no: 2, lane_pos: 1, lane_record: 'T-1561', current: true })
+    expect(laneRecordFields({ lane_no: 3, lane_pos: 1, lane_record: null, current: false })).toEqual({ lane_no: 3, lane_pos: 1, lane_record: null, current: false })
+    expect(laneRecordFields({ name: 'x' })).toEqual({})
   })
 })

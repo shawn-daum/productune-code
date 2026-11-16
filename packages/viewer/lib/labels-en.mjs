@@ -65,6 +65,12 @@ const HOME = {
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
   laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
+  laneNo: (n) => `Lane ${n}`,
+  laneEnd: 'Done ✓',
+  jatturi: '자투리', // the lane name prdt_lanes.LANE_BESTEFFORT_NAME gives it (data, not translated)
+  jatturiNote: 'Tickets that do not block the gate',
+  defaultNote: (done, total, open) => `기본 레인 ${done}/${total} · ${open} open ticket(s) in no lane record`,
   scopeSub: (n) => `${n} PRD items this version`,
   waitDec: 'Waiting for my decision',
   waitDecEmpty: 'No decision is waiting.',
