@@ -7,7 +7,7 @@ md + frontmatter is the SoT; .prdt/index.db is a derived, rebuildable index.
 """
 # T-1170: this is the CLI body; the `prdt` launcher beside it runs it from the bytecode cache
 # in the launcher's own namespace (`__file__` / `__name__` are the launcher's). Never run it directly.
-import argparse, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
+import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,6 +46,7 @@ from prdt_lanes import (
     lanes_for,
     real_lanes,
     is_jatturi_record,
+    is_lane_record,
     jatturi_lookalike_warnings,
     line_product,
     PRD_H4_RE,
@@ -8422,32 +8423,24 @@ def _prior_seen_path(session):
     return prdt_home() / "run" / "prior-tickets" / f"{s}.json" if s.strip("._") else None
 
 
-def _prior_hook():
-    """PostToolUse payload on stdin → additionalContext listing the prior
-    tickets of the ticket just written, or nothing. PO only. Fails open."""
+def _prior_one(ev, f, root, with_notes):
+    """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
+    `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
+    this write sets `status: done`. Any failure → whatever lines were built so far."""
     notes = []
+    tid, closing = None, False
     try:
-        ev = json.loads(sys.stdin.read() or "{}")
-        if ev.get("agent_type") != "prdt-po" or ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
-            return
-        fp = (ev.get("tool_input") or {}).get("file_path") or ""
-        if not re.search(r"(^|/)[A-Z][A-Z0-9]*-\d+\.md$", fp):
-            return
-        f = Path(fp)
-        if not f.is_absolute():
-            f = Path(ev.get("cwd") or os.getcwd()) / f
-        root = _wordlist_project_root(f.parent)
-        if not root or not f.is_file() or "tickets" not in f.resolve().relative_to(root).parts:
-            return
         text = f.read_text(encoding="utf-8", errors="replace")
         fm, _ = parse_frontmatter_text(text)
         tid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else f.stem
-        notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
+        closing = bool(fm.get("status") == "done" and _EFFECT_DONE_RE.search(_effect_written_text(ev)))
+        if with_notes:
+            notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
         if fm.get("type") not in _PRIOR_TYPES:
-            return _prior_emit(notes)
+            return notes, tid, closing
         a, rows = prior_tickets(root, tid, text)
         if not rows:
-            return _prior_emit(notes)
+            return notes, tid, closing
         seen_p = _prior_seen_path(ev.get("session_id"))
         seen = {}
         if seen_p is not None:
@@ -8459,7 +8452,7 @@ def _prior_hook():
         already = set(seen.get(tid) or [])
         rows = [r for r in rows if r[0] not in already]
         if not rows:
-            return _prior_emit(notes)
+            return notes, tid, closing
         shown = rows[:_PRIOR_HOOK_MAX_ROWS]
         if seen_p is not None:
             try:
@@ -8469,12 +8462,184 @@ def _prior_hook():
             except OSError:
                 pass
     except Exception:
-        return _prior_emit(notes)
+        return notes, tid, closing
     items = [_prior_row(r)[2:] for r in shown]
     if len(rows) > len(shown):
         items.append(PRIOR_TICKETS_MORE.format(k=len(rows) - len(shown), tid=one_line(tid)))
     text = PRIOR_TICKETS_HEAD % (_prior_anchor_names(a), "; ".join(items))
-    _prior_emit([text] + notes)
+    return [text] + notes, tid, closing
+
+
+# A real call sits at a command position (line start, after `;` `&` `|` `(` `$(`), optionally behind env
+# assignments and a path to the binary. Heredoc bodies and quoted strings are blanked first, so a command that
+# only MENTIONS the text (echo, commit message, heredoc, a `--title '… --check …'` value) never matches.
+_PRIOR_BASH_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*/)?prdt\s+tickets\s+(new|fmt)(?=\s|$)([^;&|\n]*)")
+_PRIOR_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
+_PRIOR_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+_PRIOR_BASH_MAX_IDS = 3
+
+
+def _prior_bash_files(ev, root):
+    """A completed Bash `prdt tickets new|fmt` call → the ticket files it wrote or normalized: `new` names
+    its id in the `[T-N](file://…)` link it prints, `fmt` takes ids as arguments. A dry run or `--check`
+    writes nothing → no file."""
+    tin = ev.get("tool_input") or {}
+    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    cmd = _PRIOR_QUOTED_RE.sub("''", _PRIOR_HEREDOC_RE.sub("", cmd))
+    m = _PRIOR_BASH_RE.search(cmd)
+    if not m:
+        return []
+    rest = m.group(2)
+    # exact spellings only: the tickets parser sets allow_abbrev=False, so `--dry` / `--chec` are rejected by the CLI
+    if re.search(r"(?:^|\s)--(?:dry-run|check)(?=\s|$)", rest):
+        return []
+    resp = ev.get("tool_response")
+    out = resp.get("stdout") if isinstance(resp, dict) else resp
+    out = out if isinstance(out, str) else ""
+    if m.group(1) == "new":
+        ids = re.findall(r"\[([A-Z][A-Z0-9]*-\d+)\]\(", out)[:1]
+    else:
+        ids = [t for t in rest.split() if _PRIOR_TID_RE.match(t)][:_PRIOR_BASH_MAX_IDS]
+    files = []
+    for tid in ids:
+        for c in sorted(root.glob(f"docs/**/{tid}.md")):
+            if c.is_file() and "tickets" in c.resolve().relative_to(root).parts:
+                files.append(c)
+                break
+    return files
+
+
+_PRIOR_MOMENT = "ticket"
+_PRIOR_MOMENT_HOOK = "prdt-prior-tickets.sh"
+
+
+def _prior_moment_text(ev, tid, closing):
+    """T-1556 (T-1207 M6): the `ticket` moment frame, when `discipline/moments/ticket.md` is installed.
+    Its body (every section the PO's session start does not already carry) rides the session's FIRST
+    ticket write, once — claimed with `moment_mark` (O_EXCL, atomic) after the frame is built; its
+    `## Done` section rides a close write, once per ticket per session. Frontmatter comes from the
+    session-start hook's `--plan` JSON, never parsed here. Any failure → [] (today's output)."""
+    try:
+        droot = discipline_root()
+        mfile = droot / "moments" / f"{_PRIOR_MOMENT}.md" if droot else None
+        sid = ev.get("session_id")
+        if mfile is None or not mfile.is_file() or not isinstance(sid, str) or not MOMENT_SID_RE.match(sid):
+            return []
+        mark = prdt_home() / "run" / "moments" / sid / _PRIOR_MOMENT
+        try:
+            os.stat(mark, follow_symlinks=False)
+            first = False
+        except FileNotFoundError:
+            first = True
+        done_key = f"moment-done:{tid}"
+        seen_p = _prior_seen_path(sid)
+        seen = {}
+        if closing and seen_p is not None:
+            try:
+                seen = json.loads(seen_p.read_text(encoding="utf-8"))
+                seen = seen if isinstance(seen, dict) else {}
+            except (OSError, ValueError):
+                seen = {}
+        want_done = bool(closing and tid and not seen.get(done_key))
+        if not first and not want_done:
+            return []
+        start = os.environ.get("PRDT_PRIOR_HOOK_DIR") or str(prdt_home() / "hooks")
+        r = subprocess.run(["bash", os.path.join(start, "prdt-session-start.sh"), "--plan", "po"],
+                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        plan = json.loads(r.stdout)
+        if r.returncode != 0 or not isinstance(plan, dict) or plan.get("legacy") or plan.get("moments_error"):
+            return []
+        ent = next((m for m in plan.get("moments") or [] if isinstance(m, dict) and m.get("moment") == _PRIOR_MOMENT), None)
+        hooks = [h.strip() for h in re.split(r"[·,]", ent.get("hook") or "")] if ent and isinstance(ent.get("hook"), str) else []
+        who = ent.get("persona") if ent else None
+        who = [who] if isinstance(who, str) else who
+        if not ent or ent.get("errors") or _PRIOR_MOMENT_HOOK not in hooks or not isinstance(who, list) or "po" not in who:
+            return []
+        have = {str(h).strip().lower() for h in (ent.get("hot") or [])}   # already in the PO's session start
+        raw = mfile.read_text(encoding="utf-8")
+        lines = raw.split("\n")
+        body_at = 0
+        if lines and lines[0].strip() == "---":
+            body_at = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+        secs, cur = [], None   # [heading-key, [lines]]; key None = text before the first `## `
+        for ln in lines[body_at:]:
+            if ln.startswith("## "):
+                cur = [ln[3:].strip().lower(), [ln.rstrip()]]; secs.append(cur)
+            else:
+                if cur is None:
+                    cur = [None, []]; secs.append(cur)
+                cur[1].append(ln.rstrip())
+        def block(sel):
+            out = []
+            for key, body in secs:
+                if sel(key):
+                    while body and not body[-1].strip():
+                        body.pop()
+                    t = "\n".join(body).strip("\n")
+                    if t:
+                        out.append(t)
+            return out
+        parts = block(lambda k: k != "done" and k not in have) if first else []
+        done = block(lambda k: k == "done" and k not in have) if want_done else []
+        if parts and not moment_mark(_PRIOR_MOMENT, sid, claim=True):
+            parts = []   # a parallel call claimed the first arrival
+        if done and seen_p is not None:
+            seen[done_key] = 1
+            try:
+                seen_p.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(seen_p, json.dumps(seen))
+            except OSError:
+                pass
+        parts += done
+        return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
+    except Exception:
+        return []
+
+
+def _prior_hook():
+    """PostToolUse payload on stdin → additionalContext listing the prior
+    tickets of the ticket just written, or nothing. PO only. Fails open.
+    Write|Edit|MultiEdit of a ticket file, or a completed Bash `prdt tickets new|fmt`
+    (T-1556: the CLI is 503 of 551 ticket writes); with moments/ticket.md installed the
+    ticket moment frame follows the history line."""
+    lines, written = [], []   # written: [(tid, closing)]
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+        if ev.get("agent_type") != "prdt-po":
+            return
+        tool = ev.get("tool_name")
+        if tool in ("Write", "Edit", "MultiEdit"):
+            fp = (ev.get("tool_input") or {}).get("file_path") or ""
+            if not re.search(r"(^|/)[A-Z][A-Z0-9]*-\d+\.md$", fp):
+                return
+            f = Path(fp)
+            if not f.is_absolute():
+                f = Path(ev.get("cwd") or os.getcwd()) / f
+            root = _wordlist_project_root(f.parent)
+            if not root or not f.is_file() or "tickets" not in f.resolve().relative_to(root).parts:
+                return
+            files, with_notes = [f], True
+        elif tool == "Bash":
+            root = _wordlist_project_root(Path(ev.get("cwd") or os.getcwd()))
+            if not root:
+                return
+            files, with_notes = _prior_bash_files(ev, root), False
+        else:
+            return
+        for f in files:
+            got, tid, closing = _prior_one(ev, f, root, with_notes)
+            lines += got
+            written.append((tid, closing))
+    except Exception:
+        pass
+    if written:
+        try:
+            for tid, closing in written[:1]:
+                lines += _prior_moment_text(ev, tid, closing)
+        except Exception:
+            pass
+    _prior_emit(lines)
 
 
 def _prior_emit(lines):
@@ -14681,7 +14846,8 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
     next_stage = {"build": "Ship", "ship": "Retro"}.get(stage)
     if next_stage and version:
         # T-1514: the `lane: 자투리` record stays open until close and is no work — never holds a signal back
-        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)]
+        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)
+                       and not is_lane_record(t)]
         if stage == "build":
             if ver_tickets:
                 met, note = _build_gate_met(root, line, ver_tickets, version)
@@ -14696,7 +14862,8 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
     # build-entry signal (T-430): stage=build but the version's ticket dir has
     # 0 open+done tickets yet → scope likely wasn't sliced on Build entry.
     if stage == "build" and version:
-        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)]
+        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)
+                       and not is_lane_record(t)]
         if not any(t["status"] in ("open", "done") for t in ver_tickets):
             warns.append(f"stage: {version} has 0 open+done tickets at stage=build — "
                          f"consider build-entry scope slicing")
@@ -15933,23 +16100,31 @@ def moment_fire_notes(droot):
     return out
 
 
-def cmd_moment(args):
-    """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
-    a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
-    (symlink-safe, state_write). An existing mark is kept (first arrival wins);
-    exit 0 either way, so a hook never fails on it."""
-    name, sid = args.name or "", args.session or ""
-    if not MOMENT_NAME_RE.match(name):
-        sys.exit(f"prdt moment: `{name}` is not a moment name (a-z, 0-9, -)")
-    if not MOMENT_SID_RE.match(sid):
-        sys.exit("prdt moment: --session takes the hook payload's session_id (A-Z a-z 0-9 _ -)")
+MOMENT_LOST_EXIT = 3   # `prdt moment mark --claim`: the mark already existed (prdt-user-prompt.sh reads it)
+
+
+class MomentMarkError(Exception):
+    """A mark that could not be recorded; `cmd_moment` turns it into the CLI's exit message."""
+
+
+def moment_mark(name, sid, claim=False):
+    """Record a moment's first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
+    (symlink-safe). An existing mark is kept (first arrival wins). Returns True
+    when THIS call created the mark. `claim=True` creates it O_EXCL, so of N
+    parallel callers exactly one gets True (T-1556: a stat-then-rename mark let
+    two parallel tool calls both see "absent" and both fire the frame); the
+    plain path keeps `state_write`. Raises MomentMarkError."""
+    if not MOMENT_NAME_RE.match(name or ""):
+        raise MomentMarkError(f"prdt moment: `{name}` is not a moment name (a-z, 0-9, -)")
+    if not MOMENT_SID_RE.match(sid or ""):
+        raise MomentMarkError("prdt moment: --session takes the hook payload's session_id (A-Z a-z 0-9 _ -)")
     home = prdt_home()
     if not home.is_dir():
-        sys.exit(f"prdt moment: {home} does not exist — nothing installed to mark under")
+        raise MomentMarkError(f"prdt moment: {home} does not exist — nothing installed to mark under")
     droot = discipline_root()
     if not droot or not (droot / "moments" / f"{name}.md").is_file():
-        sys.exit(f"prdt moment: no moment file registers `{name}` "
-                 f"({(droot / 'moments') if droot else 'no discipline root'}) — nothing marked")
+        raise MomentMarkError(f"prdt moment: no moment file registers `{name}` "
+                              f"({(droot / 'moments') if droot else 'no discipline root'}) — nothing marked")
     target = home / "run" / "moments" / sid / name
     # 0700 at every level, the same as session start creates them (run/ is private)
     try:
@@ -15965,19 +16140,47 @@ def cmd_moment(args):
         finally:
             os.close(dfd)
     except OSError:
-        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+        raise MomentMarkError(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
     fd, _bad = state_open_dir(home, ("run", "moments", sid), create=False)
     if fd is None:
-        sys.exit(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+        raise MomentMarkError(f"prdt moment: {home / 'run' / 'moments' / sid} is not a plain directory — not followed, nothing marked")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n"
     try:
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        st = None
+        if claim:
+            try:
+                nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            except FileExistsError:
+                return False
+            try:
+                os.write(nfd, stamp.encode("ascii"))
+            finally:
+                os.close(nfd)
+            return True
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            pass
     finally:
         os.close(fd)
-    if st is not None:
-        return
-    state_write(home, target, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n", mode=0o600)
+    state_write(home, target, stamp, mode=0o600)
+    return True
+
+
+def cmd_moment(args):
+    """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
+    a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
+    (symlink-safe, state_write). An existing mark is kept (first arrival wins);
+    exit 0 either way, so a hook never fails on it. `--claim` (T-1553) creates the
+    mark O_EXCL (moment_mark claim=True): exit 0 only for the one call that created
+    it, MOMENT_LOST_EXIT when it already existed — a lost claim, told apart from a
+    refusal (exit 1, the message on stderr)."""
+    try:
+        made = moment_mark(args.name or "", args.session or "", claim=bool(getattr(args, "claim", False)))
+    except MomentMarkError as e:
+        sys.exit(str(e))
+    if getattr(args, "claim", False) and not made:
+        sys.exit(MOMENT_LOST_EXIT)
 
 
 def discipline_line_caps(droot):
@@ -16173,6 +16376,112 @@ def _track_run(cmd, cwd, label, env=None):
     argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
     r = subprocess.run(argv, cwd=str(cwd), stdout=sys.stderr, stderr=sys.stderr, env=env)
     return r.returncode
+
+
+def _track_run_tee(cmd, cwd, label, env=None):
+    """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
+    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end."""
+    print(f"{label}: {cmd}", flush=True)
+    bash = shutil.which("bash")
+    argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
+    tail = collections.deque(maxlen=5000)
+    p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                         text=True, errors="replace")
+    for line in p.stdout:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        tail.append(line)
+    return p.wait(), "".join(tail)
+
+
+# T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
+# by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
+# alone). Only the relevant-tests path's own `vitest run <files>` step is eligible (never --test, track.test,
+# a whole-suite command — the whole-package fallback's bare `vitest run` included — or a package's extra
+# steps): the caller passes the files the step named (`selected`), and every failed file must be one of them. The positive signal is the run's LAST line,
+# `[timeouts] exit 1 is timeout deaths only — …` (scripts/vitest-timeout-tally.ts), which the reporter prints
+# only after every globalSetup verdict (T-450 / T-703 / T-846) has run and nothing but vitest's timeout
+# failures set the exit code. With it, exit 1, exactly one tally / totals block, and vitest's
+# "Test Files N failed" / "Tests M failed" equal to the tally's, the merge re-runs just those test files,
+# one at a time, before deciding: all green → proceed (retried files are named); anything else → the
+# merge fails as before. A real failure is never retried away; unknown shape → no retry.
+TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when a relevant-tests run's exit comes from timeout "
+                    "deaths and nothing else (`[timeouts] exit 1 is timeout deaths only`), only those files are "
+                    "re-run, one at a time — all green merges, any other failure fails the merge")
+_RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+_RE_TALLY = re.compile(r"\[timeouts\] timeout deaths (\d+) \([^)]*\) · assertion failures (\d+)")
+_RE_TIMEOUT_EXIT = re.compile(r"^\[timeouts\] exit 1 is timeout deaths only — (\d+) in (\d+) file\(s\); "
+                              r"nothing else set the exit code$")
+
+
+def _track_timeout_only_files(text, rc):
+    """Failed test files when the run's non-zero exit is timeout deaths and nothing else, else None.
+    `text` = ONE `vitest run`'s output, `rc` = its exit code."""
+    text = _RE_ANSI.sub("", text or "")
+    if rc != 1:
+        return None
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    # the positive signal: the reporter's exit line, once, as the very last line — nothing ran after it
+    ex = _RE_TIMEOUT_EXIT.match(lines[-1]) if lines else None
+    if not ex or sum(1 for ln in lines if ln.startswith("[timeouts] exit ")) != 1:
+        return None
+    tallies = list(_RE_TALLY.finditer(text))
+    tf = re.findall(r"^\s*Test Files\s+(\d+) failed", text, re.M)
+    tt = re.findall(r"^\s*Tests\s+(\d+) failed", text, re.M)
+    # one vitest invocation only: several tallies or totals blocks = several runs (or a run plus more)
+    if len(tallies) != 1 or len(tf) != 1 or len(tt) != 1 \
+            or len(re.findall(r"^\s*Test Files\s", text, re.M)) != 1:
+        return None
+    m = tallies[0]
+    if int(m.group(2)) != 0 or int(m.group(1)) == 0 or int(ex.group(1)) != int(m.group(1)):
+        return None
+    deaths = int(m.group(1))
+    rows = re.findall(r"^\[timeouts\]   (\S+) > .* — (?:subprocess|test|hook)$", text[m.end():], re.M)
+    files = list(dict.fromkeys(rows))
+    if len(rows) != deaths or not files or int(ex.group(2)) != len(files):
+        return None
+    # vitest's own totals must match the tally: a file that failed to load, or a failure outside a test
+    # case, is in no tally row — such a run is not timeout-only
+    if int(tf[0]) != len(files) or int(tt[0]) != deaths:
+        return None
+    if re.search(r"^\s*(?:Errors|Suites)\s+\d+ (?:error|failed)", text, re.M) or "Unhandled" in text:
+        return None
+    return files
+
+
+_TRACK_RETRY_RULE_SHOWN = []
+
+
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=()):
+    """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against;
+    `selected` = the test files `cmd` names, relative to its package — empty (a bare `vitest run`, the
+    whole package) → never retried. Returns the exit code the merge decides on."""
+    rc, text = runner(cmd, cwd, label, env)
+    if rc == 0:
+        return 0
+    files = _track_timeout_only_files(text, rc)
+    named = {Path(f).as_posix() for f in selected}
+    if not files or not named or any(Path(f).as_posix() not in named for f in files):
+        return rc
+    todo = []
+    for f in files:
+        hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
+        if hit is None:
+            return rc
+        todo.append((f, hit[0], hit[1]))
+    if not _TRACK_RETRY_RULE_SHOWN:
+        _TRACK_RETRY_RULE_SHOWN.append(1)
+        say(f"retry rule: {TRACK_RETRY_RULE}")
+    say(f"timeout deaths only — re-running {len(todo)} file(s) alone: {', '.join(f for f, _p, _v in todo)}")
+    for f, pkg, vbin in todo:
+        r, _t = runner(" ".join([shlex.quote(vbin), "run", shlex.quote(f)]), pkg, f"retry alone ({f})", env)
+        if r != 0:
+            say(f"retry of {f} failed (exit {r}) — the merge fails")
+            return r
+    say(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
+    return 0
 
 
 def _track_base(code, branch):
@@ -17091,8 +17400,13 @@ def cmd_track_merge(args):
                             _track_die(f"the build of {label} failed on the merged tree — {base} is unchanged; "
                                        f"{branch} keeps the merge, fix it there and merge again")
                     ran_rel += [Path(f).resolve().relative_to(Path(wt).resolve()).as_posix() for f in files]
-                    for cmd in steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else []):
-                        rc = _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv)
+                    # the whole-package fallback names no file: never a retry (whole-suite command)
+                    named = [] if pkg in fallback else [Path(f).relative_to(pkg).as_posix() for f in files]
+                    for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
+                        # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
+                        rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
+                                                  selected=named)
+                              if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
                         if rc != 0:
                             break
                     if rc != 0:
@@ -17781,10 +18095,12 @@ def _owner_runs(ids, owner, lab):
     return " ".join(out)
 
 
-def _render_lane(ln, rows, lab):
+def _render_lane(ln, rows, lab, indent=""):
     """One lane line: `lane A 19/25 | working … | next … | blocker …` (R3); the
-    queue (`next` / `ready`) in `prdt schedule` order (R12)."""
-    head = f"lane {lab(ln['name'])}"
+    queue (`next` / `ready`) in `prdt schedule` order (R12). T-1545: a bundle of a lane record
+    (`lane_no`) prints as `<indent><bundle name> d/t | …` under its `lane N` head line; a bundle
+    behind the lane's current one shows `ready` (its `next` is empty until the bundle before it is done)."""
+    head = indent + (lab(ln['name']) if ln.get("lane_no") is not None else f"lane {lab(ln['name'])}")
     if not ln["linked"]:
         return f"{head} not linked"
     head += f" {ln['done']}/{ln['total']}"
@@ -17797,6 +18113,8 @@ def _render_lane(ln, rows, lab):
             cells.append("ready " + _owner_runs(ln["ready"], ln["ready_owner"], lab))
     elif ln["next"]:
         cells.append("next " + _owner_runs(ln["next"], ln["next_owner"], lab))
+    elif ln.get("current") is False and ln["ready"]:
+        cells.append("ready " + _owner_runs(ln["ready"], ln["ready_owner"], lab))
     else:
         cells.append("working 0")
     if ln["blockers"]:
@@ -17819,8 +18137,13 @@ def _render_lanes_schedule(s, lab, stage=None):
     if s["critical_path"]:
         print(f"critical path ({s['cp_length']}): " + " → ".join(lab(t) for t in s["critical_path"]))
     row_ids = {r["id"] for r in rows}
+    shown_no = set()
     for ln in lanes:
-        print(_render_lane(ln, rows, lab))
+        no = ln.get("lane_no")
+        if no is not None and no not in shown_no:
+            shown_no.add(no)   # T-1545: one block per lane record — `lane N`, then its bundles in order
+            print(f"lane {lab(no)}")
+        print(_render_lane(ln, rows, lab, indent="  " if no is not None else ""))
         if ln.get("unnamed"):
             print(f"note: lane {lab(ln['name'])} has no name")
         if ln["warning"]:
@@ -17836,7 +18159,13 @@ def _render_lanes_schedule(s, lab, stage=None):
     outside = [r for r in rows if r["id"] not in lane_of]
     if outside:
         print(f"outside the lanes — {len(outside)} open ticket(s): " + " ".join(lab(r["id"]) for r in outside))
-    done = [ln for ln in lanes if ln["finished"]]
+    done = [ln for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
+    # T-1545: a lane record is done when every bundle in it is (`lane N d/t` over its bundles)
+    for no in sorted({ln["lane_no"] for ln in lanes if ln.get("lane_no") is not None}):
+        mine = [ln for ln in lanes if ln.get("lane_no") == no]
+        if all(ln["finished"] for ln in mine):
+            done.append({"name": f"lane {no}", "done": sum(ln["done"] for ln in mine),
+                         "total": sum(ln["total"] for ln in mine)})
     print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}" for ln in done)
                             if done else "(none)"))
     if stage == "build" and s.get("lanes_from") == "table":
@@ -23510,6 +23839,9 @@ def main():
     p.add_argument("action", choices=["mark"])
     p.add_argument("name")
     p.add_argument("--session", required=True)
+    p.add_argument("--claim", action="store_true",
+                   help="create the mark O_EXCL: exit 0 only when THIS call made it, "
+                        "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
@@ -23538,7 +23870,7 @@ def main():
                    help="T-1303: also link the release-notes view at VERSION's section of code/docs/RELEASES.md "
                         "(working tree, an uncommitted draft included); same as the target code/docs/RELEASES.md#VERSION")
     p.set_defaults(fn=cmd_viewer)
-    p = sub.add_parser("tickets", help="list tickets (--version --feature --status --assignee --ready --backlog) "
+    p = sub.add_parser("tickets", allow_abbrev=False, help="list tickets (--version --feature --status --assignee --ready --backlog) "
                                        "· --link T-NNN … prints paste-ready file:// links "
                                        "· new --type <design|impl|qa|ops|decision> --slug <slug> "
                                        "[--assignee --feature --prd-item --deps] scaffolds a frame ticket (T-685) "

@@ -2659,6 +2659,8 @@ function ticketButtonAttrs(id) {
  * No gate lanes → one default line holding every ticket of the version.
  */
 function homeScope(data, currentTickets) {
+  const grouped = laneGroups(data)
+  if (grouped) return homeLaneScope(data, currentTickets, grouped)
   const openItems = data.prd.openItems || []
   const work = currentTickets.filter((t) => t.frontmatter.status === 'open' || t.frontmatter.status === 'done')
   const byId = new Map(work.map((t) => [t.frontmatter.id, t]))
@@ -2677,6 +2679,58 @@ function homeScope(data, currentTickets) {
     return `<div class="e-row"><span class="e-lab" title="${escapeHtml(l.name)}">${escapeHtml(l.name)}</span><span class="e-sq">${sq}</span><span class="mono e-n">${l.done}/${l.total}</span></div>`
   }
   return `<div class="sc-e"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSub(openItems.length)}</span></div><div class="e-rows">${lines.map(row).join('')}</div></div>`
+}
+
+/**
+ * T-1546 (T-1467 I4, approved screen docs/productune/artifacts/v1.17/v117-screen-set.html home-progress): the lanes of the
+ * version grouped by `lane_no`. The ONE computation is prdt_lanes.compute_lanes (T-1545: `lane_no` · `lane_pos` · `lane_record` ·
+ * `current` · `finished` on each bundle dict, handed over by collect.mjs); this only groups and draws them — no lane is derived
+ * from ticket records here. A bundle lane without an integer `lane_no` (no lane record, or collect not passing it) → null:
+ * the scope block is drawn as before, one row per lane.
+ * @returns {null | {groups: Array<{no: number, bundles: object[], finished: boolean}>, extras: object[], bundleCount: number}}
+ */
+function laneGroups(data) {
+  const lanes = Array.isArray(data.lanes) ? data.lanes : []
+  const bundles = lanes.filter((l) => !l.besteffort)
+  if (bundles.length === 0 || !bundles.every((l) => Number.isInteger(l.lane_no))) return null
+  const byNo = new Map()
+  for (const l of bundles) byNo.set(l.lane_no, [...(byNo.get(l.lane_no) || []), l])
+  const groups = [...byNo.keys()].sort((a, b) => a - b).map((no) => {
+    const bs = byNo.get(no).sort((x, y) => (x.lane_pos || 0) - (y.lane_pos || 0))
+    const items = bs.map((l) => ({ lane: l, finished: l.finished === true, current: l.current === true }))
+    return { no, bundles: items, finished: items.every((b) => b.finished) }
+  })
+  return { groups, extras: lanes.filter((l) => l.besteffort), bundleCount: bundles.length }
+}
+
+/** `묶음 2 PO 첫 응답` → ['묶음 2', 'PO 첫 응답']; a name without a bundle number stays whole (a lane name is data). */
+function splitBundleName(name) {
+  const m = /^(묶음\s*\d+)\s+(.+)$/.exec(name)
+  return m ? [m[1], m[2]] : ['', name]
+}
+
+function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
+  const byId = new Map(currentTickets.map((t) => [t.frontmatter.id, t]))
+  const squares = (l) =>
+    l.tickets
+      .map((id) => byId.get(id))
+      .filter(Boolean)
+      .sort((x, y) => (x.frontmatter.status === 'done' ? 0 : 1) - (y.frontmatter.status === 'done' ? 0 : 1) || compareTicketIds(x.frontmatter.id, y.frontmatter.id))
+      .map((t) => `<span class="stage-sq sc-btn${t.frontmatter.status === 'done' ? ' sq-done' : ''}" ${ticketButtonAttrs(t.frontmatter.id)} aria-label="${escapeHtml(t.frontmatter.id)}" title="${escapeHtml(t.frontmatter.id)}"></span>`)
+      .join('')
+  const box = (l, cls, mark) => {
+    const [num, title] = splitBundleName(l.name)
+    return `<div class="bd ${cls}" data-lane-bundle="${escapeHtml(l.name)}"><div class="bd-h">${mark ? '<span class="bd-ok" aria-hidden="true">✓</span>' : ''}${num ? `<b class="bd-n">${escapeHtml(num)}</b>` : ''}<span class="bd-t">${escapeHtml(title)}</span></div><div class="bd-f"><span class="sqs">${squares(l)}</span><span class="bd-c">${l.done}/${l.total}</span></div></div>`
+  }
+  const laneRow = (g) => {
+    const cells = g.bundles.map((b) => box(b.lane, b.finished ? 'bd-done' : b.current ? 'bd-active' : 'bd-queued', b.finished)).join('<span class="lr-ar" aria-hidden="true">→</span>')
+    return `<div class="lr${g.finished ? ' lr-done' : ''}" data-lane-no="${g.no}"><div class="lr-h"><span class="lr-l">${HOME.laneNo(g.no)}</span>${g.finished ? `<span class="lr-end">${HOME.laneEnd}</span>` : ''}</div><div class="lr-b${g.bundles.length === 1 ? ' lr-b1' : ''}">${cells}</div></div>`
+  }
+  const jat = extras.find((l) => l.name === HOME.jatturi)
+  const dflt = extras.find((l) => l.name === HOME.laneDefault)
+  const jatRow = jat ? `<div class="lr lr-j"><div class="lr-h"><span class="lr-l">${HOME.jatturi}</span></div><div class="lr-b lr-b1"><div class="bd bd-j"><div class="bd-h"><span class="bd-t">${HOME.jatturiNote}</span></div><div class="bd-f"><span class="sqs">${squares(jat)}</span><span class="bd-c">${jat.done}/${jat.total}</span></div></div></div></div>` : ''
+  const note = dflt && dflt.total > dflt.done ? `<p class="e-note">${HOME.defaultNote(dflt.done, dflt.total, dflt.total - dflt.done)}</p>` : ''
+  return `<div class="sc-e sc-lanes"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSubLanes(groups.length, bundleCount)}</span></div><div class="lrs">${groups.map(laneRow).join('')}${jatRow}</div>${note}</div>`
 }
 
 /** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call. */
@@ -2864,11 +2918,14 @@ function homeDeployHead(data) {
 function homeProgressBody(data) {
   // T-1514: the `lane: 자투리` record is no work — never a square, a count or a graph node
   const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isNotWork(data, t))
+  const scope = homeScope(data, currentTickets)
+  // T-1546: with lane records the lane rows take the card's width and the two wait lists sit under them (approved screen)
+  const scopeBlock = scope.startsWith('<div class="sc-e sc-lanes">') ? `<div class="sc sc-lanes-wrap">${scope}<div class="sc-waits-row">${homeWaits(data)}</div></div>` : `<div class="sc sc-grid">${homeWaits(data)}${scope}</div>`
   return `<div class="dash-card">
 <div class="dash-card-title">${svgIcon(STORE_ICON_PATHS.home, 14)} <span>${HOME.working}</span></div>
 ${homeDeployHead(data)}
 ${homeStageBar(currentTickets, data.poState?.stage || '?', data.stageHistory)}
-<div class="sc sc-grid">${homeWaits(data)}${homeScope(data, currentTickets)}</div>
+${scopeBlock}
 ${homeDependency(data, currentTickets)}
 </div>`
 }
@@ -3190,6 +3247,39 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .e-sq .stage-sq { cursor: pointer; }
 .stage-sq.sc-btn:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 1px; }
 @media (max-width: 600px) { .e-row { grid-template-columns: minmax(0, 1fr) auto; } .e-row .e-sq { grid-column: 1 / -1; grid-row: 2; padding-top: 6px; } .e-row .e-n { grid-column: 2; grid-row: 1; } .e-lab { grid-column: 1; grid-row: 1; } }
+.sc-lanes-wrap { border-top: 1px solid var(--border-item); margin: var(--space-16) 0 0; padding: var(--space-16) 0 0; }
+.sc-lanes .lrs { border-top: 1px solid var(--border-section); }
+.lr { display: grid; grid-template-columns: 3.6em minmax(0, 1fr); column-gap: var(--space-10); align-items: center; padding: var(--space-10) 0; border-bottom: 1px solid var(--border-item); }
+.lr-h { display: flex; flex-direction: column; gap: 2px; }
+.lr-l { font-size: 13px; font-weight: 700; color: var(--text-primary); line-height: 1.4; white-space: nowrap; }
+.lr-end { font-size: 10.5px; font-weight: 600; color: var(--status-done); }
+.lr-b { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-8); min-width: 0; }
+.lr-b > .bd { flex: 1 1 0; min-width: 0; }
+/* T-1546: a lane of 2+ bundles never squeezes a box below 120px (fits a 2-word title); when they don't fit, the row scrolls sideways inside itself */
+.lr-b:not(.lr-b1) { overflow-x: auto; padding: 3px; margin: -3px; }
+.lr-b:not(.lr-b1) > .bd { min-width: 120px; }
+.lr-b1 > .bd { flex: 0 1 calc((100% - 2 * var(--space-8)) / 3); }
+.lr-ar { flex: 0 0 auto; color: var(--text-quaternary); font-size: 14px; }
+.bd { border: 1px solid var(--border-item); border-radius: var(--radius-8); background: var(--bg-surface-on); padding: var(--space-8) var(--space-10); min-width: 0; display: flex; flex-direction: column; gap: var(--space-6); }
+.bd-active { border-color: var(--status-in-progress); }
+.bd-queued { background: transparent; border-style: dashed; border-color: var(--text-tertiary); }
+.bd-queued .bd-t, .bd-queued .bd-n { color: var(--text-tertiary); }
+.bd-done { background: transparent; }
+.bd-done .bd-t, .bd-done .bd-n, .bd-done .bd-c { color: var(--text-tertiary); }
+.bd-j { border-style: dashed; background: transparent; }
+.bd-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-6); line-height: 1.4; }
+.bd-n { font-size: 12.5px; font-weight: 700; color: var(--text-primary); white-space: nowrap; }
+.bd-t { font-size: 12px; color: var(--text-secondary); word-break: keep-all; overflow-wrap: anywhere; }
+.bd-ok { color: var(--status-done); font-weight: 700; }
+.bd-f { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.bd-c { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--text-primary); white-space: nowrap; }
+.sqs { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.sqs .stage-sq { cursor: pointer; }
+.e-note { font-size: 11px; color: var(--text-quaternary); margin: var(--space-10) 0 0; }
+.sc-waits-row { margin: var(--space-16) 0 0; padding: var(--space-16) 0 0; border-top: 1px solid var(--border-item); }
+.sc-waits-row .sc-waits { flex-direction: row; gap: var(--space-24); border-right: 0; padding-right: 0; }
+.sc-waits-row .sc-waits > div { flex: 1 1 0; min-width: 0; }
+@media (max-width: 600px) { .lr { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-6); } .lr-b:not(.lr-b1) { overflow-x: visible; padding: 0; margin: 0; } .lr-b:not(.lr-b1) > .bd { min-width: 0; } .lr-h { flex-direction: row; align-items: baseline; gap: var(--space-8); } .lr-b, .lr-b1 { flex-direction: column; align-items: stretch; gap: var(--space-4); } .lr-b > .bd, .lr-b1 > .bd { flex: 0 0 auto; } .lr-ar { align-self: center; line-height: 1; transform: rotate(90deg); } .sc-waits-row .sc-waits { flex-direction: column; gap: var(--space-12); } }
 .sc-btn { cursor: pointer; }
 .sc-btn.is-open { outline: 2px solid var(--text-primary); outline-offset: 1px; }
 .sc-waits { min-width: 0; display: flex; flex-direction: column; gap: var(--space-16); border-right: 1px solid var(--border-item); padding-right: var(--space-24); }
