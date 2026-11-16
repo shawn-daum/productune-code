@@ -700,6 +700,49 @@ export function collectReleases(repoRoot) {
 export const INSTALL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 
 /**
+ * T-1571: the lane-record fields `prdt_lanes.compute_lanes` adds to a bundle (T-1545) — carried only when
+ * present, so a version with no lane record keeps today's shape. `lane_record` is a ticket id or null.
+ */
+/**
+ * T-1571: the schedule facts the dependency screen reads, from the ONE computation (`prdt_lanes.compute_schedule`,
+ * the `prdt schedule --json` shape): `critical_path` (ids) · `cp_length` · each row's `id` and `waits_on`. Nothing is
+ * re-derived in JS. Any failure (or a dependency cycle) is `{critical_path: [], cp_length: 0, rows: []}`.
+ */
+export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  const none = { critical_path: [], cp_length: 0, rows: [] }
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return none
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[3])\nimport prdt_lanes as m\nprint(json.dumps(m.compute_schedule(sys.argv[1], line=sys.argv[2] or None), ensure_ascii=False))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, line || '', scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
+    if (r.status !== 0) return none
+    return scheduleFacts(JSON.parse(r.stdout))
+  } catch {
+    return none
+  }
+}
+
+/** The schedule JSON → the fields the viewer keeps (pure; exported for the test). */
+export function scheduleFacts(s) {
+  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, rows: [] }
+  const strs = (a) => (Array.isArray(a) ? a.map(String) : [])
+  return {
+    critical_path: strs(s.critical_path),
+    cp_length: Number(s.cp_length) || 0,
+    rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
+  }
+}
+
+export function laneRecordFields(l) {
+  const out = {}
+  if (Number.isInteger(l.lane_no)) out.lane_no = l.lane_no
+  if (Number.isInteger(l.lane_pos)) out.lane_pos = l.lane_pos
+  if (typeof l.lane_record === 'string' && l.lane_record) out.lane_record = l.lane_record
+  else if ('lane_record' in l && Number.isInteger(l.lane_no)) out.lane_record = null
+  if (typeof l.current === 'boolean') out.current = l.current
+  return out
+}
+
+/**
  * T-1180: the 합격선 lanes of one product — the ONE lane computation (`prdt_lanes.lanes_for`, the module
  * `prdt schedule --json` and the statusline share), never a second copy here. Read-only; any failure
  * (no python3, not a prdt project, bad PRD) is `[]`, which the scope block draws as no lanes.
@@ -720,7 +763,7 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
     if (r.status !== 0) return []
     const lanes = JSON.parse(r.stdout)
     if (!Array.isArray(lanes)) return []
-    return lanes.map((l) => ({ name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [] }))
+    return lanes.map((l) => ({ name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...laneRecordFields(l) }))
   } catch {
     return []
   }
@@ -966,6 +1009,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
       prd,
       tickets: collectTickets(repoRoot, version, { line: name, layout: lineLayout }),
       lanes: collectLanes(repoRoot, name),
+      schedule: collectSchedule(repoRoot, name),
       stageHistory: collectStageHistory(repoRoot, name),
       ...(stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, name, stage, prd) } : {}),
       deployed: collectDeployed(lineLayout),
@@ -988,6 +1032,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     prd: homePrd,
     tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
     lanes: collectLanes(repoRoot),
+    schedule: collectSchedule(repoRoot),
     workPaths: collectWorkPaths(repoRoot),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
