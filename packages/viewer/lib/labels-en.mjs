@@ -277,6 +277,7 @@ const PRD_READING = {
   noQuestions: 'No open questions.',
   noTickets: 'No decision tickets are waiting.',
   reviewQuestions: (n) => `${n} to check at screen approval`,
+  answeredQuestions: (n) => `${n} answered`,
   cardsHeading: (n) => `${n} item${n === 1 ? '' : 's'}`,
   lineCount: (n) => `${n} line${n === 1 ? '' : 's'}`,
   metaSummary: 'About this document: created · status · file layout',
@@ -293,6 +294,7 @@ const PRD_READING = {
   questionsSection: /^Open Questions(\s|$)/,
   whatSection: /^What(\s|$)/,
   reviewGroup: /승인|컨펌|approv|confirm/i,
+  answeredGroup: /답이 난|답이난|결정된|answered|decided/i,
 }
 
 const FRAME = {

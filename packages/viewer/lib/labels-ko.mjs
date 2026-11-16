@@ -389,6 +389,7 @@ const PRD_READING = {
   noQuestions: '남은 질문이 없어요.',
   noTickets: '기다리는 결정 티켓이 없어요.',
   reviewQuestions: (n) => `화면 컨펌 때 볼 것 ${n}건`,
+  answeredQuestions: (n) => `답이 난 것 ${n}건`,
   cardsHeading: (n) => `항목 ${n}개`,
   lineCount: (n) => `${n}줄`,
   // T-928 (approved mockup docs/artifacts/v1.13/define-screen-set.html #screen-prd): the head's
@@ -413,6 +414,7 @@ const PRD_READING = {
   questionsSection: /^Open Questions(\s|$)/,
   whatSection: /^What(\s|$)/,
   reviewGroup: /승인|컨펌/,
+  answeredGroup: /답이 난|답이난|결정된/,
 }
 
 // ---------- interaction script strings (embedded into the browser-side JS
