@@ -46,6 +46,7 @@ from prdt_lanes import (
     lanes_for,
     real_lanes,
     is_jatturi_record,
+    is_lane_record,
     jatturi_lookalike_warnings,
     line_product,
     PRD_H4_RE,
@@ -14681,7 +14682,8 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
     next_stage = {"build": "Ship", "ship": "Retro"}.get(stage)
     if next_stage and version:
         # T-1514: the `lane: 자투리` record stays open until close and is no work — never holds a signal back
-        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)]
+        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)
+                       and not is_lane_record(t)]
         if stage == "build":
             if ver_tickets:
                 met, note = _build_gate_met(root, line, ver_tickets, version)
@@ -14696,7 +14698,8 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
     # build-entry signal (T-430): stage=build but the version's ticket dir has
     # 0 open+done tickets yet → scope likely wasn't sliced on Build entry.
     if stage == "build" and version:
-        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)]
+        ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)
+                       and not is_lane_record(t)]
         if not any(t["status"] in ("open", "done") for t in ver_tickets):
             warns.append(f"stage: {version} has 0 open+done tickets at stage=build — "
                          f"consider build-entry scope slicing")
@@ -17781,10 +17784,12 @@ def _owner_runs(ids, owner, lab):
     return " ".join(out)
 
 
-def _render_lane(ln, rows, lab):
+def _render_lane(ln, rows, lab, indent=""):
     """One lane line: `lane A 19/25 | working … | next … | blocker …` (R3); the
-    queue (`next` / `ready`) in `prdt schedule` order (R12)."""
-    head = f"lane {lab(ln['name'])}"
+    queue (`next` / `ready`) in `prdt schedule` order (R12). T-1545: a bundle of a lane record
+    (`lane_no`) prints as `<indent><bundle name> d/t | …` under its `lane N` head line; a bundle
+    behind the lane's current one shows `ready` (its `next` is empty until the bundle before it is done)."""
+    head = indent + (lab(ln['name']) if ln.get("lane_no") is not None else f"lane {lab(ln['name'])}")
     if not ln["linked"]:
         return f"{head} not linked"
     head += f" {ln['done']}/{ln['total']}"
@@ -17797,6 +17802,8 @@ def _render_lane(ln, rows, lab):
             cells.append("ready " + _owner_runs(ln["ready"], ln["ready_owner"], lab))
     elif ln["next"]:
         cells.append("next " + _owner_runs(ln["next"], ln["next_owner"], lab))
+    elif ln.get("current") is False and ln["ready"]:
+        cells.append("ready " + _owner_runs(ln["ready"], ln["ready_owner"], lab))
     else:
         cells.append("working 0")
     if ln["blockers"]:
@@ -17819,8 +17826,13 @@ def _render_lanes_schedule(s, lab, stage=None):
     if s["critical_path"]:
         print(f"critical path ({s['cp_length']}): " + " → ".join(lab(t) for t in s["critical_path"]))
     row_ids = {r["id"] for r in rows}
+    shown_no = set()
     for ln in lanes:
-        print(_render_lane(ln, rows, lab))
+        no = ln.get("lane_no")
+        if no is not None and no not in shown_no:
+            shown_no.add(no)   # T-1545: one block per lane record — `lane N`, then its bundles in order
+            print(f"lane {lab(no)}")
+        print(_render_lane(ln, rows, lab, indent="  " if no is not None else ""))
         if ln.get("unnamed"):
             print(f"note: lane {lab(ln['name'])} has no name")
         if ln["warning"]:
@@ -17836,7 +17848,13 @@ def _render_lanes_schedule(s, lab, stage=None):
     outside = [r for r in rows if r["id"] not in lane_of]
     if outside:
         print(f"outside the lanes — {len(outside)} open ticket(s): " + " ".join(lab(r["id"]) for r in outside))
-    done = [ln for ln in lanes if ln["finished"]]
+    done = [ln for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
+    # T-1545: a lane record is done when every bundle in it is (`lane N d/t` over its bundles)
+    for no in sorted({ln["lane_no"] for ln in lanes if ln.get("lane_no") is not None}):
+        mine = [ln for ln in lanes if ln.get("lane_no") == no]
+        if all(ln["finished"] for ln in mine):
+            done.append({"name": f"lane {no}", "done": sum(ln["done"] for ln in mine),
+                         "total": sum(ln["total"] for ln in mine)})
     print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}" for ln in done)
                             if done else "(none)"))
     if stage == "build" and s.get("lanes_from") == "table":

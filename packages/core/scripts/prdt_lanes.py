@@ -1118,14 +1118,69 @@ def is_jatturi_record(row):
     return jatturi_lane_value(lane) == LANE_BESTEFFORT_NAME
 
 
+def is_lane_record(row):
+    """T-1545 (T-1467 I3, design §4): a LANE record — a ticket carrying `bundles:` (the ordered ids of
+    its bundle records) and no `lane:` value (a ticket with both is read as a bundle record; `prdt
+    doctor` names it). It holds bundles, it is no work: never a schedule node, a lane member, the
+    기본 레인 or a total. Reads the scan row's `bundles`, never the `ticket_records` side table."""
+    if not isinstance(row, dict) or not isinstance(row.get("bundles"), list):
+        return False
+    lane = row.get("lane")
+    return not (isinstance(lane, str) and lane.strip())
+
+
 def work_ticket_paths(root):
     """T-1518: sorted root-relative paths (a scan_tickets row's `path`) of the ticket md files this module
-    counts as work — the first file per id (`_schedule_tickets`), status open|done, not a 자투리 record.
+    counts as work — the first file per id (`_schedule_tickets`), status open|done, not a 자투리 record,
+    not a lane record (T-1545).
     The statusline and the viewer count a file iff its path is listed: they read no `id:` and no `lane:`,
     so a file whose id differs from its name, a missing or odd id, a BOM or a second file of one id are
     judged here once, as the schedule judges them."""
     return sorted(r["path"] for r, _p in _schedule_tickets(root).values()
-                  if r["status"] in ("open", "done") and not is_jatturi_record(r))
+                  if r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r))
+
+
+def _lane_layout(tickets, version, records):
+    """T-1545 (design §4): (`records` reordered, {gate id: (lane_no, lane_pos, lane_record id|None)}).
+    This version's lane records in ticket-number order are lanes 1, 2 …; each lane's `bundles:` order
+    is the bundle order. An id that is no bundle record of the version is skipped; a bundle in two
+    lane records stays with the earlier lane; a bundle record in no lane record is a lane of its own
+    after the last one (ticket-number order). No lane record → `records` unchanged, no layout."""
+    lrecs = sorted((t for t, (r, _p) in tickets.items()
+                    if r["version"] == version and r["status"] in ("open", "done") and is_lane_record(r)),
+                   key=_ticket_num_key)
+    if not lrecs or not records:
+        return records, {}
+    by_gate = {rec[2]: rec for rec in records}
+    order, meta = [], {}
+    for n, lid in enumerate(lrecs, 1):
+        for b in tickets[lid][0]["bundles"]:
+            if b in by_gate and b not in meta:
+                meta[b] = (n, sum(1 for m in meta.values() if m[0] == n) + 1, lid)
+                order.append(by_gate[b])
+    n = len(lrecs)
+    for rec in records:
+        if rec[2] not in meta:
+            n += 1
+            meta[rec[2]] = (n, 1, None)
+            order.append(rec)
+    return order, meta
+
+
+def _lane_mark_current(lanes):
+    """T-1545 (design §4, C1): per lane_no, `current` = the first unfinished bundle; a bundle after it
+    keeps `ready` but its `next` is emptied until the bundle before it is done."""
+    seen = set()
+    for ln in lanes:
+        n = ln.get("lane_no")
+        if n is None:
+            continue
+        cur = n not in seen and not ln["finished"]
+        if cur:
+            seen.add(n)
+        ln["current"] = cur
+        if n in seen and not cur and not ln["finished"]:
+            ln["next"], ln["next_owner"] = [], {}
 
 
 def jatturi_lookalike_warnings(tickets):
@@ -1232,12 +1287,14 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
     records = _lane_records(tickets, version)
     jat = [r for r in records if is_jatturi_record(tickets[r[2]][0])]
     records = [r for r in records if not is_jatturi_record(tickets[r[2]][0])]
+    records, layout = _lane_layout(tickets, version, records)
     rows = [(n, g, True) for n, g, _t in records] if records else _lane_gate_rows(root, st, line, version if closed else None)
     if not rows and not jat:
         if closed:
             return []
         # T-1513: no record, no 합격선 row — one 기본 레인 over the version's open+done tickets
-        every = [t for t, (r, _p) in tickets.items() if r["version"] == version and r["status"] in ("open", "done")]
+        every = [t for t, (r, _p) in tickets.items() if r["version"] == version and r["status"] in ("open", "done")
+                 and not is_lane_record(r)]
         if not every:
             return []
         lane = _lane_new(LANE_DEFAULT_NAME, None, True, version, besteffort=True)
@@ -1265,7 +1322,8 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
                 continue
             seen.add(t)
             stack.extend(tickets[t][0]["deps"])
-        members = [t for t in seen if t not in claimed and not is_jatturi_record(tickets[t][0])]
+        members = [t for t in seen if t not in claimed and not is_jatturi_record(tickets[t][0])
+                   and not is_lane_record(tickets[t][0])]
         claimed.update(seen)
         return members
 
@@ -1279,6 +1337,9 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
                 lane["warning"] = f"lane {name}: another lane record of {version} already has this name"
             names.add(name)
             _lane_fill(lane, link(lane, gate), tickets, in_flight, pos)
+            if gate in layout:
+                lane["lane_no"], lane["lane_pos"], lane["lane_record"] = layout[gate]
+        _lane_mark_current(lanes)
         rows = []
     for name, gpath, named in rows:
         lane = _lane_new(name, gpath, named, version)
@@ -1312,7 +1373,7 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
         lanes.append(lane)
     rest = [t for t, (r, _p) in tickets.items()
             if r["version"] == version and r["status"] in ("open", "done") and t not in claimed
-            and not is_jatturi_record(r)]
+            and not is_jatturi_record(r) and not is_lane_record(r)]
     if rest:
         # T-1514: no lane holds these and the user did not put them in 자투리 — 기본 레인
         lane = _lane_new(LANE_DEFAULT_NAME, None, True, version, besteffort=True)
@@ -1496,7 +1557,8 @@ def compute_schedule(root, tickets=None, line=None):
     # node set: current version's open tickets, then open deps wherever they live
     # T-1514: a `lane: 자투리` record is no work — never a node, nor a dep anyone waits on
     nodes, stack = {}, [t for t, (r, _) in tickets.items()
-                        if r["status"] == "open" and r["version"] == version and not is_jatturi_record(r)]
+                        if r["status"] == "open" and r["version"] == version
+                        and not is_jatturi_record(r) and not is_lane_record(r)]
     while stack:
         tid = stack.pop()
         if tid in nodes:
@@ -1505,7 +1567,8 @@ def compute_schedule(root, tickets=None, line=None):
         for d in nodes[tid][0]["deps"]:
             if d not in tickets:
                 out["missing_deps"].append({"ticket": tid, "dep": d})
-            elif tickets[d][0]["status"] == "open" and d not in nodes and not is_jatturi_record(tickets[d][0]):
+            elif tickets[d][0]["status"] == "open" and d not in nodes and not is_jatturi_record(tickets[d][0]) \
+                    and not is_lane_record(tickets[d][0]):
                 stack.append(d)
     out["missing_deps"].sort(key=lambda m: (_ticket_num_key(m["ticket"]), _ticket_num_key(m["dep"])))
     preds = {t: sorted({d for d in r["deps"] if d in nodes and d != t} | ({t} if t in r["deps"] else set()))
@@ -1599,7 +1662,7 @@ def compute_schedule(root, tickets=None, line=None):
                              else "table" if any(not x.get("besteffort") for x in out["lanes"]) else "records")
         # T-1184 R10: the version total the lane sums must equal (text `total` line); never the 자투리 record
         here = [r for r, _p in tickets.values() if r["version"] == version and r["status"] in ("open", "done")
-                and not is_jatturi_record(r)]
+                and not is_jatturi_record(r) and not is_lane_record(r)]
         impl = [r for r in here if r["type"] == "impl"]
         out["totals"] = {"done": sum(r["status"] == "done" for r in here), "total": len(here),
                          "impl_done": sum(r["status"] == "done" for r in impl), "impl_total": len(impl)}
