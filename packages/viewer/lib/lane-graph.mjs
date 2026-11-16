@@ -16,6 +16,7 @@ export function buildLaneGraph({ lanes = [], schedule = {} } = {}) {
     lane_pos: Number.isInteger(l.lane_pos) ? l.lane_pos : null,
     lane_record: l.lane_record || null,
     current: l.current === true,
+    finished: l.finished === true,
     besteffort: l.besteffort === true,
     done: l.done || 0,
     total: l.total || 0,

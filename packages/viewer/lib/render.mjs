@@ -2691,23 +2691,10 @@ function homeScope(data, currentTickets) {
  * @returns {null | {groups: Array<{no: number, bundles: object[], finished: boolean}>, extras: object[], bundleCount: number}}
  */
 function laneGroups(data) {
-  const lanes = Array.isArray(data.lanes) ? data.lanes : []
-  const bundles = lanes.filter((l) => !l.besteffort)
-  if (bundles.length === 0 || !bundles.every((l) => Number.isInteger(l.lane_no))) return null
-  const byNo = new Map()
-  for (const l of bundles) byNo.set(l.lane_no, [...(byNo.get(l.lane_no) || []), l])
-  const groups = [...byNo.keys()].sort((a, b) => a - b).map((no) => {
-    const bs = byNo.get(no).sort((x, y) => (x.lane_pos || 0) - (y.lane_pos || 0))
-    const items = bs.map((l) => ({ lane: l, finished: l.finished === true, current: l.current === true }))
-    return { no, bundles: items, finished: items.every((b) => b.finished) }
-  })
-  return { groups, extras: lanes.filter((l) => l.besteffort), bundleCount: bundles.length }
-}
-
-/** `묶음 2 PO 첫 응답` → ['묶음 2', 'PO 첫 응답']; a name without a bundle number stays whole (a lane name is data). */
-function splitBundleName(name) {
-  const m = /^(묶음\s*\d+)\s+(.+)$/.exec(name)
-  return m ? [m[1], m[2]] : ['', name]
+  const graph = buildLaneGraph({ lanes: Array.isArray(data.lanes) ? data.lanes : [] })
+  if (graph.lanes.length === 0 || graph.lanes.some((l) => l.no === null)) return null
+  const groups = graph.lanes.map((l) => ({ no: l.no, bundles: l.bundles.map((n) => ({ lane: n, finished: n.finished, current: n.current })), finished: l.bundles.every((n) => n.finished) }))
+  return { groups, extras: graph.besteffort, bundleCount: graph.lanes.reduce((n, l) => n + l.bundles.length, 0) }
 }
 
 function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
@@ -2720,7 +2707,9 @@ function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
       .map((t) => `<span class="stage-sq sc-btn${t.frontmatter.status === 'done' ? ' sq-done' : ''}" ${ticketButtonAttrs(t.frontmatter.id)} aria-label="${escapeHtml(t.frontmatter.id)}" title="${escapeHtml(t.frontmatter.id)}"></span>`)
       .join('')
   const box = (l, cls, mark) => {
-    const [num, title] = splitBundleName(l.name)
+    const sp = splitBundleName(l.name)
+    const num = sp.rest ? sp.head : ''
+    const title = sp.rest || sp.head
     return `<div class="bd ${cls}" data-lane-bundle="${escapeHtml(l.name)}"><div class="bd-h">${mark ? '<span class="bd-ok" aria-hidden="true">✓</span>' : ''}${num ? `<b class="bd-n">${escapeHtml(num)}</b>` : ''}<span class="bd-t">${escapeHtml(title)}</span></div><div class="bd-f"><span class="sqs">${squares(l)}</span><span class="bd-c">${l.done}/${l.total}</span></div></div>`
   }
   const laneRow = (g) => {
@@ -2772,7 +2761,7 @@ function fitText(str, max) {
   return out + '…'
 }
 
-/** 「묶음 4 Define 의 …」 → the bundle number and the lane-record title; any other name stays whole in the first line. */
+/** `묶음 4 Define 의 …` → the bundle number and the lane-record title; any other name stays whole in `head` (a lane name is data). Shared by the lane rows and the dependency block. */
 function splitBundleName(name) {
   const m = /^(묶음\s*\d+)\s+(\S[\s\S]*)$/.exec(name)
   return m ? { head: m[1], rest: m[2] } : { head: name, rest: '' }
