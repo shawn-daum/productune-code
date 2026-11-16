@@ -2301,7 +2301,7 @@ function artifactDetailEntries(artifacts, artifactsBaseHref, repoRootHref) {
       created: f.added_at || '',
       path: e.diskRel,
       body: e.inlined ? md(e.body, path.dirname(e.diskRel), repoRootHref) : undefined,
-      fileHref: e.inlined ? undefined : containedFileHref(`${artifactsBaseHref}/${encodeFsPathHref(`${f.bucket}/${f.path}`)}`, repoRootHref),
+      fileHref: e.inlined ? undefined : containedFileHref(e.ownManifest ? `${repoRootHref}/${encodeFsPathHref(e.diskRel)}` : `${artifactsBaseHref}/${encodeFsPathHref(`${f.bucket}/${f.path}`)}`, repoRootHref),
       // T-1010: an .html artifact whose file existed at generation time is shown in the panel (iframe).
       frame: !e.inlined && e.bytes !== undefined && !e.unreadable && /\.html?$/i.test(f.path) ? true : undefined,
     }
