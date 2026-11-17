@@ -17,8 +17,10 @@
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
+import crypto from 'crypto'
 import { spawnSync } from 'child_process'
-import { test, expect, describe, beforeEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -108,11 +110,17 @@ function initMetaGit(root: string) {
   metaGit(root, 'commit', '-q', '-m', 'chore: init meta')
 }
 
-/** A split project: meta root is NOT a git work tree; the code repo is `code/` on `dev`. */
-function makeProject(split = true) {
-  proj = tmp('prdt-t775-proj-')
-  home = tmp('prdt-t775-home-')
-  userHome = tmp('prdt-t775-user-')
+/** A split project: meta root is NOT a git work tree; the code repo is `code/` on `dev`.
+ * `root` given (a template build): proj · home · user sit under it as siblings. */
+function makeProject(split = true, root?: string) {
+  if (root) {
+    proj = path.join(root, 'proj'); home = path.join(root, 'home'); userHome = path.join(root, 'user')
+    for (const d of [proj, home, userHome]) fs.mkdirSync(d, { recursive: true })
+  } else {
+    proj = tmp('prdt-t775-proj-')
+    home = tmp('prdt-t775-home-')
+    userHome = tmp('prdt-t775-user-')
+  }
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'),
     JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.11', current_task: null }))
@@ -129,8 +137,34 @@ function makeProject(split = true) {
 
 const wt = (t = 'T-1') => path.join(proj, 'tracks', t)
 
+// T-1584: each describe's setup (makeProject + its own extra steps, e.g. `track open`) is built
+// ONCE per file into a template and cloned per test (cloneTree repoints absolute paths). The
+// track record dir is keyed by the sha256 of the code repo's git dir path, so a clone renames it
+// to its own key. `track open` stays fresh where it is the subject (describe 'prdt track open').
+let sandbox: string | null = null
+const templates: Array<{ dispose(): void }> = []
+function projectTemplate(name: string, extra: (root: string) => void = () => {}): () => void {
+  const t = fileTemplate(`prdt-t775-${name}-`, (r) => { const root = fs.realpathSync(r); makeProject(true, root); extra(root) })
+  templates.push(t)
+  return () => {
+    sandbox = fs.realpathSync(t.clone())
+    proj = path.join(sandbox, 'proj'); home = path.join(sandbox, 'home'); userHome = path.join(sandbox, 'user')
+    code = path.join(proj, 'code')
+    const records = path.join(home, 'run', 'tracks')
+    if (fs.existsSync(records)) {
+      const keys = fs.readdirSync(records)
+      if (keys.length !== 1) throw new Error(`template track records: expected one repo key, got ${keys.length}`)
+      const key = crypto.createHash('sha256').update(fs.realpathSync(path.join(code, '.git'))).digest('hex').slice(0, 16)
+      if (keys[0] !== key) fs.renameSync(path.join(records, keys[0]), path.join(records, key))
+    }
+  }
+}
+afterEach(() => { if (sandbox) fs.rmSync(sandbox, { recursive: true, force: true }); sandbox = null })
+afterAll(() => { for (const t of templates) t.dispose() })
+
 describe('prdt track open', () => {
-  beforeEach(() => makeProject())
+  const fresh = projectTemplate('open')
+  beforeEach(() => fresh())
 
   test('cuts <meta root>/tracks/<T> on track/<T> from dev, runs the setup step — with a meta root that is not a git work tree', () => {
     expect(spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: proj, env: env() }).status).not.toBe(0)
@@ -213,7 +247,8 @@ describe('prdt track open', () => {
 })
 
 describe('prdt track review', () => {
-  beforeEach(() => { makeProject(); cli('track', 'open', 'T-1') })
+  const opened = projectTemplate('review', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   test('shows the diff (committed + uncommitted), a clean merge preview, and the out-of-scope files', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
@@ -259,13 +294,15 @@ describe('prdt track review', () => {
 
 describe('prdt track land', () => {
   let remote: string
-  beforeEach(() => {
-    makeProject()
-    remote = tmp('prdt-t775-remote-')
+  const landSetup = (root: string) => {
+    remote = path.join(root, 'remote')
+    fs.mkdirSync(remote)
     git(remote, 'init', '-q', '--bare')
     git(code, 'remote', 'add', 'origin', remote)
     cli('track', 'open', 'T-1')
-  })
+  }
+  const landed = projectTemplate('land', landSetup)
+  beforeEach(() => { landed(); remote = path.join(sandbox!, 'remote') })
 
   const remoteRefs = () => spawnSync('git', ['for-each-ref'], { cwd: remote, encoding: 'utf8' }).stdout
 
@@ -434,10 +471,16 @@ describe('prdt track land', () => {
       expect(r.out).not.toContain('merged ')
     }
 
-    beforeEach(() => {
+    // its own template (land setup + the main-based T-2); the parent's clone is discarded
+    const fromMain = projectTemplate('land-main', (root) => {
+      landSetup(root)
       const o = cli('track', 'open', 'T-2', '--base', 'main')
       expect(o.status, o.err).toBe(0)
       commit(wt('T-2'), 'm.txt', 'main only\n', 'feat: m')
+    })
+    beforeEach(() => {
+      fs.rmSync(sandbox!, { recursive: true, force: true })
+      fromMain(); remote = path.join(sandbox!, 'remote')
     })
 
     test('open --base main writes the record outside the code repo and its git config; open without it records dev', () => {
@@ -741,10 +784,8 @@ describe('prdt track land', () => {
 // `prdt track merge` is the command; `land` stays as an alias with identical
 // behavior through v1.16 and is removed in v1.17. Help and messages say `merge`.
 describe('T-1264: prdt track merge (land = alias through v1.16)', () => {
-  beforeEach(() => {
-    makeProject()
-    cli('track', 'open', 'T-1')
-  })
+  const opened = projectTemplate('merge', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   for (const spelling of ['merge', 'land']) {
     test(`\`prdt track ${spelling}\`: tests on the merged tree, dev fast-forwards, branch and worktree gone, says merged`, () => {
@@ -835,8 +876,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
   }
   const editA = () => commit(wt(), 'pkg/src/a.ts', 'export const a = 2\n', 'feat: a2 (T-1)')
 
-  beforeEach(() => {
-    makeProject()
+  const relevant = projectTemplate('relevant', () => {
     // no `track.test`: the relevant-set default is what runs
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
     commit(code, 'package.json', '{"scripts":{"test":"whole"}}\n', 'chore: package.json')
@@ -855,6 +895,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     fs.chmodSync(path.join(bin, 'vitest'), 0o755)
     prd()
   })
+  beforeEach(() => relevant())
 
   test('relevant-only default: the importing test and the test naming the changed file run, the unrelated one does not; counts are printed', () => {
     ticket('T-1')
@@ -1105,12 +1146,12 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     return found
   }
 
-  beforeEach(() => {
-    makeProject()
+  const readMap = projectTemplate('readmap', () => {
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
     commit(code, 'pkg/vitest.config.ts', 'export default {}\n', 'chore: pkg')
     commit(code, 'pkg/config/a.json', '{"a": 1}\n', 'feat: config a')
   })
+  beforeEach(() => readMap())
 
   test('a probe added on a track is recorded when its land runs it; a later land that breaks the folder runs it and is refused', () => {
     open('T-1')
@@ -1186,7 +1227,8 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
 })
 
 describe('prdt track drop', () => {
-  beforeEach(() => { makeProject(); cli('track', 'open', 'T-1') })
+  const opened = projectTemplate('drop', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   test('a track with no unique commits is dropped without --force', () => {
     const r = cli('track', 'drop', 'T-1')
@@ -1246,7 +1288,8 @@ describe('prdt track drop', () => {
 // vanished from the diff and still landed) and land's merge source. Every git
 // call in open/review/land/drop now names refs/heads/<name>.
 describe('T-915: a tag named like the base or the track branch never stands in for it', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('tag')
+  beforeEach(() => plain())
 
   const has = (rev: string, ref: string) =>
     spawnSync('git', ['merge-base', '--is-ancestor', rev, ref], { cwd: code }).status === 0
@@ -1376,7 +1419,8 @@ function gate(c: Record<string, unknown>, subagentType = 'prdt-developer'): any 
 const denied = (o: any) => o?.permissionDecision === 'deny' ? o.permissionDecisionReason as string : null
 
 describe('dispatch gate: one live developer/qa dispatch per checkout', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('gate')
+  beforeEach(() => plain())
 
   test('a second developer dispatch into the shared code checkout is denied, naming the live one and `prdt track open`', () => {
     marker('ag1', { checkout: 'code' })
@@ -1408,10 +1452,8 @@ describe('dispatch gate: one live developer/qa dispatch per checkout', () => {
 })
 
 describe('T-814: a QA dispatch that writes only meta documents occupies no checkout', () => {
-  beforeEach(() => {
-    makeProject()
-    setConfig({ meta: { allowlist: ['.prdt', 'docs/tickets', 'docs/wiki'] } })
-  })
+  const metaOnly = projectTemplate('meta-only', () => { setConfig({ meta: { allowlist: ['.prdt', 'docs/tickets', 'docs/wiki'] } }) })
+  beforeEach(() => metaOnly())
 
   const files = (f: string[]) => ({ change_meta: { files: f, user_facing: false, risk_flags: [], stage: 'build' } })
   /** A live QA marker whose worker's own first prompt carries `c`. */
@@ -1485,7 +1527,8 @@ describe('T-814: a QA dispatch that writes only meta documents occupies no check
 })
 
 describe('post-dispatch: the marker records its checkout', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('post')
+  beforeEach(() => plain())
 
   function start(c: Record<string, unknown>, aid: string) {
     const tp = path.join(proj, `parent-${aid}.jsonl`)
@@ -1505,7 +1548,8 @@ describe('post-dispatch: the marker records its checkout', () => {
 })
 
 describe('T-780: no gate deny rests on a marker whose pairing is unconfirmed', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('pairing')
+  beforeEach(() => plain())
 
   /** The worker transcript's FIRST record is the worker's own prompt. */
   function workerPrompt(name: string, c: Record<string, unknown>) {

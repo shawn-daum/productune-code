@@ -1144,6 +1144,44 @@ def _moment_candidates(evname):
     return out
 
 
+# T-1559 (T-1207 M9): override lines `- @<moment>: …` ride the moment frame, machine
+# block then project block, each rendered by its own hook (`--moment <m>`), which owns
+# the header and the `| ` gutter — nothing of the file reaches this context but their
+# output. A layer whose po file holds no line marked for this moment costs no
+# subprocess and adds 0 B; a hook that fails or overruns adds nothing.
+MOMENT_OV_MARK = r"^[ \t]*[-*][ \t]+@%s:(?:[ \t]|$)"
+MOMENT_OV_TIMEOUT_S = 5.0
+
+
+def _moment_overrides(name):
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    proj = os.path.dirname(os.path.dirname(state_path)) if state_path else ""
+    blocks = []
+    for script, f in (("prdt-overrides-inject.sh", os.path.join(_moment_home(), "overrides", "po.md")),
+                      ("prdt-project-overrides-inject.sh",
+                       os.path.join(proj, ".prdt", "overrides", "po.md") if proj else "")):
+        try:
+            if not f or not os.path.isfile(f):
+                continue
+            with open(f, "rb") as fh:
+                text = fh.read(MOMENT_READ_MAX * 4).decode("utf-8", "replace")
+            if not re.search(MOMENT_OV_MARK % re.escape(name), text, re.M):
+                continue
+            hook = os.path.join(hd, script)
+            if not os.path.isfile(hook):
+                continue
+            argv = ["bash", hook, "--moment", name, "--persona", "po"]
+            if script.startswith("prdt-project"):
+                argv += ["--cwd", proj]
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=MOMENT_OV_TIMEOUT_S)
+            if r.returncode == 0 and r.stdout.strip():
+                blocks.append(r.stdout.rstrip("\n"))
+        except Exception:
+            continue
+    return "\n".join(blocks)
+
+
 def moment_ctx(evname):
     """The moment frames this event carries, joined, '' for none or on any failure."""
     try:
@@ -1191,6 +1229,9 @@ def moment_ctx(evname):
                 if key is not None:
                     _moment_stage_write(sid, key)
                 out.append("[prdt moment %s]\n%s" % (name, body))
+                ov = _moment_overrides(name)
+                if ov:
+                    out.append(ov)
             except Exception:
                 continue
         return "\n".join(out)

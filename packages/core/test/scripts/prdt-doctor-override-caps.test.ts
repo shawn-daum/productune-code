@@ -18,7 +18,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -74,8 +75,9 @@ function writeMachinePages(n: number) {
   }
 }
 
-beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-override-caps-'))
+// T-1584: the init'd project + machine home is built once per file and cloned per test.
+const tpl = fileTemplate('prdt-override-caps-', (r) => {
+  sandbox = r
   machineHome = path.join(sandbox, 'prdt-home')
   fs.mkdirSync(path.join(machineHome, 'wiki'), { recursive: true })
   projectDir = path.join(sandbox, 'proj')
@@ -84,6 +86,13 @@ beforeEach(() => {
     cwd: projectDir, env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = tpl.clone()
+  machineHome = path.join(sandbox, 'prdt-home')
+  projectDir = path.join(sandbox, 'proj')
 })
 
 afterEach(() => {
