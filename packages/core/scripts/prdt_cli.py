@@ -6091,8 +6091,8 @@ def cmd_tickets_fmt(args, root):
 # `status: done` · a user quote line in `## outcome` (`_dec_user_quote`, the reader
 # `prdt decisions find` uses). The deploy place also needs the ticket body to point at the
 # version's RELEASES.md section (the release-notes confirm is enforced there, T-1495 = B).
-# Callers: `prdt deploy record` (`cmd_deploy`), and prdt-worktree-guard.sh (po-state stage →
-# build, push main · tag push) through `prdt tickets check-place --json`.
+# Callers: prdt-worktree-guard.sh (po-state stage → build, push main · tag push) through
+# `prdt tickets check-place --json`. (`prdt deploy record` matches by tree instead: `place_target_check`, T-1565.)
 PLACE_GATED = ("build-entry", "deploy")
 # progress order of a candidate ticket's first failure (higher = nearer to passing)
 _PLACE_RANK = {"no-ticket": 0, "not-closed": 1, "no-quote": 2, "no-pointer": 3, "no-section": 4}
@@ -6257,8 +6257,10 @@ def _target_tag_on_remote(croot, tag):
     return bool(out.strip())
 
 
-def place_target_check(root, sha):
+def place_target_check(root, sha, only=None, shipped=False):
     """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
+    `only` = one product's tickets and code repo (`prdt deploy record <product>`); `shipped` = the
+    deploy already went out, so the version tag on the remote is expected, not a refusal (T-1565).
     → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
     version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
     (`sha` not in any code repo) · ambiguous-or-ref (a hex that is not one unique commit object id: a ref
@@ -6277,6 +6279,8 @@ def place_target_check(root, sha):
         nonlocal best
         if _TARGET_RANK[cand[0]] >= _TARGET_RANK[best[0]]:
             best = cand
+    if only is not None and prods:
+        spaces = [s for s in spaces if s[0] == only]
     for prod, tbase, added in spaces:
         croot = product_code_root(root, prod)
         if prod not in resolved:
@@ -6329,7 +6333,7 @@ def place_target_check(root, sha):
                     if rc != 0 or bare not in _releases_tokens(notes):
                         consider(("no-section",) + ctx + (None,))
                         continue
-                    used = _target_tag_on_remote(croot, bare)
+                    used = False if shipped else _target_tag_on_remote(croot, bare)
                     if used is None:
                         consider(("remote-unreadable",) + ctx + (None,))
                     elif used:
@@ -18705,19 +18709,37 @@ def _deploy_split(raw):
     return hit, close
 
 
-def _deploy_defaults(root, product, version, ref):
-    code = product_code_root(root, product)   # T-1528: the tag / main of THIS product's code repo
-    if ref is None:
-        def g(a):
-            r = _tgit(a, code)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        if g(["rev-parse", "--verify", "--quiet", f"refs/tags/{version}"]):
-            ref = version
-        else:
-            ref = g(["rev-parse", "--short", "refs/heads/main"])
-        if not ref:
-            _deploy_die(f"no tag {version} and no main branch in {code} to take a ref from — pass --ref")
-    return ref
+def _deploy_shipped(root, product, prods):
+    """T-1565 (deploy design §3.1 · I4): what went out = `origin/main` of THIS product's code repo.
+    → (code root, origin/main tree, version, decision ticket) of the closed `place: deploy` decision
+    whose `target:` has that tree; the version is that decision's folder, never po-state."""
+    code = product_code_root(root, product if prods else None)
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main^{commit}"], 10)
+    main = out.strip() if rc == 0 else ""
+    if not main:
+        _deploy_die(f"no origin/main in {code} to match a deploy decision against")
+    tree = _target_tree(code, main)
+    res = place_target_check(root, main, only=product if prods else None, shipped=True)
+    if not res["ok"]:
+        sys.exit(f"prdt deploy record: origin/main {main[:8]} of {code} matches no closed `place: deploy` decision "
+                 f"(`target:` with the same tree); {res['fact']} — nothing written. "
+                 f"Next: ship through the deploy decision the user closed (`prdt deploy merge|push|run <T-NNN>`), re-run.")
+    return code, tree, split_line_id(res["version"])[1], res["ticket"]
+
+
+def _deploy_defaults(code, tree, version, ref):
+    """`ref` = the version tag of the product's code repo (T-1565), or the given --ref; either must
+    carry the shipped tree."""
+    name = ref if ref is not None else version
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q",
+                                 f"{name if ref is not None else 'refs/tags/' + name}^{{tree}}"], 10)
+    got = out.strip() if rc == 0 else ""
+    if not got:
+        _deploy_die(f"no tag {version} in {code} (the deploy puts it on main)" if ref is None
+                    else f"ref {safe_label(ref)} is not in {code}")
+    if got != tree:
+        _deploy_die(f"{'tag' if ref is None else 'ref'} {safe_label(name)} in {code} has a different tree than origin/main")
+    return name
 
 
 def cmd_deploy(args):
@@ -18733,20 +18755,12 @@ def cmd_deploy(args):
             _deploy_die(f"{safe_label(product)} is not a product of this project ({', '.join(prods)})")
     elif product is not None and product != slug:
         _deploy_die(f"{safe_label(product)} is not a product of this project ({slug})")
-    first = (prods[0] if prods else None) == product or not prods
     path = product_docs_dir(root, product if prods else None) / "DEPLOY.md"
     shown = docs_rel(root, path)
     if not path.is_file():
         _deploy_die(f"{shown} does not exist")
-    version = args.version
-    if version is None:
-        st = read_json(root / ".prdt" / "po-state.json")
-        v = line_state(st, None if first else product)[1]
-        version = split_line_id(v)[1] if v else None
-        if not version:
-            _deploy_die(f".prdt/po-state.json has no version for {safe_label(product or slug)} — pass --version")
-    if not (isinstance(version, str) and VERSION_ID_RE.fullmatch(version)):
-        _deploy_die(f"version {safe_label(str(version))} is not a version id (v<N>[.<m>[.<p>]])")
+    if args.version is not None and not VERSION_ID_RE.fullmatch(args.version):
+        _deploy_die(f"version {safe_label(str(args.version))} is not a version id (v<N>[.<m>[.<p>]])")
     at = args.at
     if at is None:
         at = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
@@ -18758,15 +18772,11 @@ def cmd_deploy(args):
         _deploy_die(f"at {safe_label(str(at))} is not a date (YYYY-MM-DD)")
     if args.ref is not None and not DEPLOY_REF_RE.fullmatch(args.ref):
         _deploy_die(f"ref {safe_label(args.ref)} is not a tag or commit name")
-    # T-1497: a deploy is recorded only when the user's own answer to "deploy this version" is
-    # on file — a closed `place: deploy` decision of that version pointing at its RELEASES.md
-    # section. The first product's tickets sit under its bare version; an added product's under
-    # `<product>/<version>`. Wording: T-1492 4-3.
-    chk = place_decision_check(root, "deploy", version if first else f"{product}/{version}")
-    if not chk["ok"]:
-        sys.exit(f"prdt deploy record: {version} needs, in {chk['dir']}, a `type: decision` ticket with `place: deploy`, `status: done`, "
-                    f"user quote in `outcome`, body citing `RELEASES.md` `## {version}`; {chk['fact']} — nothing written. "
-                    f"Next: put deploy of {version} to the user on that ticket, reply verbatim → `outcome`, close, re-run.")
+    # T-1497 → T-1565: a deploy is recorded only against the user's own closed `place: deploy` decision,
+    # now found by what shipped (origin/main tree = its `target:` tree); the version is its folder.
+    code, tree, version, tid = _deploy_shipped(root, product, prods)
+    if args.version is not None and args.version != version:
+        _deploy_die(f"--version {args.version}, but origin/main matches deploy decision {tid} of {version}")
     raw = path.read_bytes()
     spl = _deploy_split(raw)
     if spl is None:
@@ -18774,7 +18784,7 @@ def cmd_deploy(args):
     hit, close = spl
     if hit is not None and hit[2] == "":
         _deploy_die(f"{shown} writes `deployed:` as a block, not the one-line flow")
-    ref = _deploy_defaults(root, product, version, args.ref)
+    ref = _deploy_defaults(code, tree, version, args.ref)
     line = f"deployed: {{version: {version}, at: {at}, ref: {ref}}}"
     if hit is not None:
         s0, s1, _val = hit
@@ -24038,12 +24048,13 @@ def main():
     p = sub.add_parser("deploy", help="deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD] (T-1250): "
                                       "the only writer of a product's deployed-version record — rewrites the "
                                       "`deployed:` line of docs/<product>/DEPLOY.md frontmatter, nothing else; "
-                                      "version = po-state, at = today (Asia/Seoul), ref = tag named like the "
-                                      "version else main's short hash")
+                                      "version = the folder of the closed `place: deploy` decision whose `target:` "
+                                      "tree is origin/main's tree in the product's code repo (T-1565), at = today "
+                                      "(Asia/Seoul), ref = that version's tag in the same repo")
     p.add_argument("action", choices=("record",))
     p.add_argument("product", nargs="?", help="product name (default: the first product)")
-    p.add_argument("--ref", help="tag or commit name to record (default: tag <version>, else main's short hash)")
-    p.add_argument("--version", help="version id to record (default: the product's po-state version)")
+    p.add_argument("--ref", help="tag or commit name to record (default: tag <version>); must carry origin/main's tree")
+    p.add_argument("--version", help="check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
