@@ -37,18 +37,25 @@
 #   - no `prdt dispatch wait` running FOR THIS PROJECT: each wait writes its own
 #     marker `<PRDT_HOME>/run/lane-waits/<project key>/<pid>.json`; a live pid
 #     whose command line is still `prdt dispatch wait` counts, another
-#     project's wait never does;
+#     project's wait never does; a live pid whose command line cannot be read
+#     (`ps` past its budget under load) counts too (T-1373);
 #   - T-1427: a `ready` row whose work already left the worker does not count —
 #     a `prdt track merge` of it is running (the merge lock's pid, its args), or
 #     its latest dispatch marker is a finished `qa` dispatch whose envelope
-#     passed every `results[]` row (`prdt_lanes.settled_tickets`).
+#     passed every `results[]` row (`prdt_lanes.settled_tickets`);
+#   - T-1373: no lane ticket has an open track or a running merge — a
+#     `tracks/<T-NNN>` worktree (`prdt_lanes.open_track_tickets`: worked, under
+#     QA, waiting for its merge) or the merge lock's ticket counts as WORKING,
+#     the same as a live dispatch, so the whole lane is not idle; a live merge
+#     lock pid whose arguments cannot be read silences every lane.
 # The reason names the idle lanes and their `ready` ids.
 #
 # COST (T-1427). The schedule is recomputed only when its inputs changed: the
 # idle lanes are kept in $PRDT_HOME/run/lane-check/schedule/<project key>.json
 # under `prdt_lanes.schedule_inputs_key` (ticket and PRD file stats, po-state,
 # config, the live dispatch set), so a newly idle lane still shows on the first
-# call after it went idle. Pause, wait and settled rows are read fresh each call.
+# call after it went idle. Pause, wait, open tracks and settled rows are read
+# fresh each call.
 #
 # ONE BLOCK, NEVER TWO. `stop_hook_active` (true on the Stop that follows a
 # block) makes this hook exit silently — the harness's own loop guard, the same
@@ -78,7 +85,7 @@ exit 0
 # body out of bash's parser, so `bash -n` still reads this file end to end.
 : <<'PYEOF'
 # ---- python ----
-import hashlib, json, os, re, signal, subprocess, sys, unicodedata
+import hashlib, json, os, re, signal, sys, unicodedata
 
 # WORDING: designer inject-edit (T-1272; shortened T-1390, T-1425 = A).
 # %s = the idle lanes with their ready ids ("L1: T-1270, T-1271 · L3: T-1268").
@@ -154,8 +161,9 @@ def paused_lanes(root):
     return names or None
 
 
-def wait_running(root):
-    """A live `prdt dispatch wait` of THIS project: its own marker, pid alive, command line still the wait."""
+def wait_running(pl, root):
+    """A live `prdt dispatch wait` of THIS project: its own marker, pid alive, command line still the wait
+    (`prdt_lanes.process_args` — the machine's process table, or the tests' PRDT_TEST_PROC_TABLE)."""
     d = os.path.join(prdt_home(), "run", "lane-waits", run_key(root))
     try:
         files = [f for f in os.listdir(d) if f.endswith(".json")]
@@ -170,13 +178,12 @@ def wait_running(root):
                 continue
             if os.path.realpath(m.get("project_root") or "") != os.path.realpath(root):
                 continue
-            os.kill(pid, 0)
-            out = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=2).stdout
-        except PermissionError:
-            continue
         except Exception:
             continue
-        if WAIT_RE.search(out):
+        out = pl.process_args(pid)
+        if out == pl.PROC_UNREADABLE:  # alive, command line unreadable (ps past its budget) → live (T-1373)
+            return True
+        if out is not None and WAIT_RE.search(out):
             return True
     return False
 
@@ -189,8 +196,9 @@ def idle_lanes(pl, root):
     """T-1427: the schedule is recomputed only when its inputs changed
     (`prdt_lanes.schedule_inputs_key` — ticket and PRD file stats, po-state,
     config, the live dispatch set); otherwise the last result for the same key
-    is reused. Rows whose work already left the worker (`settled_tickets`: a
-    track merge running, a QA that passed) are then dropped, read fresh every call."""
+    is reused. Then, read fresh every call: a lane holding a ticket with an open
+    track or a running merge is working, not idle (T-1373); rows whose work
+    already left the worker (`settled_tickets`: a QA that passed) are dropped."""
     key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
     p = schedule_cache_path(root)
     lanes = None
@@ -198,7 +206,7 @@ def idle_lanes(pl, root):
         with open(p, encoding="utf-8") as f:
             c = json.load(f)
         if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("idle"), list):
-            lanes = [(n, list(ids)) for n, ids in c["idle"]]
+            lanes = [(n, list(ids), dict(members)) for n, ids, members in c["idle"]]
     except (OSError, ValueError, TypeError):
         lanes = None
     if lanes is None:
@@ -211,9 +219,18 @@ def idle_lanes(pl, root):
             os.replace(tmp, p)
         except OSError:
             pass
-    settled = pl.settled_tickets(root, {t for _n, ids in lanes for t in ids})
+    status = {t: v for _n, _ids, ms in lanes for t, v in ms.items()}
+    working = pl.open_track_tickets(root, set(status), status)
+    merging = pl._merging_ticket(root)
+    if merging == pl.MERGING_UNKNOWN:
+        return []  # a merge is running, its ticket unreadable: no lane is known idle (T-1373)
+    if merging:
+        working.add(merging)
+    settled = pl.settled_tickets(root, {t for _n, ids, _ms in lanes for t in ids})
     out = []
-    for n, ids in lanes:
+    for n, ids, ms in lanes:
+        if working.intersection(ms):
+            continue
         ready = [t for t in ids if t not in settled]
         if ready:
             out.append((n, ready))
@@ -222,11 +239,12 @@ def idle_lanes(pl, root):
 
 def compute_idle_lanes(pl, root):
     st = pl.read_json(os.path.join(root, ".prdt", "po-state.json")) or {}
+    tickets = pl._schedule_tickets(root)
     out = []
     for line in pl.gate_lines(root):
         if pl.line_state(st, line)[0] != "build":
             continue
-        s = pl.compute_schedule(root, line=line)
+        s = pl.compute_schedule(root, tickets=tickets, line=line)
         order = [r["id"] for r in s.get("rows") or []]
         state = {r["id"]: r["state"] for r in s.get("rows") or []}
         for ln in s.get("lanes") or []:
@@ -244,7 +262,8 @@ def compute_idle_lanes(pl, root):
             head = next((t for t in order if t in members), None)
             if head is not None and state.get(head) == "waiting-user":
                 continue
-            out.append((ln["name"], ready))
+            # members with their status: open_track_tickets counts only open ones (T-1373)
+            out.append((ln["name"], ready, {t: tickets[t][0]["status"] for t in members if t in tickets}))
     return out
 
 
@@ -355,7 +374,7 @@ def main():
         return
     if stop:
         idle = [(n, ids) for n, ids in idle if n not in stop]
-    if not idle or wait_running(root):
+    if not idle or wait_running(pl, root):
         return
     parts = ["%s: %s" % (safe_label(n), cap(ids)) for n, ids in idle]
     lanes = " · ".join(parts[:LIST_CAP]) + (" · +%d more" % (len(parts) - LIST_CAP) if LIST_CAP < len(parts) else "")

@@ -51,6 +51,7 @@ import { collectEnv, collectMachineEnv, detectVsCode, homeEnvDir, lineEnvDir } f
 import { parseFrontmatter } from './frontmatter.mjs'
 // T-1104: the product-first docs layout (JS port of the CLI seam) — where each row is read from.
 import { createDocsLayout } from './docs-layout.mjs'
+import { earlySlices } from './home-graph.mjs'
 // T-713: reuse render.mjs's own numeric version-equality rule (contracts
 // §Fixed-paths "`v1` ≡ `v1.0.0`") rather than a second string-equality copy —
 // a ticket bucket directory spelled differently from po-state's own version
@@ -715,7 +716,7 @@ export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(
   try {
     const r = spawnSync('python3', ['-I', '-c', code, repoRoot, line || '', scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
     if (r.status !== 0) return none
-    return scheduleFacts(JSON.parse(r.stdout))
+    return scheduleForView(JSON.parse(r.stdout))
   } catch {
     return none
   }
@@ -730,6 +731,12 @@ export function scheduleFacts(s) {
     cp_length: Number(s.cp_length) || 0,
     rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
   }
+}
+
+/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저」 slice records, mapped here once
+ *  (`earlySlices`); render.mjs draws `early` as stored and never maps it again (pure; exported for the test). */
+export function scheduleForView(s) {
+  return { ...scheduleFacts(s), early: earlySlices(s) }
 }
 
 export function laneRecordFields(l) {
