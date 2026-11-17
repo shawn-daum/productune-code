@@ -23,10 +23,10 @@ function put(root: string, rel: string, body: string) {
   fs.mkdirSync(path.dirname(p), { recursive: true })
   fs.writeFileSync(p, body)
 }
-function cli(root: string, home: string, args: string[]) {
+function cli(root: string, home: string, args: string[], extra: Record<string, string> = {}) {
   const r = spawnSync('python3', [PRDT_CLI, ...args], {
     cwd: root, encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC' },
+    env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC', ...extra },
   })
   return { out: r.stdout, err: r.stderr, code: r.status }
 }
@@ -52,20 +52,24 @@ function decision(root: string, version: string, target: string, o: { product?: 
 }
 
 /** A code repo at `dir` (tickets and .prdt ignored): dev commit with RELEASES.md, merged into main by a PR-style
- *  merge commit (same tree, other hash); origin/main = the merge; tag `tag` (when given) on the merge. */
-function codeRepo(dir: string, tag?: string) {
+ *  merge commit (same tree, other hash), pushed to a bare `origin`; tag `tag` (when given) on the merge, pushed
+ *  too. `salt` makes this repo's tree differ from another fixture repo's. */
+function codeRepo(dir: string, tag?: string, salt = '') {
   put(dir, '.gitignore', '.prdt/\ndocs/home/\ndocs/arc/\narc/\n')
   put(dir, 'docs/RELEASES.md', '# Releases\n')
   git(dir, ['init', '-q', '-b', 'main']); git(dir, ['add', '.gitignore', 'docs/RELEASES.md']); git(dir, ['commit', '-q', '-m', 'base'])
   git(dir, ['checkout', '-q', '-b', 'dev'])
-  put(dir, 'docs/RELEASES.md', NOTES)
+  put(dir, 'docs/RELEASES.md', NOTES + salt)
   git(dir, ['add', 'docs/RELEASES.md']); git(dir, ['commit', '-q', '-m', 'docs: notes'])
   const dev = git(dir, ['rev-parse', 'HEAD'])
   git(dir, ['checkout', '-q', 'main']); git(dir, ['merge', '-q', '--no-ff', '-m', 'Merge pull request #1', 'dev'])
   const merge = git(dir, ['rev-parse', 'HEAD'])
-  git(dir, ['update-ref', 'refs/remotes/origin/main', merge])
-  if (tag) git(dir, ['tag', '-a', '-m', tag, tag, merge])
-  return { dev, merge }
+  const bare = path.join(tmp('prdt-t1565-remote-'), 'origin.git')
+  git(path.dirname(bare), ['init', '-q', '--bare', bare])
+  git(dir, ['remote', 'add', 'origin', bare])
+  git(dir, ['push', '-q', 'origin', 'main', 'dev'])
+  if (tag) { git(dir, ['tag', '-a', '-m', tag, tag, merge]); git(dir, ['push', '-q', 'origin', tag]) }
+  return { dev, merge, bare }
 }
 
 /** A product-layout project (docs/_shared/ + docs/home/); the project root is the code repo. po-state names
@@ -77,9 +81,9 @@ function project(opts: { deploy?: string | null; tag?: string | null; seed?: boo
   put(root, 'docs/_shared/.keep', '')
   put(root, 'docs/home/prd/PRD.md', '# PRD\n')
   if (opts.deploy !== null) put(root, 'docs/home/DEPLOY.md', opts.deploy ?? FM('') + BODY)
-  const { dev, merge } = codeRepo(root, opts.tag === null ? undefined : (opts.tag ?? 'v1.2'))
+  const { dev, merge, bare } = codeRepo(root, opts.tag === null ? undefined : (opts.tag ?? 'v1.2'))
   if (opts.seed !== false) decision(root, 'v1.2', dev)
-  return { root, home: tmp('prdt-t1250-home-'), dev, merge, file: path.join(root, 'docs/home/DEPLOY.md') }
+  return { root, home: tmp('prdt-t1250-home-'), dev, merge, bare, file: path.join(root, 'docs/home/DEPLOY.md') }
 }
 const today = () => new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10)
 const refuse = (p: ReturnType<typeof project>, flags: string[] = [], product: string[] = []) => {
@@ -161,7 +165,7 @@ describe('prdt deploy record', () => {
     test('no decision whose target tree is origin/main tree → refused, nothing written', () => {
       const p = project()
       put(p.root, 'x.txt', 'x'); git(p.root, ['add', 'x.txt']); git(p.root, ['commit', '-q', '-m', 'more'])
-      git(p.root, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+      git(p.root, ['push', '-q', 'origin', 'main'])
       const err = refuse(p)
       expect(err).toContain('matches no closed `place: deploy` decision')
       expect(err).toContain('T-912: its `target:` has a different tree than')
@@ -175,10 +179,46 @@ describe('prdt deploy record', () => {
       expect(refuse(p)).toContain('T-912 still open')
     }, T)
 
-    test('no origin/main → refused', () => {
+    test('fetch failure (no origin remote, or an unreachable one) → refused, nothing written', () => {
       const p = project()
-      git(p.root, ['update-ref', '-d', 'refs/remotes/origin/main'])
-      expect(refuse(p)).toContain('no origin/main in')
+      git(p.root, ['remote', 'set-url', 'origin', path.join(p.bare, 'gone.git')])
+      expect(refuse(p)).toContain('could not fetch main from origin in')
+      git(p.root, ['remote', 'remove', 'origin'])
+      expect(refuse(p)).toContain('could not fetch main from origin in')
+    }, T)
+
+    // QA d-v117-t1565-qa1: a server-side PR merge never moves the local tracking ref
+    test('remote main ahead of local origin/main (merge pushed from another clone): fetched first, the shipped version written', () => {
+      const p = project()
+      decision(p.root, 'v1.2', p.dev)
+      const other = path.join(tmp('prdt-t1565-clone-'), 'c')
+      git(path.dirname(other), ['clone', '-q', p.bare, other])
+      git(other, ['checkout', '-q', 'dev'])
+      put(other, 'docs/RELEASES.md', NOTES + '\n## v1.3 — w\n')
+      git(other, ['add', 'docs/RELEASES.md']); git(other, ['commit', '-q', '-m', 'docs: v1.3 notes'])
+      const dev3 = git(other, ['rev-parse', 'HEAD'])
+      git(other, ['checkout', '-q', 'main']); git(other, ['merge', '-q', '--no-ff', '-m', 'Merge pull request #2', 'dev'])
+      git(other, ['tag', '-a', '-m', 'v1.3', 'v1.3']); git(other, ['push', '-q', 'origin', 'main', 'v1.3'])
+      decision(p.root, 'v1.3', dev3)
+      const before = git(p.root, ['rev-parse', 'refs/remotes/origin/main'])
+      expect(before).toBe(p.merge)   // local tracking ref is stale
+      const r = cli(p.root, p.home, ['deploy', 'record'])
+      expect(r.err).toBe('')
+      expect(r.code).toBe(0)
+      expect(fs.readFileSync(p.file, 'utf8')).toContain(`deployed: {version: v1.3, at: ${today()}, ref: v1.3}\n`)
+    }, T)
+
+    test('local origin/main still differing from ls-remote after the fetch → refused, nothing written', () => {
+      const p = project()
+      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+      const bin = tmp('prdt-t1565-bin-')
+      put(bin, 'git', `#!/bin/sh\nfor a in "$@"; do [ "$a" = ls-remote ] && { printf '%s\\trefs/heads/main\\n' ${'1'.repeat(40)}; exit 0; }; done\nexec ${realGit} "$@"\n`)
+      fs.chmodSync(path.join(bin, 'git'), 0o755)
+      const before = fs.readFileSync(p.file, 'utf8')
+      const r = cli(p.root, p.home, ['deploy', 'record'], { PATH: `${bin}:${process.env.PATH}` })
+      expect(r.code).not.toBe(0)
+      expect(r.err).toContain("is not the remote's main (11111111)")
+      expect(fs.readFileSync(p.file, 'utf8')).toBe(before)
     }, T)
 
     test('the version tag missing, or on another tree, is refused; never main short hash', () => {
@@ -195,22 +235,21 @@ describe('prdt deploy record', () => {
       expect(cli(p.root, p.home, ['deploy', 'record', '--version', 'v1.2']).code).toBe(0)
     }, T)
 
-    test('--ref must carry origin/main tree: the dev commit passes (same tree), an older commit is refused', () => {
+    test('--ref takes a tag only, carrying origin/main tree: HEAD · main · origin/main · a branch are refused', () => {
       const p = project()
-      git(p.root, ['branch', 'old', 'HEAD~1'])
-      expect(refuse(p, ['--ref', 'old'])).toContain('ref old in')
+      for (const ref of ['HEAD', 'main', 'origin/main', 'dev'])
+        expect(refuse(p, ['--ref', ref])).toContain(`--ref ${ref} is not a tag in`)
+      git(p.root, ['tag', 'old', 'HEAD~1'])
+      expect(refuse(p, ['--ref', 'old'])).toContain('tag old in')
       expect(refuse(p, ['--ref', 'old'])).toContain('has a different tree than origin/main')
-      expect(refuse(p, ['--ref', 'nosuch'])).toContain('ref nosuch is not in')
-      expect(cli(p.root, p.home, ['deploy', 'record', '--ref', 'dev']).code).toBe(0)
-      expect(fs.readFileSync(p.file, 'utf8')).toContain(`deployed: {version: v1.2, at: ${today()}, ref: dev}\n`)
+      git(p.root, ['tag', 'same', p.dev])   // the dev commit: same tree as the merge
+      expect(cli(p.root, p.home, ['deploy', 'record', '--ref', 'same']).code).toBe(0)
+      expect(fs.readFileSync(p.file, 'utf8')).toContain(`deployed: {version: v1.2, at: ${today()}, ref: same}\n`)
     }, T)
 
     test('the version tag already on the remote is the shipped state, not a refusal (R1 applies to deploy, not record)', () => {
       const p = project()
-      const bare = path.join(path.dirname(p.root), 'remote.git')
-      git(path.dirname(p.root), ['init', '-q', '--bare', bare])
-      git(p.root, ['remote', 'add', 'origin', bare])
-      git(p.root, ['push', '-q', 'origin', 'main', 'v1.2'])
+      expect(git(p.root, ['ls-remote', 'origin', 'refs/tags/v1.2'])).toContain('refs/tags/v1.2')
       expect(cli(p.root, p.home, ['deploy', 'record']).code).toBe(0)
       expect(fs.readFileSync(p.file, 'utf8')).toContain(`deployed: {version: v1.2, at: ${today()}, ref: v1.2}\n`)
     }, T)
@@ -220,7 +259,8 @@ describe('prdt deploy record', () => {
       put(p.root, '.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'arc', code: { dir: 'arc' } }] }) + '\n')
       put(p.root, 'docs/arc/prd/PRD.md', '# PRD\n')
       put(p.root, 'docs/arc/DEPLOY.md', FM('') + BODY)
-      const arc = codeRepo(path.join(p.root, 'arc'), 'v3')
+      const arc = codeRepo(path.join(p.root, 'arc'), 'v3', '\n<!-- arc -->\n')
+      expect(git(p.root, ['rev-parse', `${p.merge}^{tree}`])).not.toBe(git(path.join(p.root, 'arc'), ['rev-parse', `${arc.merge}^{tree}`]))
       const arcFile = path.join(p.root, 'docs/arc/DEPLOY.md')
       const home0 = fs.readFileSync(p.file, 'utf8')
       // the home decision's commit is not in arc's repo; arc has no decision yet

@@ -18714,31 +18714,45 @@ def _deploy_shipped(root, product, prods):
     → (code root, origin/main tree, version, decision ticket) of the closed `place: deploy` decision
     whose `target:` has that tree; the version is that decision's folder, never po-state."""
     code = product_code_root(root, product if prods else None)
+    try:
+        net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
+    except ValueError:
+        net = 20
+    # a GitHub PR merge never moves the local tracking ref: fetch first, then hold it to the remote's own main
+    # (QA d-v117-t1565-qa1: a stale origin/main wrote the previous version)
+    rc, _ = _target_git(code, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], net)
+    if rc != 0:
+        _deploy_die(f"could not fetch main from origin in {code} to see what shipped")
+    rc, out = _target_git(code, ["ls-remote", "origin", "refs/heads/main"], net)
+    remote = out.split()[0] if rc == 0 and out.split() else ""
     rc, out = _target_git(code, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main^{commit}"], 10)
     main = out.strip() if rc == 0 else ""
-    if not main:
-        _deploy_die(f"no origin/main in {code} to match a deploy decision against")
+    if not main or not remote or remote != main:
+        _deploy_die(f"origin/main in {code} ({main[:8] or 'none'}) is not the remote's main ({remote[:8] or 'unreadable'})")
     tree = _target_tree(code, main)
     res = place_target_check(root, main, only=product if prods else None, shipped=True)
     if not res["ok"]:
         sys.exit(f"prdt deploy record: origin/main {main[:8]} of {code} matches no closed `place: deploy` decision "
                  f"(`target:` with the same tree); {res['fact']} — nothing written. "
                  f"Next: ship through the deploy decision the user closed (`prdt deploy merge|push|run <T-NNN>`), re-run.")
-    return code, tree, split_line_id(res["version"])[1], res["ticket"]
+    version = split_line_id(res["version"])[1]
+    if _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{version}"], 10)[0] != 0:
+        # the tag the deploy pushed from another clone: take that one tag (never forced over a local one)
+        _target_git(code, ["fetch", "-q", "--no-tags", "origin", f"refs/tags/{version}:refs/tags/{version}"], net)
+    return code, tree, version, res["ticket"]
 
 
 def _deploy_defaults(code, tree, version, ref):
-    """`ref` = the version tag of the product's code repo (T-1565), or the given --ref; either must
-    carry the shipped tree."""
+    """`ref` = the version tag of the product's code repo (T-1565), or the tag given as --ref (a tag only:
+    `refs/tags/<name>`, never a branch or HEAD); it must carry the shipped tree."""
     name = ref if ref is not None else version
-    rc, out = _target_git(code, ["rev-parse", "--verify", "-q",
-                                 f"{name if ref is not None else 'refs/tags/' + name}^{{tree}}"], 10)
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{name}^{{tree}}"], 10)
     got = out.strip() if rc == 0 else ""
     if not got:
         _deploy_die(f"no tag {version} in {code} (the deploy puts it on main)" if ref is None
-                    else f"ref {safe_label(ref)} is not in {code}")
+                    else f"--ref {safe_label(ref)} is not a tag in {code}")
     if got != tree:
-        _deploy_die(f"{'tag' if ref is None else 'ref'} {safe_label(name)} in {code} has a different tree than origin/main")
+        _deploy_die(f"tag {safe_label(name)} in {code} has a different tree than origin/main")
     return name
 
 
@@ -24053,7 +24067,7 @@ def main():
                                       "(Asia/Seoul), ref = that version's tag in the same repo")
     p.add_argument("action", choices=("record",))
     p.add_argument("product", nargs="?", help="product name (default: the first product)")
-    p.add_argument("--ref", help="tag or commit name to record (default: tag <version>); must carry origin/main's tree")
+    p.add_argument("--ref", help="tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
     p.add_argument("--version", help="check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.set_defaults(fn=cmd_deploy)
