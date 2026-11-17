@@ -875,7 +875,7 @@ if [ -n "$SELF_LOAD" ]; then
   for h in prdt-overrides-inject.sh prdt-project-overrides-inject.sh; do
     [ -f "$HOOK_DIR/$h" ] || continue
     BLK="$(jq -cn --arg a "$AGENT_TYPE" --arg c "$EVENT_CWD" '{hook_event_name:"SubagentStart",agent_type:$a,cwd:$c}' \
-      | bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
+      | PRDT_SELF_LOAD=1 bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
     [ -n "$BLK" ] && OV="${OV}${BLK}"$'\n\n'
   done
   printf '%s' "$OV" | python3 -I -c "$PRDT_PARTS_PY" selfload "$PERSONA" "$AGENT_TYPE" "$PAGE" 1000000 \

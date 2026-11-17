@@ -16,7 +16,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -111,8 +112,10 @@ function familyLine(out: string): string {
   return line!
 }
 
-beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-delivery-'))
+// T-1584: discipline copy + doctrine + machine home + init'd project, built once per file and
+// cloned per test; each test's discipline/home edits land in its own clone only.
+const tpl = fileTemplate('prdt-delivery-', (r) => {
+  sandbox = r
   disciplineDir = path.join(sandbox, 'discipline')
   fs.cpSync(REPO_DISCIPLINE, disciplineDir, { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(sandbox, 'doctrine.md'))
@@ -125,6 +128,14 @@ beforeEach(() => {
     env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = tpl.clone()
+  disciplineDir = path.join(sandbox, 'discipline')
+  machineHome = path.join(sandbox, 'prdt-home')
+  projectDir = path.join(sandbox, 'proj')
 })
 
 afterEach(() => {

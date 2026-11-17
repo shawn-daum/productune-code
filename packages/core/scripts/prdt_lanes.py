@@ -854,24 +854,63 @@ def _code_git_common_dir(root):
         return None
 
 
+PROC_TABLE_ENV = "PRDT_TEST_PROC_TABLE"
+# process_args' answer for a pid that is alive (os.kill succeeded) whose command line could not
+# be read (`ps` timed out or failed). Callers count it as RUNNING: under load the real `ps`
+# overruns its 2 s budget, and reading that as "not running" made the lane check block the PO
+# while a merge or a dispatch wait was live (T-1373).
+PROC_UNREADABLE = "\0unreadable"
+# _merging_ticket's answer when the merge lock's pid is alive but its arguments are unreadable:
+# a merge IS running, of an unknown ticket. Never a ticket id.
+MERGING_UNKNOWN = "?"
+
+
+def process_args(pid):
+    """The command line of the live process `pid`; None = dead (or not ours); PROC_UNREADABLE =
+    alive, command line unreadable. `PRDT_TEST_PROC_TABLE` names a file of `<pid> <args>` lines
+    read INSTEAD of this machine's process table: a pid absent from it is dead, args `?` is
+    unreadable. Tests set it (T-1373): a spawned `ps`, stub or real, overran its 2 s budget
+    under load, so the answer moved with whatever else the machine was running."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    table = os.environ.get(PROC_TABLE_ENV)
+    if table:
+        try:
+            with open(table, encoding="utf-8") as f:
+                for line in f:
+                    p, _, args = line.rstrip("\n").partition(" ")
+                    if p == str(pid):
+                        return PROC_UNREADABLE if args == "?" else args
+        except OSError:
+            pass
+        return None
+    try:
+        os.kill(pid, 0)
+    except Exception:  # dead; PermissionError: another user's pid — not ours
+        return None
+    try:
+        return subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
+                              timeout=2).stdout
+    except Exception:
+        return PROC_UNREADABLE
+
+
 def _merging_ticket(root):
     """The ticket a live `prdt track merge` (or `land`) of this project's code repo
     is merging now — read from the merge lock's pid and that process's arguments —
-    or None."""
+    MERGING_UNKNOWN when that pid is alive but its arguments unreadable, or None."""
     gd = _code_git_common_dir(root)
     if gd is None:
         return None
     try:
         pid = int((gd / TRACK_LAND_LOCK).read_text(encoding="utf-8").split()[0])
-        if pid <= 0:
-            return None
-        os.kill(pid, 0)
-        args = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
-                              timeout=2).stdout
-    except PermissionError:
-        return None
     except Exception:
         return None
+    args = process_args(pid)
+    if args is None:
+        return None
+    if args == PROC_UNREADABLE:
+        return MERGING_UNKNOWN
     m = TRACK_MERGE_ARGS_RE.search(args)
     t = TICKET_ARG_RE.search(m.group(1)) if m else None
     return t.group(1) if t else None
@@ -921,6 +960,24 @@ def _qa_passed(env):
     rows = env.get("results")
     return isinstance(rows, list) and bool(rows) and all(
         isinstance(r, dict) and r.get("verdict") == "pass" for r in rows)
+
+
+def open_track_tickets(root, ids, status=None):
+    """T-1373: the ids among `ids` with an open track — a `prdt track open` worktree at
+    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree) — whose
+    ticket is `status: open`. The worktree stays from `open` until `prdt track merge` removes
+    it (or `drop`), so it covers a ticket being worked, under QA, waiting for its merge, and
+    merging. A worktree left behind by a done or dropped ticket is not a track (it would keep a
+    lane silent with nothing running). `status` = {id: status}; None → the ticket files are read,
+    only when some worktree exists."""
+    base = Path(root) / "tracks"
+    hits = {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
+            and (base / t / ".git").is_file()}
+    if not hits:
+        return hits
+    if status is None:
+        status = {t: row["status"] for t, (row, _p) in _schedule_tickets(root).items()}
+    return {t for t in hits if status.get(t) == "open"}
 
 
 def settled_tickets(root, ids):
@@ -1536,6 +1593,95 @@ def work_ticket_waits_on_options(ttype, path):
         return False
 
 
+# ── T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice ────────────────
+# Design SoT: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §4.1–4.2.
+# A slice shipped ahead of its version is recorded as a `type: ops` ticket in the patch folder
+# (another version folder of the same line) whose `deps` are the slice tickets of the current
+# version. Once the deploy decision closes, the slice tickets move to the patch folder; the
+# `prd_item: <current version>#<key>` on the ops ticket is then what still ties it here. The
+# `place: deploy` decision in its `deps` is the deploy record, never a slice ticket.
+def _same_version(a, b):
+    la, va = split_line_id(a)
+    lb, vb = split_line_id(b)
+    ca = _version_id_canon(va)
+    return la == lb and ca is not None and ca == _version_id_canon(vb)
+
+
+def early_slices(tickets, version):
+    """[{ticket, version, status, deps:[{id, status, version}], done, total, deployed, decision}] —
+    the 「먼저」 slice records of `version` in ticket-number order. `deployed` = the `closed` day of the
+    done `place: deploy` decision in the record's deps (None before deploy; "" when it has no day)."""
+    if not version:
+        return []
+    vline = split_line_id(version)[0]
+    out = []
+    for t in sorted(tickets, key=_ticket_num_key):
+        r, p = tickets[t]
+        rline, rbare = split_line_id(r["version"])
+        if (r["type"] != "ops" or r["status"] not in ("open", "done") or rline != vline
+                or rbare == "backlog" or _version_id_canon(rbare) is None
+                or not _version_id_canon(rbare) < (_version_id_canon(split_line_id(version)[1]) or ())):
+            continue  # X1: the patch folder is an EARLIER version than the one the slice belongs to
+        deps = [d for d in dict.fromkeys(r["deps"]) if d in tickets and d != t]
+        fm = None
+        tied = any(tickets[d][0]["version"] == version for d in deps)
+        if not tied:
+            fm = parse_frontmatter(p)[0]
+            m = PRD_ITEM_RE.match(fm.get("prd_item").strip()) if isinstance(fm.get("prd_item"), str) else None
+            tied = bool(m) and _same_version(m.group(1), version)
+        if not tied:
+            continue
+        slice_, decision, deployed = [], None, None
+        for d in deps:
+            dr = tickets[d][0]
+            if dr["type"] == "decision" and parse_frontmatter(tickets[d][1])[0].get("place") == "deploy":
+                if dr["status"] == "done" and decision is None:
+                    decision, deployed = d, (dr.get("closed") or "")
+                continue
+            if dr["status"] == "dropped":
+                continue
+            slice_.append({"id": d, "status": dr["status"], "version": dr["version"]})
+        out.append({"ticket": t, "version": r["version"], "status": r["status"], "deps": slice_,
+                    "done": sum(1 for d in slice_ if d["status"] == "done"), "total": len(slice_),
+                    "deployed": deployed, "decision": decision})
+    return out
+
+
+def _mark_early_lanes(lanes, early):
+    """Each lane gets `early: {ticket id: patch version}` for the slice tickets it holds (only when any)."""
+    of = {}
+    for e in early:
+        for d in e["deps"]:
+            of.setdefault(d["id"], e["version"])
+    for ln in lanes:
+        mine = {t: of[t] for t in ln.get("tickets") or [] if t in of}
+        if mine:
+            ln["early"] = mine
+
+
+def early_slice_lines(s, lab=str):
+    """The `prdt schedule` lines above the lanes, one per slice record of the schedule dict `s`
+    (design §4.2): before deploy `먼저 배포  <v>  <ops>  ← T-a ✓ · T-b …   n/m · 배포 전`, after it
+    `먼저 배포 <v> · 배포 <day> · 측정 시작 (<ops> acceptance)`. `lab` = the caller's safe label."""
+    out = []
+    for e in s.get("early") or []:
+        if e.get("deployed") is not None:
+            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포"
+            out.append(f"먼저 배포 {lab(e['version'])}{day} · 측정 시작 ({lab(e['ticket'])} acceptance)")
+            continue
+        deps = " · ".join(f"{lab(d['id'])} {'✓' if d['status'] == 'done' else '…'}" for d in e["deps"])
+        out.append(f"먼저 배포  {lab(e['version'])}  {lab(e['ticket'])}  ← {deps}   {e['done']}/{e['total']} · 배포 전")
+    return out
+
+
+def early_lane_cell(ln, lab=str):
+    """The lane-line cell naming the lane's slice tickets: `<v> 먼저 T-a T-b` per patch version; '' when none."""
+    by_v = {}
+    for t, v in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
+        by_v.setdefault(v, []).append(t)
+    return " · ".join(f"{lab(v)} 먼저 " + " ".join(lab(t) for t in ids) for v, ids in by_v.items())
+
+
 def compute_schedule(root, tickets=None, line=None):
     """The schedule as one dict (the `--json` shape; text renders from it).
     `tickets` = a `_schedule_tickets()` result the caller already holds."""
@@ -1571,6 +1717,16 @@ def compute_schedule(root, tickets=None, line=None):
                     and not is_lane_record(tickets[d][0]):
                 stack.append(d)
     out["missing_deps"].sort(key=lambda m: (_ticket_num_key(m["ticket"]), _ticket_num_key(m["dep"])))
+    # T-1567: 「먼저」 slice records — the key only when one exists, so a version without one keeps its shape
+    early = early_slices(tickets, version)
+    if early:
+        out["early"] = early
+    early_of = {}
+    for e in early:
+        for d in e["deps"]:
+            early_of.setdefault(d["id"], e["version"])
+    # an OPEN slice record's tickets rank first (`first pick`, spare-capacity Fill (1))
+    first = {d["id"] for e in early if e["status"] == "open" for d in e["deps"]}
     preds = {t: sorted({d for d in r["deps"] if d in nodes and d != t} | ({t} if t in r["deps"] else set()))
              for t, (r, _) in nodes.items()}
 
@@ -1580,6 +1736,7 @@ def compute_schedule(root, tickets=None, line=None):
     except graphlib.CycleError as e:
         out["cycle"] = list(e.args[1]) if len(e.args) > 1 else []
         out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight)
+        _mark_early_lanes(out["lanes"], early)
         return out
 
     succ = {t: [] for t in nodes}
@@ -1632,11 +1789,13 @@ def compute_schedule(root, tickets=None, line=None):
                      "assignee": r["assignee"], "state": state, "slack": ls[t] - es[t],
                      "es": es[t], "ls": ls[t], "blocks": len(below[t]), "waits_on": waits,
                      "prd_item": prd_item, "prd_order": prd_order, "rank": None})
+        if t in early_of:
+            rows[-1]["early"] = early_of[t]
 
     def tie(row):
         return (-row["blocks"], row["prd_order"] if row["prd_order"] is not None else math.inf,
                 _ticket_num_key(row["id"]))
-    rows.sort(key=lambda row: (row["slack"], tie(row)))
+    rows.sort(key=lambda row: (row["id"] not in first, row["slack"], tie(row)))
     rank = 0
     for row in rows:
         if row["state"] == "ready":
@@ -1653,6 +1812,7 @@ def compute_schedule(root, tickets=None, line=None):
         chain.append(cur)
     out.update(critical_path=chain, cp_length=length if length > 0 else 0, rows=rows)
     out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight, [r["id"] for r in rows])
+    _mark_early_lanes(out["lanes"], early)
     if out["lanes"]:
         # T-1365: where the lanes came from — `records` (gate tickets' `lane:`) or the PRD `table`
         # T-1514: a 자투리 record alone leaves a 합격선 table in charge (`table`); with no table either → `records`
