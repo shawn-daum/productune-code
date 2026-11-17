@@ -6091,8 +6091,8 @@ def cmd_tickets_fmt(args, root):
 # `status: done` · a user quote line in `## outcome` (`_dec_user_quote`, the reader
 # `prdt decisions find` uses). The deploy place also needs the ticket body to point at the
 # version's RELEASES.md section (the release-notes confirm is enforced there, T-1495 = B).
-# Callers: `prdt deploy record` (`cmd_deploy`), and prdt-worktree-guard.sh (po-state stage →
-# build, push main · tag push) through `prdt tickets check-place --json`.
+# Callers: prdt-worktree-guard.sh (po-state stage → build, push main · tag push) through
+# `prdt tickets check-place --json`. (`prdt deploy record` matches by tree instead: `place_target_check`, T-1565.)
 PLACE_GATED = ("build-entry", "deploy")
 # progress order of a candidate ticket's first failure (higher = nearer to passing)
 _PLACE_RANK = {"no-ticket": 0, "not-closed": 1, "no-quote": 2, "no-pointer": 3, "no-section": 4}
@@ -6257,8 +6257,10 @@ def _target_tag_on_remote(croot, tag):
     return bool(out.strip())
 
 
-def place_target_check(root, sha, only_ticket=None):
+def place_target_check(root, sha, only=None, shipped=False, only_ticket=None):
     """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
+    `only` = one product's tickets and code repo (`prdt deploy record <product>`); `shipped` = the
+    deploy already went out, so the version tag on the remote is expected, not a refusal (T-1565).
     → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
     version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
     (`sha` not in any code repo) · ambiguous-or-ref (a hex that is not one unique commit object id: a ref
@@ -6278,6 +6280,8 @@ def place_target_check(root, sha, only_ticket=None):
         nonlocal best
         if _TARGET_RANK[cand[0]] >= _TARGET_RANK[best[0]]:
             best = cand
+    if only is not None and prods:
+        spaces = [s for s in spaces if s[0] == only]
     for prod, tbase, added in spaces:
         croot = product_code_root(root, prod)
         if prod not in resolved:
@@ -6332,7 +6336,7 @@ def place_target_check(root, sha, only_ticket=None):
                     if rc != 0 or bare not in _releases_tokens(notes):
                         consider(("no-section",) + ctx + (None,))
                         continue
-                    used = _target_tag_on_remote(croot, bare)
+                    used = False if shipped else _target_tag_on_remote(croot, bare)
                     if used is None:
                         consider(("remote-unreadable",) + ctx + (None,))
                     elif used:
@@ -16103,6 +16107,52 @@ def moment_fire_notes(droot):
     return out
 
 
+# T-1559 (T-1207 M9): an override line `- @<moment>: <text>` is carried at that moment. The hooks
+# (prdt-overrides-inject.sh / prdt-project-overrides-inject.sh) honor a mark only when a registered,
+# error-free moment names the file's persona; any other mark renders at session start as written and is
+# named here. The mark grammar below is the twin of PRDT_MARK_PY in both hooks (a test pins them).
+OVERRIDE_MARK_RE = re.compile(r"^[ \t]*[-*][ \t]+@([a-z0-9][a-z0-9-]{0,63}):(?:[ \t]+.*)?$")
+
+
+def _moment_personas(v):
+    t = v if isinstance(v, list) else re.split(r"[^a-z*]+", str(v or "").lower())
+    t = {str(x).strip().lower() for x in t if str(x).strip()}
+    return set(PERSONAS) if t & {"all", "any", "*"} else t
+
+
+def override_mark_warnings(root, droot):
+    """Violations-as-warnings: an override line marked for a moment no registered moment of that file's
+    persona answers to (a typo, a moment of another persona, a worker file's mark). The hook still renders
+    the line at session start — this row names it. Skipped without a readable registry; silent with none."""
+    moments = moment_registry(droot)
+    if moments is None:
+        return Skipped("moment registry unavailable — override marks cannot be checked")
+    if not moments:
+        return []
+    warns = []
+    for label, d in (("machine", prdt_home() / "overrides"), ("project", root / ".prdt" / "overrides")):
+        for persona in PERSONAS:
+            f = d / f"{persona}.md"
+            if not f.is_file():
+                continue
+            try:
+                lines = f.read_bytes().decode("utf-8").split("\n")   # LF-only (no universal newlines), as the hooks split
+            except (OSError, UnicodeDecodeError):
+                continue
+            known = {m.get("moment") for m in moments if isinstance(m, dict) and not m.get("errors")
+                     and persona in _moment_personas(m.get("persona"))}
+            for n, raw in enumerate(lines, 1):
+                m = OVERRIDE_MARK_RE.match(raw)
+                if m and m.group(1) not in known:
+                    warns.append(f"override: {label} {persona}.md L{n} is marked @{m.group(1)}, which no moment of "
+                                 f"{persona} answers to — the line is rendered at session start as written "
+                                 f"(typo? a moment of another persona? worker files carry no moments)")
+    return warns
+
+
+MOMENT_LOST_EXIT = 3   # `prdt moment mark --claim`: the mark already existed (prdt-user-prompt.sh reads it)
+
+
 class MomentMarkError(Exception):
     """A mark that could not be recorded; `cmd_moment` turns it into the CLI's exit message."""
 
@@ -16171,11 +16221,16 @@ def cmd_moment(args):
     """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
     a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
     (symlink-safe, state_write). An existing mark is kept (first arrival wins);
-    exit 0 either way, so a hook never fails on it."""
+    exit 0 either way, so a hook never fails on it. `--claim` (T-1553) creates the
+    mark O_EXCL (moment_mark claim=True): exit 0 only for the one call that created
+    it, MOMENT_LOST_EXIT when it already existed — a lost claim, told apart from a
+    refusal (exit 1, the message on stderr)."""
     try:
-        moment_mark(args.name or "", args.session or "")
+        made = moment_mark(args.name or "", args.session or "", claim=bool(getattr(args, "claim", False)))
     except MomentMarkError as e:
         sys.exit(str(e))
+    if getattr(args, "claim", False) and not made:
+        sys.exit(MOMENT_LOST_EXIT)
 
 
 def discipline_line_caps(droot):
@@ -18700,19 +18755,51 @@ def _deploy_split(raw):
     return hit, close
 
 
-def _deploy_defaults(root, product, version, ref):
-    code = product_code_root(root, product)   # T-1528: the tag / main of THIS product's code repo
-    if ref is None:
-        def g(a):
-            r = _tgit(a, code)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        if g(["rev-parse", "--verify", "--quiet", f"refs/tags/{version}"]):
-            ref = version
-        else:
-            ref = g(["rev-parse", "--short", "refs/heads/main"])
-        if not ref:
-            _deploy_die(f"no tag {version} and no main branch in {code} to take a ref from — pass --ref")
-    return ref
+def _deploy_shipped(root, product, prods):
+    """T-1565 (deploy design §3.1 · I4): what went out = `origin/main` of THIS product's code repo.
+    → (code root, origin/main tree, version, decision ticket) of the closed `place: deploy` decision
+    whose `target:` has that tree; the version is that decision's folder, never po-state."""
+    code = product_code_root(root, product if prods else None)
+    try:
+        net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
+    except ValueError:
+        net = 20
+    # a GitHub PR merge never moves the local tracking ref: fetch first, then hold it to the remote's own main
+    # (QA d-v117-t1565-qa1: a stale origin/main wrote the previous version)
+    rc, _ = _target_git(code, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], net)
+    if rc != 0:
+        _deploy_die(f"could not fetch main from origin in {code} to see what shipped")
+    rc, out = _target_git(code, ["ls-remote", "origin", "refs/heads/main"], net)
+    remote = out.split()[0] if rc == 0 and out.split() else ""
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main^{commit}"], 10)
+    main = out.strip() if rc == 0 else ""
+    if not main or not remote or remote != main:
+        _deploy_die(f"origin/main in {code} ({main[:8] or 'none'}) is not the remote's main ({remote[:8] or 'unreadable'})")
+    tree = _target_tree(code, main)
+    res = place_target_check(root, main, only=product if prods else None, shipped=True)
+    if not res["ok"]:
+        sys.exit(f"prdt deploy record: origin/main {main[:8]} of {code} matches no closed `place: deploy` decision "
+                 f"(`target:` with the same tree); {res['fact']} — nothing written. "
+                 f"Next: ship through the deploy decision the user closed (`prdt deploy merge|push|run <T-NNN>`), re-run.")
+    version = split_line_id(res["version"])[1]
+    if _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{version}"], 10)[0] != 0:
+        # the tag the deploy pushed from another clone: take that one tag (never forced over a local one)
+        _target_git(code, ["fetch", "-q", "--no-tags", "origin", f"refs/tags/{version}:refs/tags/{version}"], net)
+    return code, tree, version, res["ticket"]
+
+
+def _deploy_defaults(code, tree, version, ref):
+    """`ref` = the version tag of the product's code repo (T-1565), or the tag given as --ref (a tag only:
+    `refs/tags/<name>`, never a branch or HEAD); it must carry the shipped tree."""
+    name = ref if ref is not None else version
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{name}^{{tree}}"], 10)
+    got = out.strip() if rc == 0 else ""
+    if not got:
+        _deploy_die(f"no tag {version} in {code} (the deploy puts it on main)" if ref is None
+                    else f"--ref {safe_label(ref)} is not a tag in {code}")
+    if got != tree:
+        _deploy_die(f"tag {safe_label(name)} in {code} has a different tree than origin/main")
+    return name
 
 
 def cmd_deploy(args):
@@ -18731,20 +18818,12 @@ def cmd_deploy(args):
             _deploy_die(f"{safe_label(product)} is not a product of this project ({', '.join(prods)})")
     elif product is not None and product != slug:
         _deploy_die(f"{safe_label(product)} is not a product of this project ({slug})")
-    first = (prods[0] if prods else None) == product or not prods
     path = product_docs_dir(root, product if prods else None) / "DEPLOY.md"
     shown = docs_rel(root, path)
     if not path.is_file():
         _deploy_die(f"{shown} does not exist")
-    version = args.version
-    if version is None:
-        st = read_json(root / ".prdt" / "po-state.json")
-        v = line_state(st, None if first else product)[1]
-        version = split_line_id(v)[1] if v else None
-        if not version:
-            _deploy_die(f".prdt/po-state.json has no version for {safe_label(product or slug)} — pass --version")
-    if not (isinstance(version, str) and VERSION_ID_RE.fullmatch(version)):
-        _deploy_die(f"version {safe_label(str(version))} is not a version id (v<N>[.<m>[.<p>]])")
+    if args.version is not None and not VERSION_ID_RE.fullmatch(args.version):
+        _deploy_die(f"version {safe_label(str(args.version))} is not a version id (v<N>[.<m>[.<p>]])")
     at = args.at
     if at is None:
         at = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
@@ -18756,15 +18835,11 @@ def cmd_deploy(args):
         _deploy_die(f"at {safe_label(str(at))} is not a date (YYYY-MM-DD)")
     if args.ref is not None and not DEPLOY_REF_RE.fullmatch(args.ref):
         _deploy_die(f"ref {safe_label(args.ref)} is not a tag or commit name")
-    # T-1497: a deploy is recorded only when the user's own answer to "deploy this version" is
-    # on file — a closed `place: deploy` decision of that version pointing at its RELEASES.md
-    # section. The first product's tickets sit under its bare version; an added product's under
-    # `<product>/<version>`. Wording: T-1492 4-3.
-    chk = place_decision_check(root, "deploy", version if first else f"{product}/{version}")
-    if not chk["ok"]:
-        sys.exit(f"prdt deploy record: {version} needs, in {chk['dir']}, a `type: decision` ticket with `place: deploy`, `status: done`, "
-                    f"user quote in `outcome`, body citing `RELEASES.md` `## {version}`; {chk['fact']} — nothing written. "
-                    f"Next: put deploy of {version} to the user on that ticket, reply verbatim → `outcome`, close, re-run.")
+    # T-1497 → T-1565: a deploy is recorded only against the user's own closed `place: deploy` decision,
+    # now found by what shipped (origin/main tree = its `target:` tree); the version is its folder.
+    code, tree, version, tid = _deploy_shipped(root, product, prods)
+    if args.version is not None and args.version != version:
+        _deploy_die(f"--version {args.version}, but origin/main matches deploy decision {tid} of {version}")
     raw = path.read_bytes()
     spl = _deploy_split(raw)
     if spl is None:
@@ -18772,7 +18847,7 @@ def cmd_deploy(args):
     hit, close = spl
     if hit is not None and hit[2] == "":
         _deploy_die(f"{shown} writes `deployed:` as a block, not the one-line flow")
-    ref = _deploy_defaults(root, product, version, args.ref)
+    ref = _deploy_defaults(code, tree, version, args.ref)
     line = f"deployed: {{version: {version}, at: {at}, ref: {ref}}}"
     if hit is not None:
         s0, s1, _val = hit
@@ -19945,6 +20020,7 @@ def cmd_doctor(_args):
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
         # T-1552: every registered moment names a hook that is installed + registered
         ("moment registry", FAMILY_DE, lambda: moment_hook_warnings(droot)),
+        ("override moment marks", FAMILY_DE, lambda: override_mark_warnings(root, droot)),
     ]
 
     records = [doctor_record(name, family, fn()) for name, family, fn in roster]
@@ -22426,32 +22502,113 @@ def wordlist_canon_warnings():
 
 
 def _wordlist_hook(root_hint):
-    """PostToolUse payload on stdin → additionalContext naming each hit, or
+    """PostToolUse payload on stdin → additionalContext naming each hit and, on
+    a session's first docs write, the `docs-write` moment frame (T-1557); or
     nothing. Fails open (silent) on anything unexpected."""
     try:
         ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return
+    text = _wordlist_hook_text(ev, root_hint)
+    try:
+        frame = _docs_write_moment(ev, root_hint)
+    except Exception:
+        frame = None   # any moment failure leaves today's output
+    if frame:
+        text = frame if text is None else text + "\n\n" + frame
+    if text is None:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                             "additionalContext": text}}, ensure_ascii=False))
+
+
+_DOCS_WRITE_MOMENT = "docs-write"
+
+
+def _docs_write_moment(ev, root_hint):
+    """T-1557 (T-1207 M7): the `docs-write` moment file's frame, once per session
+    on the first Write/Edit under docs/** (tickets excluded — the ticket moment),
+    claimed with `moment_mark(claim=True)` (O_EXCL: parallel first writes render it
+    once). The file is read by the session-start `--plan` registry only. None when no moment file is installed, the
+    payload is not a first docs write, the writer's persona is not the moment's
+    (the moment's `hot_for` sections already ride the other personas' session
+    start), or the mark could not be written."""
+    if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
+        return None
+    droot = discipline_root()
+    mfile = droot / "moments" / f"{_DOCS_WRITE_MOMENT}.md" if droot else None
+    if not mfile or not mfile.is_file():
+        return None
+    sid = str(ev.get("session_id") or "")
+    if not MOMENT_SID_RE.match(sid):
+        return None
+    fp = (ev.get("tool_input") or {}).get("file_path") or ""
+    if not fp:
+        return None
+    f = Path(fp)
+    if not f.is_absolute():
+        f = Path(ev.get("cwd") or root_hint) / f
+    root = _wordlist_project_root(f.parent)
+    if not root:
+        return None
+    parts = f.resolve().relative_to(root).as_posix().split("/")
+    if parts[0] != "docs" or "tickets" in parts[:-1]:
+        return None
+    agent = str(ev.get("agent_type") or "")
+    who = agent[len("prdt-"):] if agent.startswith("prdt-") else ""
+    if who not in DISCIPLINE_PERSONAS:
+        return None
+    mark = prdt_home() / "run" / "moments" / sid / _DOCS_WRITE_MOMENT
+    try:
+        os.lstat(mark)
+        return None   # first arrival already rendered this session
+    except FileNotFoundError:
+        pass
+    # The ONE reader of the moment file is the session-start hook's `--plan` registry
+    # entry (moment · persona · hot · errors · sections); nothing here parses the file.
+    plan = discipline_delivery_plan(droot, who)
+    ent = next((m for m in (plan or {}).get("moments") or [] if m.get("moment") == _DOCS_WRITE_MOMENT), None)
+    if not ent or ent.get("errors") or ent.get("persona") != who or not isinstance(ent.get("sections"), list):
+        return None
+    hot = {str(h).lower() for h in ent.get("hot") or []}   # sections already hot for this persona
+    body = "\n\n".join("\n".join(sec).rstrip() for sec in ent["sections"]
+                        if sec and sec[0][3:].strip().lower() not in hot)
+    if not body.strip():
+        return None
+    try:
+        if not moment_mark(_DOCS_WRITE_MOMENT, sid, claim=True):
+            return None   # a parallel first write claimed the arrival (O_EXCL): it renders, this one stays silent
+    except MomentMarkError:
+        return None   # unmarked would refire on every write: fall back to today's output
+    return f"[prdt moment {_DOCS_WRITE_MOMENT}]\n{body}"
+
+
+def _wordlist_hook_text(ev, root_hint):
+    """The word-list half of the hook: additionalContext text naming each hit,
+    or None. Fails open on anything unexpected."""
+    try:
         if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
-            return
+            return None
         fp = (ev.get("tool_input") or {}).get("file_path") or ""
         if not fp:
-            return
+            return None
         f = Path(fp)
         if not f.is_absolute():
             f = Path(ev.get("cwd") or root_hint) / f
         root = _wordlist_project_root(f.parent)
         if not root or not f.is_file():
-            return
+            return None
         rel = f.resolve().relative_to(root).as_posix()
         as_is = docs_as_is_rel(root, rel)   # T-1104: To-Be docs/<p>/X · docs/_shared/X match the As-Is surfaces
         surface = wordlist_surface_of(as_is)
         if not surface:
-            return
+            return None
         warns = []
         lang, hits = wordlist_check_text(f.read_text(encoding="utf-8"), rel, None, root, warns, surface, lenient_canon=True)
     except Exception:
-        return
+        return None
     if not hits and not warns:
-        return
+        return None
     rel = one_line(rel)
     lines = [f"[prdt wordlist] {rel}: {len(hits)} hit(s) from the {lang} word list (contracts §Language). "
              f"Edit {rel} this turn: replace each word below with one of the replacements after its →."]
@@ -22460,8 +22617,7 @@ def _wordlist_hook(root_hint):
         lines.append(f"- line {h['line']} \"{_wordlist_label(h)}\" → {_wordlist_repl(h['replace'])}")
     if len(hits) > _WORDLIST_HOOK_MAX_LINES:
         lines.append(f"- {len(hits) - _WORDLIST_HOOK_MAX_LINES} more: prdt wordlist check {rel}")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                             "additionalContext": "\n".join(lines)}}, ensure_ascii=False))
+    return "\n".join(lines)
 
 
 def cmd_wordlist(args):
@@ -24101,6 +24257,9 @@ def main():
     p.add_argument("action", choices=["mark"])
     p.add_argument("name")
     p.add_argument("--session", required=True)
+    p.add_argument("--claim", action="store_true",
+                   help="create the mark O_EXCL: exit 0 only when THIS call made it, "
+                        "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
@@ -24394,8 +24553,9 @@ def main():
     p = sub.add_parser("deploy", help="deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD] (T-1250): "
                                       "the only writer of a product's deployed-version record — rewrites the "
                                       "`deployed:` line of docs/<product>/DEPLOY.md frontmatter, nothing else; "
-                                      "version = po-state, at = today (Asia/Seoul), ref = tag named like the "
-                                      "version else main's short hash. "
+                                      "version = the folder of the closed `place: deploy` decision whose `target:` "
+                                      "tree is origin/main's tree in the product's code repo (T-1565), at = today "
+                                      "(Asia/Seoul), ref = that version's tag in the same repo. "
                                       "deploy merge|push <T-NNN> (T-1563): send the `target:` commit of that closed "
                                       "`place: deploy` decision to main (merge = its dev→main PR via "
                                       "`gh pr merge --match-head-commit`; push = `<commit>:refs/heads/main`) and tag "
@@ -24404,8 +24564,8 @@ def main():
     p.add_argument("action", choices=("record", "merge", "push"))
     p.add_argument("product", nargs="?", metavar="product|T-NNN",
                    help="record: product name (default: the first product) · merge/push: the deploy decision ticket")
-    p.add_argument("--ref", help="tag or commit name to record (default: tag <version>, else main's short hash)")
-    p.add_argument("--version", help="version id to record (default: the product's po-state version)")
+    p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
+    p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "

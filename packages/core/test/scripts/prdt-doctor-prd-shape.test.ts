@@ -32,7 +32,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -114,10 +115,16 @@ function cleanLayout() {
   for (const v of ['v1.1', 'v1.2', 'v1.3', 'v2.0']) ticketDir(v)
 }
 
-beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-prd-shape-')), 'proj')
+// T-1584: the init'd project is built once per file and cloned per test.
+const tpl = fileTemplate('prdt-doctor-prd-shape-', (r) => {
+  projectDir = path.join(r, 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   runInit()
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  projectDir = path.join(tpl.clone(), 'proj')
 })
 
 afterEach(() => {

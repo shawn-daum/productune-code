@@ -1536,6 +1536,95 @@ def work_ticket_waits_on_options(ttype, path):
         return False
 
 
+# ── T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice ────────────────
+# Design SoT: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §4.1–4.2.
+# A slice shipped ahead of its version is recorded as a `type: ops` ticket in the patch folder
+# (another version folder of the same line) whose `deps` are the slice tickets of the current
+# version. Once the deploy decision closes, the slice tickets move to the patch folder; the
+# `prd_item: <current version>#<key>` on the ops ticket is then what still ties it here. The
+# `place: deploy` decision in its `deps` is the deploy record, never a slice ticket.
+def _same_version(a, b):
+    la, va = split_line_id(a)
+    lb, vb = split_line_id(b)
+    ca = _version_id_canon(va)
+    return la == lb and ca is not None and ca == _version_id_canon(vb)
+
+
+def early_slices(tickets, version):
+    """[{ticket, version, status, deps:[{id, status, version}], done, total, deployed, decision}] —
+    the 「먼저」 slice records of `version` in ticket-number order. `deployed` = the `closed` day of the
+    done `place: deploy` decision in the record's deps (None before deploy; "" when it has no day)."""
+    if not version:
+        return []
+    vline = split_line_id(version)[0]
+    out = []
+    for t in sorted(tickets, key=_ticket_num_key):
+        r, p = tickets[t]
+        rline, rbare = split_line_id(r["version"])
+        if (r["type"] != "ops" or r["status"] not in ("open", "done") or rline != vline
+                or rbare == "backlog" or _version_id_canon(rbare) is None
+                or not _version_id_canon(rbare) < (_version_id_canon(split_line_id(version)[1]) or ())):
+            continue  # X1: the patch folder is an EARLIER version than the one the slice belongs to
+        deps = [d for d in dict.fromkeys(r["deps"]) if d in tickets and d != t]
+        fm = None
+        tied = any(tickets[d][0]["version"] == version for d in deps)
+        if not tied:
+            fm = parse_frontmatter(p)[0]
+            m = PRD_ITEM_RE.match(fm.get("prd_item").strip()) if isinstance(fm.get("prd_item"), str) else None
+            tied = bool(m) and _same_version(m.group(1), version)
+        if not tied:
+            continue
+        slice_, decision, deployed = [], None, None
+        for d in deps:
+            dr = tickets[d][0]
+            if dr["type"] == "decision" and parse_frontmatter(tickets[d][1])[0].get("place") == "deploy":
+                if dr["status"] == "done" and decision is None:
+                    decision, deployed = d, (dr.get("closed") or "")
+                continue
+            if dr["status"] == "dropped":
+                continue
+            slice_.append({"id": d, "status": dr["status"], "version": dr["version"]})
+        out.append({"ticket": t, "version": r["version"], "status": r["status"], "deps": slice_,
+                    "done": sum(1 for d in slice_ if d["status"] == "done"), "total": len(slice_),
+                    "deployed": deployed, "decision": decision})
+    return out
+
+
+def _mark_early_lanes(lanes, early):
+    """Each lane gets `early: {ticket id: patch version}` for the slice tickets it holds (only when any)."""
+    of = {}
+    for e in early:
+        for d in e["deps"]:
+            of.setdefault(d["id"], e["version"])
+    for ln in lanes:
+        mine = {t: of[t] for t in ln.get("tickets") or [] if t in of}
+        if mine:
+            ln["early"] = mine
+
+
+def early_slice_lines(s, lab=str):
+    """The `prdt schedule` lines above the lanes, one per slice record of the schedule dict `s`
+    (design §4.2): before deploy `먼저 배포  <v>  <ops>  ← T-a ✓ · T-b …   n/m · 배포 전`, after it
+    `먼저 배포 <v> · 배포 <day> · 측정 시작 (<ops> acceptance)`. `lab` = the caller's safe label."""
+    out = []
+    for e in s.get("early") or []:
+        if e.get("deployed") is not None:
+            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포"
+            out.append(f"먼저 배포 {lab(e['version'])}{day} · 측정 시작 ({lab(e['ticket'])} acceptance)")
+            continue
+        deps = " · ".join(f"{lab(d['id'])} {'✓' if d['status'] == 'done' else '…'}" for d in e["deps"])
+        out.append(f"먼저 배포  {lab(e['version'])}  {lab(e['ticket'])}  ← {deps}   {e['done']}/{e['total']} · 배포 전")
+    return out
+
+
+def early_lane_cell(ln, lab=str):
+    """The lane-line cell naming the lane's slice tickets: `<v> 먼저 T-a T-b` per patch version; '' when none."""
+    by_v = {}
+    for t, v in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
+        by_v.setdefault(v, []).append(t)
+    return " · ".join(f"{lab(v)} 먼저 " + " ".join(lab(t) for t in ids) for v, ids in by_v.items())
+
+
 def compute_schedule(root, tickets=None, line=None):
     """The schedule as one dict (the `--json` shape; text renders from it).
     `tickets` = a `_schedule_tickets()` result the caller already holds."""
@@ -1571,6 +1660,16 @@ def compute_schedule(root, tickets=None, line=None):
                     and not is_lane_record(tickets[d][0]):
                 stack.append(d)
     out["missing_deps"].sort(key=lambda m: (_ticket_num_key(m["ticket"]), _ticket_num_key(m["dep"])))
+    # T-1567: 「먼저」 slice records — the key only when one exists, so a version without one keeps its shape
+    early = early_slices(tickets, version)
+    if early:
+        out["early"] = early
+    early_of = {}
+    for e in early:
+        for d in e["deps"]:
+            early_of.setdefault(d["id"], e["version"])
+    # an OPEN slice record's tickets rank first (`first pick`, spare-capacity Fill (1))
+    first = {d["id"] for e in early if e["status"] == "open" for d in e["deps"]}
     preds = {t: sorted({d for d in r["deps"] if d in nodes and d != t} | ({t} if t in r["deps"] else set()))
              for t, (r, _) in nodes.items()}
 
@@ -1580,6 +1679,7 @@ def compute_schedule(root, tickets=None, line=None):
     except graphlib.CycleError as e:
         out["cycle"] = list(e.args[1]) if len(e.args) > 1 else []
         out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight)
+        _mark_early_lanes(out["lanes"], early)
         return out
 
     succ = {t: [] for t in nodes}
@@ -1632,11 +1732,13 @@ def compute_schedule(root, tickets=None, line=None):
                      "assignee": r["assignee"], "state": state, "slack": ls[t] - es[t],
                      "es": es[t], "ls": ls[t], "blocks": len(below[t]), "waits_on": waits,
                      "prd_item": prd_item, "prd_order": prd_order, "rank": None})
+        if t in early_of:
+            rows[-1]["early"] = early_of[t]
 
     def tie(row):
         return (-row["blocks"], row["prd_order"] if row["prd_order"] is not None else math.inf,
                 _ticket_num_key(row["id"]))
-    rows.sort(key=lambda row: (row["slack"], tie(row)))
+    rows.sort(key=lambda row: (row["id"] not in first, row["slack"], tie(row)))
     rank = 0
     for row in rows:
         if row["state"] == "ready":
@@ -1653,6 +1755,7 @@ def compute_schedule(root, tickets=None, line=None):
         chain.append(cur)
     out.update(critical_path=chain, cp_length=length if length > 0 else 0, rows=rows)
     out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight, [r["id"] for r in rows])
+    _mark_early_lanes(out["lanes"], early)
     if out["lanes"]:
         # T-1365: where the lanes came from — `records` (gate tickets' `lane:`) or the PRD `table`
         # T-1514: a 자투리 record alone leaves a 합격선 table in charge (`table`); with no table either → `records`
