@@ -6058,6 +6058,149 @@ def cmd_tickets_options(args, root):
         sys.exit(1)
 
 
+# T-1547 (T-1467 I5): `prdt tickets carry` — a carry-over to the next version is a record, not a
+# PRD Non-goals row. Design: docs/productune/artifacts/v1.17/prd-hand-structures-to-records.md §2.
+# One command does every write so any session leaves the same shape: the version-folder move
+# (`git mv` when a git tracks the file), one `carried:` entry appended, one `## log` line, and
+# the id dropped from the from-version lane record's `bundles:` (a bundle record moving on).
+CARRY_WHEN = ("intake", "gate-met", "ship-entry")
+CARRY_GROUNDS = ("none", "dependency", "double-move", "observation")
+_CARRY_VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)$")
+
+
+def _fm_set_list(header, key, items, before="created"):
+    """`header` (split_ticket_header_body's verbatim block) with `key` written as one line
+    `key: [a, b]` — a block list's `- ` lines go with the old key line. An absent key is inserted
+    before the `before:` line, else before the closing `---`. Every other line stays byte-equal."""
+    lines = header.split("\n")
+    close = next((i for i in range(1, len(lines)) if lines[i].startswith("---")), len(lines))
+    new = f"{key}: [{', '.join(items)}]"
+    key_re = re.compile(rf"^{re.escape(key)}:(.*)$")
+    for i in range(1, close):
+        m = key_re.match(lines[i])
+        if m:
+            j = i + 1
+            if m.group(1).strip() == "":
+                while j < close and re.match(r"^\s+-\s+", lines[j]):
+                    j += 1
+            return "\n".join(lines[:i] + [new] + lines[j:])
+    at = next((i for i in range(1, close) if re.match(rf"^{re.escape(before)}:", lines[i])), close)
+    return "\n".join(lines[:at] + [new] + lines[at:])
+
+
+def _body_append_log(body, line):
+    """`body` with `line` as the last line of its `## log` section (one added at the end when absent)."""
+    spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    starts = [s for s, _ in spans]
+    at = next((s for s, k in spans if k == "log"), None)
+    if at is None:
+        return body.rstrip("\n") + f"\n\n## log\n\n{line}\n"
+    end = next((s for s in starts if s > at), len(body))
+    seg = body[at:end]
+    core = seg.rstrip("\n")
+    trail = seg[len(core):]
+    return body[:at] + core + "\n" + line + (trail or "\n") + body[end:]
+
+
+def _carry_move(root, src, dst):
+    """Move `src` → `dst` (dst's folder made first). `git mv` through whichever git tracks the
+    file — the meta repo, else the repo the project root sits in — so history follows the
+    content; a file no git tracks is renamed. Returns (how, error_or_None)."""
+    rs, rd = str(src.relative_to(root)), str(dst.relative_to(root))
+    os.makedirs(dst.parent, exist_ok=True)
+    if meta_repo_present(root):
+        prob = meta_git_trust_problem(root)
+        if prob:
+            return "git mv (meta)", meta_git_refusal(prob)
+        if _meta_git(root, ["ls-files", "--error-unmatch", "--", rs]).returncode == 0:
+            r = _meta_git(root, ["mv", "--", rs, rd])
+            return "git mv (meta)", (None if r.returncode == 0 else (r.stderr or r.stdout).strip())
+    try:
+        tracked = _git(["ls-files", "--error-unmatch", "--", rs], root).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        tracked = False
+    if tracked:
+        r = _git(["mv", "--", rs, rd], root)
+        return "git mv", (None if r.returncode == 0 else (r.stderr or r.stdout).strip())
+    os.rename(src, dst)
+    return "mv", None
+
+
+def cmd_tickets_carry(args, root):
+    """`prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> [--ground <…>] [--note <text>]`
+    (T-1547) — design §2. `--ground` names the §Gate met ground kind; `intake` writes none. The
+    ground's own words (user quote · commit) go in `--note`, onto the `## log` line, never the key."""
+    if len(args.ids) != 1:
+        sys.exit("usage: prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> "
+                 "[--ground <none|dependency|double-move|observation>] [--note <text>] [--dry-run]")
+    when = args.when
+    if when not in CARRY_WHEN:
+        sys.exit(f"tickets carry: --when is one of {' | '.join(CARRY_WHEN)}")
+    ground = args.ground or ("none" if when == "intake" else None)
+    if ground is None:
+        sys.exit(f"tickets carry: --when {when} takes --ground <{'|'.join(CARRY_GROUNDS)}>")
+    if when == "intake" and ground != "none":
+        sys.exit("tickets carry: --when intake writes no ground (`none`) — drop --ground")
+    tid = args.ids[0]
+    # Over the scanned rows, not the id-keyed index: an id in two files is one index row.
+    hit = [(r["path"], r["status"]) for r, _p, _x in (scan_tickets(root) or []) if r["id"] == tid]
+    if not hit:
+        sys.exit(f"tickets carry: {tid} (not found)")
+    if len(hit) > 1:
+        sys.exit(f"tickets carry: {tid} is in more than one file ({', '.join(sorted(h[0] for h in hit))})")
+    rel, status = hit[0]
+    if status != "open":
+        sys.exit(f"tickets carry: {tid} is {status} — only an open ticket moves to the next version")
+    src = root / rel
+    m = _CARRY_VERSION_DIR_RE.match(src.parent.name)
+    if not m:
+        sys.exit(f"tickets carry: {tid} is in {src.parent.name}/, not a version folder — "
+                 f"carry moves a version's ticket to the next version")
+    from_v, to_v = src.parent.name, f"v{m.group(1)}.{int(m.group(2)) + 1}"
+    dst = src.parent.parent / to_v / src.name
+    if os.path.lexists(dst):
+        sys.exit(f"tickets carry: {docs_rel(root, dst)} already exists")
+    today = datetime.now().strftime("%Y-%m-%d")
+    entry = f"{from_v} {when} {today} {ground}"
+    text = src.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    if not header:
+        sys.exit(f"tickets carry: {docs_rel(root, src)} has no frontmatter")
+    fm = parse_frontmatter_text(text)[0]
+    prior = fm.get("carried") if isinstance(fm.get("carried"), list) else []
+    log_line = f"- {today} PO: carried {from_v} → {to_v} ({when}, ground: {ground})"
+    if args.note:
+        log_line += f" — {' '.join(args.note.split())}"
+    new_text = _fm_set_list(header, "carried", prior + [entry]) + _body_append_log(body, log_line)
+    # Lane records of the from-version that hold this id in `bundles:` drop it (design §2).
+    holders = []
+    for p in sorted(src.parent.glob("*.md")):
+        if p == src or p.is_symlink() or not p.is_file():
+            continue
+        ptext = p.read_text(encoding="utf-8")
+        pb = parse_frontmatter_text(ptext)[0].get("bundles")
+        if isinstance(pb, list) and tid in pb:
+            ph, pbody = split_ticket_header_body(ptext)
+            holders.append((p, _fm_set_list(ph, "bundles", [b for b in pb if b != tid]) + pbody))
+    if args.dry_run:
+        print(f"{tid}: would move {docs_rel(root, src)} → {docs_rel(root, dst)}")
+        print(f"  carried: + {entry}")
+        print(f"  log: {log_line}")
+        for p, _ in holders:
+            print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+        return
+    how, err = _carry_move(root, src, dst)
+    if err:
+        sys.exit(f"tickets carry: {how} failed — {err}")
+    state_write(root, dst, new_text, create_dirs=False)
+    for p, ptext in holders:
+        state_write(root, p, ptext, create_dirs=False)
+    print(f"{tid}: carried {from_v} → {to_v} ({how}; carried: {entry})")
+    for p, _ in holders:
+        print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+    reindex_tickets(root, open_db(root))
+
+
 def cmd_tickets_fmt(args, root):
     """`prdt tickets fmt <id…>` — normalize H2 headings to the frame (plain),
     report violations without writing (`--check`, non-zero exit on any), or
@@ -7749,6 +7892,9 @@ def cmd_tickets(args):
     if getattr(args, "action", None) == "check-place":
         cmd_tickets_check_place(args, root)
         return
+    if getattr(args, "action", None) == "carry":
+        cmd_tickets_carry(args, root)
+        return
     # Refresh THIS command's slice, in place. Not a rebuild: the wiki slice shares
     # the file and nothing here re-fills it (T-480).
     con = open_db(root)
@@ -7792,6 +7938,9 @@ def cmd_tickets(args):
         conds.append("feature = ?"); params.append(args.feature)
     if args.status:
         conds.append("status = ?"); params.append(args.status)
+    if getattr(args, "carried", False):
+        # T-1547: the tickets that came over from an earlier version (a `carried:` entry, design §2).
+        conds.append("id IN (SELECT id FROM ticket_records WHERE carried IS NOT NULL)")
     if args.assignee:
         # `--assignee user` = the person's own-hands queue (T-464): who is being
         # waited on, answerable from the index instead of from a chat scrollback.
@@ -7814,7 +7963,10 @@ def cmd_tickets(args):
         if also:
             dep_s += f" also={','.join(also)}"
         # T-1276: a ticket's name is its `title` when it has one, else its slug.
-        name = (parse_frontmatter(root / r[8])[0].get("title") if r[8] else None) or r[1] or ""
+        fm = parse_frontmatter(root / r[8])[0] if r[8] else {}
+        name = fm.get("title") or r[1] or ""
+        if getattr(args, "carried", False) and isinstance(fm.get("carried"), list):
+            dep_s += f" carried={'; '.join(fm['carried'])}"
         print(f"{r[0]} [{r[3]:>7}] {r[2]:<6} {r[5]:<8} {name} → {r[4] or '-'}{dep_s}")
     if not rows:
         print("(no tickets)")
@@ -24446,10 +24598,13 @@ def main():
                                        "feature that ticket names (T-1471) "
                                        "· check-place --place <place> --version <v> [--json]: does that version hold a closed "
                                        "`type: decision` ticket for the fixed place (T-1497; the build-entry and deploy gates read it) "
-                                       "· effect-check --gate: the close refusal's judge (T-1440; hook entry)")
-    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check"),
+                                       "· effect-check --gate: the close refusal's judge (T-1440; hook entry) "
+                                       "· carry T-NNN --when <intake|gate-met|ship-entry> [--ground <kind>] [--note <text>]: "
+                                       "move an open ticket to the next version folder + `carried:` entry + `## log` line, "
+                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones")
+    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry"),
                    help="omit for the plain listing")
-    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior: one ticket id")
+    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id")
     p.add_argument("--hook", action="store_true",
                    help="prior: read a PostToolUse payload on stdin — the entry prdt-prior-tickets.sh calls")
     p.add_argument("--gate", action="store_true",
@@ -24492,8 +24647,15 @@ def main():
                    help="fmt: report violations and exit non-zero instead of writing")
     p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")
     p.add_argument("--json", action="store_true", help="check-place: the result as one JSON object (T-1497)")
+    p.add_argument("--when", choices=CARRY_WHEN,
+                   help="carry: the moment — intake (Build fork A) · gate-met · ship-entry (T-1547)")
+    p.add_argument("--ground", choices=CARRY_GROUNDS,
+                   help="carry: the ground kind (gate-met · ship-entry take it; intake is `none`)")
+    p.add_argument("--note", help="carry: the ground's own words (user quote · commit), onto the `## log` line")
+    p.add_argument("--carried", action="store_true",
+                   help="list: tickets with a `carried:` entry (carried over from an earlier version; T-1547)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "
-                                                       "frontmatter, write nothing (T-1084)")
+                                                       "frontmatter, write nothing (T-1084) · carry: print the planned writes, write nothing")
     p.set_defaults(fn=cmd_tickets)
     p = sub.add_parser("decisions", help="find <words…> [--feature F] [--module [KIND]] (T-1257): the recorded decisions "
                                          "(decision tickets · wiki decision pages · user-quoted log.md lines) that match, "
