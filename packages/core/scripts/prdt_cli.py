@@ -5797,25 +5797,44 @@ def _deploy_decision_fill(root, line, version):
         print(f"hint — no `dev` branch to read in {croot}: `target:` and row A of `options` are not filled "
               f"(deploy checks read `target:`)", file=sys.stderr)
         return None, None
-    tree = _target_tree(croot, oid) or ""
+    # d-v117-t1568-qa1: a git call that fails or times out leaves its value unfilled (named on stderr),
+    # never a confident 0 · 「직전 tag 없음」 · empty tree — k = 0 reads as 「patch」 to the user.
+    failed = []
+    tree = _target_tree(croot, oid)
+    if not tree:
+        failed.append(f"rev-parse {oid[:8]}^{{tree}}")
     rc, out = _target_git(croot, ["tag", "--merged", oid, "--list", "v*"], 10)
-    tags = [t for t in (out.split() if rc == 0 else []) if TAG_RE.match(t)]
-    last = max(tags, key=_version_key) if tags else None
-    rc, out = _target_git(croot, ["log", "--no-merges", "--format=%s", f"{last}..{oid}" if last else oid], 30)
-    subjects = out.splitlines() if rc == 0 else []
-    scope = _deploy_scope_ids(tickets_version_dir(root, version))
-    outside = 0
-    for s in subjects:
-        m = _DEPLOY_COMMIT_IDS_RE.search(s)
-        if not (m and scope.intersection(_DEPLOY_TICKET_ID_RE.findall(m.group(1)))):
-            outside += 1
+    if rc != 0:
+        failed.append("tag --merged")
+        last, subjects = None, None
+    else:
+        tags = [t for t in out.split() if TAG_RE.match(t)]
+        last = max(tags, key=_version_key) if tags else None
+        rc, out = _target_git(croot, ["log", "--no-merges", "--format=%s", f"{last}..{oid}" if last else oid], 30)
+        if rc != 0:
+            failed.append("log")
+        subjects = out.splitlines() if rc == 0 else None
     bare = split_line_id(version)[1]
     rc, notes = _target_git(croot, ["show", f"{oid}:docs/RELEASES.md"], 10)
     has_notes = rc == 0 and bare in _releases_tokens(notes)
-    since = f"{last} 뒤 커밋 {len(subjects)}개" if last else f"직전 tag 없음 · 커밋 {len(subjects)}개"
+    tree_cell = f"tree `{tree[:8]}`" if tree else "tree 읽지 못함"
+    if subjects is None:
+        head = f"{last} 뒤 " if last else ("직전 tag · " if "tag --merged" in failed else "")
+        counts = f"{head}커밋 수 · 이 버전 티켓 밖 커밋 수 읽지 못함"
+    else:
+        scope = _deploy_scope_ids(tickets_version_dir(root, version))
+        outside = 0
+        for s in subjects:
+            m = _DEPLOY_COMMIT_IDS_RE.search(s)
+            if not (m and scope.intersection(_DEPLOY_TICKET_ID_RE.findall(m.group(1)))):
+                outside += 1
+        since = f"{last} 뒤 커밋 {len(subjects)}개" if last else f"직전 tag 없음 · 커밋 {len(subjects)}개"
+        counts = f"{since} · 이 버전 티켓 밖 커밋 {outside}개"
     notes_cell = (f"RELEASES.md `## {bare}` 포함" if has_notes else f"RELEASES.md 에 `## {bare}` 없음")
-    row_a = (f"| A. 이대로 배포 | 대상: dev `{oid}` (tree `{tree[:8]}`) · {since} · 이 버전 티켓 밖 커밋 "
-             f"{outside}개 · {notes_cell} | | | |")
+    row_a = f"| A. 이대로 배포 | 대상: dev `{oid}` ({tree_cell}) · {counts} · {notes_cell} | | | |"
+    if failed:
+        print(f"hint — git {' · git '.join(failed)} failed or timed out in {croot}: row A leaves that value "
+              f"unfilled; re-run, then fill it before asking", file=sys.stderr)
     table = ("| 선택지 | 결과 예 | pros | cons | recommend |\n"
              "|---|---|---|---|---|\n"
              f"{row_a}\n"

@@ -147,4 +147,39 @@ describe('prdt tickets new --place deploy fills what ships (T-1568)', () => {
     expect(t).toContain(`target: ${git(code, ['rev-parse', 'dev'])}`)
     expect(t).toContain('· 직전 tag 없음 · 커밋 1개 · 이 버전 티켓 밖 커밋 0개 · RELEASES.md `## v2.0` 포함 |')
   }, T)
+
+  // QA d-v117-t1568-qa1: a git wrapper first on PATH fails one call; row A must not show a confident value
+  test('a failing tree · tag --merged · log call leaves that value unfilled with a hint; target: still written', () => {
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    const bin = tmp('prdt-t1568-bin-')
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case "$FAIL_GIT" in
+  tree) for a in "$@"; do case "$a" in *'^{tree}') exit 128;; esac; done;;
+  tag) [ "$3" = tag ] && [ "$4" = --merged ] && exit 128;;
+  log) [ "$3" = log ] && exit 128;;
+esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 })
+    const run = (p: any, fail: string) => {
+      const r = spawnSync('python3', [PRDT_CLI, 'tickets', 'new', '--type', 'decision', '--slug', 'ship', '--place', 'deploy'], {
+        cwd: p.root, encoding: 'utf8', timeout: 90_000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAIL_GIT: fail, PRDT_HOME: p.home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC' } })
+      return { err: r.stderr, code: r.status, text: created(p) }
+    }
+    const cases: [string, string, string][] = [
+      ['tree', 'git rev-parse', '(tree 읽지 못함) · v1.1 뒤 커밋 4개 · 이 버전 티켓 밖 커밋 1개 ·'],
+      ['tag', 'git tag --merged', ' · 직전 tag · 커밋 수 · 이 버전 티켓 밖 커밋 수 읽지 못함 ·'],
+      ['log', 'git log', ' · v1.1 뒤 커밋 수 · 이 버전 티켓 밖 커밋 수 읽지 못함 ·'],
+    ]
+    for (const [fail, named, row] of cases) {
+      const p = repo()
+      const r = run(p, fail)
+      expect(r.code, r.err).toBe(0)
+      expect(r.err).toContain(named)
+      expect(r.err).toContain('failed or timed out')
+      expect(r.text).toContain(`target: ${p.dev}\n`)
+      expect(r.text).toContain(row)
+      expect(r.text).not.toMatch(/커밋 0개|직전 tag 없음|tree ``/)
+    }
+  }, T)
 })
