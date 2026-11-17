@@ -5694,8 +5694,8 @@ SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # `tickets new`'s frontmatter-key order (contracts §Tickets): id · slug · type ·
 # status · assignee · feature? · prd_item? · deps? · created · closed? — a
 # fresh ticket never carries `closed`.
-TICKET_FRONTMATTER_ORDER = ("id", "slug", "title", "type", "stage", "status", "assignee", "place", "feature",
-                            "prd_item", "deps", "created")
+TICKET_FRONTMATTER_ORDER = ("id", "slug", "title", "type", "stage", "status", "assignee", "place", "target",
+                            "feature", "prd_item", "deps", "created")
 
 
 def prd_item_hint(root, line=None):
@@ -5757,6 +5757,93 @@ def _tickets_new_product_check(root, added, asked_product, line, explicit):
                    for n in owners if n != name)
     sys.exit(f"prdt tickets new: --version {bare} is not {safe_label(name)}'s open version ({cur}) "
              f"nor a later one, and no {rel}/ exists{hint}; no ticket written")
+
+
+_DEPLOY_COMMIT_IDS_RE = re.compile(r"\(([^()]*)\)\s*$")
+_DEPLOY_TICKET_ID_RE = re.compile(r"\bT-(?:[A-Z]{1,8}-)?\d{3,}\b")
+
+
+def _deploy_scope_ids(tdir):
+    """Ticket ids a deploy of folder `tdir` carries: every ticket filed there, plus the `deps` of its
+    `type: ops` tickets (a 「먼저」 slice whose tickets still sit in another folder, design §4.1)."""
+    ids = set()
+    for p in sorted(tdir.glob("T-*.md")) if tdir.is_dir() else []:
+        ids.add(p.stem)
+        try:
+            fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if isinstance(fm.get("id"), str):
+            ids.add(fm["id"])
+        deps = fm.get("deps")
+        if fm.get("type") == "ops":
+            for d in deps if isinstance(deps, list) else []:
+                if isinstance(d, str):
+                    ids.add(d.strip())
+    return ids
+
+
+def _deploy_decision_fill(root, line, version):
+    """T-1568 (deploy design §1.1 · §3.2 D · §6 I7): what a new `place: deploy` decision is made to
+    confirm, read from the product's code repo → (target oid, options table). target = the full commit
+    oid of local `dev`; the A row states it with its tree, the commits since the last version tag (n,
+    merges excluded), how many of them name no ticket of this version folder (k) and whether
+    RELEASES.md at that commit has `## <version>`. `dev` unreadable → (None, None) and a stderr hint: the
+    ticket is scaffolded as before, `target:` and row A left to fill by hand."""
+    croot = product_code_root(root, line)
+    rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", "refs/heads/dev^{commit}"], 10)
+    oid = out.strip() if rc == 0 else ""
+    if not TARGET_HASH_RE.fullmatch(oid) or len(oid) != 40:
+        print(f"hint — no `dev` branch to read in {croot}: `target:` and row A of `options` are not filled "
+              f"(deploy checks read `target:`)", file=sys.stderr)
+        return None, None
+    # d-v117-t1568-qa1: a git call that fails or times out leaves its value unfilled (named on stderr),
+    # never a confident 0 · 「직전 tag 없음」 · empty tree — k = 0 reads as 「patch」 to the user.
+    failed = []
+    tree = _target_tree(croot, oid)
+    if not tree:
+        failed.append(f"rev-parse {oid[:8]}^{{tree}}")
+    rc, out = _target_git(croot, ["tag", "--merged", oid, "--list", "v*"], 10)
+    if rc != 0:
+        failed.append("tag --merged")
+        last, subjects = None, None
+    else:
+        tags = [t for t in out.split() if TAG_RE.match(t)]
+        last = max(tags, key=_version_key) if tags else None
+        rc, out = _target_git(croot, ["log", "--no-merges", "--format=%s", f"{last}..{oid}" if last else oid], 30)
+        if rc != 0:
+            failed.append("log")
+        subjects = out.splitlines() if rc == 0 else None
+    bare = split_line_id(version)[1]
+    rc, notes = _target_git(croot, ["show", f"{oid}:docs/RELEASES.md"], 10)
+    has_notes = rc == 0 and bare in _releases_tokens(notes)
+    tree_cell = f"tree `{tree[:8]}`" if tree else "tree 읽지 못함"
+    if subjects is None:
+        head = f"{last} 뒤 " if last else ("직전 tag · " if "tag --merged" in failed else "")
+        counts = f"{head}커밋 수 · 이 버전 티켓 밖 커밋 수 읽지 못함"
+    else:
+        scope = _deploy_scope_ids(tickets_version_dir(root, version))
+        outside = 0
+        for s in subjects:
+            m = _DEPLOY_COMMIT_IDS_RE.search(s)
+            if not (m and scope.intersection(_DEPLOY_TICKET_ID_RE.findall(m.group(1)))):
+                outside += 1
+        since = f"{last} 뒤 커밋 {len(subjects)}개" if last else f"직전 tag 없음 · 커밋 {len(subjects)}개"
+        counts = f"{since} · 이 버전 티켓 밖 커밋 {outside}개"
+    notes_cell = (f"RELEASES.md `## {bare}` 포함" if has_notes else f"RELEASES.md 에 `## {bare}` 없음")
+    row_a = f"| A. 이대로 배포 | 대상: dev `{oid}` ({tree_cell}) · {counts} · {notes_cell} | | | |"
+    if failed:
+        print(f"hint — git {' · git '.join(failed)} failed or timed out in {croot}: row A leaves that value "
+              f"unfilled; re-run, then fill it before asking", file=sys.stderr)
+    table = ("| 선택지 | 결과 예 | pros | cons | recommend |\n"
+             "|---|---|---|---|---|\n"
+             f"{row_a}\n"
+             "| B. 번호로 고침 | | | | |\n")
+    if not has_notes:
+        print(f"hint — docs/RELEASES.md at dev {oid[:8]} has no `## {bare}`: commit the notes on dev first, "
+              f"then rewrite row A and `target:` with that commit (deploy checks read the notes there)",
+              file=sys.stderr)
+    return oid, table
 
 
 def cmd_tickets_new(args, root):
@@ -5839,8 +5926,10 @@ def cmd_tickets_new(args, root):
     # `type: decision` forces `assignee: user` (contracts §Tickets) — never a
     # CLI choice, the same way the frame itself is never a per-ticket choice.
     assignee = "user" if ttype == "decision" else (args.assignee or "po")
+    # T-1568: a deploy decision names what ships — `target:` + row A of `options` (deploy design §6 I7).
+    target, deploy_options = _deploy_decision_fill(root, line, version) if place == "deploy" else (None, None)
     fm = {"id": tid, "slug": args.slug, "title": title, "type": ttype, "stage": stage_now, "status": "open", "assignee": assignee,
-          "place": place, "feature": args.feature, "prd_item": args.prd_item,
+          "place": place, "target": target, "feature": args.feature, "prd_item": args.prd_item,
           "deps": "[" + ", ".join(args.deps) + "]" if args.deps else None,
           # The MACHINE's local date, not UTC (T-685 fix — PO-observed at
           # 2026-09-24 KST: a scaffold landed `created: 2026-09-23` because
@@ -5861,7 +5950,7 @@ def cmd_tickets_new(args, root):
     body_keys = [k for k in TICKET_FRAME_KEYS if k != "options" or with_options]
     def _section(k):
         if k == "options" and with_options:
-            return f"## options\n\n{TICKET_OPTIONS_TABLE_SCAFFOLD}\n"
+            return f"## options\n\n{deploy_options or TICKET_OPTIONS_TABLE_SCAFFOLD}\n"
         if k == "outcome" and ttype == "decision":
             return f"## outcome\n\n{TICKET_DECISION_OUTCOME_SCAFFOLD}"
         return f"## {k}\n\n"
@@ -19872,6 +19961,103 @@ def design_token_name_warnings(root):
     return warns
 
 
+# ── T-1566: shipped version folder (deploy design §3.1 · I5) ─────────────────────────────
+# What shipped = a product's DEPLOY.md `deployed.version` (written only by `prdt deploy record`, which takes
+# it from the closed `place: deploy` decision whose `target:` tree is origin/main's tree, T-1565). The write
+# guard (prdt-worktree-guard.sh) refuses a new ticket file or a `git mv`/`mv` into a version folder at or
+# below it; doctor reports the two drifts below. Spec: docs/productune/artifacts/v1.17/
+# deploy-target-and-version-boundary.md §3.1 · §6 I5.
+def deployed_record_version(path):
+    """`deployed.version` of a DEPLOY.md (the one-line flow `deployed: {version: v1.2, …}` or the block form),
+    or None — no file, a symlink, no frontmatter, no record, an off-shape value. Same reading as the
+    statusline's `_deployed_version` and the guard's."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        head = path.read_text(encoding="utf-8", errors="replace")[:65536].split("\n")
+    except OSError:
+        return None
+    if not head or head[0].strip() != "---":
+        return None
+    block = False
+    for ln in head[1:]:
+        if ln.strip() == "---":
+            return None
+        if block:
+            m = re.match(r"\A\s+version\s*:\s*(.*?)\s*\Z", ln)
+            if m:
+                v = m.group(1).strip("\"'")
+                return v if VERSION_ID_RE.fullmatch(v) else None
+            if ln.strip() and not ln[:1].isspace():
+                return None
+            continue
+        m = re.match(r"\Adeployed\s*:\s*(.*?)\s*\Z", ln)
+        if not m:
+            continue
+        if not m.group(1):
+            block = True
+            continue
+        m2 = re.search(r"[{,]\s*version\s*:\s*([^,}\s]+)", m.group(1))
+        v = m2.group(1).strip("\"'") if m2 else None
+        return v if v and VERSION_ID_RE.fullmatch(v) else None
+    return None
+
+
+def _shipped_decision_untargeted(tdir, shipped):
+    """True when the `shipped` version folder under `tdir` holds a closed `place: deploy` decision and none of
+    them carries `target:` — a decision written before T-1565 added the key (e.g. v1.16.4 T-1532). Closed
+    records are not rewritten, so the origin/main-by-tree check has nothing to compare there (PO, T-1566)."""
+    want = _version_id_canon(shipped)
+    closed = []
+    for vdir in sorted(tdir.glob("v*")) if want and tdir.is_dir() else []:
+        if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)) or _version_id_canon(vdir.name) != want:
+            continue
+        for p in sorted(vdir.glob("T-*.md")):
+            try:
+                fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if fm.get("type") == "decision" and fm.get("place") == "deploy" and fm.get("status") == "done":
+                closed.append(fm)
+    return bool(closed) and not any("target" in fm for fm in closed)
+
+
+def shipped_version_warnings(root, st):
+    """Doctor, per product with a DEPLOY.md (§3.1): (1) origin/main of its code repo (the local tracking ref,
+    no fetch) matches no closed `place: deploy` decision by tree — silent when the shipped version's closed
+    deploy decision predates `target:`; (2) its `deployed.version` is po-state's open
+    version while that stage is not `ship`."""
+    root = Path(root)
+    prods = project_products(root)
+    warns = []
+    for prod in (prods or [None]):
+        dep_md = product_docs_dir(root, prod) / "DEPLOY.md"
+        if not dep_md.is_file():
+            continue
+        label = prod or "the product"
+        shipped = deployed_record_version(dep_md)
+        stage, vid, _ = line_state(st, None if (not prods or prod == prods[0]) else prod)
+        open_v = split_line_id(vid)[1] if vid else None
+        if shipped and open_v and _version_id_canon(shipped) == _version_id_canon(open_v) and stage != "ship":
+            warns.append(f"deploy: {label} shipped {shipped} ({docs_rel(root, dep_md)} `deployed:`), which is po-state's "
+                         f"open version, but its stage is {stage or 'unset'}, not ship")
+        code = product_code_root(root, prod)
+        rc, out = _target_git(code, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main^{commit}"], 10)
+        main = out.strip() if rc == 0 else ""
+        if not main:
+            continue   # nothing on a remote main to compare
+        if shipped and _shipped_decision_untargeted(product_docs_dir(root, prod) / "tickets", shipped):
+            continue   # the shipped decision predates `target:` — nothing to compare by tree
+        res = place_target_check(root, main)
+        # a shipped decision reads `used` (its tag is on the remote); an unreadable remote cannot say
+        if res["ok"] or res.get("missing") in ("used", "remote-unreadable"):
+            continue
+        warns.append(f"deploy: {label} origin/main {main[:8]} matches no closed `place: deploy` decision by tree "
+                     f"({res['fact']})")
+    return warns
+
+
 def cmd_doctor(_args):
     root = require_root()
     st = read_json(root / ".prdt" / "po-state.json")
@@ -19915,6 +20101,8 @@ def cmd_doctor(_args):
         # T-1258: advisory — a decision closed after landing without outcome ### why/how/module/what.
         ("decision outcome keys", FAMILY_PROJECT, lambda: decision_outcome_key_warnings(root, trows)),
         ("decision place (T-1497)", FAMILY_PROJECT, lambda: decision_place_warnings(root, trows)),
+        # T-1566: what shipped (DEPLOY.md · origin/main) against the deploy decisions and po-state (design §3.1).
+        ("shipped version", FAMILY_PROJECT, lambda: shipped_version_warnings(root, st)),
         # T-1440: same `effect_report` `tickets fmt --check` prints — advisory (the close refusal is the gate).
         ("effect check", FAMILY_PROJECT, lambda: effect_check_warnings(root, trows)),
         ("ticket deps + staleness", FAMILY_PROJECT, lambda: ticket_graph_warnings(root, tickets)),

@@ -175,6 +175,14 @@
 #   silent. A Bash write of a ticket is an accepted gap (`fmt --check` · doctor name it later).
 #   Helpers sit ABOVE `if tool != "Bash":` — that branch exits before later definitions run.
 #
+# SHIPPED FOLDER (T-1566, deploy design §3.1 · I5): EVERY session. A version folder
+#   `docs/[<product>/]tickets/<v>/` is shipped when that product's DEPLOY.md `deployed.version` (written only
+#   by `prdt deploy record`, from the shipped deploy decision — T-1565) is `<v>` or newer. A Write that creates
+#   a new ticket file there, and a `git mv` / `mv` whose destination is that folder or a file in it, are denied;
+#   a rename inside the same folder, an edit of a ticket already there (a redeploy appends to its `ops` ticket)
+#   and every write to an open folder pass. Accepted gaps: `cp`, a redirect, `prdt tickets new`, an
+#   interpreter writing the file.
+#
 # Fails OPEN everywhere: python3 missing, unparsable JSON, no project, an
 # unreadable config — exit 0, no output.
 
@@ -207,6 +215,14 @@ fi
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"file_path":'*'/tickets/'*'.md"'*) route=1 ;;
+  esac
+fi
+# T-1566: a move that may land a ticket in a shipped version folder (`git mv` · `mv` naming a tickets path or
+# a version folder) — Python decides from the operands and DEPLOY.md.
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      case "$EV" in *mv*) case "$EV" in *tickets*|*v[0-9]*) route=1 ;; esac ;; esac ;;
   esac
 fi
 if [ "$route" = 0 ]; then
@@ -1095,6 +1111,125 @@ def effect_close_gate(target):
         sys.exit(0)
 
 
+def _deployed_record(path):
+    """`deployed.version` of a DEPLOY.md (flow or block form), else None — the CLI's `deployed_record_version`."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(65536).split("\n")
+    except OSError:
+        return None
+    if not head or head[0].strip() != "---":
+        return None
+    block = False
+    for ln in head[1:]:
+        if ln.strip() == "---":
+            return None
+        if block:
+            m = re.match(r"\A\s+version\s*:\s*(.*?)\s*\Z", ln)
+            if m:
+                v = m.group(1).strip("\"'")
+                return v if re.fullmatch(_VER_RE, v) else None
+            if ln.strip() and not ln[:1].isspace():
+                return None
+            continue
+        m = re.match(r"\Adeployed\s*:\s*(.*?)\s*\Z", ln)
+        if not m:
+            continue
+        if not m.group(1):
+            block = True
+            continue
+        m2 = re.search(r"[{,]\s*version\s*:\s*([^,}\s]+)", m.group(1))
+        v = m2.group(1).strip("\"'") if m2 else None
+        return v if v and re.fullmatch(_VER_RE, v) else None
+    return None
+
+
+def _ver_key(v):
+    t = [int(x) for x in v[1:].split(".")]
+    while t and t[-1] == 0:
+        t.pop()
+    return tuple(t)
+
+
+def shipped_folder(path, base):
+    """T-1566 (deploy design §3.1 · I5): (version folder, its version, shipped version, DEPLOY.md) when `path` is a
+    version folder `docs/[<product>/]tickets/<v>/` of a project, or a file in one, and that product's DEPLOY.md
+    `deployed.version` is `<v>` or newer (`prdt deploy record` writes it from the shipped deploy decision);
+    else None. An open folder — newer than what shipped, or no record — is None."""
+    if not isinstance(path, str) or not path or has_unresolved_ref(path):
+        return None
+    p = os.path.expanduser(expand_pwd(path, base))
+    if not p.startswith("/"):
+        if not base:
+            return None
+        p = os.path.join(base, p)
+    rp = os.path.realpath(p)
+    vdir = next((d for d in (rp, os.path.dirname(rp)) if re.fullmatch(_VER_RE, os.path.basename(d))
+                 and os.path.basename(os.path.dirname(d)) == "tickets"), None)
+    if vdir is None:
+        return None
+    pdocs = os.path.dirname(os.path.dirname(vdir))
+    proot = find_root(pdocs)
+    if not proot:
+        return None
+    rel = os.path.relpath(pdocs, proot).split(os.sep)
+    if rel[0] != "docs" or len(rel) > 2 or (len(rel) == 2 and rel[1] in ("_shared", "..", ".")):
+        return None
+    dep_md = os.path.join(pdocs, "DEPLOY.md")
+    shipped = _deployed_record(dep_md)
+    v = os.path.basename(vdir)
+    if not shipped or _ver_key(shipped) < _ver_key(v):
+        return None
+    return vdir, v, shipped, os.path.relpath(dep_md, proot)
+
+
+def deny_shipped(hit, how):
+    vdir, v, shipped, dep_rel = hit
+    # Placeholder wording (designer `inject-edit` owns it, design D1).
+    msg = (f"[prdt shipped-folder guard] denied {how}: {vdir} is {v}, already shipped ({dep_rel} `deployed:` {shipped}); "
+           f"a shipped version folder takes no new ticket. ")
+    if is_worker:
+        msg += "Next: return `blocked` naming this write; the PO picks the folder."
+    else:
+        msg += ("Next: put it in po-state's open version folder, or the next patch folder for a fix to what shipped; "
+                "a redeploy inside Ship appends to that version's `ops` ticket.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+def shipped_new_ticket_gate(target):
+    """T-1566: a Write that CREATES a ticket file (`<ID>.md`, not on disk yet) in a shipped version folder → deny.
+    Edits of a ticket already there (a redeploy appends to its `ops` ticket) pass."""
+    if not isinstance(target, str) or not _TICKET_FILE_RE.match(os.path.basename(target)):
+        return
+    tp = os.path.expanduser(target)
+    ap = tp if tp.startswith("/") else os.path.join(cwd or "", tp)
+    if not ap.startswith("/") or os.path.lexists(ap):
+        return
+    hit = shipped_folder(ap, cwd)
+    if hit:
+        deny_shipped(hit, f"{tool} of new ticket {os.path.basename(ap)}")
+
+
+def shipped_move_gate(srcs, dest, base, how):
+    """T-1566: a move (`git mv` · `mv`) whose destination is a shipped version folder, or a file in one → deny,
+    unless every source already sits in that same folder (a rename inside it adds no ticket)."""
+    hit = shipped_folder(dest, base)
+    if not hit:
+        return
+    def src_dir(s):
+        sp = os.path.expanduser(expand_pwd(s, base))
+        sp = sp if sp.startswith("/") else os.path.join(base or "", sp)
+        return os.path.dirname(os.path.realpath(sp))
+    if srcs and all(not has_unresolved_ref(s) and src_dir(s) == hit[0] for s in srcs):
+        return
+    deny_shipped(hit, how)
+
+
 if tool != "Bash":
     target = tin.get("notebook_path") if tool == "NotebookEdit" else tin.get("file_path")
     rp = tracks_target(target, cwd, ENV0) if is_worker else None
@@ -1109,6 +1244,8 @@ if tool != "Bash":
     rp = shared(target, cwd)
     if rp:
         deny(rp, tool)
+    if tool == "Write":
+        shipped_new_ticket_gate(target)  # T-1566
     if tool in ("Write", "Edit", "MultiEdit"):
         build_entry_gate(target)  # T-1497
         effect_close_gate(target)  # T-1440
@@ -1904,6 +2041,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 srcs = ops if uses_target_flag else ops[:-1]
                 for s in srcs:
                     check(s, "Bash mv (source)", removal=True, purge=True)
+                if dest is not None:
+                    shipped_move_gate([sub_var(s, lv) for s in srcs], sub_var(dest, lv), ecwd, "Bash mv")  # T-1566
         elif name in ("sed", "gsed", "perl"):
             # T-783: perl's arg-taking flags (-m/-M module, -I include path, …)
             # swallow the rest of that token as their OWN argument — a plain
@@ -2085,6 +2224,18 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             sub = args[j] if j < len(args) else ""
             if sub == "stash" and j + 1 < len(args) and args[j + 1] in ("list", "show"):
                 sub = ""
+            if sub == "mv" and repo:
+                # T-1566: `git mv … <shipped version folder>` (options before `--` skipped, the last operand = destination)
+                mops, k, dd = [], j + 1, False
+                while k < len(args):
+                    a = args[k]
+                    if not dd and a == "--":
+                        dd = True
+                    elif dd or not a.startswith("-"):
+                        mops.append(sub_var(a, lv))
+                    k += 1
+                if len(mops) >= 2:
+                    shipped_move_gate(mops[:-1], mops[-1], repo, "Bash git mv")
             if sub in GIT_MUT and repo and guard_co:
                 rp = os.path.realpath(repo)
                 if under_ci(rp, code_abs) and not under_ci(rp, wt_abs) and not (legacy and any(
