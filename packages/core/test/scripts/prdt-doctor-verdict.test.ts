@@ -127,6 +127,12 @@ function rosterTotal(v: Verdict): number { return v.ran + v.skipped + v.noEviden
 
 function poStatePath(): string { return path.join(projectDir, '.prdt', 'po-state.json') }
 
+/** T-1584: the verdict of an untouched clone. Every clone is the same bytes under the same env,
+ *  so this one doctor run (made on the first clone that asks) is the "before" of every delta
+ *  test below, instead of each test paying an extra full doctor run for it. */
+let baseline: Verdict | null = null
+function baselineVerdict(): Verdict { return (baseline ??= verdict()) }
+
 // T-1584: discipline copy + fake bin + machine home + init'd project, built once per file and
 // cloned per test (the skip test removes hooks/ from its own clone only).
 let binRel: string
@@ -167,7 +173,7 @@ afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
 describe.skipIf(!PYTHON3)('prdt doctor — discipline↔execution verdict line', () => {
   test('the verdict line exists, is printed once, and its counts come from the tool', () => {
-    const v = verdict()
+    const v = baselineVerdict()
     expect(['clean', 'violations', 'not-established']).toContain(v.verdict)
     expect(rosterTotal(v)).toBeGreaterThan(0)
     // Nothing is filed in neither family: the roster is fully declared.
@@ -175,7 +181,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline↔execution verdict line',
   })
 
   test('one family violation moves the verdict count by exactly one', () => {
-    const before = verdict()
+    const before = baselineVerdict()
     // `state:` is a declared member of the family, and an unexpected key is
     // worth exactly one warning line — so the delta is unambiguous. Nothing
     // about the warning's WORDING is read here; only the count moves.
@@ -183,11 +189,14 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline↔execution verdict line',
     st.not_a_real_field = 1
     fs.writeFileSync(poStatePath(), JSON.stringify(st, null, 2))
 
-    const after = verdict()
+    // T-1584: one doctor run after the change — its verdict tail and its flat list are read
+    // from the same output (they used to be two runs of the same state).
+    const out = runDoctor()
+    const after = verdict(out)
     expect(after.violations).toBe(before.violations + 1)
     expect(after.verdict).toBe('violations')
     // The classification is additive: the flat warning list did not shrink.
-    expect(runDoctor()).toContain('not_a_real_field')
+    expect(out).toContain('not_a_real_field')
     expect(rosterTotal(after)).toBe(rosterTotal(before))
   })
 
@@ -211,13 +220,14 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline↔execution verdict line',
   })
 
   test('a family check that cannot look is not folded into the 0', () => {
-    const before = verdict()
+    const before = baselineVerdict()
     // Remove the install mirror the statusline / hook checks read. They then
     // have nothing to look AT — which is exactly the state that used to be
     // indistinguishable from "looked, found nothing".
     fs.rmSync(path.join(machineHome, 'hooks'), { recursive: true, force: true })
 
-    const after = verdict()
+    const out = runDoctor()
+    const after = verdict(out)
     expect(after.skipped).toBeGreaterThan(before.skipped)
     expect(after.ran).toBeLessThan(before.ran)
     // The skipped checks did not vanish from the denominator — the roster is
@@ -226,7 +236,6 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline↔execution verdict line',
     // And the line does not claim a clean bill of health off a 0 it did not earn.
     if (after.violations === 0) expect(after.verdict).toBe('not-established')
     // Each skipped check is named, so the reader can see WHICH eye was closed.
-    const out = runDoctor()
     expect(out.split('\n').filter((l) => /could not look/.test(l)).length).toBeGreaterThan(0)
   })
 

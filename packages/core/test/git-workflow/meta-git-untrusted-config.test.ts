@@ -13,7 +13,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import {
   metaGit,
   metaGitTrustProblem,
@@ -138,6 +139,37 @@ beforeEach(() => {
 afterEach(() => {
   for (const p of [W, LOG, path.join(W, '..', `bin-${path.basename(W)}`)]) fs.rmSync(p, { recursive: true, force: true })
 })
+
+// T-1584: `git init` + `prdt init` (the setup, not the subject, of the three describes below)
+// run once per slug per file. The template holds `w/` (the project root, or its parent when
+// `sub` names the project dir) and `w-home/` (the sibling HOME); adoptInit() swaps this test's
+// fresh W for a clone's `w/`, so HOME = W + '-home' and the LOG / bin- siblings sit in the clone.
+function initEnv(home: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1' }
+  for (const k of Object.keys(env)) if (k.startsWith('GIT_') && k !== 'GIT_CONFIG_NOSYSTEM') delete env[k]
+  return env
+}
+function initTemplate(slug: string, sub = '') {
+  return fileTemplate(`prdt-t848-${slug}-`, (r) => {
+    const w = path.join(fs.realpathSync(r), 'w')
+    const p = sub ? path.join(w, sub) : w
+    const home = w + '-home'
+    fs.mkdirSync(p, { recursive: true })
+    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${CORE}\n`)
+    const env = initEnv(home)
+    execFileSync('git', ['init', '-q'], { cwd: p, env })
+    spawnSync('python3', [PRDT_CLI, 'init', '--yes', '--slug', slug], { cwd: p, env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] })
+  })
+}
+const tplT848 = initTemplate('t848')
+const tplT917 = initTemplate('t917', 'proj')
+afterAll(() => { tplT848.dispose(); tplT917.dispose() })
+function adoptInit(tpl: ReturnType<typeof initTemplate>): void {
+  fs.rmSync(W, { recursive: true, force: true })
+  W = path.join(fs.realpathSync(tpl.clone()), 'w')
+  LOG = path.join(W, '..', `log-${path.basename(W)}`)
+}
 
 describe.each(VECTORS)('clone-carried meta.git — $name', ({ plant }) => {
   test('confirmed: plain git runs the planted command', () => {
@@ -327,13 +359,9 @@ describe.each(SHAPES)('T-848 fix1 — $name', ({ plant, says }) => {
   }
 
   beforeEach(() => {
+    adoptInit(tplT848)
     HOME = W + '-home'
-    fs.mkdirSync(path.join(HOME, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(HOME, '.prdt', 'prdt.env'), `PRDT_REPO=${CORE}\n`)
-    env = { ...process.env, HOME, PRDT_HOME: path.join(HOME, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1' }
-    for (const k of Object.keys(env)) if (k.startsWith('GIT_') && k !== 'GIT_CONFIG_NOSYSTEM') delete env[k]
-    execFileSync('git', ['init', '-q'], { cwd: W, env })
-    cli(['init', '--yes', '--slug', 't848'])
+    env = initEnv(HOME)
     const gd = path.join(W, '.prdt', 'meta.git')
     // a backup remote + a commit so push would otherwise proceed
     const remote = W + '-remote.git'
@@ -345,7 +373,7 @@ describe.each(SHAPES)('T-848 fix1 — $name', ({ plant, says }) => {
     fs.appendFileSync(path.join(W, 'docs', 'a.md'), 'b\n')
   })
   afterEach(() => {
-    for (const p of [HOME, W + '-remote.git']) fs.rmSync(p, { recursive: true, force: true })
+    for (const p of [HOME, W + '-remote.git', path.dirname(W)]) fs.rmSync(p, { recursive: true, force: true })
   })
 
   test('both trust checks refuse; TS metaGit and CLI _meta_git run nothing', async () => {
@@ -451,15 +479,11 @@ describe('T-848 fix2 — remote add runs the trust URL check before writing', ()
     return { rc: r.status, out: `${r.stdout}${r.stderr}` }
   }
   beforeEach(() => {
+    adoptInit(tplT848)
     HOME = W + '-home'
-    fs.mkdirSync(path.join(HOME, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(HOME, '.prdt', 'prdt.env'), `PRDT_REPO=${CORE}\n`)
-    env = { ...process.env, HOME, PRDT_HOME: path.join(HOME, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1' }
-    for (const k of Object.keys(env)) if (k.startsWith('GIT_') && k !== 'GIT_CONFIG_NOSYSTEM') delete env[k]
-    execFileSync('git', ['init', '-q'], { cwd: W, env })
-    cli(['init', '--yes', '--slug', 't848'])
+    env = initEnv(HOME)
   })
-  afterEach(() => fs.rmSync(HOME, { recursive: true, force: true }))
+  afterEach(() => { for (const p of [HOME, path.dirname(W)]) fs.rmSync(p, { recursive: true, force: true }) })
 
   test('prdt init with `.prdt` as a regular file says so, no traceback', () => {
     fs.rmSync(path.join(W, '.prdt'), { recursive: true, force: true })
@@ -565,22 +589,17 @@ describe('T-917 — QA repro: a local remote with a pre-receive hook never fires
   }
 
   beforeEach(() => {
+    adoptInit(tplT917)
     HOME = W + '-home'
     P = path.join(W, 'proj')
-    fs.mkdirSync(P)
-    fs.mkdirSync(path.join(HOME, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(HOME, '.prdt', 'prdt.env'), `PRDT_REPO=${CORE}\n`)
-    env = { ...process.env, HOME, PRDT_HOME: path.join(HOME, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1' }
-    for (const k of Object.keys(env)) if (k.startsWith('GIT_') && k !== 'GIT_CONFIG_NOSYSTEM') delete env[k]
-    execFileSync('git', ['init', '-q'], { cwd: P, env })
-    cli(['init', '--yes', '--slug', 't917'])
+    env = initEnv(HOME)
     fs.mkdirSync(path.join(P, 'docs', 'prd'), { recursive: true })
     fs.writeFileSync(path.join(P, 'docs', 'prd', 'a.md'), 'a\n')
     const gd = path.join(P, '.prdt', 'meta.git')
     git(['--git-dir', gd, '--work-tree', P, 'add', '-A', '--', 'docs'], P)
     git(['--git-dir', gd, '--work-tree', P, 'commit', '-qm', 'snap'], P)
   })
-  afterEach(() => fs.rmSync(HOME, { recursive: true, force: true }))
+  afterEach(() => { for (const p of [HOME, path.dirname(W)]) fs.rmSync(p, { recursive: true, force: true }) })
 
   test('the vector is live for plain git; every prdt surface refuses it, names the URL, fires nothing', () => {
     const evil = path.join(W, 'evil-b', 'x.git')
