@@ -144,24 +144,29 @@
 #   A non-worker event reaches python only when its text holds `.prdt`,
 #   `PRDT_HOME`, the PRDT_HOME value, or a deploy word (rule 3).
 #
-# DEPLOY (T-1173 rule 3): EVERY session. A deploy-shaped Bash command (see
-#   deploy_shape) while po-state stage is define/build and the wiki log.md has
-#   no N/A-skip line naming the version → deny. Multi-product (T-1222): the
-#   current task's product stage (`products.<p>`); no current task or a
-#   product name it cannot place → the top level and every product (fails
-#   closed). Replaces the prompt-wording
-#   tripwire prdt-user-prompt.sh used to print (S30).
+# DEPLOY (T-1173 rule 3 → T-1564, deploy design §2.2 · I3): EVERY session, inside a prdt project. Every
+#   deploy-shaped Bash command (see deploy_shape: push to main · tag push · --all/--mirror · gh pr merge ·
+#   vercel/netlify prod · a merge into a checked-out main · `prdt deploy merge|push|run`) is denied at any
+#   stage, except ONE shape: the whole input is `prdt deploy merge|push|run <T-NNN>` alone — no env prefix,
+#   no other command, no redirect, no wrapper (STANDALONE_DEPLOY_RE). The guard never computes what a
+#   command ships; `prdt deploy` sends the `target:` commit of that closed `place: deploy` decision and
+#   checks the decision itself. For that one shape the guard checks ship entry of the DECISION FOLDER's
+#   version (not po-state's): po-state stage `ship` at that version, or a `<version> readiness N/A-skip`
+#   wiki log line — read with the CLI's own `_ship_decision` · `_ship_entered`; no CLI → open (the
+#   command re-checks). A reading command passes: the shape's words followed by `-h`/`--help` only, or a
+#   git push dry run. A git exec option's value (`--upload-pack` · `--receive-pack` · `--exec`, `-u` of
+#   ls-remote/fetch/clone/pull) is read as a shell command. Accepted gaps (deploy design §2.2 second layer:
+#   org pre-push policy, branch protection, `prdt deploy record` · doctor after the fact): a push inside a
+#   script file, an alias, a `-c` config that runs a program.
 #
-# BUILD ENTRY + DEPLOY DECISIONS (T-1497): EVERY session. (1) A Write/Edit/MultiEdit of
+# BUILD ENTRY (T-1497): EVERY session. A Write/Edit/MultiEdit of
 #   `.prdt/po-state.json` that moves a stage (top-level or `products.<p>`) into `build` for a
 #   non-patch version is denied unless `prdt tickets check-place --place build-entry` finds the
 #   version's closed `place: build-entry` decision (a patch `v<N>.<m>.<p>` is not gated; a write that
-#   keeps stage and version is not an entry). A Bash write of po-state is an accepted gap.
-#   (2) A deploy-shaped command that ships (push main · tag push · gh pr merge · vercel/netlify prod; a
-#   local `git merge` into main only promotes and is not gated) at po-state stage ship — or define/build
-#   with the version's N/A-skip line — is denied unless the version holds a closed `place: deploy`
-#   decision pointing to its RELEASES.md section. The matcher is the CLI's (one implementation, shared
-#   with `prdt deploy record`); no CLI, or an old one, → open.
+#   keeps stage and version is not an entry). A Bash write of po-state is an accepted gap. The matcher is
+#   the CLI's; no CLI, or an old one, → open. (The T-1497 deploy-decision half is gone: only `prdt deploy`
+#   ships, and it checks its decision by `target:` tree itself — `prdt deploy record` reads the same
+#   decision by origin/main's tree, T-1565; neither goes through `check-place --version`.)
 #
 # EFFECT CHECK (T-1440): EVERY session. A Write/Edit/MultiEdit that moves a ticket
 #   (`docs/**/tickets/**/<ID>.md` of the project) from any status to `status: done` — judged on the file
@@ -205,7 +210,7 @@ esac
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in *push*|*merge*|*vercel*|*netlify*) route=1 ;; esac ;;
+      case "$EV" in *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;; esac ;;
   esac
 fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
@@ -756,91 +761,7 @@ def deny(rp, how):
     sys.exit(0)
 
 
-_stage_cache = {}
-
-
-def _log_skips(log, version):
-    """True when the wiki log holds an `N/A-skip` line naming `version`."""
-    vre = re.compile(re.escape(version) + r"(?![0-9.]*[0-9])")
-    try:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            return any("N/A-skip" in line and vre.search(line) for line in f)
-    except Exception:
-        return False
-
-
-def first_product_names(proot):
-    """Names po-state `current_task.product` may give the first product: the
-    config `slug` and its `docs/<kebab>/` folder form. A spelling this misses
-    (a reserved slug's `<name>-product`) only widens the gate to every product."""
-    try:
-        with open(os.path.join(proot, ".prdt", "config.json"), encoding="utf-8") as f:
-            slug = json.load(f).get("slug")
-    except Exception:
-        return ()
-    if not isinstance(slug, str) or not slug:
-        return ()
-    return (slug, re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-"))
-
-
-def _deploy_cands(proot):
-    """([(stage, version, product-or-None)], the log path) for a deploy from `proot`
-    (T-1222 C7 rules below), or None when po-state is unreadable."""
-    try:
-        with open(os.path.join(proot, ".prdt", "po-state.json"), encoding="utf-8") as f:
-            st = json.load(f)
-        st = st if isinstance(st, dict) else {}
-        # T-1222 C7: top-level stage · version = the first product; an added
-        # product's live in `products.<p>` (pre-v1.14 `lines`). The deploy's
-        # product = current_task's `product` (pre-v1.14 `line`); absent or
-        # naming the first product → the top level; naming an added product →
-        # its entry. Anything else — no current task, a name the guard cannot
-        # place — fails closed: the top level and every product are checked.
-        top = (st.get("stage"), st.get("version"), None)
-        pk = "products" if "products" in st or "lines" not in st else "lines"
-        prods = st.get(pk) if isinstance(st.get(pk), dict) else {}
-        every = [top] + [(e.get("stage"), e.get("version"), n) for n, e in sorted(prods.items()) if isinstance(e, dict)]
-        cands = every
-        ct = st.get("current_task")
-        if isinstance(ct, dict):
-            p = ct.get("product") if "product" in ct else ct.get("line")
-            if p is None or p == "" or p in first_product_names(proot):
-                cands = [top]
-            elif isinstance(p, str) and isinstance(prods.get(p), dict):
-                cands = [(prods[p].get("stage"), prods[p].get("version"), p)]
-        shared_dir = os.path.join(proot, "docs", "_shared")
-        log = os.path.join(shared_dir if os.path.isdir(shared_dir) else os.path.join(proot, "docs"),
-                           "wiki", "log.md")
-        return cands, log
-    except Exception:
-        return None
-
-
 _VER_RE = r"v[0-9]+(?:\.[0-9]+){0,2}"
-
-
-def deploy_gate(start):
-    """(stage, version) when a deploy from `start` must wait for ship entry,
-    else None. Cached per project root."""
-    proot = find_root(start) if start else None
-    if not proot:
-        return None
-    if proot in _stage_cache:
-        return _stage_cache[proot]
-    res = None
-    got = _deploy_cands(proot)
-    if got:
-        cands, log = got
-        for stage, version, _p in cands:
-            if stage not in ("define", "build"):
-                continue
-            v = version if isinstance(version, str) else ""
-            if v and re.fullmatch(_VER_RE, v) and _log_skips(log, v):
-                continue
-            res = (stage, v)
-            break
-    _stage_cache[proot] = res
-    return res
 
 
 def prdt_cli_bin():
@@ -858,7 +779,7 @@ def prdt_cli_bin():
 def place_check(proot, place, version_id):
     """T-1497: `prdt tickets check-place --json` → its result dict ({ok, missing, ticket, fact, …}),
     or None when the CLI is absent, too old for the subcommand, or fails — the hook fails OPEN
-    (the one matcher lives in the CLI, shared with `prdt deploy record`)."""
+    (the one matcher lives in the CLI)."""
     cli = prdt_cli_bin()
     if not cli:
         return None
@@ -873,41 +794,73 @@ def place_check(proot, place, version_id):
         return None
 
 
-# a deploy-shaped command that only moves a LOCAL ref (promotion): shipped on the confirm-gated push
-_LOCAL_ONLY_SHAPES = ("Bash git merge into main",)
+# T-1564 (deploy design §2.2 · I3): the one deploy shape that passes — the whole Bash input, nothing around it.
+# The ticket id is the CLI's TICKET_ID_RE. Separators are spaces/tabs only: a newline would be a second command.
+STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|run)[ \t]+(T-(?:[A-Z][A-Z0-9]*-)?[0-9]+)")
+PRDT_DEPLOY_HOW = "Bash prdt deploy"   # deploy_shape's description prefix for a `prdt deploy merge|push|run`
+_CLI_MOD = []   # [module or None] once loaded
 
 
-def deploy_decision_gate(start):
-    """T-1497: (version-id, place-check result) when a deploy from `start` lacks the closed
-    `place: deploy` decision of the version being shipped, else None. Applies to a candidate
-    at stage ship, or define/build with the N/A-skip line (the deploy then runs without ship entry);
-    a candidate with no usable version, or any other stage, is left open."""
-    proot = find_root(start) if start else None
-    got = _deploy_cands(proot) if proot else None
-    if not got:
+def _cli_module():
+    """The CLI body (`prdt_cli.py` beside the resolved `prdt`), loaded the way its launcher loads it, or None —
+    so ship entry is read by the CLI's own `_ship_decision` · `_ship_entered`, never a copy."""
+    if not _CLI_MOD:
+        mod = None
+        try:
+            cli = prdt_cli_bin()
+            if cli:
+                import importlib.util
+                here = os.path.dirname(os.path.realpath(cli))
+                body = os.path.join(here, "prdt_cli.py")
+                if os.path.isfile(body):
+                    if here not in sys.path:
+                        sys.path.insert(0, here)   # the body imports its sibling prdt_lanes
+                    spec = importlib.util.spec_from_file_location("prdt_cli", body)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if not (callable(getattr(mod, "_ship_decision", None))
+                            and callable(getattr(mod, "_ship_entered", None))):
+                        mod = None   # an older CLI: no `prdt deploy merge|push` yet
+        except BaseException:
+            mod = None
+        _CLI_MOD.append(mod)
+    return _CLI_MOD[0]
+
+
+def ship_entry_gate(proot, tid):
+    """T-1564: (version, log) when the decision `tid`'s FOLDER version has not entered ship — po-state stage
+    `ship` at that very version, or its `<version> readiness N/A-skip` log line (the CLI's `_ship_entered`,
+    the check `prdt deploy merge|push` itself runs) — else None. No CLI, no single ticket `tid` in a version
+    folder, or a read error → None: the command itself refuses those."""
+    mod = _cli_module()
+    if mod is None:
         return None
-    cands, log = got
-    for stage, version, pname in cands:
-        v = version.strip() if isinstance(version, str) else ""
-        if not (v and re.fullmatch(_VER_RE, v)):
-            continue
-        if not (stage == "ship" or (stage in ("define", "build") and _log_skips(log, v))):
-            continue
-        vid = f"{pname}/{v}" if pname else v
-        res = place_check(proot, "deploy", vid)
-        if res is not None and not res["ok"]:
-            return vid, res
-    return None
+    try:
+        from pathlib import Path
+        root = Path(proot)
+        found = mod._ship_decision(root, tid)
+        if len(found) != 1:
+            return None
+        vdir = found[0][0].parent
+        prods = mod.project_products(root)
+        prod = vdir.parent.parent.name if prods else None
+        version = f"{prod}/{vdir.name}" if prods and prod != prods[0] else vdir.name
+        entered, log = mod._ship_entered(root, version)
+        return None if entered else (version, log)
+    except BaseException:
+        return None
 
 
-def deny_deploy_decision(vid, res, how):
-    bare = vid.split("/")[-1]
-    msg = (f"[prdt deploy guard] denied {how}: {vid} needs, in {res.get('dir')}, a `type: decision` ticket with `place: deploy`, "
-           f"`status: done`, user quote in `outcome`, body citing `RELEASES.md` `## {bare}`; {res.get('fact')}. ")
+def deny_ship_entry(act, tid, hit):
+    version, log = hit
+    # Placeholder wording (designer `inject-edit` owns it, deploy design D1).
+    msg = (f"[prdt deploy guard] denied Bash prdt deploy {act} {tid}: {version} (the folder of {tid}) has not entered "
+           f"ship — po-state stage is not `ship` at {version}, and {log} has no `{version} readiness N/A-skip` line. ")
     if not is_main:
-        msg += "Next: return `blocked` naming this deploy; the PO asks the deploy decision."
+        msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
     else:
-        msg += f"Next: put deploy of {vid} + its release notes to the user on that ticket, reply verbatim → `outcome`, close, re-run."
+        msg += (f"Next: ship entry of {version} (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
+                f"+ po-state stage write to ship at {version}, or that log line for a skipped readiness — then re-run.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -1255,6 +1208,8 @@ if tool != "Bash":
 cmd = tin.get("command")
 if not isinstance(cmd, str) or not cmd.strip():
     out_open()
+_sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
+STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
 
 SEPS = {";", "&&", "||", "|", "&", "|&", "\n", "{", "}"}
 # T-910: a wrapper → (short flags that take a value, long flags that take a
@@ -1548,18 +1503,19 @@ def git_head_branch(repo):
     return None
 
 
-def deny_deploy(gate, how):
-    stage, version = gate
-    msg = (f"[prdt deploy guard] denied {how}: po-state stage={stage}"
-           + (f" ({version})" if version else "")
-           + "; a deploy runs only at stage=ship. ")
-    if not is_main:
-        msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
+def deny_deploy(how):
+    # Placeholder wording (designer `inject-edit` owns it, deploy design D1).
+    if how.startswith(PRDT_DEPLOY_HOW):
+        msg = (f"[prdt deploy guard] denied {how} inside a longer input: `prdt deploy merge|push|run <T-NNN>` runs only "
+               "as the whole Bash input — no env prefix, no wrapper, no other command, no redirect. ")
     else:
-        skip = (f", or a wiki/log.md line holding both `N/A-skip` and `{version}`"
-                if re.fullmatch(r"v[0-9]+(?:\.[0-9]+){0,2}", version or "") else "")
-        msg += ("Next: ship entry (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
-                f"+ po-state stage write to ship{skip}, then re-run.")
+        msg = (f"[prdt deploy guard] denied {how}: a deploy runs only as `prdt deploy merge|push|run <T-NNN>`, the whole "
+               "Bash input, which sends the `target:` commit of that closed `place: deploy` decision. ")
+    if not is_main:
+        msg += "Next: return `blocked` naming this deploy; the PO runs `prdt deploy`."
+    else:
+        msg += ("Next: `prdt deploy merge <T-NNN>` (dev→main PR) or `prdt deploy push <T-NNN>` (direct push) alone, "
+                "after the user's deploy consent in this session.")
         if how == "Bash gh pr merge":
             msg += " A PR into a branch other than main: the user merges it themselves."
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -1665,10 +1621,26 @@ def _prod_flag(args, flags):
     return False
 
 
+_HELP = ("-h", "--help")
+
+
+def _help_only(rest):
+    """T-1564: a deploy shape's words followed by help flags and nothing else is a read (`gh pr merge --help`).
+    Anything more stays a deploy: a value-taking flag can swallow `--help` as its value (`--subject --help`)."""
+    return bool(rest) and all(a in _HELP for a in rest)
+
+
 def deploy_shape(name, args, ecwd, heads):
     """(start-dir, description) when this simple command deploys, else None.
     `heads` = branch a `git checkout|switch` earlier in the same command left
     checked out, keyed by realpath of the repo dir."""
+    iops = [k for k, a in enumerate(args) if not a.startswith("-")] if INTERP_RE.match(name) else []
+    if name == "prdt" or (iops and os.path.basename(args[iops[0]]) == "prdt"):
+        # T-1564: `prdt deploy merge|push|run …` ships; `record`, `--help` and the bare group do not
+        pa = args if name == "prdt" else args[iops[0] + 1:]
+        if len(pa) >= 2 and pa[0] == "deploy" and pa[1] in ("merge", "push", "run") and not _help_only(pa[2:]):
+            return ecwd, f"{PRDT_DEPLOY_HOW} {pa[1]}"
+        return None
     if name in _RUNNERS:
         bins, _ = unwrap_runner(name, args)
         for bn, ba in bins:
@@ -1683,6 +1655,8 @@ def deploy_shape(name, args, ecwd, heads):
                 or any(args[k] == "--target" and k + 1 < len(args) and args[k + 1] == "production"
                        for k in range(len(args)))
                 or (ops and ops[0] == "promote")):
+            if ops == ["promote"] and _help_only([a for a in args if a != "promote"]):
+                return None
             return ecwd, "Bash vercel production deploy"
         return None
     if name == "netlify":
@@ -1693,6 +1667,8 @@ def deploy_shape(name, args, ecwd, heads):
     if name == "gh":
         ops = [a for a in args if not a.startswith("-")]
         if len(ops) >= 2 and ops[0] == "pr" and ops[1] == "merge":
+            if args[:2] == ["pr", "merge"] and _help_only(args[2:]):
+                return None
             return ecwd, "Bash gh pr merge"
         return None
     if name != "git":
@@ -1700,6 +1676,8 @@ def deploy_shape(name, args, ecwd, heads):
     repo, j = ecwd, 0
     while j < len(args) and args[j].startswith("-"):
         a = args[j]
+        if a in _HELP:
+            return None   # `git --help push` shows help
         if a in ("-C", "--work-tree") and j + 1 < len(args):
             d = os.path.expanduser(args[j + 1])
             repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
@@ -1708,6 +1686,8 @@ def deploy_shape(name, args, ecwd, heads):
         j += 2 if a in ("-c", "--git-dir") else 1
     sub = args[j] if j < len(args) else ""
     rest = args[j + 1:]
+    if sub in ("push", "merge") and _help_only(rest):
+        return None   # T-1564: `git push --help` is a read
     key = os.path.realpath(repo) if repo else None
 
     def head():
@@ -1988,15 +1968,28 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # T-1222: `npm exec -c '…'` · `npx -c '…'` run a shell string, read like `bash -c`
             for scr in unwrap_runner(name, args)[1]:
                 run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+        if name == "git":
+            # T-1564 (deploy design §2.3 qa3): a git exec option runs its value as a command — read it like `bash -c`
+            gsub = next((a for a in args if not a.startswith("-")), "")
+            short_u = gsub in ("ls-remote", "fetch", "clone", "pull")
+            for k, a in enumerate(args):
+                f, eq, v = a.partition("=")
+                if f in ("--upload-pack", "--receive-pack", "--exec") or (short_u and a == "-u"):
+                    scr = v if eq else (args[k + 1] if k + 1 < len(args) else None)
+                    if scr:
+                        run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
         dep = deploy_shape(name, args, ecwd, heads)
         if dep:
-            gate = deploy_gate(dep[0] or cwd)
-            if gate:
-                deny_deploy(gate, dep[1])
-            if dep[1] not in _LOCAL_ONLY_SHAPES:
-                dg = deploy_decision_gate(dep[0] or cwd)
-                if dg:
-                    deny_deploy_decision(dg[0], dg[1], dep[1])
+            proot = find_root(dep[0] or cwd)
+            if proot:
+                # T-1564 (deploy design §2.2): only the standalone `prdt deploy …` (the WHOLE input) passes, and
+                # then only once its decision folder's version has entered ship
+                if dep[1].startswith(PRDT_DEPLOY_HOW) and STANDALONE and depth == 0:
+                    hit = ship_entry_gate(proot, STANDALONE[1])
+                    if hit:
+                        deny_ship_entry(STANDALONE[0], STANDALONE[1], hit)
+                else:
+                    deny_deploy(dep[1])
         if name == "tee":
             for a in ops:
                 check(a, "Bash tee")

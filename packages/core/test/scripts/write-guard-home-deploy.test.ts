@@ -6,9 +6,9 @@
  * subagent (prdt worker, general-purpose, Explore, fork) has no carve-out; a
  * `prdt …` CLI call names no target and passes. A prdt worker also never
  * writes a project wiki (docs/*\/wiki/**).
- * Rule 3: a deploy command (git push to main, merge into main, gh pr merge,
- * vercel/netlify prod) while po-state stage is define/build is denied unless
- * the wiki log carries an N/A-skip line naming the version.
+ * Rule 3 (T-1564, deploy design §2.2): a deploy command (git push to main, merge into main, gh pr merge,
+ * vercel/netlify prod) is denied at every stage inside a prdt project; only the standalone
+ * `prdt deploy merge|push|run <T-NNN>` passes (fixed-place-gates-hook.test.ts covers it).
  *
  * Every run uses a sandbox project + sandbox PRDT_HOME (never ~/.prdt).
  */
@@ -129,17 +129,17 @@ describe.skipIf(!PY)('T-1173 rule 5 — the runtime root is read-only', () => {
   })
 })
 
-describe.skipIf(!PY)('T-1173 rule 3 — a deploy command waits for ship entry', () => {
+describe.skipIf(!PY)('T-1173 rule 3 → T-1564 — a deploy command outside `prdt deploy` is denied', () => {
   beforeEach(() => mk())
 
-  test('deploy shapes while stage=build are denied, naming ship entry', () => {
+  test('deploy shapes are denied, naming `prdt deploy`', () => {
     for (const c of ['git push origin main', 'git -C code push origin dev:main', 'git push origin +HEAD:refs/heads/main',
       'git push --all origin', 'cd code && git checkout main && git merge dev', 'gh pr merge 12 --merge',
       'vercel --prod', 'npx vercel deploy --prod', 'vercel promote https://x.vercel.app', 'netlify deploy --prod',
       'bash -c "git push origin main"']) {
       const why = reason(bash('main', c))
       expect(why, c).toContain('[prdt deploy guard]')
-      expect(why, c).toContain('stage=build')
+      expect(why, c).toContain('a deploy runs only as `prdt deploy')
     }
   })
 
@@ -170,16 +170,12 @@ describe.skipIf(!PY)('T-1173 rule 3 — a deploy command waits for ship entry', 
     expect(bash('main', 'git merge --abort', code)).toBe('')
   })
 
-  test('stage ship, an N/A-skip line naming the version, or no prdt project → silent; another version\'s skip line is not enough', () => {
+  test('stage ship or an N/A-skip line no longer lets a raw deploy through; outside a prdt project → silent', () => {
     mk('ship')
-    expect(bash('main', 'git push origin main')).toBe('')
-    mk('define')
-    expect(reason(bash('main', 'git push origin main'))).toContain('stage=define')
-    mk('build', 'v1.2')
-    fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki', 'log.md'), '- readiness v1.21 N/A-skip (other version)\n')
     expect(reason(bash('main', 'git push origin main'))).toContain('[prdt deploy guard]')
-    fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki', 'log.md'), '- 2026-10-20 readiness v1.2 N/A-skip (single patch)\n')
-    expect(bash('main', 'git push origin main')).toBe('')
+    mk('build', 'v1.2')
+    fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki', 'log.md'), '- 2026-10-20 v1.2 readiness N/A-skip (single patch)\n')
+    expect(reason(bash('main', 'git push origin main'))).toContain('[prdt deploy guard]')
     expect(bash('main', 'git push origin main', scratch)).toBe('')
   })
 })
@@ -194,7 +190,7 @@ describe.skipIf(!PY)('T-1222 C6 — a package-runner spelling of a prod deploy i
       'pnpm dlx vercel@33 --prod', 'npm x netlify deploy --prod']) {
       const why = reason(bash('main', c))
       expect(why, c).toContain('[prdt deploy guard]')
-      expect(why, c).toContain('stage=build')
+      expect(why, c).toContain('a deploy runs only as `prdt deploy')
     }
   })
 
@@ -216,7 +212,7 @@ describe.skipIf(!PY)('T-1222 C6 — a package-runner spelling of a prod deploy i
       'npx --yes vercel --prod']) {
       const why = reason(bash('main', c))
       expect(why, c).toContain('[prdt deploy guard]')
-      expect(why, c).toContain('stage=build')
+      expect(why, c).toContain('a deploy runs only as `prdt deploy')
     }
   })
 
@@ -233,72 +229,14 @@ describe.skipIf(!PY)('T-1222 C6 — a package-runner spelling of a prod deploy i
   })
 })
 
-describe.skipIf(!PY)('T-1222 C7 — an added product\'s own stage gates its deploy', () => {
-  // first product (top-level stage) at ship; added product `web2` at build
-  function mk2(currentTask: unknown): void {
+describe.skipIf(!PY)('T-1222 C7 → T-1564 — no product stage lets a raw deploy through', () => {
+  test('first product and added product both at ship: vercel --prod and git push main are still denied', () => {
     mk('ship', 'v1.2')
     fs.writeFileSync(path.join(root, '.prdt', 'config.json'),
       JSON.stringify({ slug: 'p', code: { dir: 'code' }, products: [{ name: 'web2' }] }))
     fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'ship', version: 'v1.2',
-      current_task: currentTask, products: { web2: { stage: 'build', version: 'v0.3' } } }))
-  }
-  const task = (product?: string) => ({ ticket_id: 'T-9', slug: 's', assignee: 'developer', ...(product ? { product } : {}) })
-
-  test('the current task names the added product → its build stage denies, naming its version', () => {
-    mk2(task('web2'))
-    const why = reason(bash('main', 'vercel --prod'))
-    expect(why).toContain('stage=build (v0.3)')
-  })
-
-  test('the current task is the first product (no product key) → the top-level ship stage lets it through', () => {
-    mk2(task())
-    expect(bash('main', 'vercel --prod')).toBe('')
-  })
-
-  test('no current task → the product is unknown, so any product still in define/build denies', () => {
-    mk2(null)
-    expect(reason(bash('main', 'git push origin main'))).toContain('stage=build (v0.3)')
-  })
-
-  // QA d-v116-t1222-qa1: a name the guard cannot place fails closed
-  test('current_task.product naming the first product resolves to the top level', () => {
-    mk2(task('p'))
-    expect(bash('main', 'vercel --prod')).toBe('')
-  })
-
-  test('an unknown current_task.product checks every product plus the top level', () => {
-    mk2(task('nope'))
-    expect(reason(bash('main', 'vercel --prod'))).toContain('stage=build (v0.3)')
-    mk2(task('nope'))
-    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.2',
-      current_task: task('nope'), products: { web2: { stage: 'ship', version: 'v0.3' } } }))
-    expect(reason(bash('main', 'vercel --prod'))).toContain('stage=build (v1.2)')
-  })
-
-  test('the legacy current_task.line is read like product', () => {
-    mk2({ ticket_id: 'T-9', slug: 's', assignee: 'developer', line: 'web2' })
-    expect(reason(bash('main', 'vercel --prod'))).toContain('stage=build (v0.3)')
-  })
-
-  test('a single-product project ignores current_task.product: the top-level stage alone decides', () => {
-    mk('ship', 'v1.2')
-    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'ship', version: 'v1.2',
-      current_task: task('nope') }))
-    expect(bash('main', 'vercel --prod')).toBe('')
-    mk('build', 'v1.2')
-    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.2',
-      current_task: task('p') }))
-    expect(reason(bash('main', 'vercel --prod'))).toContain('stage=build (v1.2)')
-  })
-
-  test('an N/A-skip line naming the added product\'s version lets it through; the pre-v1.14 `lines` key is read too', () => {
-    mk2(task('web2'))
-    fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki', 'log.md'), '- readiness v0.3 N/A-skip (web2 patch)\n')
-    expect(bash('main', 'vercel --prod')).toBe('')
-    mk2(null)
-    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'ship', version: 'v1.2',
-      current_task: null, lines: { web2: { stage: 'define', version: 'v0.1' } } }))
-    expect(reason(bash('main', 'vercel --prod'))).toContain('stage=define (v0.1)')
+      current_task: { ticket_id: 'T-9', slug: 's', assignee: 'developer', product: 'web2' }, products: { web2: { stage: 'ship', version: 'v0.3' } } }))
+    for (const c of ['vercel --prod', 'git push origin main']) expect(reason(bash('main', c)), c).toContain('[prdt deploy guard]')
   })
 })
 
@@ -316,7 +254,7 @@ describe.skipIf(!PY)('T-1173 pre-filter — push/merge/vercel/netlify words reac
     for (const w of ['push', 'merge', 'vercel', 'netlify'])
       expect(reached('main', 'Write', { file_path: path.join(scratch, 'a.md'), content: `we ${w} it` }), `Write ${w}`).toBe(false)
     expect(reached('main', 'Edit', { file_path: path.join(scratch, 'a.md'), old_string: 'x', new_string: 'git push origin main' })).toBe(false)
-    for (const w of ['git push origin dev', 'git merge dev', 'vercel deploy', 'netlify status'])
+    for (const w of ['git push origin dev', 'git merge dev', 'vercel deploy', 'netlify status', 'prdt deploy run T-1'])
       expect(reached('main', 'Bash', { command: w }), w).toBe(true)
     expect(reached('main', 'Write', { file_path: path.join(ph, 'run', 'x'), content: 'x' })).toBe(true)
   })
@@ -328,19 +266,19 @@ describe.skipIf(!PY)('T-1173 deny wording — each rendered deny equals the appr
     + '(`settings` · `register` · `feedback record` · `inbox` · `resource register-stop` · `preflight --recheck`; contracts/runtime-writes.md); '
     + 'none owns it → leave it unwritten.'
 
-  test('deploy: PO push · PO gh pr merge · PO without a version · subagent', () => {
+  test('deploy: PO push · PO gh pr merge · PO local merge · subagent', () => {
     mk('build', 'v1.14')
-    const po = (how: string) => `[prdt deploy guard] denied ${how}: po-state stage=build (v1.14); a deploy runs only at stage=ship. `
-      + `${SHIP}, or a wiki/log.md line holding both \`N/A-skip\` and \`v1.14\`, then re-run.`
+    const po = (how: string) => `[prdt deploy guard] denied ${how}: a deploy runs only as \`prdt deploy merge|push|run <T-NNN>\`, the whole `
+      + 'Bash input, which sends the `target:` commit of that closed `place: deploy` decision. Next: `prdt deploy merge <T-NNN>` (dev→main PR) '
+      + 'or `prdt deploy push <T-NNN>` (direct push) alone, after the user\'s deploy consent in this session.'
     expect(reason(bash('main', 'git push origin main'))).toBe(po('Bash git push to main'))
     expect(reason(bash('main', 'gh pr merge 12 --merge')))
       .toBe(po('Bash gh pr merge') + ' A PR into a branch other than main: the user merges it themselves.')
     expect(reason(bash('prdt-developer', 'git push origin main')))
-      .toBe('[prdt deploy guard] denied Bash git push to main: po-state stage=build (v1.14); a deploy runs only at stage=ship. '
-        + 'Next: return `blocked` naming this deploy; the PO runs ship entry.')
+      .toBe('[prdt deploy guard] denied Bash git push to main: a deploy runs only as `prdt deploy merge|push|run <T-NNN>`, the whole Bash input, '
+        + 'which sends the `target:` commit of that closed `place: deploy` decision. Next: return `blocked` naming this deploy; the PO runs `prdt deploy`.')
     mk('define', '')
-    expect(reason(bash('main', 'cd code && git checkout main && git merge dev')))
-      .toBe(`[prdt deploy guard] denied Bash git merge into main: po-state stage=define; a deploy runs only at stage=ship. ${SHIP}, then re-run.`)
+    expect(reason(bash('main', 'cd code && git checkout main && git merge dev'))).toBe(po('Bash git merge into main'))
   })
 
   test('home: PO with the command list · subagent', () => {

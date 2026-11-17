@@ -153,94 +153,79 @@ describe.skipIf(!PY)('T-1497 Build entry gate — po-state stage → build', () 
   }, T)
 })
 
-describe.skipIf(!PY)('T-1497 deploy decision gate — push main · tag push at stage ship', () => {
-  const bash = (command: string, who: 'main' | 'prdt-developer' = 'main') => run('Bash', { command }, who)
+// T-1564 (deploy design §2.2 · §2.3 · I3): the T-1497 deploy-decision half of this guard is gone — only the
+// standalone `prdt deploy merge|push|run <T-NNN>` passes, and `prdt deploy` checks its decision by `target:` itself.
+describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …` passes', () => {
+  const bash = (command: string, who: 'main' | 'prdt-developer' = 'main', env: Record<string, string> = {}) => run('Bash', { command }, who, env)
   beforeEach(() => mk({ stage: 'ship', version: 'v1.2' }))
 
-  test('no deploy decision → push main, tag push, vercel prod, gh pr merge denied with version and missing fact', () => {
-    for (const c of ['git push origin main', 'git push origin v1.2', 'git push --tags', 'vercel --prod', 'gh pr merge 3 --merge']) {
+  // §2.3, one row each (qa1 · qa2 · qa3); qa2's refspec-less row is five tools
+  const TWELVE = [
+    'git push origin v1.16.4 main',                                        // qa1 first refspec only read
+    'git push origin main:v1.16.2',                                        // qa1 tag name only read
+    'git tag -f v1.16.2 HEAD && git push origin v1.16.2',                  // qa1 tag -f moves an old tag
+    'git push origin b3ae5df9:refs/heads/main',                            // qa1 push back to an old version
+    'git push --tags', 'git push --all origin', 'vercel --prod', 'netlify deploy --prod', 'gh pr merge 21 --merge', // qa2 no refspec
+    'git checkout main && git push origin HEAD',                           // qa2 checkout then push HEAD
+    'git checkout main && prdt deploy push T-9',
+    'git merge dev && git push origin main', 'git commit -qm x && prdt deploy push T-9', 'git checkout main && git reset --hard dev && git push', // qa2
+    'git tag -f v1.2 HEAD && git push origin +refs/tags/v1.2',             // qa2 tag -f at Build
+    'git log -1 --format=%H --output=.git/refs/heads/main && git push origin main', // qa3 read-only git writes a ref
+    'git log -1 --format=%H --output=.git/refs/heads/main && prdt deploy push T-9',
+    'git show -s --format=%H --output=.git/refs/tags/v1.2 && prdt deploy push T-9', // qa3 git show --output
+    "git ls-remote --upload-pack='git push origin main' origin",          // qa3 --upload-pack runs a command
+    "git ls-remote --upload-pack='prdt deploy push T-9' origin",
+    'HOME=/x git push origin main', 'HOME=/x prdt deploy push T-9',        // qa3 env prefix
+  ]
+
+  test('the twelve bypass shapes of §2.3 are denied at stage ship, whatever decision exists', () => {
+    decision('v1.2', 'deploy', { id: 'T-9', pointer: 'RELEASES.md#v1.2' }); releases('v1.2')
+    for (const c of TWELVE) expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+  }, T)
+
+  test('a prdt deploy that is not the whole input is denied: wrapper, redirect, runner, second command, interpreter', () => {
+    decision('v1.2', 'deploy', { id: 'T-9' })
+    for (const c of ['prdt deploy push T-9 > /tmp/o', 'prdt deploy push T-9; true', 'env prdt deploy merge T-9', 'npx prdt deploy push T-9',
+      'bash -c "prdt deploy push T-9"', 'python3 -I /x/prdt deploy push T-9', 'prdt deploy push T-9 --ref v1', 'prdt deploy push "T-9" && echo',
+      'prdt deploy push\nT-9', 'prdt deploy run T-9 | tee x']) {
       const why = reason(bash(c))
-      expect(why, c).toContain('[prdt deploy guard]')
-      expect(why, c).toContain('v1.2 needs, in docs/p/tickets/v1.2, a `type: decision` ticket with `place: deploy`, `status: done`, user quote in `outcome`, body citing `RELEASES.md` `## v1.2`; none there. Next: put deploy of v1.2 + its release notes to the user on that ticket, reply verbatim → `outcome`, close, re-run.')
+      expect(why, c).toContain('inside a longer input')
     }
   }, T)
 
-  test('closed decision with quote, pointing to RELEASES.md#<version>, plus the section → allowed', () => {
-    decision('v1.2', 'deploy', { pointer: 'Notes: code/docs/RELEASES.md#v1.2' }); releases('v1.2')
-    for (const c of ['git push origin main', 'git push origin v1.2', 'vercel --prod']) expect(bash(c), c).toBe('')
+  test('the standalone shape passes once the decision folder version entered ship — not po-state\'s version', () => {
+    decision('v1.16.4', 'deploy', { id: 'T-9' })
+    for (const c of ['prdt deploy push T-9', '  prdt deploy merge T-9\n', 'prdt deploy run T-9']) {
+      setState({ stage: 'build', version: 'v1.17' })
+      const why = reason(bash(c))
+      expect(why, c).toContain('v1.16.4 (the folder of T-9) has not entered ship')
+      expect(why, c).toContain('docs/_shared/wiki/log.md has no `v1.16.4 readiness N/A-skip` line')
+    }
+    setState({ stage: 'ship', version: 'v1.17' })
+    expect(reason(bash('prdt deploy push T-9'))).toContain('v1.16.4 (the folder of T-9)')
+    setState({ stage: 'ship', version: 'v1.16.4' })
+    expect(bash('prdt deploy push T-9')).toBe('')
+    setState({ stage: 'build', version: 'v1.17' })
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-11-17 v1.16.4 readiness N/A-skip (planned patch)\n')
+    expect(bash('prdt deploy push T-9')).toBe('')
+    expect(bash('prdt deploy merge T-9')).toBe('')
+    expect(reason(bash('prdt deploy push T-9 && true'))).toContain('inside a longer input')
   }, T)
 
-  test('missing pieces: not closed · no quote · no pointer · pointer to another version · no section', () => {
-    decision('v1.2', 'deploy', { status: 'open', id: 'T-1', pointer: 'RELEASES.md#v1.2' }); releases('v1.2')
-    expect(reason(bash('git push origin main'))).toContain('; T-1 still open. Next:')
-    mk({ stage: 'ship', version: 'v1.2' }); releases('v1.2')
-    decision('v1.2', 'deploy', { quote: false, id: 'T-2', pointer: 'RELEASES.md#v1.2' })
-    expect(reason(bash('git push origin main'))).toContain('; T-2 `outcome` holds no user quote. Next:')
-    mk({ stage: 'ship', version: 'v1.2' }); releases('v1.2')
-    decision('v1.2', 'deploy', { id: 'T-3' })
-    expect(reason(bash('git push origin main'))).toContain('; T-3 body cites no `RELEASES.md` `## v1.2`. Next:')
-    mk({ stage: 'ship', version: 'v1.2' }); releases('v1.2')
-    decision('v1.2', 'deploy', { id: 'T-4', pointer: 'RELEASES.md#v1.20' })
-    expect(reason(bash('git push origin main'))).toContain('; T-4 body cites no `RELEASES.md` `## v1.2`. Next:')
-    mk({ stage: 'ship', version: 'v1.2' })
-    decision('v1.2', 'deploy', { id: 'T-5', pointer: 'RELEASES.md#v1.2' })
-    expect(reason(bash('git push origin main'))).toContain('; T-5 cites `RELEASES.md` `## v1.2`, but docs/RELEASES.md has no `## v1.2`. Next:')
+  test('a worker is told to return blocked; ship entry fails open on an unusable CLI (the command re-checks)', () => {
+    decision('v1.3', 'deploy', { id: 'T-9' })
+    expect(reason(bash('git push origin main', 'prdt-developer'))).toContain('Next: return `blocked` naming this deploy; the PO runs `prdt deploy`.')
+    expect(reason(bash('prdt deploy push T-9', 'prdt-developer'))).toContain('Next: return `blocked` naming this deploy; the PO runs ship entry.')
+    expect(bash('prdt deploy push T-9', 'main', { PRDT_BIN: '/nonexistent/prdt' })).toBe('')
+    expect(reason(bash('git push origin main', 'main', { PRDT_BIN: '/nonexistent/prdt' }))).toContain('[prdt deploy guard]')
   }, T)
 
-  test('a patch version is gated on deploy', () => {
-    mk({ stage: 'ship', version: 'v1.2.1' })
-    expect(reason(bash('git push origin main'))).toContain('v1.2.1 needs, in docs/p/tickets/v1.2.1,')
-  }, T)
-
-  test('silent: dry runs, non-main pushes, a local merge into main (promotion), prose, stages idle and retro', () => {
-    for (const c of ['git push --dry-run origin main', 'git push origin dev', 'echo "git push origin main"', 'git -C . merge --abort']) expect(bash(c), c).toBe('')
-    fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-    expect(bash('git merge dev')).toBe('')
-    for (const stage of ['idle', 'retro']) { setState({ stage, version: 'v1.2' }); expect(bash('git push origin main'), stage).toBe('') }
-  }, T)
-
-  test('the stage guard still comes first at define/build; an N/A-skip line then hands over to the decision gate', () => {
-    setState({ stage: 'build', version: 'v1.2' })
-    expect(reason(bash('git push origin main'))).toContain('a deploy runs only at stage=ship')
-    fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki', 'log.md'), '- readiness v1.2 N/A-skip (patch)\n')
-    expect(reason(bash('git push origin main'))).toContain('v1.2 needs, in docs/p/tickets/v1.2,')
-    decision('v1.2', 'deploy', { pointer: 'RELEASES.md#v1.2' }); releases('v1.2')
-    expect(bash('git push origin main')).toBe('')
-  }, T)
-
-  test('an added product at ship is checked under <product>/<version>; the current task picks the product', () => {
-    mk({ stage: 'idle', version: 'v1.2', current_task: { ticket_id: 'T-9', slug: 's', assignee: 'developer', product: 'arc' }, products: { arc: { stage: 'ship', version: 'v3' } } },
-      { slug: 'p', products: [{ name: 'arc' }] })
-    expect(reason(bash('git push origin main'))).toContain('arc/v3 needs, in docs/arc/tickets/v3,')
-    decision('v3', 'deploy', { product: 'arc', pointer: 'RELEASES.md#v3' }); releases('v3')
-    expect(bash('git push origin main')).toBe('')
-  }, T)
-
-  test('T-1528: an added product with its own code.dir is checked against ITS RELEASES.md (the NTF Archive shape)', () => {
-    const st = { stage: 'idle', version: 'v1.2', current_task: { ticket_id: 'T-9', slug: 's', assignee: 'developer', product: 'arc' }, products: { arc: { stage: 'ship', version: 'v1.6' } } }
-    const cfg = { slug: 'p', code: { dir: 'code' }, products: [{ name: 'arc', code: { dir: 'arc' } }] }
-    mk(st, cfg)
-    decision('v1.6', 'deploy', { product: 'arc', id: 'T-8', pointer: 'Notes: arc/docs/RELEASES.md#v1.6' })
-    put('arc/docs/RELEASES.md', '# Releases\n\n## v1.6 — x (2026-11-13)\n\n1. 요약\n')
-    for (const c of ['git push origin v1.6', 'gh pr merge 3 --merge', 'git push origin main']) expect(bash(c), c).toBe('')
-    // the section only in the FIRST product's repo does not count for arc — and the message names the file it read
-    mk(st, cfg)
-    decision('v1.6', 'deploy', { product: 'arc', id: 'T-8', pointer: 'Notes: arc/docs/RELEASES.md#v1.6' })
-    put('code/docs/RELEASES.md', '# Releases\n\n## v1.6 — x (2026-11-13)\n\n1. 요약\n')
-    expect(reason(bash('git push origin v1.6'))).toContain('arc/v1.6 needs, in docs/arc/tickets/v1.6, a `type: decision` ticket with `place: deploy`, `status: done`, user quote in `outcome`, body citing `RELEASES.md` `## v1.6`; T-8 cites `RELEASES.md` `## v1.6`, but arc/docs/RELEASES.md has no `## v1.6`. Next:')
-  }, T)
-
-  test('T-1528: the first product still reads the project code.dir RELEASES.md', () => {
-    mk({ stage: 'ship', version: 'v1.2' }, { slug: 'p', code: { dir: 'code' }, products: [{ name: 'arc', code: { dir: 'arc' } }] })
-    decision('v1.2', 'deploy', { id: 'T-6', pointer: 'RELEASES.md#v1.2' })
-    put('arc/docs/RELEASES.md', '# Releases\n\n## v1.2 — x\n')
-    expect(reason(bash('git push origin main'))).toContain('; T-6 cites `RELEASES.md` `## v1.2`, but code/docs/RELEASES.md has no `## v1.2`. Next:')
-    put('code/docs/RELEASES.md', '# Releases\n\n## v1.2 — x\n')
-    expect(bash('git push origin main')).toBe('')
-  }, T)
-
-  test('a worker is told to return blocked; an unusable CLI fails open', () => {
-    expect(reason(bash('git push origin main', 'prdt-developer'))).toContain('Next: return `blocked` naming this deploy; the PO asks the deploy decision.')
-    expect(run('Bash', { command: 'git push origin main' }, 'main', { PRDT_BIN: '/nonexistent/prdt' })).toBe('')
+  test('reads pass: --help after the shape words, dry runs, deploy record, non-main pushes; a value-taking flag keeps it a deploy', () => {
+    for (const c of ['gh pr merge --help', 'gh pr merge -h', 'git push --help', 'git push -h', 'git --help push', 'git merge --help',
+      'vercel promote --help', 'prdt deploy --help', 'prdt deploy push --help', 'prdt deploy record', 'prdt deploy record p --version v1.2',
+      'git push --dry-run origin main', 'git push origin dev', 'grep -n "gh pr merge" README.md', 'git ls-remote origin'])
+      expect(bash(c), c).toBe('')
+    for (const c of ['gh pr merge 21 --help', 'gh pr merge --subject --help', 'vercel --prod --help', 'git push origin main --help'])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
   }, T)
 })
