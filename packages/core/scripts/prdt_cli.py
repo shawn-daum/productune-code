@@ -22067,32 +22067,113 @@ def wordlist_canon_warnings():
 
 
 def _wordlist_hook(root_hint):
-    """PostToolUse payload on stdin → additionalContext naming each hit, or
+    """PostToolUse payload on stdin → additionalContext naming each hit and, on
+    a session's first docs write, the `docs-write` moment frame (T-1557); or
     nothing. Fails open (silent) on anything unexpected."""
     try:
         ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return
+    text = _wordlist_hook_text(ev, root_hint)
+    try:
+        frame = _docs_write_moment(ev, root_hint)
+    except Exception:
+        frame = None   # any moment failure leaves today's output
+    if frame:
+        text = frame if text is None else text + "\n\n" + frame
+    if text is None:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                             "additionalContext": text}}, ensure_ascii=False))
+
+
+_DOCS_WRITE_MOMENT = "docs-write"
+
+
+def _docs_write_moment(ev, root_hint):
+    """T-1557 (T-1207 M7): the `docs-write` moment file's frame, once per session
+    on the first Write/Edit under docs/** (tickets excluded — the ticket moment),
+    claimed with `moment_mark(claim=True)` (O_EXCL: parallel first writes render it
+    once). The file is read by the session-start `--plan` registry only. None when no moment file is installed, the
+    payload is not a first docs write, the writer's persona is not the moment's
+    (the moment's `hot_for` sections already ride the other personas' session
+    start), or the mark could not be written."""
+    if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
+        return None
+    droot = discipline_root()
+    mfile = droot / "moments" / f"{_DOCS_WRITE_MOMENT}.md" if droot else None
+    if not mfile or not mfile.is_file():
+        return None
+    sid = str(ev.get("session_id") or "")
+    if not MOMENT_SID_RE.match(sid):
+        return None
+    fp = (ev.get("tool_input") or {}).get("file_path") or ""
+    if not fp:
+        return None
+    f = Path(fp)
+    if not f.is_absolute():
+        f = Path(ev.get("cwd") or root_hint) / f
+    root = _wordlist_project_root(f.parent)
+    if not root:
+        return None
+    parts = f.resolve().relative_to(root).as_posix().split("/")
+    if parts[0] != "docs" or "tickets" in parts[:-1]:
+        return None
+    agent = str(ev.get("agent_type") or "")
+    who = agent[len("prdt-"):] if agent.startswith("prdt-") else ""
+    if who not in DISCIPLINE_PERSONAS:
+        return None
+    mark = prdt_home() / "run" / "moments" / sid / _DOCS_WRITE_MOMENT
+    try:
+        os.lstat(mark)
+        return None   # first arrival already rendered this session
+    except FileNotFoundError:
+        pass
+    # The ONE reader of the moment file is the session-start hook's `--plan` registry
+    # entry (moment · persona · hot · errors · sections); nothing here parses the file.
+    plan = discipline_delivery_plan(droot, who)
+    ent = next((m for m in (plan or {}).get("moments") or [] if m.get("moment") == _DOCS_WRITE_MOMENT), None)
+    if not ent or ent.get("errors") or ent.get("persona") != who or not isinstance(ent.get("sections"), list):
+        return None
+    hot = {str(h).lower() for h in ent.get("hot") or []}   # sections already hot for this persona
+    body = "\n\n".join("\n".join(sec).rstrip() for sec in ent["sections"]
+                        if sec and sec[0][3:].strip().lower() not in hot)
+    if not body.strip():
+        return None
+    try:
+        if not moment_mark(_DOCS_WRITE_MOMENT, sid, claim=True):
+            return None   # a parallel first write claimed the arrival (O_EXCL): it renders, this one stays silent
+    except MomentMarkError:
+        return None   # unmarked would refire on every write: fall back to today's output
+    return f"[prdt moment {_DOCS_WRITE_MOMENT}]\n{body}"
+
+
+def _wordlist_hook_text(ev, root_hint):
+    """The word-list half of the hook: additionalContext text naming each hit,
+    or None. Fails open on anything unexpected."""
+    try:
         if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
-            return
+            return None
         fp = (ev.get("tool_input") or {}).get("file_path") or ""
         if not fp:
-            return
+            return None
         f = Path(fp)
         if not f.is_absolute():
             f = Path(ev.get("cwd") or root_hint) / f
         root = _wordlist_project_root(f.parent)
         if not root or not f.is_file():
-            return
+            return None
         rel = f.resolve().relative_to(root).as_posix()
         as_is = docs_as_is_rel(root, rel)   # T-1104: To-Be docs/<p>/X · docs/_shared/X match the As-Is surfaces
         surface = wordlist_surface_of(as_is)
         if not surface:
-            return
+            return None
         warns = []
         lang, hits = wordlist_check_text(f.read_text(encoding="utf-8"), rel, None, root, warns, surface, lenient_canon=True)
     except Exception:
-        return
+        return None
     if not hits and not warns:
-        return
+        return None
     rel = one_line(rel)
     lines = [f"[prdt wordlist] {rel}: {len(hits)} hit(s) from the {lang} word list (contracts §Language). "
              f"Edit {rel} this turn: replace each word below with one of the replacements after its →."]
@@ -22101,8 +22182,7 @@ def _wordlist_hook(root_hint):
         lines.append(f"- line {h['line']} \"{_wordlist_label(h)}\" → {_wordlist_repl(h['replace'])}")
     if len(hits) > _WORDLIST_HOOK_MAX_LINES:
         lines.append(f"- {len(hits) - _WORDLIST_HOOK_MAX_LINES} more: prdt wordlist check {rel}")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                             "additionalContext": "\n".join(lines)}}, ensure_ascii=False))
+    return "\n".join(lines)
 
 
 def cmd_wordlist(args):
