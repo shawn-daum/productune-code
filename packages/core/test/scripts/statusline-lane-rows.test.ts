@@ -17,7 +17,8 @@ import fs from 'fs'
 import os from 'os'
 import crypto from 'crypto'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE = path.resolve(__dirname, '..', '..')
@@ -86,14 +87,22 @@ function marker(ticketId: string, persona = 'developer') {
   }))
 }
 
-beforeEach(() => {
-  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1147-')))
+// T-1584: the init'd project + home is built once per file and cloned per test.
+const tpl = fileTemplate('prdt-t1147-', (r) => {
+  tmpRoot = fs.realpathSync(r)
   root = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
   fs.mkdirSync(prdtHome, { recursive: true })
   cli(['init', '--json', '--slug', 'proj', '--yes'])
   fs.rmSync(path.join(root, 'docs', 'tickets'), { recursive: true, force: true })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  tmpRoot = fs.realpathSync(tpl.clone())
+  root = path.join(tmpRoot, 'proj')
+  prdtHome = path.join(tmpRoot, 'home')
 })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 

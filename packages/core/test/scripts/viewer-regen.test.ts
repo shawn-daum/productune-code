@@ -426,12 +426,16 @@ describe.skipIf(!RUN)('T-838 — doc-writing prdt subcommands regenerate the vie
   })
 
   test('20 doc-writing calls against a failing generator make at most a few attempts (failure stamp)', async () => {
+    // T-1584: judged by stamp state and count, not by how long a burst takes. The backoff window is
+    // pinned far past any load-stretched burst (the 60 s default expired mid-burst on a loaded
+    // machine and let a second attempt in), and the count is read only once the stamp exists: the
+    // stub counts before it fails and the worker stamps after, under the one lock, so from that
+    // moment every later worker sees the stamp and runs nothing. One attempt is the whole budget.
     const s = cliSandbox({ fail: true })
+    s.env.PRDT_VIEWER_REGEN_BACKOFF_SECS = '3600'
     for (let i = 0; i < 20; i++) shellTicket(s, `burst-${i}`)
-    const attempts = await settledCount(s.countFile)
-    expect(attempts).toBeGreaterThan(0)
-    expect(attempts).toBeLessThanOrEqual(3)
-    expect(fs.existsSync(path.join(s.vdir, '.regen-failed'))).toBe(true)
+    expect(await waitFor(() => fs.existsSync(path.join(s.vdir, '.regen-failed')))).toBe(true)
+    expect(await settledCount(s.countFile)).toBe(1)
   })
 
   test('a success after the backoff window clears the failure stamp', async () => {
