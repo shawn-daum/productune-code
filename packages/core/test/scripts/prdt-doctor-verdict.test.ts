@@ -32,7 +32,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -126,9 +127,13 @@ function rosterTotal(v: Verdict): number { return v.ran + v.skipped + v.noEviden
 
 function poStatePath(): string { return path.join(projectDir, '.prdt', 'po-state.json') }
 
-beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-verdict-'))
+// T-1584: discipline copy + fake bin + machine home + init'd project, built once per file and
+// cloned per test (the skip test removes hooks/ from its own clone only).
+let binRel: string
+const tpl = fileTemplate('prdt-doctor-verdict-', (r) => {
+  sandbox = r
   binDir = fakeUptimeBinDir(sandbox)
+  binRel = path.relative(sandbox, binDir)
   disciplineDir = path.join(sandbox, 'discipline')
   fs.cpSync(REPO_DISCIPLINE, disciplineDir, { recursive: true })
   machineHome = path.join(sandbox, 'prdt-home')
@@ -146,6 +151,16 @@ beforeEach(() => {
     env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = tpl.clone()
+  binDir = path.join(sandbox, binRel)
+  disciplineDir = path.join(sandbox, 'discipline')
+  machineHome = path.join(sandbox, 'prdt-home')
+  claudeDir = path.join(sandbox, 'claude')
+  projectDir = path.join(sandbox, 'proj')
 })
 
 afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
