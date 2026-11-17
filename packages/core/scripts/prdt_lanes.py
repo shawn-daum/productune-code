@@ -854,24 +854,63 @@ def _code_git_common_dir(root):
         return None
 
 
+PROC_TABLE_ENV = "PRDT_TEST_PROC_TABLE"
+# process_args' answer for a pid that is alive (os.kill succeeded) whose command line could not
+# be read (`ps` timed out or failed). Callers count it as RUNNING: under load the real `ps`
+# overruns its 2 s budget, and reading that as "not running" made the lane check block the PO
+# while a merge or a dispatch wait was live (T-1373).
+PROC_UNREADABLE = "\0unreadable"
+# _merging_ticket's answer when the merge lock's pid is alive but its arguments are unreadable:
+# a merge IS running, of an unknown ticket. Never a ticket id.
+MERGING_UNKNOWN = "?"
+
+
+def process_args(pid):
+    """The command line of the live process `pid`; None = dead (or not ours); PROC_UNREADABLE =
+    alive, command line unreadable. `PRDT_TEST_PROC_TABLE` names a file of `<pid> <args>` lines
+    read INSTEAD of this machine's process table: a pid absent from it is dead, args `?` is
+    unreadable. Tests set it (T-1373): a spawned `ps`, stub or real, overran its 2 s budget
+    under load, so the answer moved with whatever else the machine was running."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    table = os.environ.get(PROC_TABLE_ENV)
+    if table:
+        try:
+            with open(table, encoding="utf-8") as f:
+                for line in f:
+                    p, _, args = line.rstrip("\n").partition(" ")
+                    if p == str(pid):
+                        return PROC_UNREADABLE if args == "?" else args
+        except OSError:
+            pass
+        return None
+    try:
+        os.kill(pid, 0)
+    except Exception:  # dead; PermissionError: another user's pid — not ours
+        return None
+    try:
+        return subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
+                              timeout=2).stdout
+    except Exception:
+        return PROC_UNREADABLE
+
+
 def _merging_ticket(root):
     """The ticket a live `prdt track merge` (or `land`) of this project's code repo
     is merging now — read from the merge lock's pid and that process's arguments —
-    or None."""
+    MERGING_UNKNOWN when that pid is alive but its arguments unreadable, or None."""
     gd = _code_git_common_dir(root)
     if gd is None:
         return None
     try:
         pid = int((gd / TRACK_LAND_LOCK).read_text(encoding="utf-8").split()[0])
-        if pid <= 0:
-            return None
-        os.kill(pid, 0)
-        args = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
-                              timeout=2).stdout
-    except PermissionError:
-        return None
     except Exception:
         return None
+    args = process_args(pid)
+    if args is None:
+        return None
+    if args == PROC_UNREADABLE:
+        return MERGING_UNKNOWN
     m = TRACK_MERGE_ARGS_RE.search(args)
     t = TICKET_ARG_RE.search(m.group(1)) if m else None
     return t.group(1) if t else None
@@ -921,6 +960,24 @@ def _qa_passed(env):
     rows = env.get("results")
     return isinstance(rows, list) and bool(rows) and all(
         isinstance(r, dict) and r.get("verdict") == "pass" for r in rows)
+
+
+def open_track_tickets(root, ids, status=None):
+    """T-1373: the ids among `ids` with an open track — a `prdt track open` worktree at
+    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree) — whose
+    ticket is `status: open`. The worktree stays from `open` until `prdt track merge` removes
+    it (or `drop`), so it covers a ticket being worked, under QA, waiting for its merge, and
+    merging. A worktree left behind by a done or dropped ticket is not a track (it would keep a
+    lane silent with nothing running). `status` = {id: status}; None → the ticket files are read,
+    only when some worktree exists."""
+    base = Path(root) / "tracks"
+    hits = {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
+            and (base / t / ".git").is_file()}
+    if not hits:
+        return hits
+    if status is None:
+        status = {t: row["status"] for t, (row, _p) in _schedule_tickets(root).items()}
+    return {t for t in hits if status.get(t) == "open"}
 
 
 def settled_tickets(root, ids):
