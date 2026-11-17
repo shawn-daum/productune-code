@@ -79,11 +79,17 @@ describe('the shim gives every launch a kill timeout (T-1478)', () => {
   })
 
   test('promisified exec / execFile still resolve { stdout, stderr }, with the default timeout', () => {
-    const fake = `globalThis.__vitest_worker__ = { current: { type: 'test', timeout: 500 } };`
+    // T-1584: the two `echo` launches get the run's scaled quick tier as their default, the
+    // `sleep` alone gets 500 ms. With one shared 500 ms budget a loaded `prdt track merge`
+    // (a node launch took ~2 s there) killed `echo hi` before it printed, and the unhandled
+    // rejection crashed the child onto stderr. The shim reads the task's timeout per launch.
+    const fake = `const task = { type: 'test', timeout: ${subprocessTimeout('quick')} }; globalThis.__vitest_worker__ = { current: task };`
     const out = underShim(`${fake}
       const util = require('util')
-      util.promisify(cp.execFile)('echo', ['hi']).then((r) => { out.execFile = r.stdout })
-      util.promisify(cp.exec)('echo hi').then((r) => { out.exec = r.stdout })
+      const failed = (e) => \`\${e.signal || e.code}: \${e.message}\`
+      util.promisify(cp.execFile)('echo', ['hi']).then((r) => { out.execFile = r.stdout }, (e) => { out.execFile = failed(e) })
+      util.promisify(cp.exec)('echo hi').then((r) => { out.exec = r.stdout }, (e) => { out.exec = failed(e) })
+      task.timeout = 500
       util.promisify(cp.execFile)('sleep', ['30']).catch((e) => { out.killed = e.signal })`)
     expect(out).toMatchObject({ execFile: 'hi\n', exec: 'hi\n', killed: 'SIGTERM' })
   })
@@ -99,7 +105,8 @@ describe('the shim gives every launch a kill timeout (T-1478)', () => {
   })
 
   test("an explicit timeout is kept, and the caller's options object is never changed", () => {
-    const out = underShim(`
+    // T-1584: the untimed `echo` gets the run's scaled quick tier as its default, not doctor × 0.02 = 1.2 s.
+    const out = underShim(`globalThis.__vitest_worker__ = { current: { type: 'test', timeout: ${subprocessTimeout('quick')} } };
       const opts = { encoding: 'utf8' }
       const r = cp.spawnSync('echo', ['hi'], opts)
       out.opts = opts; out.stdout = r.stdout
