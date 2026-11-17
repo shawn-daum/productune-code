@@ -119,6 +119,10 @@ describe('a hook that never exits fails only its own test (T-1478)', () => {
     delete env.VITEST_POOL_ID
     delete env.PRODUCTUNE_TRIPWIRE_RUN // the nested run arms its own baselines
     delete env.PRODUCTUNE_CWD_TRIPWIRE_RUN
+    // T-1584: plain text for the regexes below — a parent run with FORCE_COLOR (`prdt track merge`)
+    // would otherwise colour the nested summary (`Tests  \x1b[31m1 failed`).
+    delete env.FORCE_COLOR
+    env.NO_COLOR = '1'
     const t0 = Date.now()
     const r = spawnSync(process.execPath, [VITEST_BIN, 'run', '--config', 'test/fixtures/subprocess-hang/hang.vitest.ts'], {
       cwd: CORE_ROOT, env, encoding: 'utf8', timeout: subprocessTimeout('doctor'),
