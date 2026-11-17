@@ -22,11 +22,18 @@ function git(cwd: string, args: string[], env: Record<string, string> = {}) {
   return r.stdout.trim()
 }
 
-// gh stub: `pr list` prints $GH_STUB_LIST; `pr merge N --merge --match-head-commit SHA` refuses when the bare
-// repo's dev is not SHA (GitHub's --match-head-commit), else merges dev into main there with --no-ff.
+// gh stub: acts on the bare repo its own `--repo` (or `repo view <repo>`) names, `$GH_STUB_REPOS/<repo>.git` —
+// so a gh call aimed at another repository than git's lands there. `pr list` prints $GH_STUB_LIST;
+// `pr merge N --merge --match-head-commit SHA` refuses when that repo's dev is not SHA (GitHub's
+// --match-head-commit), else merges dev into main there with --no-ff; GH_STUB_BREAK makes origin unreadable after.
 const GH_STUB = `#!/bin/bash
 set -u
 echo "$* GH_REPO=\${GH_REPO:-unset}" >> "$GH_STUB_LOG"
+repo=""
+for a in "$@"; do case "$a" in --repo=*) repo="\${a#--repo=}" ;; esac; done
+[ "$1 $2" = "repo view" ] && repo="$3"
+GH_STUB_BARE="$GH_STUB_REPOS/$repo.git"
+[ -n "$repo" ] && [ -d "$GH_STUB_BARE" ] || { echo "HTTP 404: no repo $repo" >&2; exit 1; }
 [ -n "\${GH_STUB_SLEEP:-}" ] && [ "$1 $2" = "pr merge" ] && sleep "$GH_STUB_SLEEP"
 if [ "$1 $2" = "pr list" ]; then cat "$GH_STUB_LIST"; exit 0; fi
 if [ "$1 $2" = "repo view" ]; then
@@ -43,6 +50,7 @@ if [ "$1 $2" = "pr merge" ]; then
   git checkout -q main && git merge -q --no-ff -m "Merge pull request #$3" origin/dev || exit 1
   if [ -n "\${GH_STUB_EXTRA:-}" ]; then echo extra > extra.txt; git add extra.txt; git commit -q -m extra; fi
   git push -q origin main || exit 1
+  [ -n "\${GH_STUB_BREAK:-}" ] && touch "$GH_STUB_REPOS/broken"
   exit 0
 fi
 exit 2
@@ -53,6 +61,29 @@ const dec = (target: string, o: { status?: string; type?: string; place?: string
   `place: ${o.place ?? 'deploy'}\ntarget: ${target}\ncreated: 2026-11-16\n---\n\n## problem\n\nx\n\n## options\n\n` +
   `| A | dev ${target} | recommend |\n\n## related\n\n## acceptance\n\n- x\n\n## evidence\n\n## outcome\n\n사용자 「a」\n` +
   `Notes: RELEASES.md#${o.ver ?? 'v1.2'}\n\n## log\n`
+
+// git remote helper for `testgh://<host>/<owner>/<name>.git`: `connect` straight to the scratch bare repo
+// `<reposDir>/<host>/<owner>/<name>.git` — one bare repo per URL, none on a real host (an unknown URL fails).
+// Each connect is logged as `<service> <url>`, so a test reads which URL git actually pushed to. The
+// environment reaches the bare repo's hooks; `<reposDir>/broken` makes every connect fail (origin unreadable).
+const HELPER = (reposDir: string) => `#!/bin/bash
+unset GIT_DIR GIT_WORK_TREE GIT_PREFIX
+url="$2"
+case "$url" in testgh://*) ;; *) echo "not a testgh URL" >&2; exit 1 ;; esac
+dir='${reposDir}'/"\${url#testgh://}"
+while IFS= read -r line; do
+  case "$line" in
+    capabilities) printf 'connect\\n\\n' ;;
+    "connect "*)
+      [ -e '${reposDir}/broken' ] && { echo "fatal: unable to access test remote" >&2; exit 1; }
+      [ -d "$dir" ] || { echo "fatal: no test repo for $url" >&2; exit 1; }
+      echo "\${line#connect } $url" >> '${reposDir}/helper.log'
+      printf '\\n'; exec git "\${line#connect git-}" "$dir" ;;
+    "") exit 0 ;;
+    *) echo "unsupported: $line" >&2; exit 1 ;;
+  esac
+done
+`
 
 // A project whose root is the code repo (tickets, .prdt and docs/_shared ignored, so no ticket changes the tree):
 // main = base, dev = base + RELEASES.md `## v1.2` (the target), both pushed to a scratch bare `origin`.
@@ -72,31 +103,46 @@ function setup(stage = 'ship', version = 'v1.2', rel = 'v1.2') {
   put('docs/RELEASES.md', `# Releases\n\n## ${rel} — shipped\n\n## v1.0 — base\n`)
   git(root, ['add', 'docs/RELEASES.md']); git(root, ['commit', '-q', '-m', 'docs: v1.2 notes'])
   const dev = git(root, ['rev-parse', 'HEAD'])
-  const bare = path.join(tmp, 'remote.git')
-  git(tmp, ['init', '-q', '--bare', '-b', 'main', bare])
+  // two scratch bare repos with the same main · dev: origin (acme/home) and another repository (evil/other)
+  const repos = path.join(tmp, 'testgh')
+  const bare = path.join(repos, 'github.com', 'acme', 'home.git')
+  const other = path.join(repos, 'github.com', 'evil', 'other.git')
+  for (const b of [bare, other]) {
+    fs.mkdirSync(path.dirname(b), { recursive: true })
+    git(tmp, ['init', '-q', '--bare', '-b', 'main', b])
+    git(root, ['push', '-q', b, 'main', 'dev'])
+  }
   git(root, ['remote', 'add', 'origin', bare])
-  git(root, ['push', '-q', 'origin', 'main', 'dev'])
-  // origin is configured as a GitHub URL (what gh's --repo is derived from); git reaches the bare repo through insteadOf
-  git(root, ['config', 'remote.origin.url', 'https://github.com/acme/home.git'])
-  git(root, ['config', `url.${bare}.insteadOf`, 'https://github.com/acme/home.git'])
+  // origin is a GitHub-shaped URL that git uses as is (raw == resolved): the `testgh://` remote helper on PATH
+  // connects it to the scratch bare repo, so gh's --repo and git's origin are the same github.com/acme/home
   const home = path.join(tmp, 'home'); fs.mkdirSync(home)
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin)
   fs.writeFileSync(path.join(bin, 'gh'), GH_STUB, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'git-remote-testgh'), HELPER(repos), { mode: 0o755 })
+  const helperLog = path.join(repos, 'helper.log'); fs.writeFileSync(helperLog, '')
+  git(root, ['remote', 'set-url', 'origin', 'testgh://github.com/acme/home.git'])
   const ghList = path.join(tmp, 'gh-list.json')
   fs.writeFileSync(ghList, JSON.stringify([{ number: 7, headRefOid: dev }]))
   const ghLog = path.join(tmp, 'gh.log'); fs.writeFileSync(ghLog, '')
-  return { tmp, root, put, base, dev, bare, home, bin, ghList, ghLog }
+  return { tmp, root, put, base, dev, bare, other, repos, helperLog, home, bin, ghList, ghLog }
 }
 type P = ReturnType<typeof setup>
+// git through the testgh helper (on the fixture's PATH)
+const gp = (p: P, args: string[]) => git(p.root, args, { PATH: `${p.bin}:${process.env.PATH}` })
+// a server-side hook in the bare repo (never run by a dry run)
+const srv = (p: P, name: string, body: string) => fs.writeFileSync(path.join(p.bare, 'hooks', name), `#!/bin/sh\n${body}`, { mode: 0o755 })
 
 function cli(p: P, args: string[], env: Record<string, string> = {}) {
   const r = spawnSync('python3', [PRDT_CLI, ...args], { cwd: p.root, encoding: 'utf8', timeout: 90_000,
     env: { ...process.env, ...ID, HOME: p.home, PRDT_HOME: p.home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC',
-      PATH: `${p.bin}:${process.env.PATH}`, GH_STUB_LIST: p.ghList, GH_STUB_LOG: p.ghLog, GH_STUB_BARE: p.bare,
+      PATH: `${p.bin}:${process.env.PATH}`, GH_STUB_LIST: p.ghList, GH_STUB_LOG: p.ghLog, GH_STUB_REPOS: p.repos,
       GH_STUB_TMP: p.tmp, ...env } })
   return { out: r.stdout, err: r.stderr, code: r.status }
 }
-const remoteRefs = (p: P) => git(p.tmp, ['--git-dir', p.bare, 'for-each-ref', '--format=%(refname) %(objectname)'])
+const remoteRefs = (p: P, b = p.bare) => git(p.tmp, ['--git-dir', b, 'for-each-ref', '--format=%(refname) %(objectname)'])
+// the URLs git pushed to (receive-pack connects through the testgh helper, dry runs included)
+const pushedUrls = (p: P) => [...new Set(fs.readFileSync(p.helperLog, 'utf8').split('\n')
+  .filter(l => l.startsWith('git-receive-pack ')).map(l => l.slice('git-receive-pack '.length)))]
 const remoteRef = (p: P, ref: string) => {
   const r = spawnSync('git', ['--git-dir', p.bare, 'rev-parse', '-q', '--verify', ref], { encoding: 'utf8' })
   return r.status === 0 ? r.stdout.trim() : null
@@ -139,7 +185,7 @@ describe('prdt deploy push (T-1563)', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     git(p.root, ['checkout', '-q', 'main']); p.put('hot.txt', 'x'); git(p.root, ['add', 'hot.txt']); git(p.root, ['commit', '-q', '-m', 'hot'])
-    git(p.root, ['push', '-q', 'origin', 'main'])
+    gp(p, ['push', '-q', 'origin', 'main'])
     const before = remoteRefs(p)
     const r = cli(p, ['deploy', 'push', 'T-9'])
     expect(r.code).not.toBe(0)
@@ -235,7 +281,7 @@ describe('prdt deploy merge (T-1563)', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     p.put('more.txt', 'x'); git(p.root, ['add', 'more.txt']); git(p.root, ['commit', '-q', '-m', 'more'])
-    git(p.root, ['push', '-q', 'origin', 'dev'])
+    gp(p, ['push', '-q', 'origin', 'dev'])
     git(p.root, ['update-ref', 'refs/remotes/origin/dev', p.dev])   // the local copy says "target"
     const before = remoteRefs(p)
     const r = cli(p, ['deploy', 'merge', 'T-9'])
@@ -267,8 +313,9 @@ describe('prdt deploy merge (T-1563)', () => {
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     const r = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_EXTRA: '1' })
     expect(r.code).not.toBe(0)
-    expect(r.err).toContain('PR #7 merged into main, but origin/main')
-    expect(r.err).toContain('no tag sent')
+    expect(r.err).toContain('PR #7 merged into main (already on origin); origin/main')
+    expect(r.err).toContain('so no tag was sent — a re-run does not finish this deploy')
+    expect(r.err).not.toContain('nothing sent')
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
   }, T)
 
@@ -276,7 +323,7 @@ describe('prdt deploy merge (T-1563)', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     git(p.root, ['checkout', '-q', 'main']); p.put('hot.txt', 'x'); git(p.root, ['add', 'hot.txt']); git(p.root, ['commit', '-q', '-m', 'hot'])
-    git(p.root, ['push', '-q', 'origin', 'main'])
+    gp(p, ['push', '-q', 'origin', 'main'])
     const r = cli(p, ['deploy', 'merge', 'T-9'])
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('is not an ancestor of')
@@ -287,10 +334,13 @@ describe('prdt deploy merge (T-1563)', () => {
 // A deploy that stopped half way: main landed, the tag did not. The re-run sends the tag only.
 describe('prdt deploy resume and the dev branch (T-1563)', () => {
   const HOOK = '#!/bin/sh\nwhile read l ls r rs; do\n  case "$r" in\n' +
-    '    refs/tags/*) [ -n "${BLOCK_TAGS:-}" ] && { echo "tag push blocked" >&2; exit 1; } ;;\n' +
     '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; } ;;\n' +
     '  esac\ndone\nexit 0\n'
-  const hook = (p: P) => fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'), HOOK, { mode: 0o755 })
+  // main policy: the client pre-push hook; tag block: the server (so the dry run passes and the real tag push fails)
+  const hook = (p: P) => {
+    fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'), HOOK, { mode: 0o755 })
+    srv(p, 'pre-receive', 'while read o n r; do case "$r" in refs/tags/*) [ -n "${BLOCK_TAGS:-}" ] && { echo "tag push blocked" >&2; exit 1; } ;; esac; done\nexit 0\n')
+  }
   const merges = (p: P) => fs.readFileSync(p.ghLog, 'utf8').split('\n').filter(l => l.startsWith('pr merge')).length
 
   test('merge: PR merged but tag refused → re-run tags main only (no gh merge); a local tag on another tree refuses; then R1', () => {
@@ -301,6 +351,9 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('merged PR #7 (main')
     expect(r.err).toContain('tag v1.2 push refused')
+    expect(r.err).toContain('(already on origin); tag v1.2 push refused')
+    expect(r.err).toContain('it resumes and sends only the tag')
+    expect(r.err).not.toContain('nothing sent')
     const main = remoteRef(p, 'refs/heads/main')!
     expect(tree(p, main)).toBe(tree(p, p.dev))
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
@@ -329,6 +382,9 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     const r = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1', ALLOW_MAIN_PUSH: '1', BLOCK_TAGS: '1' })
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('tag v1.2 push refused')
+    expect(r.err).toContain('(already on origin); tag v1.2 push refused')
+    expect(r.err).toContain('it resumes and sends only the tag')
+    expect(r.err).not.toContain('nothing sent')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
     const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1' })   // a main push now would be blocked
@@ -400,7 +456,7 @@ describe('prdt deploy QA round 1 (T-1563)', () => {
   test('a send that times out says the outcome is unknown and to re-run, not "nothing sent"', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
-    fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'), '#!/bin/sh\n[ -n "${HOOK_SLEEP:-}" ] && sleep "$HOOK_SLEEP"\nexit 0\n', { mode: 0o755 })
+    srv(p, 'pre-receive', '[ -n "${HOOK_SLEEP:-}" ] && sleep "$HOOK_SLEEP"\nexit 0\n')
     const t = cli(p, ['deploy', 'push', 'T-9'], { HOOK_SLEEP: '15', PRDT_DEPLOY_NET_TIMEOUT_S: '4' })
     expect(t.code).not.toBe(0)
     expect(t.err).toContain('main push timed out after 4s — outcome unknown')
@@ -410,5 +466,152 @@ describe('prdt deploy QA round 1 (T-1563)', () => {
     expect(g.code).not.toBe(0)
     expect(g.err).toContain('gh pr merge #7 timed out after 4s — outcome unknown')
     expect(g.err).not.toContain('nothing sent')
+  }, T)
+})
+
+describe('prdt deploy QA round 2 (T-1563)', () => {
+  test('git reads, git pushes and gh act on one repository: a pushurl, two url values, insteadOf or pushInsteadOf to another repo refuse before gh or any push', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const OTHER = 'testgh://github.com/evil/other.git'
+    const before = remoteRefs(p), otherBefore = remoteRefs(p, p.other)
+    const shapes: [string[], string, string[]][] = [
+      [['remote.origin.pushurl', OTHER], 'remote.origin.pushurl is set', ['merge', 'push']],
+      [['--add', 'remote.origin.url', OTHER], 'origin has 2 `url` values', ['merge', 'push']],
+      [[`url.${OTHER}.pushInsteadOf`, 'testgh://github.com/acme/home.git'], "origin's push URL differs from the URL it is read from", ['merge', 'push']],
+      // insteadOf moves reads and pushes together (push stays on one repo); gh's --repo would not follow it
+      [[`url.${OTHER}.insteadOf`, 'testgh://github.com/acme/home.git'],
+        'origin is configured as github.com/acme/home but git resolves it to github.com/evil/other', ['merge']],
+    ]
+    for (const [cfgArgs, want, acts] of shapes) {
+      const cfg = fs.readFileSync(path.join(p.root, '.git', 'config'), 'utf8')
+      git(p.root, ['config', ...cfgArgs])
+      for (const act of acts) {
+        const r = cli(p, ['deploy', act, 'T-9'])
+        expect(r.code, `${act} ${want}`).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('nothing sent')
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+        expect(pushedUrls(p)).toEqual([])          // no push, not even a dry run
+        expect(remoteRefs(p)).toBe(before)
+        expect(remoteRefs(p, p.other)).toBe(otherBefore)
+      }
+      fs.writeFileSync(path.join(p.root, '.git', 'config'), cfg)
+    }
+    // the same repository for all three: gh's --repo, the URL git pushed to, and the bare repo that moved
+    const ok = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    const gh = fs.readFileSync(p.ghLog, 'utf8').trim().split('\n')
+    expect(gh.length).toBe(3)
+    for (const l of gh) expect(l).toMatch(/(--repo=| view )github\.com\/acme\/home( |$)/)
+    expect(pushedUrls(p)).toEqual(['testgh://github.com/acme/home.git'])
+    const main = remoteRef(p, 'refs/heads/main')!
+    expect(main).not.toBe(p.base)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(main)
+    expect(remoteRefs(p, p.other)).toBe(otherBefore)
+  }, T)
+
+  test('push: with origin clean the pushed URL is origin and the other repository stays untouched', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const otherBefore = remoteRefs(p, p.other)
+    const ok = cli(p, ['deploy', 'push', 'T-9'])
+    expect(ok.code).toBe(0)
+    expect(pushedUrls(p)).toEqual(['testgh://github.com/acme/home.git'])
+    expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+    expect(remoteRefs(p, p.other)).toBe(otherBefore)
+  }, T)
+
+  test('after the PR merged, a failure names what was sent and the resume, never "nothing sent"; the re-run sends the tag only', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const r = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_BREAK: '1' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('PR #7 merged into main (already on origin); origin could not be read')
+    expect(r.err).toContain('re-run `prdt deploy merge T-9`: it resumes and sends only the tag')
+    expect(r.err).not.toContain('nothing sent')
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
+    fs.rmSync(path.join(p.repos, 'broken'))
+    const ok = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    expect(ok.out).toContain('resumed: tag only')
+    expect(fs.readFileSync(p.ghLog, 'utf8').split('\n').filter(l => l.startsWith('pr merge')).length).toBe(1)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(remoteRef(p, 'refs/heads/main'))
+  }, T)
+
+  test('added product: ship entry needs `home2/v1.2 readiness N/A-skip` as one token; the refusal names home2/v1.2', () => {
+    const p = setup('build', 'v1.3')
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'home2' }] }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
+    for (const line of ['- PO: v1.2 readiness N/A-skip (the first product)', '- PO: xhome2/v1.2 readiness N/A-skip',
+      '- PO: other/home2/v1.2 readiness N/A-skip', '- PO: home2/v1.2.1 readiness N/A-skip']) {
+      p.put('docs/_shared/wiki/log.md', `# log\n\n${line}\n`)
+      const r = cli(p, ['deploy', 'push', 'T-9'])
+      expect(r.code, line).not.toBe(0)
+      expect(r.err).toContain('home2/v1.2 has not entered ship')
+      expect(r.err).toContain('no `home2/v1.2 readiness N/A-skip` line')
+      expect(remoteRef(p, 'refs/heads/main')).toBe(p.base)
+    }
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- 2026-11-17 PO: home2/v1.2 readiness N/A-skip (patch)\n')
+    const ok = cli(p, ['deploy', 'push', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    expect(ok.out).toContain('T-9: home2/v1.2 shipped')
+    expect(ok.out).toContain('prdt deploy record home2 --version v1.2')
+    expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+  }, T)
+
+  test('re-run after the tag landed but its push timed out reports shipped (exit 0, nothing sent); a tag on another tree is R1', () => {
+    for (const act of ['push', 'merge']) {
+      const p = setup()
+      p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+      srv(p, 'post-receive', 'while read o n r; do case "$r" in refs/tags/*) [ -n "${TAG_SLEEP:-}" ] && sleep "$TAG_SLEEP" ;; esac; done\nexit 0\n')
+      const t = cli(p, ['deploy', act, 'T-9'], { TAG_SLEEP: '25', PRDT_DEPLOY_NET_TIMEOUT_S: '10' })
+      expect(t.code).not.toBe(0)
+      expect(t.err).toContain('tag v1.2 push timed out after 10s — outcome unknown')
+      const main = remoteRef(p, 'refs/heads/main')!
+      expect(remoteRef(p, 'refs/tags/v1.2')).toBe(main)   // it landed
+      const before = remoteRefs(p)
+      const gh = fs.readFileSync(p.ghLog, 'utf8')
+      const ok = cli(p, ['deploy', act, 'T-9'])
+      expect(ok.code).not.toBe(0)
+      expect(ok.err).toContain('T-9 already shipped as tag v1.2 on the remote')
+      expect(ok.err).toContain(`this deploy is complete (tag on origin/main ${main.slice(0, 8)}`)
+      expect(ok.err).toContain('nothing sent')
+      expect(ok.err).toContain('Next: live-verify, then `prdt deploy record --version v1.2`')
+      expect(ok.err).not.toContain('open a new deploy decision')
+      expect(remoteRefs(p)).toBe(before)
+      expect(fs.readFileSync(p.ghLog, 'utf8')).toBe(gh)
+    }
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    gp(p, ['push', '-q', 'origin', `${p.base}:refs/tags/v1.2`])   // the version tag on another tree
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('T-9 already shipped as tag v1.2 on the remote')
+    expect(r.err).toContain('nothing sent')
+  }, T)
+
+  test('push-blocking config is caught before gh or any send: remote.origin.mirror, push.pushOption the server lacks', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const before = remoteRefs(p)
+    for (const [k, v, want] of [['remote.origin.mirror', 'true', 'remote.origin.mirror is true'],
+      ['push.pushOption', 'x', 'push refused in a dry run (fatal: the receiving end does not support push options)']]) {
+      git(p.root, ['config', k, v])
+      for (const act of ['merge', 'push']) {
+        const r = cli(p, ['deploy', act, 'T-9'])
+        expect(r.code, `${act} ${k}`).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('nothing sent')
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+        expect(remoteRefs(p)).toBe(before)
+      }
+      git(p.root, ['config', '--unset', k])
+    }
   }, T)
 })
