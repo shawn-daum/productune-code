@@ -473,3 +473,25 @@ export function waitLists(rows, allRows = rows) {
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
   }
 }
+
+/**
+ * T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice records of the schedule JSON (`early`, computed once by
+ * prdt_lanes.early_slices — never re-derived here) → what the home line draws: the patch version, the ops ticket, each
+ * slice ticket with done or not, n/m, and the deploy day (`null` before deploy, '' shipped without a day). [] when absent.
+ */
+export function earlySlices(schedule) {
+  const raw = schedule && Array.isArray(schedule.early) ? schedule.early : []
+  return raw
+    .filter((e) => e && typeof e.ticket === 'string' && typeof e.version === 'string')
+    .map((e) => {
+      const deps = Array.isArray(e.deps) ? e.deps.filter((d) => d && typeof d.id === 'string').map((d) => ({ id: d.id, done: d.status === 'done' })) : []
+      return {
+        ticket: e.ticket,
+        version: e.version,
+        deps,
+        done: deps.filter((d) => d.done).length,
+        total: deps.length,
+        deployed: typeof e.deployed === 'string' ? e.deployed : null,
+      }
+    })
+}

@@ -51,6 +51,7 @@ import { collectEnv, collectMachineEnv, detectVsCode, homeEnvDir, lineEnvDir } f
 import { parseFrontmatter } from './frontmatter.mjs'
 // T-1104: the product-first docs layout (JS port of the CLI seam) — where each row is read from.
 import { createDocsLayout } from './docs-layout.mjs'
+import { earlySlices } from './home-graph.mjs'
 // T-713: reuse render.mjs's own numeric version-equality rule (contracts
 // §Fixed-paths "`v1` ≡ `v1.0.0`") rather than a second string-equality copy —
 // a ticket bucket directory spelled differently from po-state's own version
@@ -715,7 +716,9 @@ export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(
   try {
     const r = spawnSync('python3', ['-I', '-c', code, repoRoot, line || '', scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
     if (r.status !== 0) return none
-    return scheduleFacts(JSON.parse(r.stdout))
+    const s = JSON.parse(r.stdout)
+    // T-1567: the 「먼저」 slice records ride along for the home line above the scope card
+    return { ...scheduleFacts(s), early: earlySlices(s) }
   } catch {
     return none
   }

@@ -64,6 +64,7 @@ const HOME = {
   },
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
+  early: { head: 'Ships first', pending: 'not deployed yet', shipped: (at) => (at ? `deployed ${at}` : 'deployed'), measuring: (t) => `measuring (${t} acceptance)` },
   laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
   laneNo: (n) => `Lane ${n}`,
