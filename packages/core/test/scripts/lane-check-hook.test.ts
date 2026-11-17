@@ -7,9 +7,11 @@
  * PO once when a gate lane is idle; `prdt dispatch wait` exits when the caps that
  * denied clear, so a background run re-invokes the PO.
  *
- * The lanes come from `prdt schedule` (prdt_lanes) on temp fixtures; `ps` is a
- * stub on PATH so a real `prdt dispatch wait` on this machine never leaks in; the
- * wait command runs against a stub gate under a temp PRDT_HOME.
+ * The lanes come from `prdt schedule` (prdt_lanes) on temp fixtures; the process table is a
+ * file the hook reads (PRDT_TEST_PROC_TABLE) instead of spawning `ps`, so neither a real
+ * `prdt dispatch wait` / `prdt track merge` on this machine nor its load (a `ps` past its
+ * 2 s budget, T-1373) moves a verdict; the wait command runs against a stub gate under a
+ * temp PRDT_HOME.
  */
 import path from 'path'
 import fs from 'fs'
@@ -56,11 +58,12 @@ function makeProject(tickets: T[]) {
   return { root, proj, home, bin }
 }
 
-function stubPs(bin: string, lines: string) {
-  const p = path.join(bin, 'ps')
-  fs.writeFileSync(p, `#!/bin/sh\nprintf '%s' '${lines}'\n`)
-  fs.chmodSync(p, 0o755)
+/** The process table the hook reads (PRDT_TEST_PROC_TABLE), never this machine's `ps`: `args` = the
+ *  command line of this test's own pid (the pid the wait markers and merge lock name); '' = no process. */
+function stubPs(bin: string, args: string) {
+  fs.writeFileSync(path.join(bin, 'procs'), args ? `${process.pid} ${args.replace(/\n+$/, '')}\n` : '')
 }
+const procEnv = (bin: string) => ({ PRDT_TEST_PROC_TABLE: path.join(bin, 'procs') })
 
 /** A transcript the hook must never read for a stop: prompts, isMeta hand-backs, questions. */
 function transcript(root: string, prompt: string) {
@@ -87,7 +90,7 @@ function runHook(p: { proj: string; home: string; bin: string; root: string }, o
   const ev = { hook_event_name: 'Stop', agent_type: opts.agent ?? 'prdt-po', cwd: p.proj, stop_hook_active: opts.active ?? false,
     transcript_path: transcript(p.root, opts.prompt ?? 'T-001 진행해줘'), last_assistant_message: 'ok' }
   const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
-    env: { ...process.env, PRDT_HOME: p.home, PATH: `${p.bin}:${process.env.PATH}`, ...(opts.env ?? {}) } })
+    env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin), ...(opts.env ?? {}) } })
   expect(r.status).toBe(0)
   return r.stdout
 }
@@ -204,6 +207,15 @@ describe('prdt-lane-check.sh', () => {
     expect(JSON.parse(runHook(p)).decision).toBe('block')
   })
 
+  test('T-1373: a live wait pid whose command line cannot be read counts as live; a dead pid still counts for nothing', () => {
+    const p = makeProject(BASE)
+    stubPs(p.bin, '?')  // alive (in the table), command line unreadable — a `ps` past its budget
+    waitMarker(p.home, p.proj, 2147483000)
+    expect(JSON.parse(runHook(p)).decision).toBe('block')
+    waitMarker(p.home, p.proj, process.pid)
+    expect(runHook(p)).toBe('')
+  })
+
   test('prdt lanes pause: no lane named → every lane passes; resume re-enables', () => {
     const p = makeProject(BASE)
     expect(cli(p, ['lanes', 'pause']).status).toBe(0)
@@ -311,7 +323,7 @@ describe('T-1389 — PostToolUse first, Stop as the last resort', () => {
     const ev = { session_id: 's1', prompt_id: 'p1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Read',
       tool_input: {}, cwd: p.proj, transcript_path: transcript(p.root, 'T-001 진행해줘'), ...extra }
     const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
-      env: { ...process.env, PRDT_HOME: p.home, PATH: `${p.bin}:${process.env.PATH}` } })
+      env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin) } })
     expect(r.status).toBe(0)
     return r.stdout ? JSON.parse(r.stdout).hookSpecificOutput : null
   }
@@ -319,7 +331,7 @@ describe('T-1389 — PostToolUse first, Stop as the last resort', () => {
     const ev = { session_id: 's1', prompt_id: 'p1', hook_event_name: 'Stop', agent_type: 'prdt-po', cwd: p.proj, stop_hook_active: false,
       transcript_path: transcript(p.root, 'T-001 진행해줘'), last_assistant_message: reply }
     const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
-      env: { ...process.env, PRDT_HOME: p.home, PATH: `${p.bin}:${process.env.PATH}` } })
+      env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin) } })
     return r.stdout ? JSON.parse(r.stdout) : null
   }
 
@@ -378,7 +390,7 @@ describe('T-1427 — silent while a track merges or after QA passed; the schedul
     const ev = { session_id: 's1', prompt_id: prompt, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Read',
       tool_input: {}, cwd: p.proj }
     const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
-      env: { ...process.env, PRDT_HOME: p.home, PATH: `${p.bin}:${process.env.PATH}` } })
+      env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin) } })
     expect(r.status).toBe(0)
     return r.stdout ? (JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string) : ''
   }
@@ -414,6 +426,29 @@ describe('T-1427 — silent while a track merges or after QA passed; the schedul
     fs.writeFileSync(path.join(p.proj, '.git', 'prdt-track-land.lock'), `${process.pid}\n`)
     stubPs(p.bin, '/usr/bin/python3 /Users/x/.prdt/bin/prdt track merge T-999\n')
     expect(post(p)).toContain('L2: T-010')
+  })
+
+  test('T-1373: a live merge lock whose arguments cannot be read silences every lane; a dead lock pid silences nothing', () => {
+    const p = makeProject(BASE)
+    fs.mkdirSync(path.join(p.proj, '.git'), { recursive: true })
+    stubPs(p.bin, '?')
+    fs.writeFileSync(path.join(p.proj, '.git', 'prdt-track-land.lock'), '2147483000\n')
+    expect(post(p)).toContain('L2: T-010')
+    fs.writeFileSync(path.join(p.proj, '.git', 'prdt-track-land.lock'), `${process.pid}\n`)
+    expect(post(p, 'p2')).toBe('')
+  })
+
+  test('T-1373: with no table, a live pid whose `ps` overruns its budget reads as unreadable, a dead pid as dead', () => {
+    const p = makeProject(BASE)
+    fs.writeFileSync(path.join(p.bin, 'ps'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 })
+    const py = 'import sys, json; sys.path.insert(0, sys.argv[1]); import prdt_lanes as pl; '
+      + 'print(json.dumps([pl.process_args(int(sys.argv[2])) == pl.PROC_UNREADABLE, pl.process_args(2147483000)]))'
+    const env: Record<string, string | undefined> = { ...process.env, PATH: `${p.bin}:${process.env.PATH}` }
+    delete env.PRDT_TEST_PROC_TABLE
+    const r = spawnSync('python3', ['-I', '-c', py, path.join(CORE_ROOT, 'scripts'), String(process.pid)],
+      { encoding: 'utf8', timeout: subprocessTimeout('hook'), env })
+    expect(r.status).toBe(0)
+    expect(JSON.parse(r.stdout)).toEqual([true, null])
   })
 
   test('a ready row whose latest dispatch is a QA that passed every row → silent; a failed QA still reported', () => {
