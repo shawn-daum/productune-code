@@ -16129,7 +16129,7 @@ def override_mark_warnings(root, droot):
             if not f.is_file():
                 continue
             try:
-                lines = f.read_text(encoding="utf-8").splitlines()
+                lines = f.read_bytes().decode("utf-8").split("\n")   # LF-only (no universal newlines), as the hooks split
             except (OSError, UnicodeDecodeError):
                 continue
             known = {m.get("moment") for m in moments if isinstance(m, dict) and not m.get("errors")
