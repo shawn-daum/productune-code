@@ -14853,8 +14853,17 @@ def _build_entry_date(root, line, version):
     return entry
 
 
+def _gate_day(lanes):
+    """T-1544 (T-1467 I2, design §1): the gate-met day over bundle-record lanes — the latest
+    `gate_closed`; `?` when any of them has none (a done bundle record without `closed:`)."""
+    days = [ln.get("gate_closed") for ln in lanes]
+    return "?" if not days or not all(days) else max(days)
+
+
 def _build_gate_met(root, line, ver_tickets, version):
-    """T-1205: (met, note) — the build gate as `build-entry` §Gate met reads it.
+    """T-1205: (met, note, date) — the build gate as `build-entry` §Gate met reads it.
+    T-1544: `date` = the version's gate-met day when met and the gate lanes are bundle records
+    (`_gate_day`); None otherwise — table lanes or no gate line give no date (design §5).
     Gate line present → every 합격선 lane finished (the one lane computation, `lanes_for`).
     No gate line → the build-entry slice all done/dropped: the version's tickets created
     on or before the stage write to build (`_build_entry_date`); tickets created later
@@ -14868,14 +14877,16 @@ def _build_gate_met(root, line, ver_tickets, version):
             gate = [ln for ln in lanes_for(root, line) if not ln.get("besteffort")]
         except Exception as e:
             return False, (f"stage: {version} lane read failed ({type(e).__name__}: "
-                           f"{safe_label(str(e))}) — build gate unknown, Ship-entry signal not judged")
+                           f"{safe_label(str(e))}) — build gate unknown, Ship-entry signal not judged"), None
     if gate:
         # T-1214 (C2): a 합격선 lane with no gate ticket can never finish — name it.
         # A lane record (T-1359) is its own gate ticket, so only table lanes reach this.
         unlinked = [safe_label(str(ln["name"])) for ln in gate if not ln.get("linked")]
         note = (f"stage: {version} 합격선 lane {', '.join(unlinked)} not linked (no gate path, or no "
                 f"{version} ticket names it) — Ship-entry signal not raised until it links") if unlinked else None
-        return all(ln["finished"] for ln in gate), note
+        met = all(ln["finished"] for ln in gate)
+        date = _gate_day(gate) if met and all("gate_closed" in ln for ln in gate) else None
+        return met, note, date
     entry = _build_entry_date(root, line, version)
     if entry:
         # T-1210: a `created` that is not YYYY-MM-DD cannot be compared as a day — it
@@ -14886,13 +14897,13 @@ def _build_gate_met(root, line, ver_tickets, version):
         note = (f"stage: {version} build-entry slice counts {', '.join(safe_label(i) for i in unreadable)} "
                 f"inside (created not YYYY-MM-DD) — fix created to judge the slice") if unreadable else None
         if slice_:
-            return not any(t["status"] == "open" for t in slice_), note
+            return not any(t["status"] == "open" for t in slice_), note, None
         why = f"no {version} ticket created by the build write ({entry})"
     else:
         why = "no meta-git record of the stage write to build"
     met = not any(t["status"] == "open" for t in ver_tickets)
     return met, (None if met else f"stage: {version} build-entry slice unreadable ({why}) — "
-                 f"Ship-entry signal reads every {version} ticket")
+                 f"Ship-entry signal reads every {version} ticket"), None
 
 
 def _stage_signal_one(stage, version, tickets, root=None, line=None):
@@ -14904,9 +14915,9 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
                        and not is_lane_record(t)]
         if stage == "build":
             if ver_tickets:
-                met, note = _build_gate_met(root, line, ver_tickets, version)
+                met, note, date = _build_gate_met(root, line, ver_tickets, version)
                 if met:
-                    warns.append(f"stage: {version} gate met at stage=build — "
+                    warns.append(f"stage: {version} gate met{' ' + safe_label(date) if date else ''} at stage=build — "
                                  f"consider {next_stage} entry")
                 if note:
                     warns.append(note)
@@ -18256,14 +18267,17 @@ def _render_lanes_schedule(s, lab, stage=None):
     outside = [r for r in rows if r["id"] not in lane_of]
     if outside:
         print(f"outside the lanes — {len(outside)} open ticket(s): " + " ".join(lab(r["id"]) for r in outside))
-    done = [ln for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
+    # T-1544 (T-1467 I2): a bundle-record lane carries its gate-met day (`_gate_day`); table lanes none
+    done = [dict(ln, day=_gate_day([ln]) if "gate_closed" in ln else None)
+            for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
     # T-1545: a lane record is done when every bundle in it is (`lane N d/t` over its bundles)
     for no in sorted({ln["lane_no"] for ln in lanes if ln.get("lane_no") is not None}):
         mine = [ln for ln in lanes if ln.get("lane_no") == no]
         if all(ln["finished"] for ln in mine):
             done.append({"name": f"lane {no}", "done": sum(ln["done"] for ln in mine),
-                         "total": sum(ln["total"] for ln in mine)})
-    print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}" for ln in done)
+                         "total": sum(ln["total"] for ln in mine), "day": _gate_day(mine)})
+    print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}"
+                                       + (f" {lab(ln['day'])}" if ln["day"] else "") for ln in done)
                             if done else "(none)"))
     if stage == "build" and s.get("lanes_from") == "table":
         # T-1365: build-entry step 4 skipped — the lanes still come from the PRD table
