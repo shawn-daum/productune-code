@@ -830,10 +830,13 @@ if mode == "plan":
                            for p in parts[slots:] for pc in p],
            "oversized": oversized,
            # T-1552 moments column: every registered moment, `hot` = the sections
-           # this persona carries at session start (empty = left out), `bytes` theirs
+           # this persona carries at session start (empty = left out), `bytes` theirs;
+           # `sections` = the `## ` sections as this parser split them (T-1557: a
+           # hook rendering a moment reads its frame from here, never a second parse)
            "moments": [{"moment": m["moment"], "path": shown(m["path"]), "persona": m["persona"], "event": m["event"],
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
-                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"]} for m in moments],
+                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
+                        "sections": m["sections"]} for m in moments],
            "moments_error": moments_error}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
@@ -872,7 +875,7 @@ if [ -n "$SELF_LOAD" ]; then
   for h in prdt-overrides-inject.sh prdt-project-overrides-inject.sh; do
     [ -f "$HOOK_DIR/$h" ] || continue
     BLK="$(jq -cn --arg a "$AGENT_TYPE" --arg c "$EVENT_CWD" '{hook_event_name:"SubagentStart",agent_type:$a,cwd:$c}' \
-      | bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
+      | PRDT_SELF_LOAD=1 bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
     [ -n "$BLK" ] && OV="${OV}${BLK}"$'\n\n'
   done
   printf '%s' "$OV" | python3 -I -c "$PRDT_PARTS_PY" selfload "$PERSONA" "$AGENT_TYPE" "$PAGE" 1000000 \

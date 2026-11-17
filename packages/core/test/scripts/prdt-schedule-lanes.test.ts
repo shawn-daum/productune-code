@@ -10,7 +10,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
@@ -72,14 +73,22 @@ function writePrd(gateRows: string[]) {
 const rowA = `| **합격선** | **레인 A · \`${GATE_A}\` 가 있다** |`
 const rowB = `| **합격선** | **레인 B · \`${GATE_B}\` 가 있다** |`
 
-beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-lanes-'))
+// T-1584: the init'd project + home is built once per file and cloned per test.
+const tpl = fileTemplate('prdt-lanes-', (r) => {
+  tmpRoot = r
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(path.join(projectDir, 'docs', 'prd'), { recursive: true })
   fs.mkdirSync(prdtHome, { recursive: true })
   expect(run(['init', '--json', '--slug', 'proj', '--yes']).status).toBe(0)
   fs.rmSync(path.join(projectDir, 'docs', 'tickets'), { recursive: true, force: true })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  tmpRoot = tpl.clone()
+  projectDir = path.join(tmpRoot, 'proj')
+  prdtHome = path.join(tmpRoot, 'home')
 })
 
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })

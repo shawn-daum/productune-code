@@ -27,7 +27,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
-import { test, expect, beforeEach, afterEach, describe } from 'vitest'
+import { test, expect, beforeEach, afterEach, beforeAll, afterAll, describe } from 'vitest'
+import { cloneTree } from '../helpers/project-template'
 import { initMetaRepo, metaGitDir, commitMeta } from '../../src/git-workflow/meta-git'
 import {
   metaBackupTick,
@@ -82,9 +83,13 @@ function bareRefs(bare: string): string[] {
   return out ? out.split('\n') : []
 }
 
-beforeEach(async () => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-proj-'))
-  tmpDirs.push(projectDir)
+// T-1584: code repo + meta repo (initMetaRepo, async) + first meta commit, built once per file
+// into `template` and cloned per test (cloneTree repoints the meta repo's absolute worktree path);
+// each test's remotes, state files and commits land in its own clone only.
+let template: string
+beforeAll(async () => {
+  template = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-tpl-'))
+  projectDir = template
   // Code repo at the project root (legacy layout) with its own remote — the
   // thing the carve-out must never reach.
   git(['init', '-q', '-b', 'main'], projectDir)
@@ -99,6 +104,13 @@ beforeEach(async () => {
   const init = await initMetaRepo(projectDir)
   if (!init.initialized) throw new Error(`initMetaRepo failed: ${init.error}`)
   await metaCommit('first')
+})
+afterAll(() => { fs.rmSync(template, { recursive: true, force: true }) })
+
+beforeEach(() => {
+  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-proj-'))
+  tmpDirs.push(projectDir)
+  cloneTree(template, projectDir)
 })
 
 afterEach(() => {

@@ -13,7 +13,7 @@ import path from 'path'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
@@ -781,5 +781,151 @@ describe('T-1266 — the track adopt step is `merge`: land / 합치다 in that s
 
   test.each(['의견을 합쳐 주세요', '두 표를 합친 결과', 'dev pushes land as previews', '「land」 는 팀이 붙인 이름', '`prdt track land` 는 한 버전 남아요', '착륙(land)'])('miss: %s', (t) => {
     expect(check(t).out).not.toMatch(/land · 합치다/)
+  })
+})
+
+describe('T-1557 — the docs-write moment rides prdt-wordlist-check.sh (T-1207 M7)', () => {
+  const FILE = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-docs-write.md')
+  const run = (payload: object) => {
+    const r = spawnSync('bash', [path.join(prdtHome, 'hooks', 'prdt-wordlist-check.sh')], {
+      cwd: project, env: env(), input: JSON.stringify(payload), encoding: 'utf-8', timeout: subprocessTimeout('hook'),
+    })
+    return { out: r.stdout ?? '', code: r.status ?? -1 }
+  }
+  const ev = (file: string, sid: string, agent = 'prdt-po', tool = 'Write') => ({
+    hook_event_name: 'PostToolUse', tool_name: tool, cwd: project, session_id: sid, agent_type: agent,
+    tool_input: { file_path: file }, tool_response: {},
+  })
+  const ctxOf = (out: string) => JSON.parse(out).hookSpecificOutput.additionalContext as string
+  const mark = (sid: string) => path.join(prdtHome, 'run', 'moments', sid, 'docs-write')
+  const install = () => {
+    fs.mkdirSync(path.join(prdtHome, 'discipline', 'moments'), { recursive: true })
+    fs.copyFileSync(FILE, path.join(prdtHome, 'discipline', 'moments', 'docs-write.md'))
+  }
+  // the frontmatter reading is the session-start hook's `--plan` registry (one parser), so the mirror needs the hook + the discipline set
+  beforeAll(() => {
+    fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(prdtHome, 'discipline'), { recursive: true })
+    fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(prdtHome, 'doctrine.md'))
+    fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh'), path.join(prdtHome, 'hooks', 'prdt-session-start.sh'))
+  })
+  afterAll(() => { fs.rmSync(path.join(prdtHome, 'discipline', 'moments'), { recursive: true, force: true }) })
+
+  test('no moment file: output is exactly the word-list output (hit, clean, non-surface)', () => {
+    fs.rmSync(path.join(prdtHome, 'discipline', 'moments'), { recursive: true, force: true })
+    const hit = write('docs/artifacts/v1.0/m0.html', '<p>상태: 모름</p>\n')
+    expect(ctxOf(run(ev(hit, 's-none')).out)).toMatch(/^\[prdt wordlist\] docs\/artifacts\/v1.0\/m0.html: 1 hit/)
+    expect(run(ev(write('docs/wiki/m0.md', 'ok\n'), 's-none')).out).toBe('')
+    expect(fs.existsSync(mark('s-none'))).toBe(false)
+  })
+
+  test('PO first docs write → frame once, marked; second write silent; ticket path excluded', () => {
+    install()
+    const t = write('docs/tickets/v1.0/T-900.md', 'ok\n')
+    expect(run(ev(t, 's1')).out).toBe('')
+    expect(fs.existsSync(mark('s1'))).toBe(false)
+    const w = write('docs/wiki/m1.md', 'ok\n')
+    const first = ctxOf(run(ev(w, 's1', 'prdt-po', 'Edit')).out)
+    expect(first).toContain('[prdt moment docs-write]')
+    expect(first).toContain('## Skill')
+    expect(first).toContain('fixed-paths.md')
+    expect(first).toContain('## Shared')   // persona po: nothing hot for it
+    expect(fs.existsSync(mark('s1'))).toBe(true)
+    expect(run(ev(w, 's1')).out).toBe('')
+    // another session fires again
+    expect(ctxOf(run(ev(w, 's2')).out)).toContain('[prdt moment docs-write]')
+  })
+
+  test('frame rides after wordlist hits in the one context', () => {
+    install()
+    const p = write('docs/artifacts/v1.0/m2.html', '<p>상태: 모름</p>\n')
+    const c = ctxOf(run(ev(p, 's3')).out)
+    expect(c.indexOf('[prdt wordlist]')).toBe(0)
+    expect(c.indexOf('[prdt moment docs-write]')).toBeGreaterThan(c.indexOf('모름'))
+  })
+
+  test('worker personas get nothing at the moment (their hot sections ride session start) and no mark', () => {
+    install()
+    const w = write('docs/wiki/m3.md', 'ok\n')
+    expect(run(ev(w, 's4', 'prdt-developer')).out).toBe('')
+    expect(run({ ...ev(w, 's4'), agent_type: undefined }).out).toBe('')
+    expect(fs.existsSync(mark('s4'))).toBe(false)
+  })
+
+  test('failures fall back to today\'s output: bad session id, malformed moment file, unwritable mark dir', () => {
+    install()
+    const hit = write('docs/artifacts/v1.0/m4.html', '<p>상태: 모름</p>\n')
+    expect(ctxOf(run(ev(hit, 'bad sid')).out)).not.toContain('[prdt moment')
+    expect(run(ev(write('docs/wiki/m4.md', 'ok\n'), 'bad/sid')).out).toBe('')
+    fs.writeFileSync(path.join(prdtHome, 'discipline', 'moments', 'docs-write.md'), 'no frontmatter\n## Skill\nx\n')
+    expect(run(ev(write('docs/wiki/m5.md', 'ok\n'), 's5')).out).toBe('')
+    install()
+    fs.mkdirSync(path.join(prdtHome, 'run', 'moments'), { recursive: true })
+    fs.writeFileSync(path.join(prdtHome, 'run', 'moments', 's6'), 'a file where the dir goes')
+    expect(run(ev(write('docs/wiki/m6.md', 'ok\n'), 's6')).out).toBe('')
+  })
+})
+
+describe('T-1557 — one parser, one claim, dev-identical without a moment file', () => {
+  const FILE = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-docs-write.md')
+  const BASE_REF = '39769da3'
+  const run = (payload: object, cliDir = path.join(prdtHome, 'bin')) => {
+    const r = spawnSync('python3', [path.join(cliDir, 'prdt'), 'wordlist', 'hook'], {
+      cwd: project, env: env(), input: JSON.stringify(payload), encoding: 'utf-8', timeout: subprocessTimeout('hook'),
+    })
+    return r.stdout ?? ''
+  }
+  const ev = (file: string, sid: string, agent = 'prdt-po') => ({
+    hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: project, session_id: sid, agent_type: agent,
+    tool_input: { file_path: file }, tool_response: {},
+  })
+  const mdir = () => path.join(prdtHome, 'discipline', 'moments')
+  const install = () => { fs.mkdirSync(mdir(), { recursive: true }); fs.copyFileSync(FILE, path.join(mdir(), 'docs-write.md')) }
+  beforeAll(() => {
+    fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(prdtHome, 'discipline'), { recursive: true })
+    fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(prdtHome, 'doctrine.md'))
+    fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh'), path.join(prdtHome, 'hooks', 'prdt-session-start.sh'))
+  })
+  afterAll(() => { fs.rmSync(mdir(), { recursive: true, force: true }) })
+
+  test('no moment file: hook output is byte-identical to dev 39769da3 (hit · clean · ticket · non-docs)', () => {
+    fs.rmSync(mdir(), { recursive: true, force: true })
+    const base = path.join(sandbox, 'base-bin')
+    fs.mkdirSync(base, { recursive: true })
+    copyPrdtCli(PRDT_CLI, path.join(base, 'prdt'))
+    fs.writeFileSync(path.join(base, 'prdt_cli.py'),
+      execFileSync('git', ['show', `${BASE_REF}:packages/core/scripts/prdt_cli.py`], { cwd: CORE_ROOT, maxBuffer: 1 << 28 }))
+    const files = [write('docs/artifacts/v1.0/b1.html', '<p>상태: 모름</p>\n'), write('docs/wiki/b2.md', 'ok\n'),
+      write('docs/tickets/v1.0/T-901.md', 'ok\n'), write('src-note.md', 'ok\n')]
+    for (const f of files) expect(run(ev(f, 's-b'))).toBe(run(ev(f, 's-b'), base))
+  })
+
+  test('the frame is the --plan registry entry\'s sections minus its hot sections — the moment file is not parsed here', () => {
+    install()
+    const plan = JSON.parse(execFileSync('bash', [path.join(prdtHome, 'hooks', 'prdt-session-start.sh'), '--plan', 'po'], {
+      encoding: 'utf-8', env: env(), stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
+    }))
+    const ent = plan.moments.find((m: any) => m.moment === 'docs-write')
+    const want = ent.sections.map((x: string[]) => x.join('\n').trimEnd()).join('\n\n')
+    const out = JSON.parse(run(ev(write('docs/wiki/p1.md', 'ok\n'), 's-plan'))).hookSpecificOutput.additionalContext
+    expect(out).toBe(`[prdt moment docs-write]\n${want}`)
+    const src = fs.readFileSync(PRDT_CLI.replace(/prdt$/, 'prdt_cli.py'), 'utf-8')
+    expect(src).not.toContain('def moment_file_sections')
+  })
+
+  test('parallel first docs writes: exactly one renders the frame (claim, exit 0 / 3)', async () => {
+    install()
+    const f = write('docs/wiki/race.md', 'ok\n')
+    const spawnOne = () => new Promise<string>((resolve) => {
+      const c = spawn('python3', [path.join(prdtHome, 'bin', 'prdt'), 'wordlist', 'hook'], { cwd: project, env: env() })
+      let o = ''
+      c.stdout.on('data', (d) => { o += d })
+      c.on('close', () => resolve(o))
+      c.stdin.end(JSON.stringify(ev(f, 's-race')))
+    })
+    const outs = await Promise.all(Array.from({ length: 6 }, spawnOne))
+    expect(outs.filter((o) => o.includes('[prdt moment docs-write]')).length).toBe(1)
+    expect(fs.readFileSync(path.join(prdtHome, 'run', 'moments', 's-race', 'docs-write'), 'utf-8')).toMatch(/^\d{4}-/)
+    const cli = (extra: string[]) => spawnSync('python3', [path.join(prdtHome, 'bin', 'prdt'), 'moment', 'mark', 'docs-write', '--session', 's-race', ...extra], { env: env() }).status
+    expect(cli(['--claim'])).toBe(3)
   })
 })

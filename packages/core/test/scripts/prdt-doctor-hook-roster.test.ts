@@ -37,7 +37,8 @@ import { prdtSource } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -129,8 +130,10 @@ function doctor(): string[] {
   return out.split('\n').filter((l) => l.includes('hooks:') && !l.includes('hooks: mirror '))
 }
 
-beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hooks-')))
+// T-1584: discipline copy + machine home + init'd project, built once per file and
+// cloned per test; each test's mirror/registration/run-dir edits land in its own clone only.
+const tpl = fileTemplate('prdt-doctor-hooks-', (r) => {
+  sandbox = fs.realpathSync(r)
   disciplineDir = path.join(sandbox, 'discipline')
   fs.cpSync(REPO_DISCIPLINE, disciplineDir, { recursive: true })
   machineHome = path.join(sandbox, 'prdt-home')
@@ -143,6 +146,15 @@ beforeEach(() => {
     env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = fs.realpathSync(tpl.clone())
+  disciplineDir = path.join(sandbox, 'discipline')
+  machineHome = path.join(sandbox, 'prdt-home')
+  claudeDir = path.join(sandbox, 'claude')
+  projectDir = path.join(sandbox, 'proj')
 })
 
 afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
