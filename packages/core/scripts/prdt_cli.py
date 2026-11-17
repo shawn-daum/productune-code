@@ -5714,6 +5714,51 @@ def prd_item_hint(root, line=None):
             f"{' · '.join(f'{vid}#{k}' for k in dict.fromkeys(keys))} (pass one as --prd-item)")
 
 
+def _tickets_new_product_check(root, added, asked_product, line, explicit):
+    """T-1587 (diagnosis v1.17 §3.3 C1+C2) — a project of two or more products only.
+    C1: no product named (neither `--product` nor `--version <product>/…`) → refused,
+    naming each product with its open version and the flag to pass; the first
+    product is no silent default. C2: a bare `--version vX.Y` must be the named
+    product's open version, a later one, or a folder that already exists — never
+    a new folder for a version that belongs to another product."""
+    st = read_json(Path(root) / ".prdt" / "po-state.json")
+    home = _resource_project_slug(root) or product_dir_name(None)
+    prods = [(None, home)] + [(n, n) for n in added]
+    opens = {}
+    for key, _name in prods:
+        vid = line_state(st, key)[1]
+        opens[key] = split_line_id(vid)[1] if vid else None
+
+    def flag(name, v):
+        return (f"--version {name}/{v}" if LINE_NAME_RE.match(name)
+                else f"--product {name} --version {v}")
+
+    pref, bare = split_line_id(explicit) if explicit else (None, None)
+    owners = [n for k, n in prods if bare and bare != "backlog" and opens[k] == bare]
+    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}" for n in owners)
+    if asked_product is None:
+        listed = " · ".join(f"{safe_label(n)} {opens[k] or '(no open version)'}" for k, n in prods)
+        sys.exit(f"prdt tickets new: {len(prods)} products here ({listed}) — pass --product <name> "
+                 f"or --version <product>/vX.Y{hint}; no ticket written")
+    if not explicit or pref is not None or bare == "backlog":
+        return
+    cur = opens.get(line)
+    if cur is None or bare == cur:
+        return
+    ck, kk = _version_key(bare), _version_key(cur)
+    if ck is not None and kk is not None and ck > kk:
+        return
+    tdir = tickets_version_dir(root, join_line_id(line, bare))
+    if tdir.is_dir():
+        return
+    name = home if line is None else line
+    rel = tdir.relative_to(Path(root)) if tdir.is_relative_to(Path(root)) else tdir
+    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}"
+                   for n in owners if n != name)
+    sys.exit(f"prdt tickets new: --version {bare} is not {safe_label(name)}'s open version ({cur}) "
+             f"nor a later one, and no {rel}/ exists{hint}; no ticket written")
+
+
 def cmd_tickets_new(args, root):
     """`prdt tickets new` — scaffold a frame ticket (T-685): the next global id,
     full frontmatter in frame order, and the frame's H2 keys already in place
@@ -5762,9 +5807,11 @@ def cmd_tickets_new(args, root):
         else:
             sys.exit(f"prdt tickets new: --product {safe_label(line)} is not a product declared in "
                      f".prdt/config.json `products`")
+    added = project_line_names(root)
+    if added:
+        _tickets_new_product_check(root, added, asked_product, line, explicit)
     # T-1298: `--product` in a project of two or more products → that product's own
     # counter `T-<PREFIX>-<n>`; otherwise the one global `T-NNN` counter as before.
-    added = project_line_names(root)
     if asked_product is not None and added:
         home = product_dir_name(_resource_project_slug(root))
         prod = line if line is not None else home
