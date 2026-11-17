@@ -1180,7 +1180,7 @@ def shipped_folder(path, base):
     dep_md = os.path.join(pdocs, "DEPLOY.md")
     shipped = _deployed_record(dep_md)
     v = os.path.basename(vdir)
-    if not shipped or _ver_key(v) > _ver_key(shipped):
+    if not shipped or _ver_key(shipped) < _ver_key(v):
         return None
     return vdir, v, shipped, os.path.relpath(dep_md, proot)
 
