@@ -716,9 +716,7 @@ export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(
   try {
     const r = spawnSync('python3', ['-I', '-c', code, repoRoot, line || '', scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
     if (r.status !== 0) return none
-    const s = JSON.parse(r.stdout)
-    // T-1567: the 「먼저」 slice records ride along for the home line above the scope card
-    return { ...scheduleFacts(s), early: earlySlices(s) }
+    return scheduleForView(JSON.parse(r.stdout))
   } catch {
     return none
   }
@@ -733,6 +731,12 @@ export function scheduleFacts(s) {
     cp_length: Number(s.cp_length) || 0,
     rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
   }
+}
+
+/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저」 slice records, mapped here once
+ *  (`earlySlices`); render.mjs draws `early` as stored and never maps it again (pure; exported for the test). */
+export function scheduleForView(s) {
+  return { ...scheduleFacts(s), early: earlySlices(s) }
 }
 
 export function laneRecordFields(l) {

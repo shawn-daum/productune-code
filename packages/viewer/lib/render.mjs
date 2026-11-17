@@ -51,7 +51,7 @@ import { IDLE,
 } from './labels.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
-import { HOME_STAGES, stageSegments, buildHomeGraph, layoutHomeGraph, waitLists, compareTicketIds, NODE_W, NODE_H, earlySlices } from './home-graph.mjs'
+import { HOME_STAGES, stageSegments, buildHomeGraph, layoutHomeGraph, waitLists, compareTicketIds, NODE_W, NODE_H } from './home-graph.mjs'
 import { disciplineLoadCard, DISCIPLINE_LOAD_CSS, disciplineLoadScript } from './discipline-load.mjs'
 import { renderPrdReading, openDecisionTickets, answeredDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
 
@@ -2915,9 +2915,10 @@ function homeDeployHead(data) {
   return `${head}<hr class="vh-sep"><div class="vh-lines"><div class="vh-lines-h">${V.linesHead}<small>${rows.length}</small></div><table class="vh-table"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div><hr class="vh-sep">`
 }
 
-/** T-1567 (deploy design I6 §4.2): one line per 「먼저」 slice record, above the scope card — the schedule's own record. */
+/** T-1567 (deploy design I6 §4.2): one line per 「먼저」 slice record, above the scope card — `data.schedule.early` as
+ *  collect.mjs stored it (`scheduleForView` mapped it once; never re-mapped here). */
 function homeEarly(data) {
-  const rows = earlySlices(data.schedule)
+  const rows = Array.isArray(data.schedule?.early) ? data.schedule.early : []
   if (rows.length === 0) return ''
   const E = HOME.early
   const line = (e) => {

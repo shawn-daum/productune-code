@@ -478,6 +478,7 @@ export function waitLists(rows, allRows = rows) {
  * T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice records of the schedule JSON (`early`, computed once by
  * prdt_lanes.early_slices — never re-derived here) → what the home line draws: the patch version, the ops ticket, each
  * slice ticket with done or not, n/m, and the deploy day (`null` before deploy, '' shipped without a day). [] when absent.
+ * Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
  */
 export function earlySlices(schedule) {
   const raw = schedule && Array.isArray(schedule.early) ? schedule.early : []
