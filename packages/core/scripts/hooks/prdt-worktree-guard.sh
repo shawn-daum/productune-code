@@ -155,9 +155,16 @@
 #   wiki log line — read with the CLI's own `_ship_decision` · `_ship_entered`; no CLI → open (the
 #   command re-checks). A reading command passes: the shape's words followed by `-h`/`--help` only, or a
 #   git push dry run. A git exec option's value (`--upload-pack` · `--receive-pack` · `--exec`, `-u` of
-#   ls-remote/fetch/clone/pull) is read as a shell command. Accepted gaps (deploy design §2.2 second layer:
-#   org pre-push policy, branch protection, `prdt deploy record` · doctor after the fact): a push inside a
-#   script file, an alias, a `-c` config that runs a program.
+#   ls-remote/fetch/clone/pull) is read as a shell command. Also read as commands (T-1564 dev2, PO: the
+#   shapes an agent writes by habit): `$( … )` and backtick bodies, quoted or not, nested quotes included;
+#   `<( … )`; `find -exec`; `xargs CMD` (its input read as `main`); what a producer prints into a shell
+#   (`echo … | bash`, `bash < <(…)`, `source <(…)`, `bash -c "$(…)"`, `eval "$(…)"`); `gh -R o/r pr merge`;
+#   `gh api -X PUT …/pulls/N/merge`; a deploy word split by quotes, a backslash or an empty expansion
+#   (`git pu''sh`, `p${U}ush`). Accepted gaps — deliberate hiding, left to the second layer (deploy design
+#   §2.2: org pre-push policy, branch protection, `prdt deploy record` · doctor after the fact): a push
+#   inside a script file, a shell or git alias, a `-c` config that runs a program, a branch name reached
+#   only through a value (`$B`, `$'main'`, `"$(echo main)"`, a `for` loop variable), an interpreter
+#   (`python3 -c 'os.system(…)'`), an unlisted runner (`watch`, `script`, `busybox`), `pu$''sh`.
 #
 # BUILD ENTRY (T-1497): EVERY session. A Write/Edit/MultiEdit of
 #   `.prdt/po-state.json` that moves a stage (top-level or `products.<p>`) into `build` for a
@@ -210,7 +217,18 @@ esac
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;; esac ;;
+      # T-1564: bash joins a word split by quotes, a backslash, a backtick or an empty expansion (`git pu''sh`,
+      # `ver"c"el`, `mer\ge`, `p${U}ush`), so a split deploy word never shows as text. Any such split — one or
+      # two quote chars (JSON `\"` · `\\`) between letters, or a `$` right after a letter — routes on too; the
+      # parser decides. A glob, not a substitution: bash `${EV//…/}` is quadratic (6 KB input → 1.4 s), a sed
+      # fork ~80 ms, routing every Bash event to python ~110 ms. Measured: a routed-off event costs the same as
+      # before (median ~30-40 ms whole hook); an event these globs route on (`don't`) pays python (~145 ms).
+      case "$EV" in
+        *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;;
+        *[A-Za-z][\'\`][A-Za-z]*|*[A-Za-z][\'\`][\'\`][A-Za-z]*) route=1 ;;
+        *[A-Za-z]\\[\"\\][A-Za-z]*|*[A-Za-z]\\[\"\\]\\[\"\\][A-Za-z]*) route=1 ;;
+        *[A-Za-z]\$[A-Za-z_{\(\'\\]*) route=1 ;;
+      esac ;;
   esac
 fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
@@ -1397,6 +1415,149 @@ def tokens(s):
     return out
 
 
+# T-1564: the commands bash runs inside `$( … )`, `` `…` `` and `<( … )` / `>( … )`. shlex reads a backtick as a
+# word character and a double-quoted `"$(… "x" …)"` as one word, so those bodies never reached the parser.
+def _heredoc_end(s, k):
+    """`s[k:]` opens `<<[-]WORD` inside a substitution body: the index after WORD's closing line, or None when
+    no such line follows (the body was stripped already, or the input is cut)."""
+    m = re.match(r"<<-?[ \t]*(['\"]?)([A-Za-z0-9_.-]+)\1", s[k:])
+    if not m:
+        return None
+    nl = s.find("\n", k)
+    while nl != -1:
+        e = s.find("\n", nl + 1)
+        line = s[nl + 1:] if e == -1 else s[nl + 1:e]
+        if line.strip() == m.group(2):
+            return len(s) if e == -1 else e
+        nl = e
+    return None
+
+
+def _close_tick(s, k):
+    """Index of the backtick closing the one opened just before `s[k]` (len(s) when unclosed)."""
+    while k < len(s):
+        if s[k] == "\\":
+            k += 2
+            continue
+        if s[k] == "`":
+            return k
+        k += 1
+    return len(s)
+
+
+def _close_paren(s, k):
+    """Index of the `)` closing a `$(` / `<(` whose body starts at `s[k]` — quote-, nesting- and heredoc-aware
+    (bash quotes afresh inside a substitution); len(s) when unclosed."""
+    depth, q, n = 1, None, len(s)
+    while k < n:
+        c = s[k]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            k += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+            elif c == "$" and s[k + 1:k + 2] == "(":
+                k = _close_paren(s, k + 2)
+            elif c == "`":
+                k = _close_tick(s, k + 1)
+        elif c == "'":
+            q = "'"
+        elif c == '"':
+            q = '"'
+        elif c == "`":
+            k = _close_tick(s, k + 1)
+        elif c == "<" and s[k + 1:k + 2] == "<" and s[k + 2:k + 3] != "<":
+            e = _heredoc_end(s, k)
+            if e is not None:
+                k = e
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return n
+
+
+def subst_bodies(s):
+    """[(kind, body)] for each top-level substitution bash runs in `s`: kind "cmd" = `$( … )` or `` `…` `` (also
+    inside double quotes), "proc" = `<( … )` / `>( … )` (unquoted). Single-quoted, `$'…'` and backslash-escaped
+    text runs nothing. Nested ones are found when the body is read in turn; `$(( … ))` is arithmetic."""
+    out, q, i, n = [], None, 0, len(s)
+    while i < n:
+        c = s[i]
+        if q == "'":
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if q is None and c == "'":
+            q = "'"
+        elif q is None and c == "$" and s[i + 1:i + 2] == "'":
+            i += 2
+            while i < n and s[i] != "'":
+                i += 2 if s[i] == "\\" else 1
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c == "$" and s[i + 1:i + 2] == "(" and s[i + 2:i + 3] != "(":
+            e = _close_paren(s, i + 2)
+            out.append(("cmd", s[i + 2:e]))
+            i = e
+        elif q is None and c in "<>" and s[i + 1:i + 2] == "(":
+            e = _close_paren(s, i + 2)
+            out.append(("proc", s[i + 2:e]))
+            i = e
+        elif c == "`":
+            e = _close_tick(s, i + 1)
+            out.append(("cmd", re.sub(r"\\([`$\\])", r"\1", s[i + 1:e])))
+            i = e
+        i += 1
+    return out
+
+
+def printed_text(args, stdin_texts=()):
+    """T-1564: what a producer command likely prints when its output is run as code (`echo … | bash`,
+    `bash -c "$(…)"`, `source <(…)`): its operands after leading options, joined, `\\n` as a line break; and
+    the heredoc / here-string bodies it reads. `cat file | bash` gives `file` — a script file is the second layer."""
+    rest = list(args)
+    while rest and rest[0].startswith("-") and rest[0] != "-":
+        rest.pop(0)
+    out = [" ".join(rest).replace("\\n", "\n")] if rest else []
+    return out + [t for t in stdin_texts if t]
+
+
+def printed_by(text):
+    """`printed_text` for each simple command of a command text (a substitution body)."""
+    t, bodies = strip_heredocs(text)
+    toks = tokens(t.replace("\\\n", " ").replace("\n", " ; "))
+    out = list(bodies)
+    if toks is None:
+        return out
+    cur, k = [], 0
+    while k <= len(toks):
+        tk = toks[k] if k < len(toks) else ";"
+        if tk == "<<<" and k + 1 < len(toks):
+            out.append(toks[k + 1])
+            k += 2
+            continue
+        if tk in SEPS or (tk and set(tk) <= set(";&|()<>")):
+            w = strip_prefixes(cur)
+            if w:
+                out += printed_text(w[1:])
+            cur = []
+        else:
+            cur.append(tk)
+        k += 1
+    return out
+
+
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -1470,8 +1631,8 @@ def sub_var(path, lv):
 # Any session, any persona; silent outside a prdt project or in stage ship.
 # Accepted gaps (documented, not guessed): a deploy run from inside an interpreter
 # one-liner (python -c, node -e); a git alias or shell alias that expands to a
-# push; a refspec held in a variable (`git push origin $REF`); `gh api` calling
-# the merge endpoint instead of `gh pr merge`.
+# push; a refspec held in a variable (`git push origin $REF`); `gh api` merge
+# calls other than `PUT …/pulls/N/merge` (graphql `mergePullRequest`, `POST …/merges`).
 PROD_BRANCH = "main"
 PUSH_VALUE_FLAGS = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
 
@@ -1630,10 +1791,42 @@ def _help_only(rest):
     return bool(rest) and all(a in _HELP for a in rest)
 
 
+_EXPANSION_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`\s*`|\$\(\s*\)")
+GH_VALUE_FLAGS = ("-R", "--repo")
+GH_API_VALUE_FLAGS = ("-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q",
+                      "--jq", "-t", "--template", "--cache", "-p", "--preview", "--hostname")
+GH_API_FIELD_FLAGS = ("-f", "--raw-field", "-F", "--field", "--input")
+
+
+def _gh_api_merge(args):
+    """T-1564: `gh api` merging a pull request — `PUT …/pulls/N/merge` (`-X PUT` · `--method=put` · `-XPUT`)."""
+    method, endpoint, fields, k = None, None, False, 0
+    while k < len(args):
+        a = args[k]
+        f, eq, v = a.partition("=")
+        if a.startswith("-X") and len(a) > 2:
+            method = a[2:]
+        elif f in ("-X", "--method"):
+            method = v if eq else (args[k + 1] if k + 1 < len(args) else None)
+        if f in GH_API_FIELD_FLAGS:
+            fields = True
+        if a.startswith("-"):
+            k += 2 if (f in GH_API_VALUE_FLAGS and not eq) else 1
+            continue
+        if endpoint is None:
+            endpoint = a
+        k += 1
+    method = (method or ("POST" if fields else "GET")).upper()
+    return method == "PUT" and bool(endpoint) and re.search(r"(?:^|/)pulls/[^/]+/merge/?$", endpoint.split("?")[0])
+
+
 def deploy_shape(name, args, ecwd, heads):
     """(start-dir, description) when this simple command deploys, else None.
     `heads` = branch a `git checkout|switch` earlier in the same command left
     checked out, keyed by realpath of the repo dir."""
+    # T-1564: an unset `$X` / `${X}` and an empty `` `` `` / `$()` inside a word expand to nothing — `git p${U}ush` is `git push`
+    if any("$" in a or "`" in a for a in [name] + args):
+        name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
     iops = [k for k, a in enumerate(args) if not a.startswith("-")] if INTERP_RE.match(name) else []
     if name == "prdt" or (iops and os.path.basename(args[iops[0]]) == "prdt"):
         # T-1564: `prdt deploy merge|push|run …` ships; `record`, `--help` and the bare group do not
@@ -1665,11 +1858,21 @@ def deploy_shape(name, args, ecwd, heads):
             return ecwd, "Bash netlify deploy --prod"
         return None
     if name == "gh":
-        ops = [a for a in args if not a.startswith("-")]
+        # T-1564: `-R o/r` / `--repo o/r` take a value, before or after the subcommand
+        ops, k = [], 0
+        while k < len(args):
+            if args[k] in GH_VALUE_FLAGS:
+                k += 2
+                continue
+            if not args[k].startswith("-"):
+                ops.append(args[k])
+            k += 1
         if len(ops) >= 2 and ops[0] == "pr" and ops[1] == "merge":
             if args[:2] == ["pr", "merge"] and _help_only(args[2:]):
                 return None
             return ecwd, "Bash gh pr merge"
+        if ops[:1] == ["api"] and _gh_api_merge(args[args.index("api") + 1:]):
+            return ecwd, "Bash gh api PUT pulls/N/merge"
         return None
     if name != "git":
         return None
@@ -1767,6 +1970,11 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     if depth > MAX_SUBSHELL_DEPTH or not isinstance(raw_cmd, str):
         return
     text, bodies = strip_heredocs(raw_cmd)
+    # T-1564: every substitution body is a command of its own (read on top of the text below, which still
+    # sees an unquoted `$( … )` as a subshell — a second reading can only add a deny that is real)
+    substs = subst_bodies(text)
+    for _k, body in substs:
+        run_command(body, base_cwd, depth + 1, dict(sh), dict(ch), dict(lv))
     text = text.replace("\\\n", " ").replace("\n", " ; ")
     hd_idx = 0
     toks = tokens(text)
@@ -1778,7 +1986,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     # shlex merges adjacent punctuation (`);` · `&&(`): split a paren out
     toks = [x for t in toks for x in (
         re.findall(r"[()]|[^()]+", t) if t and set(t) <= set(";&|()") and set(t) & set("()") else [t])]
-    segs, cur = [], []
+    segs, cur, piped, pipe_next = [], [], set(), False   # piped: indexes of segs fed by a `|` (T-1564)
     for t in toks:
         if t in ("(", ")"):
             if cur:
@@ -1790,10 +1998,26 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if cur:
                 segs.append(cur)
             cur = []
+            pipe_next = t in ("|", "|&")
         else:
+            if not cur and pipe_next:
+                piped.add(len(segs))
+            pipe_next = False
             cur.append(t)
     if cur:
         segs.append(cur)
+    # T-1564: a shell or `source` reading code from a process substitution (`bash < <(echo …)`, `source <(…)`)
+    # runs what that body prints
+    code_reader = False
+    for sg in segs:
+        if "<(" in sg:
+            w = strip_prefixes([x for x in sg if x not in ("<", "<(")])
+            code_reader = code_reader or (bool(w) and os.path.basename(w[0]) in SHELLS | {"source", "."})
+    if code_reader:
+        for _k, body in substs:
+            if _k == "proc":
+                for pt in printed_by(body):
+                    run_command(pt, base_cwd, depth + 1, dict(sh), dict(ch), dict(lv))
 
     ecwd = base_cwd
     heads = {}
@@ -1822,7 +2046,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             v = v[1:-1]
         lv[k] = sub_var(v, lv)
 
-    for seg in segs:
+    last = None   # (args, stdin texts) of the previous simple command — a pipe's producer (T-1564)
+    for si, seg in enumerate(segs):
         if seg == ["("]:
             paren_stack.append((ecwd, dict(sh), dict(ch), dict(lv)))
             continue
@@ -1882,19 +2107,29 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if k == "HOME" or k in ch or os.environ.get(k):
                     ch[k] = rv
             continue
+        xrep = None   # T-1564: xargs feeds its input as more operands, or in place of a -I/-J/-i string
         if words and os.path.basename(words[0]) == "xargs":
             words.pop(0)
+            xrep = ""
             while words and words[0].startswith("-") and words[0] != "-":
-                f = words[0]
-                if f in XARGS_VALUE_FLAGS and len(words) > 1:
-                    words.pop(0)
-                    words.pop(0)
-                else:
+                f = words.pop(0)
+                if f == "--":
+                    break
+                if f in ("-I", "-J") and words:
+                    xrep = words.pop(0)
+                elif f[:2] in ("-I", "-J") and len(f) > 2:
+                    xrep = f[2:]
+                elif f == "-i" or f.startswith("--replace"):
+                    xrep = f.partition("=")[2] or "{}"
+                elif f.startswith("-i"):
+                    xrep = f[2:]
+                elif f in XARGS_VALUE_FLAGS and words:
                     words.pop(0)
             words = strip_prefixes(words, assigns)
         if not words:
             continue
         name, args = os.path.basename(words[0]), words[1:]
+        prev, last = last, (args, stdin_texts)
         ops = [a for a in args if not a.startswith("-")]
         # a prefix assignment reaches this command's child only — never its
         # own arguments' expansion, never a later command
@@ -1940,6 +2175,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if has_c:
                 if script is not None:
                     run_command(script, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                    # T-1564: `bash -c "$(…)"` runs what the substitution prints
+                    for _k, body in subst_bodies(script):
+                        for pt in printed_by(body):
+                            run_command(pt, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                continue
+            if si in piped and prev and (not rest or rest[0] in ("-", "/dev/stdin")):
+                # T-1564: `echo '…' | bash` runs what the producer prints
+                for pt in printed_text(*prev):
+                    run_command(pt, ecwd, depth + 1, dict(env), dict(env), dict(lv))
                 continue
             if stdin_texts and not rest:
                 # T-834: `bash <<EOF … EOF` runs the body as a script
@@ -1952,6 +2196,13 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # recurse into the reassembled body like `bash -c` does.
             if args:
                 run_command(" ".join(args), ecwd, depth + 1, sh, ch, lv)
+                for _k, body in subst_bodies(" ".join(args)):   # T-1564: `eval "$(…)"` runs what it prints
+                    for pt in printed_by(body):
+                        run_command(pt, ecwd, depth + 1, dict(sh), dict(ch), dict(lv))
+            continue
+        if name in ("source", ".") and si in piped and prev and ops[:1] == ["/dev/stdin"]:
+            for pt in printed_text(*prev):   # T-1564: `echo '…' | source /dev/stdin`
+                run_command(pt, ecwd, depth + 1, sh, ch, lv)
             continue
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
@@ -1978,7 +2229,27 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     scr = v if eq else (args[k + 1] if k + 1 < len(args) else None)
                     if scr:
                         run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
-        dep = deploy_shape(name, args, ecwd, heads)
+        if name == "find":
+            # T-1564: `find … -exec|-execdir|-ok|-okdir CMD … ;|+` runs CMD (the tokenizer already split off an `\;`)
+            k = 0
+            while k < len(args):
+                if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                    j = k + 1
+                    while j < len(args) and args[j] not in (";", "+"):
+                        j += 1
+                    if k + 1 < j:
+                        run_command(shlex.join(args[k + 1:j]), ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                    k = j
+                k += 1
+        if xrep is None:
+            dep = deploy_shape(name, args, ecwd, heads)
+        else:
+            # T-1564: read the input xargs supplies as `main` (or `origin main`) — the value that makes a push or
+            # merge a deploy
+            dep = None
+            for dargs in (([a.replace(xrep, "main") for a in args],) if xrep else
+                          (args + ["main"], args + ["origin", "main"])):
+                dep = dep or deploy_shape(name, dargs, ecwd, heads)
         if dep:
             proot = find_root(dep[0] or cwd)
             if proot:

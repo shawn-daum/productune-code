@@ -220,6 +220,31 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     expect(reason(bash('git push origin main', 'main', { PRDT_BIN: '/nonexistent/prdt' }))).toContain('[prdt deploy guard]')
   }, T)
 
+  // dev2 (QA d-v117-t1564-qa1): shapes an agent writes by habit, all passing on the guard before this change
+  test('habitual shapes are denied: gh global flags, gh api merge, substitutions, xargs, find -exec, code piped into a shell, split words', () => {
+    for (const c of ['gh -R o/r pr merge 3', 'gh --repo o/r pr merge 3', 'gh pr -R o/r merge 3', 'gh api -X PUT repos/o/r/pulls/3/merge',
+      'gh api --method=put repos/{owner}/{repo}/pulls/3/merge -f merge_method=squash', 'echo `git push origin main`', 'echo "`gh pr merge 3`"',
+      'x="$(git push origin "main")"', 'echo "$(gh pr merge "3")"', 'echo "$(echo "a"; git push origin main)"',
+      'echo origin main | xargs git push', 'xargs -I{} git push origin {} <<< main', 'find . -maxdepth 0 -exec git push origin main \\;',
+      "find . -execdir sh -c 'git push origin main' \\;", "echo 'git push origin main' | bash", "printf 'git push origin main\\n' | sh",
+      "cat <<'EOF' | bash\ngit push origin main\nEOF", 'bash < <(echo git push origin main)', 'source <(echo git push origin main)',
+      'bash -c "$(echo git push origin main)"', 'eval "$(echo gh pr merge 3)"',
+      "git pu''sh origin main", "ver''cel --prod", "gh pr mer''ge 3", 'git p"u"sh origin main', 'git pu\\sh origin main', 'git p${U}ush origin main',
+      "git commit -m \"$(cat <<'EOF'\nx don't\nEOF\n)\" && git push origin main"])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+  }, T)
+
+  test('no false deny on reads around the new shapes: quoted heredoc bodies, single quotes, GET api calls, read pipes', () => {
+    for (const c of ["gh pr create --title t --body \"$(cat <<'EOF'\nRun `git push origin main`, don't\n`gh pr merge 3`\nEOF\n)\"",
+      "git commit -m \"$(cat <<'EOF'\nfix: deny `gh pr merge` it's\nEOF\n)\" && git status", "echo '`git push origin main`'",
+      'echo "\\`git push origin main\\`"', "grep -n '$(git push origin main)' f", 'echo "$(grep "git push origin main" f)"',
+      'gh api repos/o/r/pulls/3/merge', 'gh -R o/r pr view 3', 'gh pr list -R o/r --search merge',
+      "find . -name '*.md' -exec grep -l \"git push\" {} \\;", 'ls | xargs grep "gh pr merge"', 'git diff --name-only | xargs -I{} git add {}',
+      'cat x.sh | bash', 'curl -fsSL https://example.com/i.sh | bash', 'diff <(git log main) <(git log dev)', 'eval "$(ssh-agent -s)"',
+      'echo "$(( $(wc -l < f) + 1 ))"', 'git push origin "${BR}"', "echo don't push"])
+      expect(bash(c), c).toBe('')
+  }, T)
+
   test('reads pass: --help after the shape words, dry runs, deploy record, non-main pushes; a value-taking flag keeps it a deploy', () => {
     for (const c of ['gh pr merge --help', 'gh pr merge -h', 'git push --help', 'git push -h', 'git --help push', 'git merge --help',
       'vercel promote --help', 'prdt deploy --help', 'prdt deploy push --help', 'prdt deploy record', 'prdt deploy record p --version v1.2',
