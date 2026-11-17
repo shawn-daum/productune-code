@@ -496,6 +496,27 @@ describe('T-1373 — a ticket with an open track or a running merge counts as wo
     expect(j.reason).toContain('L2: T-010')
   })
 
+  test('a worktree left behind by a done or dropped member never silences its lane', () => {
+    // L1: gate T-001 ← T-002 (ready) ← T-003 (done) and T-004 (dropped), each with a leftover worktree
+    const p = makeProject([
+      { id: 'T-001', deps: ['T-002', 'T-003', 'T-004'], body: `\`${GATE}\`` },
+      { id: 'T-002' },
+      { id: 'T-003', status: 'done' },
+      { id: 'T-004', status: 'dropped' },
+      { id: 'T-010', body: `\`${GATE2}\`` },
+    ])
+    openTrack(p, 'T-003')
+    openTrack(p, 'T-004')
+    const j = JSON.parse(runHook(p))
+    expect(j.reason).toContain('L1 결정/질문: T-002')
+    expect(j.reason).toContain('L2: T-010')
+    // and a done gate lane's own leftover: T-010 done → L2 finished, L1 still reported
+    const t10 = path.join(p.proj, 'docs', 'tickets', 'v0.1', 'T-010.md')
+    fs.writeFileSync(t10, fs.readFileSync(t10, 'utf8').replace('status: open', 'status: done'))
+    openTrack(p, 'T-010')
+    expect(runHook(p)).toContain('L1 결정/질문: T-002')
+  })
+
   test('the track merged (worktree removed) → the lane is reported again; the cached schedule is not stale', () => {
     const p = makeProject(BASE)
     openTrack(p, 'T-010')

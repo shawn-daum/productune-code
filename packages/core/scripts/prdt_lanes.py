@@ -923,14 +923,22 @@ def _qa_passed(env):
         isinstance(r, dict) and r.get("verdict") == "pass" for r in rows)
 
 
-def open_track_tickets(root, ids):
+def open_track_tickets(root, ids, status=None):
     """T-1373: the ids among `ids` with an open track — a `prdt track open` worktree at
-    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree). The
-    worktree stays from `open` until `prdt track merge` removes it (or `drop`), so it covers
-    a ticket being worked, under QA, waiting for its merge, and merging."""
+    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree) — whose
+    ticket is `status: open`. The worktree stays from `open` until `prdt track merge` removes
+    it (or `drop`), so it covers a ticket being worked, under QA, waiting for its merge, and
+    merging. A worktree left behind by a done or dropped ticket is not a track (it would keep a
+    lane silent with nothing running). `status` = {id: status}; None → the ticket files are read,
+    only when some worktree exists."""
     base = Path(root) / "tracks"
-    return {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
+    hits = {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
             and (base / t / ".git").is_file()}
+    if not hits:
+        return hits
+    if status is None:
+        status = {t: row["status"] for t, (row, _p) in _schedule_tickets(root).items()}
+    return {t for t in hits if status.get(t) == "open"}
 
 
 def settled_tickets(root, ids):

@@ -204,7 +204,7 @@ def idle_lanes(pl, root):
         with open(p, encoding="utf-8") as f:
             c = json.load(f)
         if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("idle"), list):
-            lanes = [(n, list(ids), list(members)) for n, ids, members in c["idle"]]
+            lanes = [(n, list(ids), dict(members)) for n, ids, members in c["idle"]]
     except (OSError, ValueError, TypeError):
         lanes = None
     if lanes is None:
@@ -217,8 +217,8 @@ def idle_lanes(pl, root):
             os.replace(tmp, p)
         except OSError:
             pass
-    members = {t for _n, _ids, ms in lanes for t in ms}
-    working = pl.open_track_tickets(root, members)
+    status = {t: v for _n, _ids, ms in lanes for t, v in ms.items()}
+    working = pl.open_track_tickets(root, set(status), status)
     merging = pl._merging_ticket(root)
     if merging:
         working.add(merging)
@@ -235,11 +235,12 @@ def idle_lanes(pl, root):
 
 def compute_idle_lanes(pl, root):
     st = pl.read_json(os.path.join(root, ".prdt", "po-state.json")) or {}
+    tickets = pl._schedule_tickets(root)
     out = []
     for line in pl.gate_lines(root):
         if pl.line_state(st, line)[0] != "build":
             continue
-        s = pl.compute_schedule(root, line=line)
+        s = pl.compute_schedule(root, tickets=tickets, line=line)
         order = [r["id"] for r in s.get("rows") or []]
         state = {r["id"]: r["state"] for r in s.get("rows") or []}
         for ln in s.get("lanes") or []:
@@ -257,7 +258,8 @@ def compute_idle_lanes(pl, root):
             head = next((t for t in order if t in members), None)
             if head is not None and state.get(head) == "waiting-user":
                 continue
-            out.append((ln["name"], ready, list(members)))
+            # members with their status: open_track_tickets counts only open ones (T-1373)
+            out.append((ln["name"], ready, {t: tickets[t][0]["status"] for t in members if t in tickets}))
     return out
 
 
