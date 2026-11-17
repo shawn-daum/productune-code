@@ -141,8 +141,8 @@ function git(cwd: string, args: string[]) {
 
 /** Product-layout project that is its own code repo: dev commit with RELEASES.md `## v1.2`, PR-style merge into
  *  main (same tree), pushed to a bare origin with tag v1.2. `decision` = a closed `place: deploy` decision of
- *  v1.2 whose `target:` is the dev commit. */
-function shippedProject(o: { decision: boolean; rec: string; stage: string; version: string }) {
+ *  v1.2 whose `target:` is the dev commit; `legacy` = the same decision without `target:` (written before T-1565). */
+function shippedProject(o: { decision: boolean; rec: string; stage: string; version: string; legacy?: boolean }) {
   const r = path.join(tmp('t1566-doc-'), 'proj')
   put(r, '.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
   put(r, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: o.stage, version: o.version, current_task: null }) + '\n')
@@ -164,7 +164,7 @@ function shippedProject(o: { decision: boolean; rec: string; stage: string; vers
   git(r, ['tag', '-a', '-m', 'v1.2', 'v1.2', 'main']); git(r, ['push', '-q', 'origin', 'v1.2'])
   if (o.decision) put(r, 'docs/home/tickets/v1.2/T-912.md', [
     '---', 'id: T-912', 'slug: dep', 'type: decision', 'status: done', 'assignee: user', 'place: deploy',
-    `target: ${dev}`, 'created: 2026-11-16', '---', '', '## problem', '', 'x', '', '## options', '',
+    ...(o.legacy ? [] : [`target: ${dev}`]), 'created: 2026-11-16', '---', '', '## problem', '', 'x', '', '## options', '',
     `| A | dev ${dev} | recommend |`, '', '## outcome', '', '사용자 「a」', 'Notes: RELEASES.md#v1.2', ''].join('\n'))
   return r
 }
@@ -211,5 +211,14 @@ describe.skipIf(!PY)('T-1566 doctor — shipped version lines', () => {
     expect(check(r)).toEqual([])
     const r2 = shippedProject({ decision: true, rec: '', stage: 'build', version: 'v1.2' })
     expect(check(r2)).toEqual([])
+  }, T)
+
+  test('shipped decision predates `target:` (legacy, e.g. v1.16.4 T-1532): no origin/main line; stage line unchanged', () => {
+    const r = shippedProject({ decision: true, legacy: true, rec: 'deployed: {version: v1.2, at: 2026-11-13, ref: v1.2}\n', stage: 'build', version: 'v1.3' })
+    expect(check(r)).toEqual([])
+    const r2 = shippedProject({ decision: true, legacy: true, rec: 'deployed: {version: v1.2, at: 2026-11-13, ref: v1.2}\n', stage: 'build', version: 'v1.2' })
+    const lines = check(r2)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('stage is build, not ship')
   }, T)
 })

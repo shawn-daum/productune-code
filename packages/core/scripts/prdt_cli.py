@@ -19420,9 +19420,29 @@ def deployed_record_version(path):
     return None
 
 
+def _shipped_decision_untargeted(tdir, shipped):
+    """True when the `shipped` version folder under `tdir` holds a closed `place: deploy` decision and none of
+    them carries `target:` — a decision written before T-1565 added the key (e.g. v1.16.4 T-1532). Closed
+    records are not rewritten, so the origin/main-by-tree check has nothing to compare there (PO, T-1566)."""
+    want = _version_id_canon(shipped)
+    closed = []
+    for vdir in sorted(tdir.glob("v*")) if want and tdir.is_dir() else []:
+        if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)) or _version_id_canon(vdir.name) != want:
+            continue
+        for p in sorted(vdir.glob("T-*.md")):
+            try:
+                fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if fm.get("type") == "decision" and fm.get("place") == "deploy" and fm.get("status") == "done":
+                closed.append(fm)
+    return bool(closed) and not any("target" in fm for fm in closed)
+
+
 def shipped_version_warnings(root, st):
     """Doctor, per product with a DEPLOY.md (§3.1): (1) origin/main of its code repo (the local tracking ref,
-    no fetch) matches no closed `place: deploy` decision by tree; (2) its `deployed.version` is po-state's open
+    no fetch) matches no closed `place: deploy` decision by tree — silent when the shipped version's closed
+    deploy decision predates `target:`; (2) its `deployed.version` is po-state's open
     version while that stage is not `ship`."""
     root = Path(root)
     prods = project_products(root)
@@ -19443,6 +19463,8 @@ def shipped_version_warnings(root, st):
         main = out.strip() if rc == 0 else ""
         if not main:
             continue   # nothing on a remote main to compare
+        if shipped and _shipped_decision_untargeted(product_docs_dir(root, prod) / "tickets", shipped):
+            continue   # the shipped decision predates `target:` — nothing to compare by tree
         res = place_target_check(root, main)
         # a shipped decision reads `used` (its tag is on the remote); an unreadable remote cannot say
         if res["ok"] or res.get("missing") in ("used", "remote-unreadable"):
