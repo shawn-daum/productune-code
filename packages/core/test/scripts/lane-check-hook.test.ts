@@ -452,6 +452,59 @@ describe('T-1427 — silent while a track merges or after QA passed; the schedul
   })
 })
 
+describe('T-1373 — a ticket with an open track or a running merge counts as working', () => {
+  type P = { proj: string; home: string; bin: string; root: string }
+  // The 2026-11-17 cases: L1 = T-1557 (merging, lock held) ← T-1559 (merging, worktree still there);
+  // L2 = gate T-1567 (QA passed, waiting for its merge — worktree open) ← T-1570 (ready, no track).
+  const CASES: T[] = [
+    { id: 'T-1557', deps: ['T-1559'], body: `\`${GATE}\`` },
+    { id: 'T-1559' },
+    { id: 'T-1567', deps: ['T-1570'], body: `\`${GATE2}\`` },
+    { id: 'T-1570' },
+  ]
+  /** A `prdt track open` worktree: `tracks/<tid>/.git` is a file. */
+  function openTrack(p: P, tid: string) {
+    const wt = path.join(p.proj, 'tracks', tid)
+    fs.mkdirSync(wt, { recursive: true })
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(p.proj, '.git', 'worktrees', tid)}\n`)
+  }
+
+  test('replayed on the 2026-11-17 rows: merging and merge-waiting tracks → silent', () => {
+    const p = makeProject(CASES)
+    fs.mkdirSync(path.join(p.proj, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(p.proj, '.git', 'prdt-track-land.lock'), `${process.pid}\n`)
+    stubPs(p.bin, '/usr/bin/python3 /Users/x/.prdt/bin/prdt track merge T-1557\n')
+    openTrack(p, 'T-1559')
+    openTrack(p, 'T-1567')
+    expect(runHook(p)).toBe('')
+  })
+
+  test('an open track in one lane silences that lane only; the lane with no track still blocks', () => {
+    const p = makeProject(BASE)
+    openTrack(p, 'T-002')
+    const j = JSON.parse(runHook(p))
+    expect(j.decision).toBe('block')
+    expect(j.reason).toContain('L2: T-010')
+    expect(j.reason).not.toContain('L1')
+  })
+
+  test('a truly idle lane (ready row, no track, no open deps) still blocks; a tracks dir with no worktree is not a track', () => {
+    const p = makeProject([{ id: 'T-001', status: 'done', body: `\`${GATE}\`` }, { id: 'T-010', body: `\`${GATE2}\`` }])
+    fs.mkdirSync(path.join(p.proj, 'tracks', 'T-010'), { recursive: true })   // leftover dir, no `.git` file
+    const j = JSON.parse(runHook(p))
+    expect(j.decision).toBe('block')
+    expect(j.reason).toContain('L2: T-010')
+  })
+
+  test('the track merged (worktree removed) → the lane is reported again; the cached schedule is not stale', () => {
+    const p = makeProject(BASE)
+    openTrack(p, 'T-010')
+    expect(runHook(p)).not.toContain('T-010')
+    fs.rmSync(path.join(p.proj, 'tracks', 'T-010'), { recursive: true })
+    expect(runHook(p)).toContain('L2: T-010')
+  })
+})
+
 describe('prdt dispatch wait', () => {
   function stubGate(home: string, counter: string, overUntil: number) {
     fs.mkdirSync(path.join(home, 'hooks'), { recursive: true })

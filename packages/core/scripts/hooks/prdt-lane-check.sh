@@ -41,14 +41,19 @@
 #   - T-1427: a `ready` row whose work already left the worker does not count —
 #     a `prdt track merge` of it is running (the merge lock's pid, its args), or
 #     its latest dispatch marker is a finished `qa` dispatch whose envelope
-#     passed every `results[]` row (`prdt_lanes.settled_tickets`).
+#     passed every `results[]` row (`prdt_lanes.settled_tickets`);
+#   - T-1373: no lane ticket has an open track or a running merge — a
+#     `tracks/<T-NNN>` worktree (`prdt_lanes.open_track_tickets`: worked, under
+#     QA, waiting for its merge) or the merge lock's ticket counts as WORKING,
+#     the same as a live dispatch, so the whole lane is not idle.
 # The reason names the idle lanes and their `ready` ids.
 #
 # COST (T-1427). The schedule is recomputed only when its inputs changed: the
 # idle lanes are kept in $PRDT_HOME/run/lane-check/schedule/<project key>.json
 # under `prdt_lanes.schedule_inputs_key` (ticket and PRD file stats, po-state,
 # config, the live dispatch set), so a newly idle lane still shows on the first
-# call after it went idle. Pause, wait and settled rows are read fresh each call.
+# call after it went idle. Pause, wait, open tracks and settled rows are read
+# fresh each call.
 #
 # ONE BLOCK, NEVER TWO. `stop_hook_active` (true on the Stop that follows a
 # block) makes this hook exit silently — the harness's own loop guard, the same
@@ -189,8 +194,9 @@ def idle_lanes(pl, root):
     """T-1427: the schedule is recomputed only when its inputs changed
     (`prdt_lanes.schedule_inputs_key` — ticket and PRD file stats, po-state,
     config, the live dispatch set); otherwise the last result for the same key
-    is reused. Rows whose work already left the worker (`settled_tickets`: a
-    track merge running, a QA that passed) are then dropped, read fresh every call."""
+    is reused. Then, read fresh every call: a lane holding a ticket with an open
+    track or a running merge is working, not idle (T-1373); rows whose work
+    already left the worker (`settled_tickets`: a QA that passed) are dropped."""
     key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
     p = schedule_cache_path(root)
     lanes = None
@@ -198,7 +204,7 @@ def idle_lanes(pl, root):
         with open(p, encoding="utf-8") as f:
             c = json.load(f)
         if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("idle"), list):
-            lanes = [(n, list(ids)) for n, ids in c["idle"]]
+            lanes = [(n, list(ids), list(members)) for n, ids, members in c["idle"]]
     except (OSError, ValueError, TypeError):
         lanes = None
     if lanes is None:
@@ -211,9 +217,16 @@ def idle_lanes(pl, root):
             os.replace(tmp, p)
         except OSError:
             pass
-    settled = pl.settled_tickets(root, {t for _n, ids in lanes for t in ids})
+    members = {t for _n, _ids, ms in lanes for t in ms}
+    working = pl.open_track_tickets(root, members)
+    merging = pl._merging_ticket(root)
+    if merging:
+        working.add(merging)
+    settled = pl.settled_tickets(root, {t for _n, ids, _ms in lanes for t in ids})
     out = []
-    for n, ids in lanes:
+    for n, ids, ms in lanes:
+        if working.intersection(ms):
+            continue
         ready = [t for t in ids if t not in settled]
         if ready:
             out.append((n, ready))
@@ -244,7 +257,7 @@ def compute_idle_lanes(pl, root):
             head = next((t for t in order if t in members), None)
             if head is not None and state.get(head) == "waiting-user":
                 continue
-            out.append((ln["name"], ready))
+            out.append((ln["name"], ready, list(members)))
     return out
 
 

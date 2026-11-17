@@ -923,6 +923,16 @@ def _qa_passed(env):
         isinstance(r, dict) and r.get("verdict") == "pass" for r in rows)
 
 
+def open_track_tickets(root, ids):
+    """T-1373: the ids among `ids` with an open track — a `prdt track open` worktree at
+    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree). The
+    worktree stays from `open` until `prdt track merge` removes it (or `drop`), so it covers
+    a ticket being worked, under QA, waiting for its merge, and merging."""
+    base = Path(root) / "tracks"
+    return {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
+            and (base / t / ".git").is_file()}
+
+
 def settled_tickets(root, ids):
     """T-1427: {ticket id: "merging" | "qa-passed"} among `ids` — a track merge of
     that ticket is running now, or the ticket's latest dispatch marker for this
