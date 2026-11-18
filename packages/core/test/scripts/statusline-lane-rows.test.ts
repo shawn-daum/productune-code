@@ -395,11 +395,11 @@ describe.skipIf(!PYTHON3)('statusline lane rows (T-1147)', () => {
       input: JSON.stringify({ workspace: { current_dir: root } }), encoding: 'utf8',
       env: { ...process.env, HOME: tmpRoot, PRDT_HOME: prdtHome, PRDT_LANG: 'en' } as NodeJS.ProcessEnv, timeout: subprocessTimeout('cli'),
     })).replace(/\n$/, '').split('\n')
-    expect(out).toHaveLength(3)
+    // T-1561: a prdt_lanes without `ticket_listing` = no enumeration → no ticket fact at all
+    // (no stage n/m, no lane row, no `decision 0 | request 0`) — absent, never a zero
+    expect(out).toHaveLength(1)
     expect(out[0]).not.toContain('working')
-    // T-1561: a prdt_lanes without `ticket_listing` = no enumeration → no ticket facts (0/0), never the statusline's own listing
-    expect(out[1]).toBe('lane: 기본 레인  0/0 | working T-001(developer) T-009(developer)')
-    expect(out[2]).toBe('decision 0 | request 0')
+    expect(out[0]).not.toMatch(/\d+\/\d+|lane:|decision|request|stage:/)
   })
 
   test('QA 4: doctor tracks prdt_lanes.py as a bin helper module', () => {

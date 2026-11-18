@@ -371,8 +371,10 @@ def resolve_docs_ref(root, rel, product=None):
 # Without python the three screens cannot ask: see `ticket_listing` consumers (statusline and
 # viewer show no tickets; never a second listing).
 def _docs_bases(root):
-    base = os.path.join(str(root), "docs")
-    return tuple({os.path.realpath(base), os.path.join(os.path.realpath(str(root)), "docs")})
+    # T-1561: anchored at <realpath(root)>/docs, NOT realpath(docs) — the viewer's containment rule
+    # (collect.mjs realInsideRepo, T-912): a `docs/` that is itself a link out of the repo must not
+    # widen the allowed region, so its tickets count on no screen.
+    return (os.path.join(os.path.realpath(str(root)), "docs"),)
 
 
 def _under(real, bases):
@@ -389,7 +391,7 @@ def ticket_files(root, tdir):
         d = stack.pop()
         try:
             real_d = os.path.realpath(d)
-            if real_d in seen:
+            if not _under(real_d, bases) or real_d in seen:
                 continue
             seen.add(real_d)
             entries = list(os.scandir(d))

@@ -143,7 +143,7 @@ describe('자투리 record: one judge, three screens show the same total (T-1518
     }
   })
 
-  it('viewer without python (no result): nothing is excluded, matching the statusline fallback', () => {
+  it('viewer without python (no result): no listing, so no ticket count', () => {
     const root = buildProject('lane: 자투리')
     try {
       expect(viewerTotal(root, null)).toEqual([1, 3])
@@ -152,7 +152,7 @@ describe('자투리 record: one judge, three screens show the same total (T-1518
     }
   })
 
-  it('statusline without python (prdt_lanes unimportable): nothing is excluded, every ticket counts (documented fallback)', () => {
+  it('statusline without python (prdt_lanes unimportable): no ticket fact at all (T-1561 documented fallback)', () => {
     const root = buildProject('lane: 자투리')
     const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1518-nopy-'))
     try {
@@ -164,7 +164,7 @@ describe('자투리 record: one judge, three screens show the same total (T-1518
         encoding: 'utf8',
         env: { ...process.env, PRDT_LANG: 'en' },
       })
-      expect(/\b1\/3\b/.exec(out), out).not.toBeNull()
+      expect(out).not.toMatch(/\d+\/\d+|lane:|decision|request|stage:/)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
       fs.rmSync(stub, { recursive: true, force: true })

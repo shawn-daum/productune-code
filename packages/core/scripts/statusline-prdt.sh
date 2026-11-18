@@ -608,7 +608,8 @@ def scan(row):
 
 for r in rows:
     scan(r)
-    r["stage"] = stage_seg(r["st"].get("stage"), r["sdone"], r["stotal"])
+    # T-1561: no enumeration (LISTING None) → no ticket fact: the stage segment carries an n/m, so it is absent
+    r["stage"] = stage_seg(r["st"].get("stage"), r["sdone"], r["stotal"]) if LISTING is not None else ""
 
 
 def _tid_key(t):
@@ -1215,6 +1216,9 @@ def lanes_with_running(lanes, r):
 # rendering failure (odd data) = the default 자투리 row only; the rest stays intact.
 lane_parts = []
 for r in rows:
+    if LISTING is None:   # T-1561: no enumeration → no lane rows (their `d/t` would be a made-up 0/0)
+        lane_parts.append(([], []))
+        continue
     try:
         lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r), lane_cap()))
     except Exception:
@@ -1224,7 +1228,7 @@ for r in rows:
 
 # product rows — T-1330: no `working` cell; running dispatches sit on lane rows
 for k, r in enumerate(rows):
-    head = [r["slug_ver"]] + (home_cells() if r["line"] is None else []) + [r["stage"]]
+    head = [r["slug_ver"]] + (home_cells() if r["line"] is None else []) + ([r["stage"]] if r["stage"] else [])
     if r["vtotal"]:
         head.append(L("ticket", n=f"{r['vdone']}/{r['vtotal']}"))
     branch = L("branch", name=r["branch"]) if r["branch"] else ""
@@ -1247,7 +1251,8 @@ if len(out_rows) >= MAX_ROWS:
     keep = MAX_ROWS - 2
     kept = out_rows[:keep] + [r_ for i, r_ in enumerate(out_rows) if i >= keep and i in running_rows]
     out_rows = kept + [(None, L("lines", n=len(out_rows) - len(kept)))]
-out_rows.append((None, action_row()))
+if LISTING is not None:   # T-1561: no enumeration → no `decision 0 | request 0` (absent, never a zero)
+    out_rows.append((None, action_row()))
 
 
 def wrap_links(text, link_map):

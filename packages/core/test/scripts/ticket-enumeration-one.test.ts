@@ -107,6 +107,15 @@ describe.skipIf(!PYTHON3)('one ticket-file enumeration for schedule, statusline 
     expect(allThree(r)).toEqual(['1/2', '1/2', '1/2'])
   })
 
+  test('docs/ itself a symlink to a target outside the repo: all three screens show 0/0', () => {
+    const r = makeProject()
+    const out = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1561-out-')))
+    roots.push(out)
+    fs.renameSync(path.join(r, 'docs'), path.join(out, 'docs'))
+    fs.symlinkSync(path.join(out, 'docs'), path.join(r, 'docs'))
+    expect(allThree(r)).toEqual(['0/0', 'none', '0/0'])
+  })
+
   test('screens walk no ticket directory themselves', () => {
     const sl = fs.readFileSync(STATUSLINE_SH, 'utf8')
     expect(sl).not.toMatch(/os\.listdir\(dpath\)|def tickets_base|rglob\(/)
