@@ -319,6 +319,13 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
       expect(bash(c), c).toBe('')
   }, T)
 
+  test('a remote mirror config is denied as a prdt-po (main session) event and as a worker event', () => {
+    setState({ stage: 'build', version: 'v1.2' })
+    for (const c of ['git config remote.origin.mirror true', 'git config --local Remote.Origin.MIRROR yes', 'git -c remote.origin.mirror=true fetch'])
+      for (const who of ['main', 'prdt-developer'] as const) expect(reason(bash(c, who)), `${who}: ${c}`).toContain('[prdt deploy guard]')
+    for (const who of ['main', 'prdt-developer'] as const) expect(bash('git config remote.origin.mirror false', who), who).toBe('')
+  }, T)
+
   test('gh api writes to the main ref or merges are denied; GET stays a read', () => {
     setState({ stage: 'build', version: 'v1.2' })
     for (const c of ['gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc', 'gh api repos/o/r/merges -f base=main -f head=dev',

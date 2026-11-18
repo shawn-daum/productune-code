@@ -234,6 +234,7 @@ if [ "$route" = 0 ]; then
       case "$EV" in
         *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;;
         *git/refs*|*[Aa][Ll][Ii][Aa][Ss].*|*GIT_CONFIG_*|*config-env*) route=1 ;;   # T-1564 r4: gh api ref write · git alias
+        *[Mm][Ii][Rr][Rr][Oo][Rr]*) route=1 ;;   # T-1564 r5: `git config remote.<r>.mirror` carries no push word
         *[A-Za-z][\'\`][A-Za-z]*|*[A-Za-z][\'\`][\'\`][A-Za-z]*) route=1 ;;
         *[A-Za-z]\\[\"\\][A-Za-z]*|*[A-Za-z]\\[\"\\]\\[\"\\][A-Za-z]*) route=1 ;;
         *[A-Za-z]\$[A-Za-z_{\(\'\\]*) route=1 ;;
