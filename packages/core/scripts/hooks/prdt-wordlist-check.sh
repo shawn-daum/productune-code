@@ -7,19 +7,26 @@
 # docs/prd/PRD.md, docs/tickets/**.md — the surface list lives in
 # scripts/prdt WORDLIST_SURFACE_RES), returns PostToolUse additionalContext
 # naming each word-list hit and its plain replacement, so the writer fixes the
-# copy in the same turn. Advisory: it never blocks or undoes the write.
+# copy in the same turn. Word-list hits are advisory: never a block, never an undo.
 #
 # Cost: a fork-0 `case` on the raw payload drops every write that is not a
 # docs/ .md/.html file before python3 starts; the judgment (surface match,
 # list merge, HTML/Markdown masking) is `prdt wordlist hook`, the same code
 # `prdt wordlist check` runs. Any failure fails OPEN: exit 0, no output.
+#
+# T-1493: the same entry also checks a rule draft's slots (`rule_draft_block`
+# in scripts/prdt): a write under discipline/ · scripts/hooks/ · doctrine.md
+# (repo or installed mirror) or to a rule ticket's `## options` table whose
+# ticket lacks 목적 연결 · 장치 후보 · 자리 · 사례 결과 gets ONE PostToolUse
+# block naming only the missing slots. Those paths pass the fork-0 filter below.
 payload="$(cat 2>/dev/null)" || exit 0
 case "$payload" in
-  *'/docs/'*) ;;
-  *) exit 0 ;;
-esac
-case "$payload" in
-  *'.md"'*|*'.html"'*|*'.htm"'*) ;;
+  *'/discipline/'*|*'/scripts/hooks/'*|*'/.prdt/hooks/'*|*'/doctrine.md"'*) ;;
+  *'/docs/'*)
+    case "$payload" in
+      *'.md"'*|*'.html"'*|*'.htm"'*) ;;
+      *) exit 0 ;;
+    esac ;;
   *) exit 0 ;;
 esac
 here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || exit 0

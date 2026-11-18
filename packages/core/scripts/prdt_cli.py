@@ -23249,8 +23249,9 @@ def wordlist_canon_warnings():
 
 def _wordlist_hook(root_hint):
     """PostToolUse payload on stdin → additionalContext naming each hit and, on
-    a session's first docs write, the `docs-write` moment frame (T-1557); or
-    nothing. Fails open (silent) on anything unexpected."""
+    a session's first docs write, the `docs-write` moment frame (T-1557); plus a
+    one-time block naming a rule draft's empty slots (T-1493); or nothing. Fails
+    open (silent) on anything unexpected."""
     try:
         ev = json.loads(sys.stdin.read() or "{}")
     except Exception:
@@ -23262,10 +23263,15 @@ def _wordlist_hook(root_hint):
         frame = None   # any moment failure leaves today's output
     if frame:
         text = frame if text is None else text + "\n\n" + frame
-    if text is None:
-        return
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                             "additionalContext": text}}, ensure_ascii=False))
+    try:
+        block = rule_draft_block(ev, root_hint)   # T-1493
+    except Exception:
+        block = None   # fail open: today's output
+    out = {"decision": "block", "reason": block} if block else {}
+    if text is not None:
+        out["hookSpecificOutput"] = {"hookEventName": "PostToolUse", "additionalContext": text}
+    if out:
+        print(json.dumps(out, ensure_ascii=False))
 
 
 _DOCS_WRITE_MOMENT = "docs-write"
@@ -23364,6 +23370,425 @@ def _wordlist_hook_text(ev, root_hint):
     if len(hits) > _WORDLIST_HOOK_MAX_LINES:
         lines.append(f"- {len(hits) - _WORDLIST_HOOK_MAX_LINES} more: prdt wordlist check {rel}")
     return "\n".join(lines)
+
+
+# ── T-1493: rule-draft slots ──────────────────────────────────────────────────
+# Design: docs/productune/artifacts/v1.17/rule-draft-catch-design.md §2–§3 (the
+# B · D slot rows); the user picked "a folder hook that checks for empty slots"
+# (T-1493 8차 B). Two moments, one carrier — prdt-wordlist-check.sh → `prdt
+# wordlist hook` (PostToolUse Write|Edit|MultiEdit) — and one slot home: the TICKET.
+#   A  a Write/Edit of a rule file — packages/core/discipline/** ·
+#      packages/core/scripts/hooks/** · packages/core/doctrine.md, or the
+#      installed mirror's discipline/** · hooks/** — whose ticket resolves (the
+#      path's tracks/T-NNN/, else the worker's OWN `[ctx]`: ticket → worktree →
+#      dispatch_id token → slug; `"ticket":"none"` and the main session with no
+#      track path stay silent): the ticket carries all four slots, with content
+#      (목적 연결 shares words with `### 목적`; ≥2 mechanisms, ≥1 not wording;
+#      the five placement fields; cases with before and after).
+#   D  a Write/Edit touching an options table under `## options` of a rule
+#      ticket (the dispatch gate's M5 B test: `feature: discipline`, or the body
+#      names discipline/ · overrides/ · agents/*.md · scripts/hooks/*.sh): that
+#      table carries the four slots as columns (or rows), each option's cell filled.
+# Slot home = the ticket, not a return field: moment A fires while the draft is
+# written, before any return exists, and the PO's moment-D columns are what A
+# reads. A worker fills a slot as a `- <slot>: …` line in a key it writes.
+# Missing → PostToolUse {decision: block, reason} naming only the missing slots,
+# once per (session, agent, ticket, moment[, option set]); a mark that cannot be
+# written → no block (never a block loop). All present → nothing (0 B). Any
+# error → nothing (fail open).
+RULE_DRAFT_SLOTS = ("목적 연결", "장치 후보", "자리", "사례 결과")
+_RD_ALIAS = {
+    "목적 연결": r"목적\s*연결|purpose[ _-]?link",
+    "장치 후보": r"장치(?:\s*후보)?|mechanisms?",
+    "자리": r"자리(?:\s*표)?|placement",
+    "사례 결과": r"(?:사례|재생)(?:\s*결과)?|replay|cases?",
+}
+_RD_LABEL_RE = {k: re.compile(rf"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:{v})(?:\*\*)?[ \t]*[:：][ \t]*(?P<v>.*)$", re.I)
+                for k, v in _RD_ALIAS.items()}
+_RD_CELL_RE = {k: re.compile(rf"^(?:\*\*)?(?:{v})(?:\*\*)?(?:\s*\(.*\))?$", re.I) for k, v in _RD_ALIAS.items()}
+_RD_H3_RE = {k: re.compile(rf"^###[ \t]+(?:{v})(?:[ \t(:,.].*)?$", re.I) for k, v in _RD_ALIAS.items()}
+_RD_PURPOSE_H3_RE = re.compile(r"^###[ \t]+(?:목적|why)(?!\s*연결)(?:[ \t(:,.].*)?$", re.I)
+_RD_PLACE_FIELDS = (
+    ("행동 순간", re.compile(r"행동\s*(?:순간|시점)|behaviou?r[ _-]?moment", re.I)),
+    ("도착 순간", re.compile(r"도착|arrival|arrives?", re.I)),
+    ("받는 쪽", re.compile(r"받는\s*(?:쪽|사람|이)|receiver|수신", re.I)),
+    ("횟수", re.compile(r"횟수|빈도|frequency|fires?\b|매\s*(?:턴|세션|발주|쓰기|편집|호출)|per\s+(?:turn|session|dispatch|write|edit|call)", re.I)),
+    ("화면 노출", re.compile(r"화면|노출|visible", re.I)),
+)
+_RD_NONTEXT_RE = re.compile(r"hook|훅|gate|게이트|도구|tool|script|스크립트|\bcli\b|\bprdt\b|검사|check|enum|고르|"
+                            r"PreToolUse|PostToolUse|\bStop\b|SessionStart|SubagentStart|UserPromptSubmit|test|시험|lint|"
+                            r"코드|code|판정기|validator", re.I)
+_RD_NA_RE = re.compile(r"^\s*(?:n/?a|effect not shown)\s*[:：]\s*\S", re.I)
+_RD_BEFORE = {"전", "before", "as-is", "지금", "현재", "old", "기존"}
+_RD_AFTER = {"후", "after", "to-be", "기대", "뒤", "new", "바뀐뒤"}
+_RD_RULE_BODY_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])(?:discipline/|overrides/|agents/[A-Za-z0-9_.*-]+\.md|scripts/hooks/[A-Za-z0-9_.*-]+\.sh)")
+_RD_RULE_PATH_RE = re.compile(r"(?:^|/)packages/core/(?:discipline/.+|scripts/hooks/.+|doctrine\.md)$")
+_RD_TRACK_RE = re.compile(r"/tracks/(T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5})/")
+_RD_EMPTY_CELLS = {"", "-", "—", "–", "?", "tbd", "todo"}
+# PLACEHOLDER wording — Designer `inject-edit` owns this text (T-1493). Fixed text ≤ 600 B
+# with the slot names and the ticket path substituted.
+RULE_DRAFT_TEXT_A = ("[prdt rule-draft] {tid} misses rule-draft slot(s): {missing}. "
+                     "Fill them in {rel} — `## options` columns, or `- <slot>: …` lines in a key you write — "
+                     "then continue. 장치 후보: ≥2, one not wording; `n/a: <reason>` for a rename or trim. Shown once.")
+RULE_DRAFT_TEXT_D = ("[prdt rule-draft] {tid} `## options` table ({opts}) misses: {missing}. "
+                     "Add a column per slot, one cell per option; `n/a: <reason>` for a rename or trim. Shown once.")
+
+
+def _rd_cells(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+def _rd_tables(lines):
+    """[(start_idx, [row lines])] of the pipe tables in `lines` (separator row dropped)."""
+    out, cur, start = [], [], None
+    for i, ln in enumerate(lines + [""]):
+        if ln.lstrip().startswith("|"):
+            if start is None:
+                start = i
+            if not re.match(r"^\s*\|?[\s:|-]+\|?\s*$", ln) or "-" not in ln:
+                cur.append(ln)
+        else:
+            if cur:
+                out.append((start, cur))
+            cur, start = [], None
+    return out
+
+
+def _rd_is_options_table(rows):
+    head = [c.lower() for c in _rd_cells(rows[0])] if rows else []
+    return bool(head) and (any(c in ("recommend", "권장", "pros") for c in head)
+                           or head[0] in ("선택지", "option", "options", "안", "대안"))
+
+
+def _rd_ticket_parts(text):
+    """(frontmatter dict, body lines without fences and `## log`)."""
+    fm, _ = parse_frontmatter_text(text)
+    _hdr, body = split_ticket_header_body(text)
+    lines, fence, keep = [], False, True
+    for ln in body.split("\n"):
+        if re.match(r"^\s*(```|~~~)", ln):
+            fence = not fence
+            lines.append("")
+            continue
+        if fence:
+            lines.append("")
+            continue
+        m = H2_RE.match(ln)
+        if m:
+            key, _e = resolve_frame_heading(m.group(1))
+            keep = key != "log"
+        lines.append(ln if keep else "")
+    return fm, lines
+
+
+def rule_ticket(text):
+    """True for a rule-text ticket — the dispatch gate's M5 B test."""
+    fm, _ = parse_frontmatter_text(text)
+    feat = fm.get("feature")
+    feats = feat if isinstance(feat, list) else [feat]
+    if any(isinstance(f, str) and re.search(r"(?:^|[\s,\[\"'])discipline(?:[\s,\]\"']|$)", f) for f in feats):
+        return True
+    _hdr, body = split_ticket_header_body(text)
+    return any(_RD_RULE_BODY_RE.search(ln) for ln in body.split("\n"))
+
+
+def _rd_slot_values(lines):
+    """{slot: [(kind, text)]} across labeled lines, `### <slot>` sections and table
+    columns/rows; kind is "cell" (one table cell = one option) or "text"."""
+    vals = {s: [] for s in RULE_DRAFT_SLOTS}
+    cur = None
+    for ln in lines:
+        if re.match(r"^#{1,3}[ \t]", ln):
+            cur = next((s for s, rx in _RD_H3_RE.items() if rx.match(ln)), None)
+            continue
+        if cur and ln.strip():
+            vals[cur].append(("text", ln))
+            continue
+        for s, rx in _RD_LABEL_RE.items():
+            m = rx.match(ln)
+            if m and m.group("v").strip():
+                vals[s].append(("text", m.group("v")))
+                break
+    for _start, rows in _rd_tables(lines):
+        head = _rd_cells(rows[0])
+        for s, rx in _RD_CELL_RE.items():
+            for j, h in enumerate(head):
+                if j and rx.match(h):
+                    for r in rows[1:]:
+                        c = _rd_cells(r)
+                        if j < len(c) and c[j].strip().lower() not in _RD_EMPTY_CELLS:
+                            vals[s].append(("cell", c[j]))
+                    if s == "사례 결과":
+                        vals[s].append(("text", " | ".join(rows)))
+                    break
+            for r in rows:
+                c = _rd_cells(r)
+                if c and rx.match(c[0]) and any(x.strip().lower() not in _RD_EMPTY_CELLS for x in c[1:]):
+                    vals[s].append(("text", " | ".join(c[1:])))
+    return vals
+
+
+def _rd_norm(s):
+    return re.sub(r"[\W_]+", "", s.lower())
+
+
+def _rd_tokens(s):
+    return {t for t in re.split(r"[\s|·,:：()\[\]/*`\"'「」“”→=<>.;]+", s.lower()) if t}
+
+
+def rule_draft_missing_a(text):
+    """Moment A: the missing slot labels (with the missing part in parentheses), [] when complete."""
+    _fm, lines = _rd_ticket_parts(text)
+    vals = _rd_slot_values(lines)
+    missing = []
+    # 목적 연결 — shares a 3-character run with the ticket's `### 목적` text (when it has one)
+    purpose, inp = [], False
+    for ln in lines:
+        if ln.startswith("#"):
+            inp = bool(_RD_PURPOSE_H3_RE.match(ln))
+            continue
+        if inp:
+            purpose.append(ln)
+    pn = _rd_norm("\n".join(purpose))
+    link = [t for _k, t in vals["목적 연결"]]
+    if not link:
+        missing.append("목적 연결")
+    elif pn and not any(_rd_norm(t)[i:i + 3] in pn for t in link for i in range(max(0, len(_rd_norm(t)) - 2))):
+        missing.append("목적 연결 (no words from `### 목적`)")
+    # 장치 후보 — ≥2 candidates, ≥1 not a wording line; or n/a with a reason
+    mech = vals["장치 후보"]
+    if not any(_RD_NA_RE.match(t) for _k, t in mech):
+        cands = []
+        for k, t in mech:
+            cands += [t] if k == "cell" else [p for p in re.split(r"\s+·\s+|[,;|]|\s+/\s+|\s+vs\.?\s+", t) if p.strip()]
+        if len(cands) < 2:
+            missing.append("장치 후보 (≥2)" if cands else "장치 후보")
+        elif not any(_RD_NONTEXT_RE.search(c) for c in cands):
+            missing.append("장치 후보 (one not wording)")
+    # 자리 — the five placement fields
+    place = "\n".join(t for _k, t in vals["자리"])
+    if not place.strip():
+        missing.append("자리")
+    else:
+        gone = [n for n, rx in _RD_PLACE_FIELDS if not rx.search(place)]
+        if gone:
+            missing.append(f"자리 ({', '.join(gone)})")
+    # 사례 결과 — cases with before and after (a DoD `- replay:` line counts); or n/a
+    cases = [t for _k, t in vals["사례 결과"]]
+    if not any(_RD_NA_RE.match(t) for t in cases):
+        toks = _rd_tokens("\n".join(cases))
+        joined = "\n".join(cases).lower()
+        if not cases:
+            missing.append("사례 결과")
+        elif not ((toks & _RD_BEFORE or "바뀐 뒤" in joined) and (toks & _RD_AFTER or "바뀐 뒤" in joined)):
+            missing.append("사례 결과 (before · after)")
+    return missing
+
+
+def rule_draft_missing_d(text, touched=None):
+    """Moment D: [(option names, [missing])] per options table under `## options`
+    that `touched` (stripped table lines the write added; None = the last table) hits:
+    a slot with no column (or row), or a column with an empty cell; with all four
+    filled, moment A's content rules over that table alone."""
+    _fm, lines = _rd_ticket_parts(text)
+    sec, inopt = [], False
+    for ln in lines:
+        m = H2_RE.match(ln)
+        if m:
+            inopt = resolve_frame_heading(m.group(1))[0] == "options"
+            sec.append("")
+            continue
+        sec.append(ln if inopt else "")
+    tables = [rows for _s, rows in _rd_tables(sec) if _rd_is_options_table(rows)]
+    purpose, inp = [], False
+    for ln in lines:
+        if ln.startswith("#"):
+            inp = bool(_RD_PURPOSE_H3_RE.match(ln))
+        elif inp:
+            purpose.append(ln)
+    if touched is None:
+        tables = tables[-1:]
+    else:
+        tables = [rows for rows in tables if any(r.strip() in touched for r in rows)]
+    out = []
+    for rows in tables:
+        head = _rd_cells(rows[0])
+        names = [(_rd_cells(r) or [""])[0] for r in rows[1:]]
+        miss = []
+        for s, rx in _RD_CELL_RE.items():
+            col = next((j for j, h in enumerate(head) if j and rx.match(h)), None)
+            if col is not None:
+                empty = [names[i] or f"row {i + 1}" for i, r in enumerate(rows[1:])
+                         if col >= len(_rd_cells(r)) or _rd_cells(r)[col].strip().lower() in _RD_EMPTY_CELLS]
+                if empty:
+                    miss.append(f"{s} (empty: {', '.join(empty)})")
+            elif not any(_rd_cells(r) and rx.match(_rd_cells(r)[0]) for r in rows[1:]):
+                miss.append(s)
+        if not miss:   # every column filled: the same content rules as moment A, over this table alone
+            pseudo = "## problem\n### 목적\n" + "\n".join(purpose) + "\n## options\n" + "\n".join(rows)
+            miss = rule_draft_missing_a(pseudo)
+        if miss:
+            out.append((names, miss))
+    return out
+
+
+def _rd_find_root(start):
+    """Outermost ancestor holding `.prdt/po-state.json` (the worktree guard's rule), else the
+    nearest holding `.prdt/`."""
+    root = near = None
+    try:
+        p = Path(start).resolve()
+    except Exception:
+        return None
+    for d in (p, *p.parents):
+        if (d / ".prdt" / "po-state.json").is_file():
+            root = d
+        elif near is None and (d / ".prdt").is_dir():
+            near = d
+    return root or near
+
+
+def _rd_ticket_file(root, tid):
+    for _prod, tdir in product_docs_dirs(root, "tickets"):
+        if tdir.is_dir():
+            for p in tdir.rglob(f"{tid}.md"):
+                if p.is_file() and not p.is_symlink():
+                    return p
+    return None
+
+
+def _rd_worker_ctx(ev):
+    aid, tp, sid = ev.get("agent_id"), ev.get("transcript_path"), ev.get("session_id")
+    if not isinstance(aid, str) or not aid or not isinstance(tp, str) or not tp:
+        return None
+    if os.path.basename(tp) == f"agent-{aid}.jsonl":
+        cand = tp
+    elif isinstance(sid, str) and MOMENT_SID_RE.match(sid):
+        cand = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    else:
+        return None
+    try:
+        with open(cand, encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+    except Exception:
+        return None
+    content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) and isinstance(rec.get("message"), dict) else None
+    if isinstance(content, list):
+        texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        content = texts[0] if texts else None
+    return _ctx_from_prompt(content)
+
+
+def _rd_ticket_id(ev, fpath, root):
+    """The rule edit's ticket id, or None (silent)."""
+    m = _RD_TRACK_RE.search(fpath)
+    if m:
+        return m.group(1)
+    ctx = _rd_worker_ctx(ev)
+    if not ctx:
+        return None
+    t = ctx.get("ticket")
+    if isinstance(t, str) and t.strip():
+        return t.strip() if SCHEDULE_ID_RE.match(t.strip()) else None   # "none" → silent
+    wt = ctx.get("worktree")
+    if isinstance(wt, str) and SCHEDULE_ID_RE.match(os.path.basename(wt.rstrip("/"))):
+        return os.path.basename(wt.rstrip("/"))
+    did = ctx.get("dispatch_id")
+    if isinstance(did, str):
+        mm = SCHEDULE_TICKET_TOKEN_RE.search(did)
+        if mm:
+            return f"T-{mm.group(1)}-{mm.group(2)}" if mm.group(1) else f"T-{mm.group(2)}"
+    slug = ctx.get("slug")
+    if isinstance(slug, str) and slug.strip() and root:
+        hits = []
+        for _prod, tdir in product_docs_dirs(root, "tickets"):
+            if tdir.is_dir():
+                for p in tdir.rglob("T-*.md"):
+                    try:
+                        with open(p, encoding="utf-8") as f:
+                            head = f.read(2048)
+                    except OSError:
+                        continue
+                    if re.search(rf"^slug:\s*{re.escape(slug.strip())}\s*$", head, re.M):
+                        hits.append(p.stem)
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def _rd_claim(ev, key):
+    """True when THIS call created the once-mark for `key` (O_EXCL); False when it exists or
+    cannot be written (then no block — never a loop)."""
+    sid = str(ev.get("session_id") or "")
+    if not MOMENT_SID_RE.match(sid):
+        return False
+    home = prdt_home()
+    if not home.is_dir():
+        return False
+    fd, _bad = state_open_dir(home, ("run", "rule-draft", sid), create=True)
+    if fd is None:
+        return False
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    try:
+        nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        os.close(nfd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _rd_touched(ti, tool):
+    if tool == "Write":
+        return None
+    news = [ti.get("new_string")] if tool == "Edit" else [e.get("new_string") for e in (ti.get("edits") or []) if isinstance(e, dict)]
+    return {ln.strip() for n in news if isinstance(n, str) for ln in n.split("\n") if ln.strip().startswith("|")}
+
+
+def rule_draft_block(ev, root_hint):
+    """The PostToolUse block reason for a rule-draft write with empty slots, or None."""
+    tool = ev.get("tool_name")
+    if tool not in ("Write", "Edit", "MultiEdit"):
+        return None
+    ti = ev.get("tool_input") or {}
+    fp = ti.get("file_path") or ""
+    if not isinstance(fp, str) or not fp:
+        return None
+    f = Path(fp) if Path(fp).is_absolute() else Path(ev.get("cwd") or root_hint) / fp
+    fpath = f.resolve().as_posix()
+    who = f"{ev.get('session_id')}|{ev.get('agent_id') or ''}"
+    home = prdt_home().resolve().as_posix()
+    mirror = fpath.startswith((home + "/discipline/", home + "/hooks/"))
+    if mirror or _RD_RULE_PATH_RE.search(fpath):
+        root = (None if mirror else _rd_find_root(f.parent)) or _rd_find_root(ev.get("cwd") or root_hint)
+        tid = _rd_ticket_id(ev, fpath, root)
+        tfile = _rd_ticket_file(root, tid) if (tid and root) else None
+        if not tfile:
+            return None
+        missing = rule_draft_missing_a(tfile.read_text(encoding="utf-8"))
+        if not missing or not _rd_claim(ev, f"{who}|{tid}|A"):
+            return None
+        rel = tfile.relative_to(root).as_posix() if root in tfile.parents else tfile.as_posix()
+        return RULE_DRAFT_TEXT_A.format(tid=tid, missing=" · ".join(missing), rel=one_line(rel))
+    if re.match(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\.md\Z", f.name) and "tickets" in f.parts and f.is_file():
+        text = f.read_text(encoding="utf-8")
+        if not rule_ticket(text):
+            return None
+        hits = rule_draft_missing_d(text, _rd_touched(ti, tool))
+        if not hits:
+            return None
+        tid = f.stem
+        names, miss = hits[0]
+        if not _rd_claim(ev, f"{who}|{tid}|D|{'|'.join(names)}"):
+            return None
+        return RULE_DRAFT_TEXT_D.format(tid=tid, opts=one_line(" · ".join(n for n in names if n))[:80], missing=" · ".join(miss))
+    return None
 
 
 def cmd_wordlist(args):
