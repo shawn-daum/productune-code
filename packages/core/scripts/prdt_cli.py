@@ -18891,7 +18891,8 @@ def _lane_gate_warning(lanes, ticket):
         return None
     parts = "; ".join(f"lane {safe_label(str(ln['name']))} next "
                       + " ".join(_safe_ids(ln["next"])) for ln in idle)
-    return (f"[prdt dispatch gate] outside the lanes: this dispatch sends {_safe_ids([ticket])[0]}, "
+    sent = "ticket none" if ticket == "none" else f"sends {_safe_ids([ticket])[0]}"
+    return (f"[prdt dispatch gate] outside the lanes: this dispatch {sent}, "
             f"which is in no lane, while a lane has work to do and nothing running ({parts}). "
             f"Warning only, this dispatch proceeds (T-765).")
 

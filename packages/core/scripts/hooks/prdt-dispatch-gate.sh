@@ -705,7 +705,7 @@ if [ -n "$WANT_TICKET" ]; then
               if [ -n "$T_IDS" ]; then
                 T_CAND=()
                 for T_I in $T_IDS; do
-                  for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && T_CAND+=("$T_F"); done
+                  for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_CAND+=("$T_F"); done
                 done
                 [ "${#T_CAND[@]}" -gt 0 ] && T_HITS="$(grep -lE "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "${T_CAND[@]}" 2>/dev/null)"
               fi
@@ -725,11 +725,21 @@ if [ -n "$WANT_TICKET" ]; then
       *)
         for T_D in "${T_ALL[@]}"; do
           for T_F in "$T_D/$T_TID.md" "$T_D"/*/"$T_TID.md" "$T_D"/*/*/"$T_TID.md"; do
-            [ -f "$T_F" ] && T_HITS="${T_HITS:+$T_HITS$'\n'}$T_F"
+            [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_HITS="${T_HITS:+$T_HITS$'\n'}$T_F"
           done
         done
         case "$T_HITS" in
-          '') T_WHY="noid" ;;
+          '')
+            # An unreadable tickets dir (top or version subdir) may hold the id:
+            # unknown cannot be told from unreadable → fail open, as for a
+            # fully unreadable tree (T-1599 QA F1).
+            T_UNR=""
+            for T_D in "${T_ALL[@]}"; do
+              for T_S in "$T_D"/*/ "$T_D"/*/*/; do
+                [ -d "$T_S" ] && { [ ! -r "$T_S" ] || [ ! -x "$T_S" ]; } && T_UNR=1
+              done
+            done
+            [ -n "$T_UNR" ] || T_WHY="noid" ;;
           *$'\n'*)
             T_ONE=""
             if [ -n "$T_DIR" ]; then

@@ -2095,6 +2095,26 @@ describe('T-1599: `[ctx].ticket` names the ticket; a made-up slug is denied', ()
     expect(send(makeProject(), { slug: 'made-up-slug' })).toEqual({})
   })
 
+  test('F1: an unreadable version dir and an id not found elsewhere → fail open (not a wrong deny)', () => {
+    const p = proj()
+    const hid = path.join(p, 'docs/productune/tickets/v9.9')
+    fs.mkdirSync(hid, { recursive: true })
+    fs.writeFileSync(path.join(hid, 'T-7777.md'), tk('T-7777', 'hidden-one'))
+    fs.chmodSync(hid, 0o000)
+    try {
+      expect(send(p, { ticket: 'T-7777' })).toEqual({})
+    } finally { fs.chmodSync(hid, 0o755) }
+  })
+
+  test('F2: a ticket path that is a symlink is never followed — treated as no ticket file', () => {
+    const p = proj()
+    const out = path.join(p, 'outside.md')
+    fs.writeFileSync(out, tk('T-7778', 'linked-one'))
+    fs.symlinkSync(out, path.join(p, `${DIRV}/T-7778.md`))
+    const d = send(p, { ticket: 'T-7778' })
+    expect(d.deny).toContain('names no ticket file')
+  })
+
   test('the problem-frame check reads the ticket the id names, whatever the slug says', () => {
     const body = '## problem\n\n- 션님 *"레인이 안 보여"*\n\n## acceptance\n\n- x\n'
     const p = proj()
