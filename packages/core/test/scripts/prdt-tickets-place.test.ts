@@ -254,4 +254,23 @@ describe('prdt tickets target (T-1562)', () => {
     expect(out('T-5')).not.toContain('target:')
     expect(out('T-6')).not.toContain('target:')
   }, T)
+
+  // T-1581 (deploy design §2.1 「Vercel 배포 id 기록」): `vercel_deployment:` sits on a deploy decision only, shape dpl_…
+  test('fmt --check flags vercel_deployment off a deploy decision or malformed; accepts dpl_<alnum> on one', () => {
+    const p = repo()
+    const okDec = (id: string, v: string, o: { type?: string; place?: string } = {}) =>
+      dec('abcdef1234', { opts: '| A | dev abcdef1234 | recommend |', ...o }).replace('id: T-9', `id: ${id}`)
+        .replace('created: ', `vercel_deployment: ${v}\ncreated: `)
+    p.put('docs/home/tickets/v1.2/T-1.md', okDec('T-1', 'dpl_AbC123'))
+    p.put('docs/home/tickets/v1.2/T-2.md', okDec('T-2', 'dpl_AbC123', { place: 'build-entry' }).replace(/^target: .*\n/m, ''))
+    p.put('docs/home/tickets/v1.2/T-3.md', okDec('T-3', 'dpl_ab-c'))
+    p.put('docs/home/tickets/v1.2/T-4.md', okDec('T-4', 'https://x.vercel.app'))
+    p.put('docs/home/tickets/v1.2/T-5.md', okDec('T-5', 'dpl_x', { type: 'impl' }).replace(/^target: .*\n/m, ''))
+    const out = (id: string) => cli(p, ['tickets', 'fmt', id, '--check']).out
+    expect(out('T-1')).not.toContain('vercel_deployment')
+    expect(out('T-2')).toContain('T-2: vercel_deployment: is for `type: decision` + `place: deploy` only')
+    expect(out('T-3')).toContain("T-3: vercel_deployment: 'dpl_ab-c' is not a Vercel deployment id (dpl_<letters/digits>)")
+    expect(out('T-4')).toContain('is not a Vercel deployment id')
+    expect(out('T-5')).toContain('T-5: vercel_deployment: is for `type: decision` + `place: deploy` only')
+  }, T)
 })

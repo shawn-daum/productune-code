@@ -2924,7 +2924,7 @@ function homeEarly(data) {
   const line = (e) => {
     const cells = e.deployed !== null
       ? [`${E.head} ${e.version}`, E.shipped(e.deployed), E.measuring(e.ticket)]
-      : [`${E.head} ${e.version} ${e.ticket}`, `← ${e.deps.map((d) => `${d.id} ${d.done ? '✓' : '…'}`).join(' · ')}`, `${e.done}/${e.total}`, E.pending]
+      : [`${E.head} ${e.version} ${e.ticket}`, `${E.depsLabel(e.done, e.total)} (${e.deps.map((d) => `${d.id} ${d.done ? E.done : E.open}`).join(' · ')})`, E.pending]
     return `<div class="home-early">${cells.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</div>`
   }
   return rows.map(line).join('')

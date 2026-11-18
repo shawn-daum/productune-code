@@ -158,8 +158,6 @@ const ALLOW: Record<string, number> = {
   // T-1286: the test-read tracer, created O_EXCL ('x') in a fresh mkdtemp dir of its own — outside any project / state dir
   'core/scripts/prdt::_track_trace_env': 1,
   'core/scripts/prdt::main': 1,
-  'core/scripts/prdt::_prior_one': 1, // T-1471 (moved here by T-1556): $PRDT_HOME/run/prior-tickets/<session>.json (tooling-owned home run/, never .prdt/) — ids already shown per ticket
-  'core/scripts/prdt::_prior_moment_text': 1, // T-1556: the same per-session record, key `moment-done:<tid>` — the Done frame shown once per ticket
   'core/scripts/prdt::moment_mark': 2, // T-1556: O_CREAT|O_EXCL|O_NOFOLLOW from a dir_fd under $PRDT_HOME/run/moments/<sid>/ (tooling-owned home run/, never .prdt/) — the atomic first-arrival claim
   // hook / status-line shell: `>` `>>` redirects (temp files, stderr captures, per-session stamps) — not audited for .prdt targets; hooks write project state through prdt_safe_fs.py
   'core/scripts/hooks/prdt-audience-inject.sh': 2,

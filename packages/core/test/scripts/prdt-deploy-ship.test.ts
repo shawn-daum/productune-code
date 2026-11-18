@@ -194,17 +194,19 @@ describe('prdt deploy push (T-1563)', () => {
     expect(remoteRefs(p)).toBe(before)
   }, T)
 
-  test('the repo pre-push policy stays in force: refused without ALLOW_MAIN_PUSH, no tag; passes with it', () => {
+  // T-1581 (user answer 2026-11-18 "a"): prdt's own main push carries ALLOW_MAIN_PUSH=1, so a hook honoring that
+  // escape passes without the caller setting it; a policy that blocks main outright still refuses, no tag.
+  test('the repo pre-push policy stays in force: a main block without the escape refuses, no tag; the escape passes', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     const hook = path.join(p.root, '.git', 'hooks', 'pre-push')
-    fs.writeFileSync(hook, '#!/bin/sh\n[ "${ALLOW_MAIN_PUSH:-}" = 1 ] || { echo "main push blocked by policy" >&2; exit 1; }\n', { mode: 0o755 })
+    fs.writeFileSync(hook, '#!/bin/sh\nwhile read -r _l _ls remote_ref _rs; do\n  [ "$remote_ref" = refs/heads/main ] || continue\n  [ -z "${HARD:-}" ] && [ "${ALLOW_MAIN_PUSH:-}" = 1 ] || { echo "main push blocked by policy" >&2; exit 1; }\ndone\n', { mode: 0o755 })
     const before = remoteRefs(p)
-    const r = cli(p, ['deploy', 'push', 'T-9'])
+    const r = cli(p, ['deploy', 'push', 'T-9'], { HARD: '1' })
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('main push refused')
     expect(remoteRefs(p)).toBe(before)
-    const ok = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    const ok = cli(p, ['deploy', 'push', 'T-9'])
     expect(ok.code).toBe(0)
     expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
   }, T)
@@ -334,7 +336,8 @@ describe('prdt deploy merge (T-1563)', () => {
 // A deploy that stopped half way: main landed, the tag did not. The re-run sends the tag only.
 describe('prdt deploy resume and the dev branch (T-1563)', () => {
   const HOOK = '#!/bin/sh\nwhile read l ls r rs; do\n  case "$r" in\n' +
-    '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; } ;;\n' +
+    '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; }\n' +
+    '      [ "${MAIN_POLICY:-}" = hard ] && { echo "main push blocked outright" >&2; exit 1; } ;;\n' +
     '  esac\ndone\nexit 0\n'
   // main policy: the client pre-push hook; tag block: the server (so the dry run passes and the real tag push fails)
   const hook = (p: P) => {
@@ -387,7 +390,7 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     expect(r.err).not.toContain('nothing sent')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
-    const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1' })   // a main push now would be blocked
+    const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: 'hard' })   // a main push now would be blocked
     expect(ok.err).toBe('')
     expect(ok.code).toBe(0)
     expect(ok.out).toContain('resumed: tag only')
@@ -563,6 +566,9 @@ describe('prdt deploy QA round 2 (T-1563)', () => {
     expect(ok.out).toContain('T-9: home2/v1.2 shipped')
     expect(ok.out).toContain('prdt deploy record home2 --version v1.2')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    // T-1581: home2 shares the first product's code repo → its tag is `home2/v1.2` (contracts/git.md)
+    expect(remoteRef(p, 'refs/tags/home2/v1.2')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
   }, T)
 
   test('re-run after the tag landed but its push timed out reports shipped (exit 0, nothing sent); a tag on another tree is R1', () => {
@@ -613,5 +619,366 @@ describe('prdt deploy QA round 2 (T-1563)', () => {
       }
       git(p.root, ['config', '--unset', k])
     }
+  }, T)
+})
+
+// T-1581 (deploy design §2.1, T-1593 G A · user answer 2026-11-18 "a"): each product's deploy remote
+// (`deploy.remote`, default origin, registered remotes only), the per-product tag name (`<product>/vX` for a
+// product sharing its code repo, first product `vX`), and prdt's own main push passing the managed pre-push hook.
+describe('prdt deploy remote, product tag, own main push (T-1581)', () => {
+  const refAt = (p: P, bare: string, ref: string) => {
+    const r = spawnSync('git', ['--git-dir', bare, 'rev-parse', '-q', '--verify', ref], { encoding: 'utf8' })
+    return r.status === 0 ? r.stdout.trim() : null
+  }
+  const withRemote = (p: P, deploy: unknown, extra: Record<string, unknown> = {}) => {
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy, ...extra }) + '\n')
+    git(p.root, ['remote', 'add', 'legacy', 'testgh://github.com/evil/other.git'])
+  }
+  const DEPLOY_MD = '---\nname: home\n---\n\n# Deploy\n'
+
+  test('deploy.remote: push sends main and the tag to that remote only; R1 and record read it; origin untouched', () => {
+    const p = setup()
+    withRemote(p, { remote: 'legacy' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/home/DEPLOY.md', DEPLOY_MD)
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(refAt(p, p.other, 'refs/heads/main')).toBe(p.dev)
+    expect(refAt(p, p.other, 'refs/tags/v1.2')).toBe(p.dev)
+    expect(remoteRefs(p)).toBe(before)
+    expect(pushedUrls(p)).toEqual(['testgh://github.com/evil/other.git'])
+    // R1 on the deploy remote: the same decision is used
+    const again = cli(p, ['deploy', 'push', 'T-9'])
+    expect(again.code).not.toBe(0)
+    expect(again.err).toContain('T-9 already shipped as tag v1.2 on the remote')
+    expect(again.err).toContain(`this deploy is complete (tag on legacy/main ${p.dev.slice(0, 8)}`)
+    // record: what shipped = legacy/main (origin/main is still the base and matches no decision)
+    const rec = cli(p, ['deploy', 'record'])
+    expect(rec.err).toBe('')
+    expect(rec.code).toBe(0)
+    expect(fs.readFileSync(path.join(p.root, 'docs/home/DEPLOY.md'), 'utf8')).toMatch(/deployed: \{version: v1\.2, at: [0-9-]+, ref: v1\.2\}\n/)
+  }, T)
+
+  test('deploy.remote: merge needs that remote dev at the target, merges there through gh --repo of that remote, tags there', () => {
+    const p = setup()
+    withRemote(p, { remote: 'legacy' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const main = refAt(p, p.other, 'refs/heads/main')!
+    expect(git(p.tmp, ['--git-dir', p.other, 'rev-parse', `${main}^{tree}`])).toBe(tree(p, p.dev))
+    expect(refAt(p, p.other, 'refs/tags/v1.2')).toBe(main)
+    expect(fs.readFileSync(p.ghLog, 'utf8')).toContain('--repo=github.com/evil/other')
+    expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('acme/home')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('refused before anything is sent: an unregistered remote (names listed, URL never printed), a bad name, a malformed deploy object', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    git(p.root, ['remote', 'add', 'legacy', 'testgh://github.com/evil/other.git'])
+    const before = remoteRefs(p)
+    const other0 = remoteRefs(p, p.other)
+    const fail = (deploy: unknown, want: string) => {
+      p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy }) + '\n')
+      for (const act of ['push', 'merge']) {
+        const r = cli(p, ['deploy', act, 'T-9'])
+        expect(r.code, `${act} ${JSON.stringify(deploy)}`).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('nothing sent')
+        expect(r.err).not.toContain('testgh://')
+        expect(remoteRefs(p)).toBe(before)
+        expect(remoteRefs(p, p.other)).toBe(other0)
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+      }
+    }
+    fail({ remote: 'nope' }, '`nope` is not a remote of')
+    fail({ remote: 'nope' }, '(registered: legacy, origin); set `deploy.remote` in .prdt/config.json to one of them')
+    fail({ remote: '--upload-pack=x' }, 'is not a remote name')
+    fail(['vercel', 'deploy', '--prod'], '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    fail({ remote: 'origin', target: 'x' }, '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    fail({ remote: 3 }, '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    // an added product reads only its own products[] entry: the first product's deploy.remote is not inherited
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'legacy' },
+      products: [{ name: 'home2', deploy: { remote: 'nope' } }] }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { id: 'T-8' }))   // move the decision away from T-9
+    p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('set `deploy.remote` in .prdt/config.json `products[home2]` to one of them')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('a product sharing the first product code repo tags <product>/vX: the first product vX tag is not its R1; record ref is its tag', () => {
+    const p = setup()
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'home2' }] }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home2/DEPLOY.md', DEPLOY_MD)
+    p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
+    gp(p, ['push', '-q', 'origin', `${p.base}:refs/tags/v1.2`])   // the FIRST product's v1.2, on another tree
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('tag home2/v1.2 on')
+    expect(remoteRef(p, 'refs/tags/home2/v1.2')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.base)
+    const again = cli(p, ['deploy', 'push', 'T-9'])
+    expect(again.code).not.toBe(0)
+    expect(again.err).toContain('T-9 already shipped as tag home2/v1.2 on the remote')
+    const rec = cli(p, ['deploy', 'record', 'home2'])
+    expect(rec.err).toBe('')
+    expect(rec.code).toBe(0)
+    expect(fs.readFileSync(path.join(p.root, 'docs/home2/DEPLOY.md'), 'utf8')).toMatch(/deployed: \{version: v1\.2, at: [0-9-]+, ref: home2\/v1\.2\}\n/)
+  }, T)
+
+  // prdt's managed pre-push hook (the real text, PREPUSH_SCRIPT) behind a wrapper that logs each ref with the
+  // ALLOW_MAIN_PUSH value the hook saw
+  const managed = (p: P) => {
+    const r = spawnSync('python3', ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import prdt_cli; sys.stdout.write(prdt_cli.PREPUSH_SCRIPT)',
+      path.dirname(PRDT_CLI)], { encoding: 'utf8' })
+    expect(r.stdout).toContain('# productune managed pre-push hook')
+    const real = path.join(p.tmp, 'managed-pre-push'); fs.writeFileSync(real, r.stdout, { mode: 0o755 })
+    const log = path.join(p.tmp, 'hook.log'); fs.writeFileSync(log, '')
+    fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'),
+      `#!/bin/sh\nin=$(cat)\nprintf '%s\\n' "$in" | while read a b r d; do [ -n "$r" ] && echo "$r \${ALLOW_MAIN_PUSH:-none}" >> '${log}'; done\n` +
+      `printf '%s\\n' "$in" | '${real}' "$@"\n`, { mode: 0o755 })
+    return () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).sort()
+  }
+
+  test('push passes prdt\'s own managed pre-push hook: ALLOW_MAIN_PUSH=1 on its main push only (dry run + push), never on the tag, whatever the caller set', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const seen = managed(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '0' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+    expect(seen()).toEqual(['refs/heads/main 1', 'refs/heads/main 1', 'refs/tags/v1.2 none', 'refs/tags/v1.2 none'])
+    // a used decision (R1) runs no push at all
+    const again = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    expect(again.code).not.toBe(0)
+    expect(seen()).toHaveLength(4)
+  }, T)
+
+  test('push: the escape is never set before the decision and ship-entry checks pass; merge never sets it (the caller value is dropped)', () => {
+    const p = setup('build', 'v1.3')   // v1.2 has not entered ship
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const seen = managed(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('v1.2 has not entered ship')
+    expect(seen()).toEqual([])
+    const q = setup()
+    q.put('docs/home/tickets/v1.2/T-9.md', dec(q.dev))
+    const seenQ = managed(q)
+    const m = cli(q, ['deploy', 'merge', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    expect(m.err).toBe('')
+    expect(m.code).toBe(0)
+    expect(seenQ()).toEqual(['refs/tags/v1.2 none', 'refs/tags/v1.2 none'])
+  }, T)
+})
+
+// T-1581 slice 2 (deploy design §2.1 「Vercel 배포 id 기록」 · 「`promote`」 · 「Vercel 인증 확인」) and the two QA
+// d-v117-t1581-qa1 fixes. `vercel` is a stub on PATH (every PATH dir holding a real `vercel` is dropped, so no
+// real Vercel call can happen); its `list --json` prints the shape of Vercel CLI 56.4.1
+// (dist/commands/list/index.js: {contextName, deployments: [{id, url, name, state, target, createdAt, creator,
+// meta}], pagination}), with a production deployment for any `--meta githubCommitSha=<sha>`.
+const VERCEL_STUB = `#!/bin/bash
+set -u
+echo "$*" >> "$VERCEL_STUB_LOG"
+case "$1" in
+  whoami) echo "alice alice@example.com"; exit "\${VERCEL_STUB_AUTH:-0}" ;;
+  list)
+    [ -n "\${VERCEL_STUB_LIST_RC:-}" ] && { echo "Error: team-secret-x not accessible" >&2; exit "$VERCEL_STUB_LIST_RC"; }
+    sha=""; for a in "$@"; do case "$a" in githubCommitSha=*) sha="\${a#githubCommitSha=}" ;; esac; done
+    n=$(cat "$VERCEL_STUB_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$VERCEL_STUB_COUNT"
+    if [ -n "$sha" ] && [ "$n" -gt "\${VERCEL_STUB_LATE:-0}" ] && [ -z "\${VERCEL_STUB_NONE:-}" ]; then
+      s8=\${sha:0:8}
+      printf '{"contextName":"acme","deployments":[{"id":"dpl_new%s","url":"m-new.vercel.app","state":"READY","target":"production","createdAt":200,"creator":{"uid":"u1","username":"alice"},"meta":{"githubCommitSha":"%s"}},{"id":"dpl_old%s","url":"m-old.vercel.app","state":"READY","target":"production","createdAt":100,"creator":{"uid":"u1","username":"alice"},"meta":{"githubCommitSha":"%s"}}],"pagination":null}\\n' "$s8" "$sha" "$s8" "$sha"
+    else
+      printf '{"deployments":[],"pagination":null,"contextName":"acme"}\\n'
+    fi ;;
+  promote) echo "promoting for alice"; exit "\${VERCEL_STUB_PROMOTE_RC:-0}" ;;
+  *) exit 2 ;;
+esac
+`
+const NO_VERCEL_PATH = (process.env.PATH ?? '').split(':').filter(d => d && !fs.existsSync(path.join(d, 'vercel'))).join(':')
+
+describe('prdt deploy promote, Vercel deployment id, QA fixes (T-1581 slice 2)', () => {
+  const vsetup = (o: { stub?: boolean; vercel?: unknown } = {}) => {
+    const p = setup()
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {},
+      deploy: { vercel: o.vercel ?? { project: 'minigame', scope: 'acme' } } }) + '\n')
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const vlog = path.join(p.tmp, 'vercel.log'); fs.writeFileSync(vlog, '')
+    if (o.stub !== false) fs.writeFileSync(path.join(p.bin, 'vercel'), VERCEL_STUB, { mode: 0o755 })
+    const env = { PATH: `${p.bin}:${NO_VERCEL_PATH}`, VERCEL_STUB_LOG: vlog, VERCEL_STUB_COUNT: path.join(p.tmp, 'vercel.count'),
+      PRDT_DEPLOY_VERCEL_WAIT_S: '0' }
+    const run = (args: string[], extra: Record<string, string> = {}) => cli(p, args, { ...env, ...extra })
+    const vcalls = () => fs.readFileSync(vlog, 'utf8').split('\n').filter(Boolean)
+    const decision = () => fs.readFileSync(path.join(p.root, 'docs/home/tickets/v1.2/T-9.md'), 'utf8')
+    return { p, run, vcalls, decision }
+  }
+
+  test('QA fix 1: a caller-set ALLOW_MAIN_PUSH reaches no git call of prdt deploy push · merge · record but its own main push and dry run', () => {
+    const realGit = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    expect(realGit).not.toBe('')
+    for (const act of ['push', 'merge']) {
+      const p = setup()
+      p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+      p.put('docs/home/DEPLOY.md', '---\nname: home\n---\n\n# Deploy\n')
+      // a PATH git logging ALLOW_MAIN_PUSH for each top-level call (calls git makes itself — remote helper,
+      // receive-pack — carry the marker and are not logged)
+      const wbin = path.join(p.tmp, 'wbin'); fs.mkdirSync(wbin)
+      const glog = path.join(p.tmp, 'git-env.log'); fs.writeFileSync(glog, '')
+      fs.writeFileSync(path.join(wbin, 'git'), `#!/bin/bash\nif [ -z "\${GITWRAP_IN:-}" ]; then printf '%s | %s\\n' "\${ALLOW_MAIN_PUSH-unset}" "$*" >> '${glog}'; fi\n` +
+        `export GITWRAP_IN=1\nexec '${realGit}' "$@"\n`, { mode: 0o755 })
+      const env = { ALLOW_MAIN_PUSH: '1', PATH: `${wbin}:${p.bin}:${process.env.PATH}` }
+      const r = cli(p, ['deploy', act, 'T-9'], env)
+      expect(r.err).toBe('')
+      expect(r.code).toBe(0)
+      expect(cli(p, ['deploy', 'record'], env).code).toBe(0)
+      const rows = fs.readFileSync(glog, 'utf8').split('\n').filter(Boolean)
+      expect(rows.length).toBeGreaterThan(15)
+      const mainPush = (row: string) => / push .*:refs\/heads\/main$/.test(row)
+      for (const row of rows) expect(row, row).toMatch(mainPush(row) ? /^1 \| / : /^unset \| /)
+      expect(rows.filter(mainPush)).toHaveLength(act === 'push' ? 2 : 0)
+    }
+  }, T)
+
+  test('QA fix 2: R1 with an explicit deploy.remote that is not registered reads as cannot-check — check-place refuses, never passes', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', p.dev]).code).toBe(0)
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'nope' } }) + '\n')
+    const r = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', p.dev, '--json'])
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'remote-unreadable', ticket: 'T-9' })
+  }, T)
+
+  test('push on a Vercel product: auth by exit code only, then after the tag writes vercel_deployment (newest production deployment of main), printing id + sha8 only', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const r = run(['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(r.out).toContain(`vercel_deployment: ${id} (main ${p.dev.slice(0, 8)})`)
+    expect(r.out).not.toMatch(/alice|example\.com|dpl_old|vercel\.app/)
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: ${id}$`, 'm'))
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+    const calls = vcalls()
+    expect(calls[0]).toBe('whoami --non-interactive --scope acme')
+    expect(calls.slice(1)).toEqual(Array(2).fill(`list minigame --environment production --meta githubCommitSha=${p.dev} --json --non-interactive --scope acme`))
+    expect(calls.join('\n')).not.toContain('--token')
+    // fmt --check accepts the written key
+    expect(cli(p, ['tickets', 'fmt', 'T-9', '--check']).out).not.toContain('vercel_deployment')
+  }, T)
+
+  test('merge on a Vercel product records the deployment of the merge commit; a deployment that appears late is waited for', () => {
+    const { p, run, decision } = vsetup()
+    const r = run(['deploy', 'merge', 'T-9'], { PRDT_DEPLOY_VERCEL_WAIT_S: '3', VERCEL_STUB_LATE: '2' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const main = remoteRef(p, 'refs/heads/main')!
+    expect(main).not.toBe(p.dev)
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: dpl_new${main.slice(0, 8)}$`, 'm'))
+  }, T)
+
+  test('missing Vercel auth or CLI, or no team access, refuses before anything is sent, naming what the user sets and never a value', () => {
+    for (const [extra, want, stub] of [
+      [{ VERCEL_STUB_AUTH: '1' }, 'Vercel CLI is not logged in on this machine (vercel whoami exited 1)', true],
+      [{}, 'vercel (Vercel CLI) not found on PATH', false],
+    ] as const) {
+      const { p, run, vcalls } = vsetup({ stub })
+      const before = remoteRefs(p)
+      for (const act of ['push', 'merge']) {
+        const r = run(['deploy', act, 'T-9'], extra)
+        expect(r.code).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('`vercel login` (once per machine) or the VERCEL_TOKEN environment variable in your own shell')
+        expect(r.err).toContain('team acme / project minigame — nothing sent')
+        expect(r.err).not.toMatch(/alice|example\.com/)
+        expect(remoteRefs(p)).toBe(before)
+        expect(pushedUrls(p)).toEqual([])
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+      }
+      if (stub) expect(vcalls().every(c => c.startsWith('whoami '))).toBe(true)
+    }
+    const { p, run } = vsetup()
+    const before = remoteRefs(p)
+    const r = run(['deploy', 'push', 'T-9'], { VERCEL_STUB_LIST_RC: '1' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('vercel list for project minigame (scope acme) exited 1 — check this machine\'s Vercel account has access to that team and project — nothing sent')
+    expect(r.err).not.toContain('team-secret-x')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('deployment not found in time: the deploy still exits 0 without the key; promote looks it up, writes it and promotes exactly it', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const r = run(['deploy', 'push', 'T-9'], { VERCEL_STUB_NONE: '1' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain(`Vercel production deployment for ${p.dev.slice(0, 8)} not found in 0s — \`vercel_deployment\` not written; \`prdt deploy promote T-9\` looks it up again`)
+    expect(decision()).not.toContain('vercel_deployment')
+    const miss = run(['deploy', 'promote', 'T-9'], { VERCEL_STUB_NONE: '1' })
+    expect(miss.code).not.toBe(0)
+    expect(miss.err).toContain('nothing sent')
+    expect(vcalls().some(c => c.startsWith('promote'))).toBe(false)
+    const ok = run(['deploy', 'promote', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: ${id}$`, 'm'))
+    expect(ok.out).toContain(`promoted ${id} (T-9, main ${p.dev.slice(0, 8)})`)
+    expect(ok.out).toContain('Next: live-verify, then `prdt deploy record --version v1.2`')
+    expect(ok.out).not.toMatch(/alice|vercel\.app/)
+    expect(vcalls().filter(c => c.startsWith('promote'))).toEqual([`promote ${id} --non-interactive --scope acme`])
+    expect(vcalls().join('\n')).not.toContain('--token')
+    // the recorded id is checked again, then promoted
+    const again = run(['deploy', 'promote', 'T-9'])
+    expect(again.code).toBe(0)
+    expect(vcalls().filter(c => c.startsWith('promote'))).toHaveLength(2)
+  }, T)
+
+  test('promote refuses, promoting nothing: not shipped yet, not a Vercel product, main holds other content, a recorded id that is not main\'s production deployment, no auth, vercel promote failing', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const promotes = () => vcalls().filter(c => c.startsWith('promote')).length
+    const fail = (want: string, extra: Record<string, string> = {}) => {
+      const r = run(['deploy', 'promote', 'T-9'], extra)
+      expect(r.code, want).not.toBe(0)
+      expect(r.err).toContain(want)
+      expect(r.err).not.toMatch(/alice|example\.com|team-secret-x/)
+      return r
+    }
+    fail('T-9 has not shipped (tag v1.2 is not on origin); ship it with `prdt deploy merge|push T-9` — nothing sent')
+    expect(run(['deploy', 'push', 'T-9']).code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(decision()).toContain(`vercel_deployment: ${id}`)
+    fail('Vercel CLI is not logged in on this machine', { VERCEL_STUB_AUTH: '1' })
+    fail('vercel promote exited 1', { VERCEL_STUB_PROMOTE_RC: '1' })
+    expect(promotes()).toBe(1)
+    const n = promotes()
+    // a recorded id that the lookup does not return for main's commit
+    const path9 = path.join(p.root, 'docs/home/tickets/v1.2/T-9.md')
+    fs.writeFileSync(path9, decision().replace(id, 'dpl_other1'))
+    fail(`T-9 records vercel_deployment dpl_other1, which is not a production deployment of project minigame for main ${p.dev.slice(0, 8)} — nothing sent`)
+    fs.writeFileSync(path9, decision().replace('dpl_other1', id))
+    // main moved on to other content: promoting T-9's deployment would put other content in production
+    git(p.root, ['checkout', '-q', 'main']); git(p.root, ['reset', '-q', '--hard', p.dev]); p.put('hot.txt', 'x')
+    git(p.root, ['add', 'hot.txt']); git(p.root, ['commit', '-q', '-m', 'hot']); gp(p, ['push', '-q', 'origin', 'main'])
+    fail(`T-9 targets ${tree(p, p.dev).slice(0, 8)}, but origin/main holds ${tree(p, 'refs/heads/main').slice(0, 8)}; promoting it would put other content in production — open a new deploy decision (R1) — nothing sent`)
+    expect(promotes()).toBe(n)
+    // not a Vercel product
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
+    fail('promote is for a Vercel product: no `deploy.vercel` in .prdt/config.json — nothing sent')
+    expect(promotes()).toBe(n)
   }, T)
 })
