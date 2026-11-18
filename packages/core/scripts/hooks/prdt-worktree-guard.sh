@@ -163,9 +163,14 @@
 #   `<( … )`; `find -exec`; `xargs CMD` (its input read as `main`); what a producer prints into a shell
 #   (`echo … | bash`, `bash < <(…)`, `source <(…)`, `bash -c "$(…)"`, `eval "$(…)"`); `gh -R o/r pr merge`;
 #   `gh api -X PUT …/pulls/N/merge`; a deploy word split by quotes, a backslash or an empty expansion
-#   (`git pu''sh`, `p${U}ush`). Accepted gaps — deliberate hiding, left to the second layer (deploy design
-#   §2.2: org pre-push policy, branch protection, `prdt deploy record` · doctor after the fact): a push
-#   inside a script file, a shell or git alias, a `-c` config that runs a program, a branch name reached
+#   (`git pu''sh`, `p${U}ush`). r4 (QA qa2): `env -S`/`--split-string` read as env's own words; a git config
+#   set in the input (`-c`, `--config-env`, GIT_CONFIG_KEY_n, `git config [set|--add] k v`) of an `alias.<x>`
+#   that pushes or names main, `remote.<r>.push` onto main, `remote.<r>.mirror` → denied, a `!` alias body is
+#   read as a command, a non-`!` alias set in the input expands; `gh api` writes to `repos/o/r/git/refs/heads/main`,
+#   `repos/o/r/merges`, a `git/refs` create of main, a graphql merge/ref mutation. Accepted gaps — deliberate
+#   hiding, left to the second layer (deploy design §2.2: org pre-push policy, branch protection,
+#   `prdt deploy record` · doctor after the fact): a push inside a script file, a shell alias or a git alias
+#   already in a config file, a config file edited as a file, a `-c` config that runs a program, a branch name reached
 #   only through a value (`$B`, `$'main'`, `"$(echo main)"`, a `for` loop variable), an interpreter
 #   (`python3 -c 'os.system(…)'`), an unlisted runner (`watch`, `script`, `busybox`), `pu$''sh`.
 #
@@ -228,6 +233,7 @@ if [ "$route" = 0 ]; then
       # before (median ~30-40 ms whole hook); an event these globs route on (`don't`) pays python (~145 ms).
       case "$EV" in
         *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;;
+        *git/refs*|*[Aa][Ll][Ii][Aa][Ss].*|*GIT_CONFIG_*|*config-env*) route=1 ;;   # T-1564 r4: gh api ref write · git alias
         *[A-Za-z][\'\`][A-Za-z]*|*[A-Za-z][\'\`][\'\`][A-Za-z]*) route=1 ;;
         *[A-Za-z]\\[\"\\][A-Za-z]*|*[A-Za-z]\\[\"\\]\\[\"\\][A-Za-z]*) route=1 ;;
         *[A-Za-z]\$[A-Za-z_{\(\'\\]*) route=1 ;;
@@ -258,7 +264,7 @@ fi
 command -v python3 >/dev/null 2>&1 || exit 0
 
 PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
-import hashlib, json, os, re, shlex, shutil, subprocess, sys
+import fnmatch, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
     sys.exit(0)
@@ -1566,6 +1572,16 @@ def printed_by(text):
     return out
 
 
+def _env_split(s, words):
+    """T-1564 r4: `env -S STRING` / `--split-string=STRING` splits STRING into words (quotes honoured) that env
+    reads before the rest: they go in front of `words`, in place."""
+    try:
+        parts = shlex.split(s)
+    except ValueError:
+        parts = s.split()
+    words[:0] = parts
+
+
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -1596,11 +1612,19 @@ def strip_prefixes(words, assigns=None):
                 if a == "-":
                     continue  # `env -` = `env -i`
                 if a.startswith("--"):
+                    f, eq, v = a.partition("=")
+                    if w == "env" and f == "--split-string" and (eq or words):
+                        _env_split(v if eq else words.pop(0), words)
+                        continue
                     if a in vlong and words:
                         words.pop(0)
                     continue
                 for k, c in enumerate(a[1:]):
                     if c in vshort:
+                        if w == "env" and c == "S" and (k < len(a) - 2 or words):
+                            # T-1564 r4: `env -S 'X=1 git push …'` runs the split string as env's own words
+                            _env_split(a[k + 2:] if k < len(a) - 2 else words.pop(0), words)
+                            break
                         if k == len(a) - 2 and words:
                             words.pop(0)  # `-u me`: the value is the next word
                         break             # `-n5` / `-uo`: the rest of this word is the value
@@ -1639,8 +1663,8 @@ def sub_var(path, lv):
 # Any session, any persona; silent outside a prdt project or in stage ship.
 # Accepted gaps (documented, not guessed): a deploy run from inside an interpreter
 # one-liner (python -c, node -e); a git alias or shell alias that expands to a
-# push; a refspec held in a variable (`git push origin $REF`); `gh api` merge
-# calls other than `PUT …/pulls/N/merge` (graphql `mergePullRequest`, `POST …/merges`).
+# push when it was set before this input; a refspec held in a variable (`git push origin $REF`); `gh api` writes
+# other than those `_gh_api_ship` names.
 PROD_BRANCH = "main"
 PUSH_VALUE_FLAGS = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
 
@@ -1806,9 +1830,16 @@ GH_API_VALUE_FLAGS = ("-X", "--method", "-f", "--raw-field", "-F", "--field", "-
 GH_API_FIELD_FLAGS = ("-f", "--raw-field", "-F", "--field", "--input")
 
 
-def _gh_api_merge(args):
-    """T-1564: `gh api` merging a pull request — `PUT …/pulls/N/merge` (`-X PUT` · `--method=put` · `-XPUT`)."""
-    method, endpoint, fields, k = None, None, False, 0
+_GH_REPO = r"repos/[^/]+/[^/]+/"
+_GH_GQL_SHIP_RE = re.compile(r"\b(?:mergePullRequest|mergeBranch|updateRefs?|enablePullRequestAutoMerge)\b")
+
+
+def _gh_api_ship(args):
+    """T-1564: what a `gh api` write ships, or None — `PUT …/pulls/N/merge`; r4: any write (`-X`/`--method`
+    POST|PATCH|PUT|DELETE, or `-f`/`-F`/`--input` implying POST) to `repos/o/r/git/refs/heads/main`, to
+    `repos/o/r/merges`, a `repos/o/r/git/refs` create naming `refs/heads/main`, a graphql merge/ref mutation.
+    A GET reads."""
+    method, endpoint, fields, vals, k = None, None, False, [], 0
     while k < len(args):
         a = args[k]
         f, eq, v = a.partition("=")
@@ -1818,6 +1849,7 @@ def _gh_api_merge(args):
             method = v if eq else (args[k + 1] if k + 1 < len(args) else None)
         if f in GH_API_FIELD_FLAGS:
             fields = True
+            vals.append(v if eq else (args[k + 1] if k + 1 < len(args) else ""))
         if a.startswith("-"):
             k += 2 if (f in GH_API_VALUE_FLAGS and not eq) else 1
             continue
@@ -1825,13 +1857,118 @@ def _gh_api_merge(args):
             endpoint = a
         k += 1
     method = (method or ("POST" if fields else "GET")).upper()
-    return method == "PUT" and bool(endpoint) and re.search(r"(?:^|/)pulls/[^/]+/merge/?$", endpoint.split("?")[0])
+    if method == "GET" or not endpoint:
+        return None
+    ep = re.sub(r"^[a-z]+://[^/]+", "", endpoint.split("?")[0]).lstrip("/")
+    ep = re.sub(r"^api/v3/", "", ep)
+    if method == "PUT" and re.search(r"(?:^|/)pulls/[^/]+/merge/?$", ep):
+        return "PUT pulls/N/merge"
+    if re.fullmatch(_GH_REPO + r"git/refs/heads/" + PROD_BRANCH + "/?", ep):
+        return f"{method} git/refs/heads/{PROD_BRANCH}"
+    if re.fullmatch(_GH_REPO + r"merges/?", ep):
+        return f"{method} merges"
+    if re.fullmatch(_GH_REPO + r"git/refs/?", ep) and any(
+            re.search(r"(?:^|[=\s\"'])refs/heads/" + PROD_BRANCH + r"(?:$|[\s\"'])", x) for x in vals):
+        return f"{method} git/refs (refs/heads/{PROD_BRANCH})"
+    if ep == "graphql" and any(_GH_GQL_SHIP_RE.search(x) for x in vals):
+        return "graphql merge/ref mutation"
+    return None
 
 
-def deploy_shape(name, args, ecwd, heads):
+def _ref_dst_main(r, wild=False):
+    """T-1564 r4: does refspec / word `r` land on main — its destination (after `:`, `+` dropped) is `main` or
+    `refs/heads/main`; with `wild`, a `*` pattern covering it (`refs/heads/*:refs/heads/*`)."""
+    dst = r.rsplit(":", 1)[1] if ":" in r else r
+    dst = dst.strip().lstrip("+")
+    if dst in (PROD_BRANCH, "refs/heads/" + PROD_BRANCH):
+        return True
+    return wild and "*" in dst and (fnmatch.fnmatchcase("refs/heads/" + PROD_BRANCH, dst)
+                                    or fnmatch.fnmatchcase(PROD_BRANCH, dst))
+
+
+GIT_ALIASES = {}   # T-1564 r4: `git config alias.<x> <value>` seen earlier in this input → a later `git <x>` expands
+
+
+def _git_cfg_ships(key, value):
+    """T-1564 r4: a git config entry (from `-c`, `--config-env`, GIT_CONFIG_KEY_n or a `git config` write) that can
+    push to main: an `alias.<x>` whose value is a push or names main · `remote.<r>.push` landing on main ·
+    `remote.<r>.mirror` true. `value` None = not visible here (env-held) → judged on the key alone."""
+    parts = key.split(".")
+    sect, last = parts[0].lower(), parts[-1].lower()
+    if sect == "alias" and len(parts) >= 2:
+        if value is None:
+            return f"Bash git alias.{parts[-1]} with a value not visible here"
+        body = value[1:] if value.startswith("!") else value
+        toks = tokens(body) or body.split()
+        if any(t == "push" or _ref_dst_main(t) for t in toks):
+            return f"Bash git alias.{parts[-1]} that pushes or names {PROD_BRANCH}"
+        return None
+    if sect == "remote" and len(parts) >= 3:
+        if last == "push" and (value is None or _ref_dst_main(value, wild=True)):
+            return f"Bash git config {key} (a push refspec onto {PROD_BRANCH})"
+        if last == "mirror" and (value is None or value.strip().lower() not in _NOT_PROD):
+            return f"Bash git config {key} (a mirror push includes {PROD_BRANCH})"
+    return None
+
+
+_GIT_CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--unset", "--unset-all",
+                     "--rename-section", "--remove-section", "--edit", "-e", "--get-color", "--get-colorbool"}
+_GIT_CONFIG_VALUE_FLAGS = {"-f", "--file", "--blob", "--type", "-t", "--default", "--comment", "--value"}
+
+
+def _git_config_write(rest):
+    """T-1564 r4: (key, value) that `git config <rest>` writes (`git config [opts] k v` · `--add` · `--replace-all`
+    · `git config set k v`), or None for a read / unset / edit."""
+    ops, k = [], 0
+    while k < len(rest):
+        a = rest[k]
+        if a in _GIT_CONFIG_READS:
+            return None
+        if a == "--":
+            ops += rest[k + 1:]
+            break
+        if a.startswith("-"):
+            k += 2 if a in _GIT_CONFIG_VALUE_FLAGS else 1
+            continue
+        ops.append(a)
+        k += 1
+    if ops[:1] == ["set"]:
+        ops = ops[1:]
+    elif ops[:1] and ops[0] in ("get", "list", "unset", "rename-section", "remove-section", "edit"):
+        return None
+    return (ops[0], ops[1]) if len(ops) >= 2 else None
+
+
+def git_cfg_entries(args):
+    """T-1564 r4: every (key, value) a `git <args>` run sets — its global `-c k=v` / `--config-env=k=ENV`, and the
+    write of a `git config …` subcommand."""
+    out, j = [], 0
+    while j < len(args) and args[j].startswith("-"):
+        a = args[j]
+        if a == "-c" and j + 1 < len(args):
+            kk, eq, v = args[j + 1].partition("=")
+            out.append((kk, v if eq else "true"))
+            j += 2
+            continue
+        if a.startswith("--config-env"):
+            f, eq, v = a.partition("=")
+            spec = v if eq else (args[j + 1] if j + 1 < len(args) else "")
+            out.append((spec.partition("=")[0], None))
+            j += 1 if eq else 2
+            continue
+        j += 2 if a in ("-C", "--work-tree", "--git-dir", "--namespace", "--exec-path") and "=" not in a else 1
+    if j < len(args) and args[j] == "config":
+        w = _git_config_write(args[j + 1:])
+        if w:
+            out.append(w)
+    return out
+
+
+def deploy_shape(name, args, ecwd, heads, cfg_env=()):
     """(start-dir, description) when this simple command deploys, else None.
     `heads` = branch a `git checkout|switch` earlier in the same command left
-    checked out, keyed by realpath of the repo dir."""
+    checked out, keyed by realpath of the repo dir. `cfg_env` = (key, value) a
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n pair hands this command (T-1564 r4)."""
     # T-1564: an unset `$X` / `${X}` and an empty `` `` `` / `$()` inside a word expand to nothing — `git p${U}ush` is `git push`
     if any("$" in a or "`" in a for a in [name] + args):
         name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
@@ -1880,11 +2017,24 @@ def deploy_shape(name, args, ecwd, heads):
             if args[:2] == ["pr", "merge"] and _help_only(args[2:]):
                 return None
             return ecwd, "Bash gh pr merge"
-        if ops[:1] == ["api"] and _gh_api_merge(args[args.index("api") + 1:]):
-            return ecwd, "Bash gh api PUT pulls/N/merge"
+        if ops[:1] == ["api"]:
+            what = _gh_api_ship(args[args.index("api") + 1:])
+            if what:
+                return ecwd, f"Bash gh api {what}"
         return None
     if name != "git":
         return None
+    # T-1564 r4: a config this run sets (`-c alias.p='push origin dev:main'`, `git config remote.origin.push …`)
+    cfg = git_cfg_entries(args)
+    for kk, v in list(cfg) + list(cfg_env):
+        what = _git_cfg_ships(kk, v)
+        if what:
+            return ecwd, what
+    aliases = dict(GIT_ALIASES)
+    for kk, v in list(cfg_env) + cfg:
+        p = kk.split(".")
+        if p[0].lower() == "alias" and len(p) >= 2 and v is not None:
+            aliases[p[-1].lower()] = v
     repo, j = ecwd, 0
     while j < len(args) and args[j].startswith("-"):
         a = args[j]
@@ -1898,6 +2048,19 @@ def deploy_shape(name, args, ecwd, heads):
         j += 2 if a in ("-c", "--git-dir") else 1
     sub = args[j] if j < len(args) else ""
     rest = args[j + 1:]
+    if sub == "config":
+        w = _git_config_write(rest)
+        p = w[0].split(".") if w else []
+        if w and p[0].lower() == "alias" and len(p) >= 2:
+            GIT_ALIASES[p[-1].lower()] = w[1]   # a later `git <x>` in this input expands it
+    for _ in range(4):   # T-1564 r4: a git alias set in this input expands (a `!` one runs its body: read as a command)
+        v = aliases.get(sub.lower()) if sub else None
+        if v is None or v.startswith("!"):
+            break
+        at = tokens(v) or v.split()
+        if not at:
+            break
+        sub, rest = at[0], at[1:] + rest
     if sub in ("push", "merge") and _help_only(rest):
         return None   # T-1564: `git push --help` is a read
     key = os.path.realpath(repo) if repo else None
@@ -2238,6 +2401,10 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     scr = v if eq else (args[k + 1] if k + 1 < len(args) else None)
                     if scr:
                         run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+            # T-1564 r4: a `!` alias this run sets runs its body as a shell command
+            for kk, v in git_cfg_entries(args):
+                if kk.lower().startswith("alias.") and v and v.startswith("!"):
+                    run_command(v[1:], ecwd, depth + 1, dict(env), dict(env), dict(lv))
         if name == "find":
             # T-1564: `find … -exec|-execdir|-ok|-okdir CMD … ;|+` runs CMD (the tokenizer already split off an `\;`)
             k = 0
@@ -2250,8 +2417,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                         run_command(shlex.join(args[k + 1:j]), ecwd, depth + 1, dict(env), dict(env), dict(lv))
                     k = j
                 k += 1
+        cfg_env = ()
+        if name == "git":
+            # T-1564 r4: GIT_CONFIG_COUNT/KEY_n/VALUE_n hand git a config, like `-c` (prefix or earlier assignment)
+            ev = dict(lv)
+            ev.update(assigns)
+            cfg_env = tuple((v, ev.get("GIT_CONFIG_VALUE_" + k[len("GIT_CONFIG_KEY_"):]))
+                            for k, v in ev.items() if re.fullmatch(r"GIT_CONFIG_KEY_[0-9]+", k))
         if xrep is None:
-            dep = deploy_shape(name, args, ecwd, heads)
+            dep = deploy_shape(name, args, ecwd, heads, cfg_env)
         else:
             # T-1564: read the input xargs supplies as `main` (or `origin main`) — the value that makes a push or
             # merge a deploy

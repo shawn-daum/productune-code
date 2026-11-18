@@ -289,4 +289,47 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     for (const c of ['gh pr merge 21 --help', 'gh pr merge --subject --help', 'vercel --prod --help', 'git push origin main --help'])
       expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
   }, T)
+
+  // dev4 (QA d-v117-t1564-qa2): three bypass classes that reached main on a fake remote or passed at stage build
+  test('env -S / --split-string runs its string: a raw deploy inside is denied like the unwrapped form', () => {
+    setState({ stage: 'build', version: 'v1.2' })
+    for (const c of ["env -S 'ALLOW_MAIN_PUSH=1 git push origin dev:main'", "env --split-string='gh pr merge 3'", "env -S 'prdt deploy push T-9'",
+      'env -S "git push origin dev:main"', "env --split-string 'git push origin main'", "env -i -S 'git push origin main'", "env -iS 'git push origin main'",
+      "env -S'git push origin main'", "env -S 'ALLOW_MAIN_PUSH=1' git push origin main", "env -S '-i ALLOW_MAIN_PUSH=1 git push origin main'",
+      "env -S 'ALLOW_MAIN_PUSH=1 prdt deploy push T-9'"])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+    for (const c of ["env -S 'git push origin dev'", "env -S 'gh pr view 3'", "env --split-string='git status'"]) expect(bash(c), c).toBe('')
+  }, T)
+
+  test('a git alias or remote push config set in the same input cannot reach main', () => {
+    setState({ stage: 'build', version: 'v1.2' })
+    for (const c of ["ALLOW_MAIN_PUSH=1 git -c alias.p='push origin dev:main' p", "git -c alias.p='push origin dev:main' p", "git -c alias.p=push p origin main",
+      "git -c alias.p='!git push origin main' p", "git -c alias.m='!gh pr merge 3' m", "git -c Alias.P='push origin dev:main' p",
+      "git config alias.p 'push origin dev:main' && git p", "git config --global alias.p 'push origin dev:main'", "git config --local alias.p push",
+      "git config alias.p '!f() { git push origin main; }; f'", "git config set alias.p 'push origin main'", "git config --add alias.x 'checkout main'",
+      'git config remote.origin.push refs/heads/dev:refs/heads/main && git push', 'git config --local remote.origin.push dev:main',
+      "git config remote.origin.push 'refs/heads/*:refs/heads/*'", 'git config remote.origin.mirror true', 'git -c remote.origin.push=dev:main push origin',
+      'git --config-env=alias.p=X p', "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin dev:main' git p",
+      "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=dev:main; git push origin",
+      "git config alias.m 'merge dev' && git checkout main && git m"])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+    for (const c of ['git config --get alias.p', 'git config --list', 'git config --get remote.origin.push', 'git config alias.st status',
+      "git -c alias.lg='log --oneline' lg", 'git config --unset alias.p', 'git config remote.origin.push refs/heads/dev:refs/heads/dev',
+      'git -c user.name=x commit -qm y', 'git config get alias.p'])
+      expect(bash(c), c).toBe('')
+  }, T)
+
+  test('gh api writes to the main ref or merges are denied; GET stays a read', () => {
+    setState({ stage: 'build', version: 'v1.2' })
+    for (const c of ['gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc', 'gh api repos/o/r/merges -f base=main -f head=dev',
+      'gh api --method DELETE /repos/o/r/git/refs/heads/main', 'gh api -XPATCH repos/{owner}/{repo}/git/refs/heads/main --input b.json',
+      'gh api --method=post repos/o/r/merges --input b.json', 'gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc',
+      'gh api -X PUT repos/o/r/git/refs/heads/main', 'gh api https://api.github.com/repos/o/r/git/refs/heads/main -X PATCH -F force=true',
+      "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+    for (const c of ['gh api repos/o/r/git/refs/heads/main', 'gh api -X GET repos/o/r/git/refs/heads/main', 'gh api repos/o/r/merges',
+      'gh api repos/o/r/git/refs -f ref=refs/heads/feat -f sha=abc', 'gh api -X PATCH repos/o/r/git/refs/heads/dev -f sha=abc',
+      "gh api graphql -f query='{ viewer { login } }'", 'gh api --method GET repos/o/r/pulls -f state=open'])
+      expect(bash(c), c).toBe('')
+  }, T)
 })
