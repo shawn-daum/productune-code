@@ -1043,6 +1043,8 @@ LANE_GATE_PATH_RE = re.compile(r"`(docs/[^`\s]+)`")
 LANE_NAME_RE = re.compile(r"^레인\s+([^\s·].*?)\s*·")
 
 
+# T-1544: a bundle record's `closed:` read as a day (YYYY-MM-DD) — else no date (`?`).
+_GATE_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # R7/R11: the 자투리 lane's fixed name (statusline label `statusline.lane.besteffort`).
 LANE_BESTEFFORT_NAME = "자투리"
 # T-1513: the one lane of a version with no lane record and no PRD 합격선 row — every
@@ -1396,6 +1398,10 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
             _lane_fill(lane, link(lane, gate), tickets, in_flight, pos)
             if gate in layout:
                 lane["lane_no"], lane["lane_pos"], lane["lane_record"] = layout[gate]
+            # T-1544 (T-1467 I2, design §1): a bundle record's `closed:` is that bundle's gate-met day.
+            # The key exists only on bundle-record lanes; a missing or non-day value → None (`?` on output).
+            day = str(tickets[gate][0].get("closed") or "").strip()
+            lane["gate_closed"] = day if _GATE_DAY_RE.match(day) else None
         _lane_mark_current(lanes)
         rows = []
     for name, gpath, named in rows:
