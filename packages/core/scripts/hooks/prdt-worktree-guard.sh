@@ -1192,8 +1192,8 @@ def deny_shipped(hit, how):
     if is_worker:
         msg += "Next: return `blocked` naming this write; the PO picks the folder."
     else:
-        msg += (f"Next: a fix to what shipped → the next patch folder after {shipped}, with its own deploy decision; "
-                "other work → po-state's open version folder, or the next version's once that one shipped.")
+        msg += ("Next: put it in po-state's open version folder, or the next patch folder for a fix to what shipped; "
+                "a redeploy inside Ship appends to that version's `ops` ticket.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))

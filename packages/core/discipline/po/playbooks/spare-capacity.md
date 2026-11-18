@@ -24,7 +24,7 @@ Default, never a judgment call; stages = `rider.stages` of `[prdt state]`, absen
 - Nothing else stops a lane: a side request · a question to the user on another lane · a running merge or suite · QA on another ticket.
 
 ## Pull — the 자투리 loop
-- A 자투리 ticket of the version (in no gate lane's `deps` closure) reaches `done`/`dropped`, gate not met → pull one backlog ticket that turn: `git mv` into po-state's open version dir, then fill.
+- A 자투리 ticket of the version (in no gate lane's `deps` closure) reaches `done`/`dropped`, gate not met → pull one backlog ticket that turn: `git mv` into the version dir, then fill.
 - Judged at pull, never from a filing label: candidates = open `prdt tickets --backlog --status open` rows meeting `contracts/tickets.md` §`rider:` conditions now; `rider: true` = filing hint, breaks ties only.
 - Shortlist ≤5 by row; read each body against current `dev` + open tickets: premise gone or duplicate → `dropped` naming the fixing commit or the duplicate ticket, never pulled.
 - Rank: (1) user-reported harm, more occurrences first · (2) a cost every run pays until fixed (test · hook · merge) · (3) `touches` overlap no live dispatch · tie → `rider: true`, then `created`.
