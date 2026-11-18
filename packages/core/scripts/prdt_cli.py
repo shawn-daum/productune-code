@@ -6305,6 +6305,16 @@ def cmd_tickets_fmt(args, root):
         "SELECT id, path FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)),
         args.ids).fetchall())
     any_violation = False
+    effect_scope_map = {}
+    if args.check and not args.dry_run:
+        # T-1526 R2: one git log pass for every id the date rule binds (not one per ticket)
+        due = []
+        for tid in args.ids:
+            if tid in hit:
+                fm0, _ = parse_frontmatter(root / hit[tid])
+                if effect_check_due(fm0):
+                    due.append(fm0.get("id") or tid)
+        effect_scope_map = effect_scopes(root, due)
     for tid in args.ids:
         if tid not in hit:
             print(f"{tid} (not found)")
@@ -6342,7 +6352,7 @@ def cmd_tickets_fmt(args, root):
                 check_violations.append(f"request: {fm['request']!r} is not a request id (R-<digits>)")
             check_violations += ticket_place_problems(fm)  # T-1497
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
-            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid)  # T-1440
+            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
                 print(f"{tid}: {v}")
@@ -6804,24 +6814,37 @@ def _effect_order(cls):
 
 
 def effect_scope(root, tid):
-    """(classes, ref, errors) of ticket `tid`: the classes of scope text its own COMMITS changed (code repo:
-    every ref, merges excluded; meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash,
-    `errors` = one line per repo git could not read. An uncommitted change is never scope (whoever's it is):
-    it is the E1 notice (`effect_uncommitted_classes`)."""
-    idre = re.compile(r"(?<![\w-])" + re.escape(tid) + r"(?![\w-])")   # `(T-001a)` is not T-001
-    cls, ref, errors = set(), None, []
+    """(classes, ref, errors) of ticket `tid` — `effect_scopes` for one id."""
+    return effect_scopes(root, [tid])[tid]
+
+
+def effect_scopes(root, tids):
+    """T-1526 R2: {tid: (classes, ref, errors)} for every id in `tids`, from ONE git log per repo.
+    Per ticket: the classes of scope text its own COMMITS changed (code repo: every ref, merges excluded;
+    meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash, `errors` = one line per repo
+    git could not read. An uncommitted change is never scope (whoever's it is): it is the E1 notice
+    (`effect_uncommitted_classes`). A git failure is every id's error, as the per-id run reported it."""
+    tids = list(dict.fromkeys(tids))
+    if not tids:
+        return {}
+    idres = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])") for t in tids}   # `(T-001a)` is not T-001
+    grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
+    cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
     croot = code_root(root)
     if (croot / ".git").exists():
         try:
-            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", "--grep", tid,
+            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", *grep,
                                "--format=%x1e%h%x1f%s", "--name-only"], croot)
             for rec in out.split("\x1e")[1:]:
                 head, _, files = rec.partition("\n")
                 h, _, subj = head.partition("\x1f")
                 trail = _EFFECT_TRAIL_RE.search(subj)
-                if not trail or not idre.search(trail.group(1)):
+                if not trail:
                     continue
                 if subj.split(":")[0].split("(")[0].strip() not in _EFFECT_COMMIT_TYPES:
+                    continue
+                named = [t for t in tids if idres[t].search(trail.group(1))]
+                if not named:
                     continue
                 fl = [f for f in files.splitlines() if f]
                 got = set().union(*(_effect_path_classes(f) for f in fl)) if fl else set()
@@ -6830,10 +6853,12 @@ def effect_scope(root, tid):
                         _effect_show_or_empty(croot, f"{h}:{EFFECT_CLI_PATH}")):
                     got.add("hook text")
                 if got:
-                    cls |= got
-                    ref = ref or h
+                    for t in named:
+                        cls[t] |= got
+                        ref[t] = ref[t] or h
         except _EffectGitError as e:
-            errors.append(f"code repo: {e}")
+            for t in tids:
+                errors[t].append(f"code repo: {e}")
     gd = meta_git_dir(root)
     if gd.is_dir():
         try:
@@ -6841,20 +6866,24 @@ def effect_scope(root, tid):
         except Exception as e:   # its own `git config --file` read can hang or fail like any git run
             prob = f"trust check failed: {e.__class__.__name__}"
         if prob:
-            errors.append(f"meta repo: {prob}")
+            for t in tids:
+                errors[t].append(f"meta repo: {prob}")
         else:
             try:
-                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", "--grep", tid,
+                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", *grep,
                                    "--format=%x1e%h%x1f%s", "--name-only", "--", ".prdt/overrides"], root)
                 for rec in out.split("\x1e")[1:]:
                     head, _, files = rec.partition("\n")
                     h, _, subj = head.partition("\x1f")
-                    if idre.search(subj) and any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
-                        cls.add("override")
-                        ref = ref or h
+                    if any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
+                        for t in tids:
+                            if idres[t].search(subj):
+                                cls[t].add("override")
+                                ref[t] = ref[t] or h
             except _EffectGitError as e:
-                errors.append(f"meta repo: {e}")
-    return _effect_order(cls), ref, errors
+                for t in tids:
+                    errors[t].append(f"meta repo: {e}")
+    return {t: (_effect_order(cls[t]), ref[t], errors[t]) for t in tids}
 
 
 def effect_uncommitted_overrides(root):
@@ -6931,10 +6960,10 @@ def effect_line_findings(body):
     return out
 
 
-def effect_check_problems(root, fm, body, tid):
+def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
-    out of scope."""
-    cls, ref, errors = effect_scope(root, tid)
+    out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
+    cls, ref, errors = scope if scope is not None else effect_scope(root, tid)
     return {"classes": cls, "ref": ref, "findings": effect_line_findings(body) if cls else [], "errors": errors}
 
 
@@ -7006,12 +7035,13 @@ def effect_gate_due(fm):
     return effect_today() >= EFFECT_CHECK_LANDING_DATE or effect_check_due(fm)
 
 
-def effect_report(root, fm, body, tid):
+def effect_report(root, fm, body, tid, scopes=None):
     """(problems, notes) for `fmt --check` · doctor: one `effect check — …` line per finding, and a
-    `not run` note when no scope could be read (never counted as a violation)."""
+    `not run` note when no scope could be read (never counted as a violation). `scopes` = an
+    `effect_scopes()` result covering the due tickets (T-1526 R2: one git pass for all of them)."""
     if not effect_check_due(fm):
         return [], []
-    res = effect_check_problems(root, fm, body, tid)
+    res = effect_check_problems(root, fm, body, tid, (scopes or {}).get(tid))
     probs = [f"effect check — {effect_finding_text(f, res)}" for f in res["findings"]]
     notes = [f"effect check not run — {e}" for e in res["errors"]] if not res["classes"] else []
     return probs, notes
@@ -7095,11 +7125,8 @@ def _effect_notice_lines(root, ev, tid, text, fm):
         already = set(seen.get(key) or [])
         new = [ln for ln in lines if ln not in already]
         if new and seen_p is not None:
-            try:
-                seen[key] = sorted(already | set(new))
-                state_write(prdt_home(), seen_p, json.dumps(seen))   # link-refusing; creates run/prior-tickets
-            except (OSError, StateLinkError):
-                pass
+            seen[key] = sorted(already | set(new))
+            _prior_seen_save(seen_p, seen)
         return new
     except Exception:
         return []
@@ -8718,6 +8745,15 @@ def _prior_seen_path(session):
     return prdt_home() / "run" / "prior-tickets" / f"{s}.json" if s.strip("._") else None
 
 
+def _prior_seen_save(seen_p, seen):
+    """T-1526 R1: the ONE write of run/prior-tickets/<session>.json — link-refusing `state_write`, creates
+    run/prior-tickets. A write that cannot happen is skipped (the next call shows the lines again)."""
+    try:
+        state_write(prdt_home(), seen_p, json.dumps(seen))
+    except (OSError, StateLinkError):
+        pass
+
+
 def _prior_one(ev, f, root, with_notes):
     """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
     `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
@@ -8750,12 +8786,8 @@ def _prior_one(ev, f, root, with_notes):
             return notes, tid, closing
         shown = rows[:_PRIOR_HOOK_MAX_ROWS]
         if seen_p is not None:
-            try:
-                seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
+            _prior_seen_save(seen_p, seen)
     except Exception:
         return notes, tid, closing
     items = [_prior_row(r)[2:] for r in shown]
@@ -8881,11 +8913,7 @@ def _prior_moment_text(ev, tid, closing):
             parts = []   # a parallel call claimed the first arrival
         if done and seen_p is not None:
             seen[done_key] = 1
-            try:
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            _prior_seen_save(seen_p, seen)
         parts += done
         return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
     except Exception:
@@ -14105,7 +14133,7 @@ def ticket_frame_warnings(root, tickets):
 def effect_check_warnings(root, tickets):
     """T-1440: advisory — a closed discipline/hook/override ticket with no valid replay line
     (`effect_report`, the lines `tickets fmt --check` prints)."""
-    warns = []
+    warns, due = [], []
     for r in sorted(tickets, key=lambda r: r["id"]):
         path = root / r["path"]
         try:
@@ -14115,8 +14143,12 @@ def effect_check_warnings(root, tickets):
         fm, _ = parse_frontmatter_text(text)
         if fm.get("status") != "done":
             continue
+        due.append((r, fm, text))
+    # T-1526 R2: one git log pass for every ticket the date rule binds
+    scopes = effect_scopes(root, [r["id"] for r, fm, _t in due if effect_check_due(fm)])
+    for r, fm, text in due:
         _header, body = split_ticket_header_body(text)
-        probs, notes = effect_report(root, fm, body, r["id"])
+        probs, notes = effect_report(root, fm, body, r["id"], scopes)
         for v in probs + notes:
             warns.append(f"effect check: {r['id']} ({r['path']}): {v}")
     return Advisory(warns)

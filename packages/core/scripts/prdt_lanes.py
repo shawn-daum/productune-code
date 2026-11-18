@@ -47,10 +47,41 @@ def prdt_home():
     return Path(env) if env else Path.home() / ".prdt"
 
 
+_TICKET_TEXTS = None   # T-1526 R3: {path: text} while a `_ticket_texts()` scope is open, else None
+
+
+class _ticket_texts:
+    """Scope of one schedule call: every ticket file read through `read_ticket_text` is read from disk once
+    and served from memory after. Re-entrant (an inner scope shares the outer dict); outside a scope every
+    read goes to disk as before."""
+    def __enter__(self):
+        global _TICKET_TEXTS
+        self._outer = _TICKET_TEXTS
+        if _TICKET_TEXTS is None:
+            _TICKET_TEXTS = {}
+        return _TICKET_TEXTS
+
+    def __exit__(self, *_exc):
+        global _TICKET_TEXTS
+        _TICKET_TEXTS = self._outer
+
+
+def read_ticket_text(path):
+    """`Path(path).read_text(encoding="utf-8")`, once per path inside a `_ticket_texts()` scope. Errors
+    (OSError · UnicodeDecodeError) raise as the plain read does and are not cached."""
+    cache = _TICKET_TEXTS
+    if cache is None:
+        return Path(path).read_text(encoding="utf-8")
+    key = str(path)
+    if key not in cache:
+        cache[key] = Path(path).read_text(encoding="utf-8")
+    return cache[key]
+
+
 def parse_frontmatter(path):
     """Minimal YAML-subset frontmatter parser: scalars, [a, b] + block lists, quoted strings."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = read_ticket_text(path)
     except OSError:
         return {}, ""
     return parse_frontmatter_text(text)
@@ -1594,7 +1625,7 @@ def work_ticket_waits_on_options(ttype, path):
     if ttype not in WORK_TICKET_TYPES:
         return False
     try:
-        return ticket_body_waits_on_options(Path(path).read_text(encoding="utf-8"))
+        return ticket_body_waits_on_options(read_ticket_text(path))
     except (OSError, UnicodeDecodeError):
         return False
 
@@ -1690,7 +1721,13 @@ def early_lane_cell(ln, lab=str):
 
 def compute_schedule(root, tickets=None, line=None):
     """The schedule as one dict (the `--json` shape; text renders from it).
-    `tickets` = a `_schedule_tickets()` result the caller already holds."""
+    `tickets` = a `_schedule_tickets()` result the caller already holds.
+    T-1526 R3: each ticket file is read from disk once per call (`_ticket_texts`)."""
+    with _ticket_texts():
+        return _compute_schedule(root, tickets, line)
+
+
+def _compute_schedule(root, tickets, line):
     import graphlib
     root = Path(root)
     st = read_json(root / ".prdt" / "po-state.json") or {}
