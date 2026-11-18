@@ -1187,14 +1187,13 @@ def shipped_folder(path, base):
 
 def deny_shipped(hit, how):
     vdir, v, shipped, dep_rel = hit
-    # Placeholder wording (designer `inject-edit` owns it, design D1).
     msg = (f"[prdt shipped-folder guard] denied {how}: {vdir} is {v}, already shipped ({dep_rel} `deployed:` {shipped}); "
-           f"a shipped version folder takes no new ticket. ")
+           f"a shipped version folder takes no new ticket or move. ")
     if is_worker:
         msg += "Next: return `blocked` naming this write; the PO picks the folder."
     else:
-        msg += ("Next: put it in po-state's open version folder, or the next patch folder for a fix to what shipped; "
-                "a redeploy inside Ship appends to that version's `ops` ticket.")
+        msg += (f"Next: a fix to what shipped → the next patch folder after {shipped}, with its own deploy decision; "
+                "other work → po-state's open version folder, or the next version's once that one shipped.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
