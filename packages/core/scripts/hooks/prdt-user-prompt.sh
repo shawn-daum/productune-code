@@ -1708,7 +1708,129 @@ def rider_stages():
 
 
 _rider = rider_stages()
-lines = [f"[prdt state] stage={stage} · version={version} · current_task={task}"
+
+
+# ── T-1586: one cell per ADDED product ──────────────────────────────────────────
+# The top-level fields above are the first product only; a second product the PO is not
+# looking at used to be absent from this line (diagnosis multi-product-po-diagnosis §3.1,
+# A1+A2). One cell per config-declared added product: `<name>=<stage> <version>`, plus
+# `(다음 N · 대기 N)` in build, `(결정 N · 진행 N)` in define (counts from the schedule
+# rows — the same rows the lane check reads; 다음 = ready rows whose owner is a worker,
+# 대기 = rows waiting on the user, 결정 = open decision rows, 진행 = in-flight rows). A
+# single-product project (no `products` in config) adds 0 B. Counts are recomputed only
+# when `schedule_inputs_key` changes, the last result kept under $PRDT_HOME/run/state-line/
+# (lane-check's cache pattern, T-1427).
+_RESERVED_PRODUCT_NAMES = ("prd", "tickets", "artifacts", "wiki", "features", "archive", "po", "designer", "developer", "qa")
+
+
+def _product_names(root):
+    try:
+        with open(os.path.join(root, ".prdt", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    raw = cfg.get("products", cfg.get("lines"))
+    slug = cfg.get("slug")  # raw compare, as prdt_lanes.project_lines does
+    out = []
+    for e in (raw if isinstance(raw, list) else []):
+        n = e.get("name") if isinstance(e, dict) else None
+        if isinstance(n, str) and _PROD_NAME_RE.match(n) and n not in out and n != slug \
+                and n not in _RESERVED_PRODUCT_NAMES:
+            out.append(n)
+    return out
+
+
+def _count_pair(v):
+    """Cached count entry: None → None; two ints in 0..99999 → tuple; anything else → False (malformed)."""
+    if v is None:
+        return None
+    if isinstance(v, list) and len(v) == 2 and all(type(x) is int and 0 <= x <= 99999 for x in v):
+        return (v[0], v[1])
+    return False
+
+
+def _product_counts(root, names, st):
+    """{name: (a, b) | None} — build: (next, wait); define: (decisions, running); other stage None."""
+    pl = _load_lanes()
+    if pl is None:
+        return {}
+    key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    cache = os.path.join(home, "run", "state-line", hashlib.sha256(root.encode("utf-8", "replace")).hexdigest()[:16] + ".json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            c = json.load(f)
+        if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("counts"), dict):
+            got = {n: _count_pair(c["counts"][n]) for n in names if n in c["counts"]}
+            if all(v is not False for v in got.values()):
+                return got  # any malformed entry → treat as a cache miss and recompute
+    except (OSError, ValueError, TypeError):
+        pass
+    tickets = pl._schedule_tickets(root)
+    counts = {}
+    for n in names:
+        stg = pl.line_state(st, n)[0]
+        if stg not in ("build", "define"):
+            counts[n] = None
+            continue
+        try:
+            rows = pl.compute_schedule(root, tickets=tickets, line=n).get("rows") or []
+        except Exception:
+            counts[n] = None
+            continue
+        if stg == "build":
+            counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
+                         sum(1 for r in rows if r["state"] == "waiting-user"))
+        else:
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+                         sum(1 for r in rows if r["state"] == "in-flight"))
+    try:
+        sfs = _moment_safe_fs()
+        if sfs is not None:  # no safe helper installed → no cache, counts recompute next turn
+            dfd = sfs.open_dir(home, ("run", "state-line"), create=True)
+            try:
+                sfs.write_atomic(dfd, os.path.basename(cache), json.dumps({"key": key, "counts": counts}).encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
+        pass
+    return counts
+
+
+def product_cells(root, st):
+    names = _product_names(root)
+    if not names:
+        return []
+    try:
+        counts = _product_counts(root, names, st)
+    except Exception:
+        counts = {}
+    pk = "products" if "products" in st or "lines" not in st else "lines"
+    ps = st.get(pk) if isinstance(st.get(pk), dict) else {}
+    cells = []
+    for n in names:
+        e = ps.get(n) if isinstance(ps.get(n), dict) else {}
+        stg = coerce(f"{n}.stage", e.get("stage"), lambda v: v in STAGES)
+        ver = coerce(f"{n}.version", e.get("version"), lambda v: VERSION_RE.match(v) is not None)
+        cell = f"{n}={stg} {ver}"
+        c = counts.get(n)
+        if c and stg == "build":
+            cell += f" (다음 {c[0]} · 대기 {c[1]})"
+        elif c and stg == "define":
+            cell += f" (결정 {c[0]} · 진행 {c[1]})"
+        cells.append(cell)
+    return cells
+
+
+try:
+    _cells = product_cells(os.path.dirname(os.path.dirname(state_path)), st)
+except Exception:
+    _cells = []
+lines = [f"[prdt state] stage={stage} · version={version}"
+         + "".join(f" · {c}" for c in _cells)
+         + f" · current_task={task}"
          f" · dec={fmt_waiting(_dec)} · req={fmt_waiting(_req)}"
          + (f" · rider.stages={_rider}" if _rider else "")]
 
