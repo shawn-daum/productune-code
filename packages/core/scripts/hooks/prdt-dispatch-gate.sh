@@ -459,7 +459,10 @@ else (.tool_input // {}) as $ti
       | if ($ctx | type) != "object" then
           deny(head + "the `[ctx]` line is not a parseable JSON object (everything after `[ctx] ` must be ONE single-line JSON object).\ncontracts.md §Dispatch, verbatim:\n" + $clause_ctx + tail)
         else
-          ([$required[] | select(($ctx[.] // null) == null)]) as $missing
+          # T-1599: a dispatch that names its ticket (`[ctx].ticket`) needs no
+          # slug — the gate reads the slug from that ticket file.
+          ([$required[] | select(. != "slug" or (($ctx.ticket // null) == null))
+            | select(($ctx[.] // null) == null)]) as $missing
           | if ($missing | length) > 0 then
               deny(head + "the `[ctx]` line is missing required key(s): " + ($missing | join(", ")) + ".\ncontracts.md §Dispatch, verbatim:\n" + $clause_ctx + "\nEvery key in that schema is required; extra keys of your own are fine." + tail)
             elif (($ctx.prd_path | type) != "string")
@@ -521,18 +524,30 @@ def want_files:
   want_ctx as $c
   | if $c != null and (($c.change_meta // null) | type) == "object" and (($c.change_meta.files // null) | type) == "array"
     then ($c.change_meta.files | tojson) else "" end;
-# T-1151: "<slug> <prd_path> <T-ids the prompt names…>" for a `prdt-designer` /
-# `prdt-developer` dispatch whose `[ctx]` carries a kebab-case slug and a
-# well-formed prd_path ("" else) — the ticket check below reads it, so it needs
-# no jq of its own; the named ids let it open those files first instead of
-# scanning every ticket (QA: +86 ms per dispatch).
+# T-1151 / T-1599: "<persona> <ticket> <slug> <prd_path> <T-ids the prompt
+# names…>" for a `prdt-designer` / `prdt-developer` / `prdt-qa` dispatch with a
+# parseable `[ctx]` ("" else) — the ticket lookup below reads it, so it needs no
+# jq of its own; the named ids let it open those files first instead of
+# scanning every ticket (QA: +86 ms per dispatch). Each field is a validated
+# token or a fixed stand-in, never raw payload: ticket = `T-NNN` /
+# `T-<PREFIX>-<n>`, `?` (present, not an id) or `-` (absent); slug = kebab-case,
+# `~` (present, not kebab-case) or `-`; prd_path = the well-formed shape or `-`.
 def want_ticket:
   ((.tool_input.subagent_type // "")) as $s
   | want_ctx as $c
-  | if ($s | type) == "string" and ($s | test("^prdt-(designer|developer)$")) and $c != null
-       and (($c.slug // null) | type) == "string" and ($c.slug | test("^[a-z0-9]+(-[a-z0-9]+)*$"))
-       and (($c.prd_path // null) | type) == "string" and ($c.prd_path | test("^docs/([a-z0-9-]+/)?prd/PRD\\.md#v[0-9]+\\.[0-9]+$"))
-    then "\($c.slug) \($c.prd_path) \([.tool_input.prompt | scan("T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+")] | unique | .[:8] | join(" "))" else "" end;
+  | if ($s | type) == "string" and ($s | test("^prdt-(designer|developer|qa)$")) and $c != null
+    then
+      (if ($c.ticket // null) == null then "-"
+       elif $c.ticket == "none" then "none"
+       elif ($c.ticket | type) == "string" and ($c.ticket | test("^T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$")) then $c.ticket
+       else "?" end) as $t
+      | (if ($c.slug // null) == null then "-"
+         elif ($c.slug | type) == "string" and ($c.slug | test("^[a-z0-9]+(-[a-z0-9]+)*$")) then $c.slug
+         else "~" end) as $sl
+      | (if (($c.prd_path // null) | type) == "string" and ($c.prd_path | test("^docs/([a-z0-9-]+/)?prd/PRD\\.md#v[0-9]+\\.[0-9]+$"))
+         then $c.prd_path else "-" end) as $pp
+      | "\($s | sub("^prdt-"; "")) \($t) \($sl) \($pp) \([.tool_input.prompt | scan("T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+")] | unique | .[:8] | join(" "))"
+    else "" end;
 
 # T-695: two lines — does the resource cap apply to this call (any Agent
 # dispatch on PreToolUse — T-1171 dropped the `prdt-*` restriction), and the `[ctx]` verdict above (deny · warn ·
@@ -636,6 +651,151 @@ case "$GATE" in
   *'"permissionDecision":"deny"'*) printf '%s\n' "$GATE"; exit 0 ;;
 esac
 
+# ── T-1599: which ticket this dispatch is for — ONE lookup ────────────────────
+# WHY (2026-11-18): the PO named `[ctx].slug` itself (T-1581 is
+# deploy-run-and-product-tag; it was sent as deploy-remote-tag-promote, then
+# -fix · -qa2) and this lookup failed open on zero matches: the dispatch
+# marker's ticket was `-`, the lane check called live lanes idle at every Stop,
+# the statusline lane row missed the work and the problem-frame check below was
+# off. The PO now names the ticket (`[ctx].ticket: "T-NNN"`, an EXISTING ticket
+# file — the enum; `prdt dispatch ctx T-NNN` prints the filled line) and this
+# gate reads slug and frame from that file; the marker (prdt-post-dispatch.sh
+# `ticket_from_ctx`) and the schedule row (`prdt schedule record`) take the same
+# `[ctx].ticket` first, and the lane check · statusline read the marker — so
+# one dispatch resolves to one ticket everywhere.
+# SCOPE: `prdt-designer` · `prdt-developer` · `prdt-qa` (every marker that feeds
+# a lane). DENIED before spawn: a ticket value that is not an id · an id with no
+# file · an id with files in two products and none under `[ctx].prd_path`'s ·
+# no ticket and a slug no ticket carries (or not kebab-case) · no ticket and a
+# slug two tickets carry. Each deny names up to 5 OPEN tickets that fit — ids
+# the prompt names first, then shared slug words — from ticket files only.
+# A slug beside the ticket that disagrees with the ticket's `slug:` is IGNORED
+# with one notice line (additionalContext), never trusted, never a deny.
+# `[ctx].ticket: "none"` (PO decision) passes with no lookup: the dispatch is a
+# stage ritual with no ticket of its own (ship security · live-verify ·
+# prd-clarity · release-notes drafts) — visible on the marker and the schedule
+# row as `none`, never silent; any other unknown id or a slug alone still denies.
+# Backward compatible: no ticket and a slug exactly one ticket carries → that
+# ticket, as before. FAIL OPEN only when the project has no readable tickets
+# dir (and, for the slug path, `[ctx].prd_path`'s product has none). Nothing
+# from the payload is echoed: ids and slugs in the text come from ticket files.
+T_HITS=""; T_DIR=""; T_PERS=""; T_WHY=""; T_NOTE=""
+if [ -n "$WANT_TICKET" ]; then
+  read -r T_PERS T_TID T_SLUG T_PRD T_IDS <<< "$WANT_TICKET"
+  case "$T_PRD" in
+    docs/prd/PRD.md\#*) T_DIR="$DIR/docs/tickets" ;;
+    docs/*/prd/PRD.md\#*) T_P="${T_PRD#docs/}"; T_P="${T_P%%/*}"; T_DIR="$DIR/docs/$T_P/tickets" ;;
+  esac
+  T_ALL=()
+  for T_D in "$DIR/docs/tickets" "$DIR"/docs/*/tickets; do
+    [ -d "$T_D" ] && [ -r "$T_D" ] && [ -x "$T_D" ] && T_ALL+=("$T_D")
+  done
+  if [ "${#T_ALL[@]}" -gt 0 ]; then
+    case "$T_TID" in
+      none) ;;   # T-1599 PO decision: a ticketless stage ritual says so out loud — passes, recorded `none` on marker and schedule row
+      '?') T_WHY="badid" ;;
+      -)
+        if [ -n "$T_DIR" ] && [ -d "$T_DIR" ] && [ -r "$T_DIR" ]; then
+          case "$T_SLUG" in
+            -|'~') T_WHY="noslug" ;;
+            *)
+              # Fast path: the ticket files the prompt names (a glob per id — no
+              # content scan of the whole tree, which cost ~90 ms on 1.3k
+              # tickets); the full scan only when none of them carries the slug.
+              if [ -n "$T_IDS" ]; then
+                T_CAND=()
+                for T_I in $T_IDS; do
+                  for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && T_CAND+=("$T_F"); done
+                done
+                [ "${#T_CAND[@]}" -gt 0 ] && T_HITS="$(grep -lE "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "${T_CAND[@]}" 2>/dev/null)"
+              fi
+              [ -n "$T_HITS" ] || T_HITS="$(grep -rlE --include='T-*.md' "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "$T_DIR" 2>/dev/null)"
+              case "$T_HITS" in
+                '') T_WHY="noslug" ;;
+                *$'\n'*) T_WHY="twoslug"
+                  T_TWO=""
+                  while IFS= read -r T_F; do
+                    T_F="${T_F##*/}"; T_F="${T_F%.md}"
+                    [[ "$T_F" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] && T_TWO="${T_TWO:+$T_TWO, }$T_F"
+                  done <<< "$T_HITS"
+                  T_HITS="" ;;
+              esac ;;
+          esac
+        fi ;;
+      *)
+        for T_D in "${T_ALL[@]}"; do
+          for T_F in "$T_D/$T_TID.md" "$T_D"/*/"$T_TID.md" "$T_D"/*/*/"$T_TID.md"; do
+            [ -f "$T_F" ] && T_HITS="${T_HITS:+$T_HITS$'\n'}$T_F"
+          done
+        done
+        case "$T_HITS" in
+          '') T_WHY="noid" ;;
+          *$'\n'*)
+            T_ONE=""
+            if [ -n "$T_DIR" ]; then
+              while IFS= read -r T_F; do
+                case "$T_F" in "$T_DIR"/*) T_ONE="${T_ONE:+$T_ONE$'\n'}$T_F" ;; esac
+              done <<< "$T_HITS"
+            fi
+            case "$T_ONE" in ''|*$'\n'*) T_WHY="dupid"; T_HITS="" ;; *) T_HITS="$T_ONE" ;; esac ;;
+        esac
+        if [ -z "$T_WHY" ] && [ "$T_SLUG" != "-" ]; then
+          T_FSLUG="$(awk 'NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
+            /^---[ \t\r]*$/ { exit }
+            /^slug:/ { sub(/^slug:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }' "$T_HITS" 2>/dev/null)"
+          [[ "$T_FSLUG" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || T_FSLUG=""
+          [ -n "$T_FSLUG" ] && [ "$T_FSLUG" != "$T_SLUG" ] && \
+            T_NOTE="[prdt dispatch gate] \`[ctx].slug\` differs from $T_TID's \`slug: $T_FSLUG\` and is ignored — $T_TID decides the marker, lanes and checks; \`prdt dispatch ctx $T_TID\` prints the matching line."
+        fi ;;
+    esac
+  fi
+  if [ -n "$T_WHY" ]; then
+    # Up to 5 OPEN tickets that fit: an id the prompt names (score 100), then
+    # slug words (3+ chars) shared with `[ctx].slug`; ties → highest id. Read
+    # from frontmatter-shaped lines of the ticket files only.
+    T_FIT="$(grep -rHE --include='T-*.md' '^(slug|status):' "${T_ALL[@]}" 2>/dev/null | awk -v ids=" $T_IDS " -v slug="$T_SLUG" '
+      BEGIN { n = split(slug, w, "-") }
+      {
+        i = index($0, ":"); p = substr($0, 1, i - 1); r = substr($0, i + 1)
+        j = index(r, ":"); k = substr(r, 1, j - 1); v = substr(r, j + 1)
+        sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v)
+        if (!((p, k) in val)) { val[p, k] = v; f[p] = 1 }
+      }
+      END {
+        for (p in f) {
+          id = p; sub(/.*\//, "", id); sub(/\.md$/, "", id)
+          if (id !~ /^T-([BCDFGHJKLMNPQRSTVWXYZ]+-)?[0-9]+$/ || val[p, "status"] != "open") continue
+          s = val[p, "slug"]; if (s !~ /^[a-z0-9]+(-[a-z0-9]+)*$/) s = ""
+          score = index(ids, " " id " ") ? 100 : 0
+          if (s != "") { m = split(s, sw, "-")
+            for (a = 1; a <= m; a++) for (b = 1; b <= n; b++) if (length(w[b]) >= 3 && sw[a] == w[b]) { score++; break } }
+          if (score > 0) { num = id; sub(/^T-([A-Z]+-)?/, "", num); printf "%d\t%d\t%s\n", score, num, id (s != "" ? " (" s ")" : "") }
+        }
+      }' 2>/dev/null | sort -t "$(printf '\t')" -k1,1nr -k2,2nr | head -5 | cut -f3 | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+    [ -n "$T_FIT" ] || T_FIT="none by id or slug words — \`prdt schedule\` lists the open ones"
+    case "$T_WHY" in
+      badid)   T_MISS="\`[ctx].ticket\` is not a ticket id (\`T-NNN\` or \`T-<PREFIX>-<n>\`)." ;;
+      noid)    T_MISS="\`[ctx].ticket\` names no ticket file in this project." ;;
+      dupid)   T_MISS="\`[ctx].ticket\` names files in two products and none under \`[ctx].prd_path\`'s." ;;
+      noslug)  T_MISS="\`[ctx]\` names no \`ticket\`, and its \`slug\` is no ticket's \`slug:\` — a hand-made slug leaves the dispatch marker without a ticket (lane check calls the lane idle, statusline lane row empty, problem-frame check off)." ;;
+      twoslug) T_MISS="\`[ctx]\` names no \`ticket\`, and its \`slug\` is the \`slug:\` of $T_TWO." ;;
+    esac
+    jq -nc --arg miss "$T_MISS" --arg fit "$T_FIT" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+      permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $miss
+        + "\nOpen tickets that fit: " + $fit
+        + "\nNext: set `[ctx].ticket` to the one this dispatch is for — `prdt dispatch ctx <T-NNN>` prints the filled `[ctx]` line (slug, prd_path, dispatch_id from the ticket) — then re-dispatch.")}}'
+    exit 0
+  fi
+  if [ -n "$T_NOTE" ]; then
+    if [ -n "$GATE" ]; then
+      T_G="$(printf '%s' "$GATE" | jq -c --arg n "$T_NOTE" '.hookSpecificOutput.additionalContext |= (if . == null then $n else . + "\n" + $n end)' 2>/dev/null)"
+      [ -n "$T_G" ] && GATE="$T_G"
+    else
+      GATE="$(jq -nc --arg n "$T_NOTE" '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $n}}' 2>/dev/null)"
+    fi
+  fi
+fi
+
 # ── T-1151: a user-started ticket needs the user's purpose + confirmation ──
 # WHY (T-1179, 2026-10-19): the user said a symptom ("어지러워"), the PO wrote its
 # own five observations as the problem and dispatched a Designer mock; the user
@@ -656,37 +816,19 @@ esac
 # tell a go-ahead from other words, so the PO marks it by place — a quote under
 # `### 확인 (바로 진행)` (also `go-ahead` · `just go`) alone satisfies both.
 # An unmarked `### 확인` quote with no `### 목적` is denied (verdict purpose).
-# SCOPE: a `prdt-designer` / `prdt-developer` dispatch whose ticket (frontmatter
-# `slug:` == `[ctx].slug`, under the tickets dir `[ctx].prd_path` names) is
+# SCOPE: a `prdt-designer` / `prdt-developer` dispatch whose ticket (the T-1599
+# lookup above: `[ctx].ticket`, else the one ticket whose `slug:` is `[ctx].slug`) is
 # `type: design|impl` AND user-started = `## problem` holds a `*"…"*` or `“…”`
 # user quote anywhere (symptom or request; a PO label in 「…」 alone is not one).
 # Verdict: purpose (목적 missing) · confirm (확인 missing) · both. Fenced code and
 # inline `code` are never read.
-# FAIL OPEN on every unreadable case: no/odd slug, no tickets dir, zero or 2+
-# tickets with the slug, unreadable file, awk failure. The deny echoes only the
+# FAIL OPEN on every unreadable case: no ticket resolved (the lookup above
+# failed open), unreadable file, awk failure. The deny echoes only the
 # ticket id (validated `T-<digits>` from the filename) and fixed text.
-if [ -n "$WANT_TICKET" ]; then
-  T_SLUG="${WANT_TICKET%% *}"; T_PRD="${WANT_TICKET#* }"; T_IDS="${T_PRD#* }"; T_PRD="${T_PRD%% *}"; T_DIR=""
-  [ "$T_IDS" = "$T_PRD" ] && T_IDS=""
-  case "$T_PRD" in
-    docs/prd/PRD.md\#*) T_DIR="$DIR/docs/tickets" ;;
-    docs/*/prd/PRD.md\#*) T_P="${T_PRD#docs/}"; T_P="${T_P%%/*}"; T_DIR="$DIR/docs/$T_P/tickets" ;;
-  esac
-  if [ -n "$T_DIR" ] && [ -d "$T_DIR" ]; then
-    # Fast path: the ticket files the prompt names (a glob per id — no content
-    # scan of the whole tree, which cost ~90 ms on 1.3k tickets); the full
-    # scan only when none of them carries the slug.
-    T_HITS=""
-    if [ -n "$T_IDS" ]; then
-      T_CAND=()
-      for T_I in $T_IDS; do
-        for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && T_CAND+=("$T_F"); done
-      done
-      [ "${#T_CAND[@]}" -gt 0 ] && T_HITS="$(grep -lE "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "${T_CAND[@]}" 2>/dev/null)"
-    fi
-    [ -n "$T_HITS" ] || T_HITS="$(grep -rlE --include='T-*.md' "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "$T_DIR" 2>/dev/null)"
+if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
+  if :; then
     case "$T_HITS" in
-      ''|*$'\n'*) ;;   # none, or ambiguous: fail open
+      ''|*$'\n'*) ;;   # no ticket resolved (fail open above)
       *)
         T_VERDICT="$(awk '
           BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
@@ -874,7 +1016,7 @@ sys.stdout.write(text)
 
     # Rule-text ticket? (feeds B, and C's designer floor)
     M5_TICKET=""
-    if [ -n "$WANT_TICKET" ] && [ -n "$T_DIR" ] && [ -d "$T_DIR" ]; then   # T_HITS was set by the T-1151 lookup above
+    if [ -n "${T_HITS:-}" ]; then   # T_HITS was set by the T-1599 lookup above
       case "${T_HITS:-}" in ''|*$'\n'*) ;; *) [ -f "$T_HITS" ] && M5_TICKET="$T_HITS" ;; esac
     fi
     M5_RULE="$M5_FRULE"

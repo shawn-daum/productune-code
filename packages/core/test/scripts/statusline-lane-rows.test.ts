@@ -106,6 +106,40 @@ beforeEach(() => {
 })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
+describe.skipIf(!PYTHON3)('T-1599: a dispatch that names only its ticket id shows on its lane row', () => {
+  // The real marker writer (prdt-post-dispatch.sh, SubagentStart) reads the
+  // parent transcript's pending Agent call; its `[ctx]` carries `ticket` and a
+  // slug no ticket has (the 2026-11-18 T-1581 shape). The statusline reads the
+  // marker it wrote — never a hand-made marker here.
+  const POST = path.join(CORE, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
+  function dispatchWithCtx(ctx: Record<string, unknown>, agentId: string) {
+    const prompt = `[ctx] ${JSON.stringify(ctx)}\nDo it.`
+    const tp = path.join(root, 'parent.jsonl')
+    fs.writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: `toolu_${agentId}`, name: 'Agent', input: { subagent_type: 'prdt-developer', description: 'd', prompt } }] } }) + '\n')
+    execFileSync('bash', [POST], {
+      input: JSON.stringify({ session_id: 's1', transcript_path: tp, cwd: root, agent_id: agentId, agent_type: 'prdt-developer', hook_event_name: 'SubagentStart' }),
+      encoding: 'utf8', env: { ...process.env, HOME: tmpRoot, PRDT_HOME: prdtHome }, timeout: subprocessTimeout('hook'),
+    })
+  }
+  test('ticket id + a made-up slug: the marker carries the ticket and the lane row shows it working', () => {
+    writePrd([rowA])
+    ticket('T-002', { gate: GATE_A })
+    setStage('build')
+    dispatchWithCtx({ ticket: 'T-002', slug: 'deploy-remote-tag-promote', goal: 'g', dispatch_id: 'd-v01-t002-dev1',
+      prd_path: 'docs/prd/PRD.md#v0.1' }, 'agent-t1599')
+    expect(rows()[1]).toBe('lane: A  0/1 | working T-002(developer)')
+  })
+  test('the same made-up slug with no ticket id: no lane row work (the gate denies this dispatch before spawn)', () => {
+    writePrd([rowA])
+    ticket('T-002', { gate: GATE_A })
+    setStage('build')
+    dispatchWithCtx({ slug: 'deploy-remote-tag-promote', goal: 'g', dispatch_id: 'd-v01-t002-dev1',
+      prd_path: 'docs/prd/PRD.md#v0.1' }, 'agent-t1599b')
+    expect(rows()[1]).not.toContain('working T-002')
+  })
+})
+
 describe.skipIf(!PYTHON3)('statusline lane rows (T-1147)', () => {
   test('R3/R7: a working lane and the 기본 레인 row (T-1514: no 자투리 record) — lane tickets leave the product `working`', () => {
     writePrd([rowA])
