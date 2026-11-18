@@ -347,6 +347,78 @@ describe('whole-suite path through turbo (T-1601)', () => {
   })
 })
 
+describe('the whole-suite rerun never drops a step of the command (T-1601 QA)', () => {
+  const PYG = `
+import importlib.machinery, importlib.util, json, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+a = json.loads(sys.argv[2])
+print(json.dumps(m._track_whole_rerun_ok(a["cmd"], a["wt"], a.get("explicit", False))))
+`
+  const ok = (cmd: string, rootTest: string | null, explicit = false) => {
+    const wt = fs.mkdtempSync(path.join(pkg, 'root-'))
+    fs.writeFileSync(path.join(wt, 'package.json'), JSON.stringify({ scripts: rootTest === null ? {} : { test: rootTest } }))
+    return JSON.parse(
+      execFileSync('python3', ['-I', '-c', PYG, CLI, JSON.stringify({ cmd, wt, explicit })], { encoding: 'utf8' }).trim(),
+    ) as boolean
+  }
+
+  it('the default command over a turbo or vitest-shaped root → eligible', () => {
+    expect(ok('pnpm test', 'turbo run test')).toBe(true)
+    expect(ok('npm test', 'vitest run && node guard.mjs')).toBe(true)
+    expect(ok('turbo run test', 'turbo run test')).toBe(true)
+  })
+
+  it("`--test 'npm test && node -e …exit(3)'` (explicit, or a command that is not the default) → not eligible", () => {
+    const cmd = `npm test && node -e "console.log('E2E-STEP-RAN');process.exit(3)"`
+    expect(ok(cmd, 'turbo run test', true)).toBe(false)
+    expect(ok(cmd, 'turbo run test')).toBe(false)
+    expect(ok('pnpm test', 'turbo run test', true)).toBe(false) // track.test / --test equal to the default text
+  })
+
+  it('a root script of another shape → not eligible', () => {
+    expect(ok('pnpm test', 'turbo run test && node e2e.mjs')).toBe(false)
+    expect(ok('pnpm test', 'vitest run --config vitest.ci.ts')).toBe(false)
+    expect(ok('pnpm test', 'vitest run && vitest run --project e2e')).toBe(false)
+    expect(ok('pnpm test', null)).toBe(false)
+  })
+
+  describe('the failing package script', () => {
+    const text = () =>
+      turboRun({ groups: [timedOutTask('core', ['test/a.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 1 })
+    const withScript = (test: string) => {
+      const d = path.join(pkg, 'packages', 'core')
+      fs.mkdirSync(path.join(d, 'test'), { recursive: true })
+      fs.writeFileSync(path.join(d, 'test', 'a.test.ts'), '')
+      fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'core', scripts: { test } }))
+      return run({ whole: true, first: [1, text()], retries: { 'test/a.test.ts': 0 } }, d)
+    }
+    it.each([
+      'vitest run --project unit && vitest run --project e2e',
+      'vitest run && vitest run --project e2e',
+      'vitest run --config vitest.ci.ts',
+      'vitest run --project unit',
+      'vitest',
+    ])('`%s` → no rerun, blocks', (script) => {
+      const r = withScript(script)
+      expect(r.rc).toBe(1)
+      expect(r.calls).toHaveLength(1)
+    })
+    it('`vitest run` alone → rerun lands', () => {
+      expect(withScript('vitest run').rc).toBe(0)
+    })
+  })
+
+  it('TRACK_RETRY_RULE names both paths', () => {
+    const src = fs.readFileSync(CLI, 'utf8')
+    const rule = src.slice(src.indexOf('TRACK_RETRY_RULE = ('), src.indexOf('_RE_ANSI = '))
+    expect(rule).toContain('Two paths')
+    expect(rule).toContain('whole-suite')
+    expect(rule).toContain('`--test` / `track.test`')
+  })
+})
+
 // The real thing: a scratch package on vitest with the tally reporter, one test that times out on its first
 // run only (a marker file), and one extra exit-code writer per case.
 type Writer = 'none' | 'teardown' | 'setup' | 'config' | 'reporterBefore'

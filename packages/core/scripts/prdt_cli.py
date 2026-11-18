@@ -16797,7 +16797,11 @@ def _track_run_tee(cmd, cwd, label, env=None, timeout=None):
 # merge fails as before. A real failure is never retried away; unknown shape → no retry.
 TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when a relevant-tests run's exit comes from timeout "
                     "deaths and nothing else (`[timeouts] exit 1 is timeout deaths only`), only those files are "
-                    "re-run alone, one at a time, within a total time bound — all green merges, any other failure fails the merge")
+                    "re-run alone, one at a time, within a total time bound — all green merges, any other failure fails the merge. "
+                    "Two paths: the relevant-tests run's own `vitest run <files>` step; and the whole-suite run, only when the "
+                    "command is the default (`pnpm test` / turbo alone — never `--test` / `track.test`) and the root and the "
+                    "failing package's `scripts.test` are `vitest run [&& non-vitest steps]` (no second vitest call, no --config / "
+                    "--project); any other command or script shape is not re-run and blocks")
 _RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -16891,6 +16895,37 @@ def _track_whole_timeout_only(text, rc):
     return failing
 
 
+def _track_script_test(pkg_dir):
+    pj = read_json(Path(pkg_dir) / "package.json")
+    sc = pj.get("scripts") if isinstance(pj, dict) else None
+    t = sc.get("test") if isinstance(sc, dict) else None
+    return t.strip() if isinstance(t, str) else None
+
+
+def _track_vitest_shape_ok(script):
+    """T-1601: `vitest run [&& non-vitest steps]` — the one shape whose rerun-alone loses no step: the first
+    segment is exactly `vitest run` (no --config / --project / file args), and no later segment calls vitest."""
+    if not isinstance(script, str):
+        return False
+    segs = [x.strip() for x in script.split("&&")]
+    if not segs or segs[0] != "vitest run" or any(not x for x in segs):
+        return False
+    return not any(re.search(r"\bvitest\b", x) for x in segs[1:])
+
+
+def _track_whole_rerun_ok(cmd, wt, explicit=False):
+    """T-1601: the whole-suite rerun replaces the command, so it is allowed only when the command IS the default
+    (`<pm> test` or `turbo run test` alone — never `--test` / `track.test`) and the root's `scripts.test` is
+    `turbo run test` alone or the vitest shape. Anything else → no rerun, the merge blocks as before."""
+    if explicit or not isinstance(cmd, str):
+        return False
+    c = cmd.strip()
+    if c != "turbo run test" and c not in ("pnpm test", "yarn test", "npm test"):
+        return False
+    root = _track_script_test(wt)
+    return root == "turbo run test" or _track_vitest_shape_ok(root)
+
+
 _TRACK_RETRY_RULE_SHOWN = []
 TRACK_RETRY_BUDGET_S = 900     # T-1601: the reruns together never take longer than this
 
@@ -16923,7 +16958,8 @@ def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run
         for name, files in found.items():
             cands = [(p, v) for p, v in vitests
                      if (read_json(Path(p) / "package.json") or {}).get("name") == name]
-            if len(cands) != 1 or any(not (Path(cands[0][0]) / f).is_file() for f in files):
+            if len(cands) != 1 or any(not (Path(cands[0][0]) / f).is_file() for f in files) \
+                    or not _track_vitest_shape_ok(_track_script_test(cands[0][0])):
                 return rc
             todo += [(f, cands[0][0], cands[0][1]) for f in files]
             extras += [(c, cands[0][0]) for c in _track_pkg_extra_steps(cands[0][0])]
@@ -18178,7 +18214,7 @@ def cmd_track_merge(args):
             # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
             rc = _track_run_retrying(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv,
                                      vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
-                                     whole=True, log=merge_log)
+                                     whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log)
             ran = f"tests `{test}`"
         else:
             if lane_note:
