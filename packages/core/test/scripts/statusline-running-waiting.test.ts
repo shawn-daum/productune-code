@@ -673,6 +673,7 @@ describe.skipIf(!PYTHON3)('T-682 slice 2 — statusline running/waiting footer s
     try {
       fs.copyFileSync(STATUSLINE_SH, path.join(dir, 'statusline-prdt.sh'))
       fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt-messages.json'), path.join(dir, 'prdt-messages.json')) // the labels
+      fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_lanes.py'), path.join(dir, 'prdt_lanes.py')) // T-1561: the one ticket enumeration
       fs.writeFileSync(path.join(dir, 'prdt_safe_fs.py'), [
         'import importlib.util, os',
         '_s = importlib.util.spec_from_file_location("_real_sfs", os.environ["REAL_SFS"])',
