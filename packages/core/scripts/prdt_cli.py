@@ -6346,6 +6346,7 @@ def cmd_tickets_fmt(args, root):
                 check_violations.append(f"request: {fm['request']!r} is not a request id (R-<digits>)")
             check_violations += ticket_place_problems(fm)  # T-1497
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
+            check_violations += ticket_vercel_deployment_problems(fm)  # T-1581
             effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
@@ -6486,10 +6487,30 @@ def ticket_target_problems(fm, options_text):
     return []
 
 
+VERCEL_DEPLOYMENT_RE = re.compile(r"dpl_[A-Za-z0-9]+", re.ASCII)
+
+
+def ticket_vercel_deployment_problems(fm):
+    """`vercel_deployment:` of one ticket → findings (none when absent). T-1581 (deploy design §2.1): the Vercel
+    deployment id `prdt deploy merge|push|promote` records on a deploy decision — `type: decision` +
+    `place: deploy` only, shape `dpl_<letters/digits>`."""
+    if "vercel_deployment" not in fm:
+        return []
+    v = fm.get("vercel_deployment")
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        return ["vercel_deployment: is for `type: decision` + `place: deploy` only"]
+    if not (isinstance(v, str) and VERCEL_DEPLOYMENT_RE.fullmatch(v.strip())):
+        return [f"vercel_deployment: {v!r} is not a Vercel deployment id (dpl_<letters/digits>)"]
+    return []
+
+
 def _target_git(croot, args, timeout):
-    """(returncode, stdout) of one git run in `croot`; (None, '') when git cannot run or times out."""
+    """(returncode, stdout) of one git run in `croot`; (None, '') when git cannot run or times out.
+    A caller's ALLOW_MAIN_PUSH (the managed pre-push hook's escape) never reaches it (T-1581, QA d-v117-t1581-qa1)."""
+    env = _scrubbed_git_env()
+    env.pop("ALLOW_MAIN_PUSH", None)
     try:
-        r = subprocess.run(["git", "-C", str(croot), *args], env=_scrubbed_git_env(), capture_output=True,
+        r = subprocess.run(["git", "-C", str(croot), *args], env=env, capture_output=True,
                            text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None, ""
@@ -6565,8 +6586,9 @@ def deploy_config(root, product=None):
     if "vercel" in d:
         v = d["vercel"]
         ok = (isinstance(v, dict) and not set(v) - _DEPLOY_VERCEL_KEYS
-              and isinstance(v.get("project"), str) and v["project"].strip()
-              and (v.get("scope") is None or (isinstance(v["scope"], str) and v["scope"].strip())))
+              and isinstance(v.get("project"), str) and DEPLOY_REMOTE_RE.fullmatch(v["project"].strip())
+              and (v.get("scope") is None or (isinstance(v["scope"], str)
+                                              and DEPLOY_REMOTE_RE.fullmatch(v["scope"].strip()))))
         if not ok:
             out["error"] = (f"`deploy.vercel` in {where} is not an object with `project` (a Vercel project name or "
                             f"id) and optionally `scope` (a team slug or id)")
@@ -6617,13 +6639,15 @@ def deploy_config_warnings(root):
 
 
 def _target_tag_on_remote(root, product, croot, tag):
-    """True · False · None (the remote could not be read) — is `tag` on `product`'s deploy remote? No such
-    remote registered → False (nothing shipped there); a malformed deploy config → None (fails closed)."""
+    """True · False · None (the remote could not be read) — is `tag` on `product`'s deploy remote? The default
+    `origin` not registered → False (nothing shipped there); a malformed deploy config, or a `deploy.remote`
+    the config names that is not a registered remote (or not a remote name) → None: cannot check, fails closed
+    (QA d-v117-t1581-qa1)."""
     if deploy_config(root, product)["error"]:
         return None
     remote, err = deploy_remote(root, product)
     if err:
-        return False
+        return None
     rc, _ = _target_git(croot, ["remote", "get-url", remote], 10)
     if rc != 0:
         return False
@@ -15414,7 +15438,8 @@ def wiki_version_edge_warnings(root, st):
 # `parent_ticket` 20 · `related_tickets` 2 · `blocks` 1 · `revises` 1 ·
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
-_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target"}
+_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target",
+                                                        "vercel_deployment"}
 
 
 def _relation_shaped(value):
@@ -19213,9 +19238,15 @@ def _deploy_defaults(code, tree, tag, ref, remote="origin"):
 
 def cmd_deploy(args):
     """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`;
-    `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563)."""
+    `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563); `promote <T-NNN>` → `cmd_deploy_promote` (T-1581)."""
+    # A caller's ALLOW_MAIN_PUSH (the managed pre-push hook's escape) reaches no child of any deploy action:
+    # `_ship_git(main_push=True)` sets it on this command's own main push and its dry run only (T-1581,
+    # QA d-v117-t1581-qa1). Removed, never read.
+    os.environ.pop("ALLOW_MAIN_PUSH", None)
     if args.action in ("merge", "push"):
         return cmd_deploy_ship(args)
+    if args.action == "promote":
+        return cmd_deploy_promote(args)
     root = Path(require_root())
     prods = project_products(root)
     slug = _resource_project_slug(root)
@@ -19486,6 +19517,239 @@ def _ship_tag(croot, act, tid, tag, commit, sent, remote="origin"):
         _ship_after(act, tid, sent, f"tag {tag} push refused ({_ship_tail(p)})", remote=remote)
 
 
+# ── T-1581 slice 2: a Vercel product's deployment id (deploy design §2.1 「Vercel 배포 id 기록」 · 「`promote`」 ·
+# 「Vercel 인증 확인」). The Vercel CLI reads its own login or VERCEL_TOKEN from the environment it inherits; prdt
+# never passes --token and never reads that variable. Of vercel's output prdt keeps only exit codes and the ids of
+# `vercel list --json` (shape read from Vercel CLI 56.4.1 dist/commands/list/index.js: {contextName, deployments:
+# [{id, url, name, state, target, createdAt, buildingAt, ready, creator, meta}], pagination}); every other byte
+# (user name, mail, team, URLs, errors) is discarded, never printed.
+def _vercel_run(argv, cwd, timeout, want_out=False):
+    """(exit code | None on timeout, stdout when `want_out`) of `vercel <argv>`; stderr always discarded."""
+    exe = shutil.which("vercel")
+    if not exe:
+        return 127, ""
+    try:
+        r = subprocess.run([exe, *argv], cwd=str(cwd), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE if want_out else subprocess.DEVNULL, text=True, errors="replace",
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    except (OSError, subprocess.SubprocessError):
+        return 126, ""
+    return r.returncode, (r.stdout or "") if want_out else ""
+
+
+def _vercel_scope(vc):
+    return ["--scope", vc["scope"]] if vc["scope"] else []
+
+
+def _vercel_auth(act, vc, cwd):
+    """Before anything is sent: the Vercel CLI is on PATH and logged in — `vercel whoami` exit code only
+    (its output names the user, contracts §User identity). Refused with what the user sets, never a value."""
+    who = f"team {vc['scope']} / project {vc['project']}" if vc["scope"] else f"project {vc['project']}"
+    tail = ("Set one of: `vercel login` (once per machine) or the VERCEL_TOKEN environment variable in your own "
+            f"shell,\nfor an account with access to {who} — nothing sent")
+    if not shutil.which("vercel"):
+        _ship_die(act, f"vercel (Vercel CLI) not found on PATH.\n{tail}")
+    rc, _ = _vercel_run(["whoami", "--non-interactive", *_vercel_scope(vc)], cwd, _ship_net_s())
+    if rc != 0:
+        why = f"did not answer in {_ship_net_s():g}s" if rc is None else f"exited {rc}"
+        _ship_die(act, f"Vercel CLI is not logged in on this machine (vercel whoami {why}).\n{tail}")
+
+
+def _vercel_lookup(vc, sha, cwd):
+    """(0, ids newest first) of the production deployments of `vc`'s project built from commit `sha`, or
+    (status, None): an exit code, None (timed out) or "unreadable" (stdout is not the `--json` shape)."""
+    rc, out = _vercel_run(["list", vc["project"], "--environment", "production", "--meta", f"githubCommitSha={sha}",
+                           "--json", "--non-interactive", *_vercel_scope(vc)], cwd, _ship_net_s(), want_out=True)
+    if rc != 0:
+        return rc, None
+    try:
+        rows = json.loads(out).get("deployments")
+    except (ValueError, AttributeError):
+        rows = None
+    if not isinstance(rows, list):
+        return "unreadable", None
+    hits = []
+    for d in rows:
+        if not isinstance(d, dict):
+            continue
+        i, meta, at = d.get("id"), d.get("meta"), d.get("createdAt")
+        if isinstance(i, str) and VERCEL_DEPLOYMENT_RE.fullmatch(i) and d.get("target") == "production" \
+                and isinstance(meta, dict) and meta.get("githubCommitSha") == sha:
+            hits.append((at if isinstance(at, (int, float)) and not isinstance(at, bool) else 0, i))
+    return 0, [i for _, i in sorted(hits, reverse=True)]
+
+
+def _vercel_list_fail(vc, st):
+    scope = f" (scope {vc['scope']})" if vc["scope"] else ""
+    what = ("did not answer in time" if st is None else "printed output that is not `--json`"
+            if st == "unreadable" else f"exited {st}")
+    return f"vercel list for project {vc['project']}{scope} {what}"
+
+
+def _vercel_wait_s():
+    """How long a deploy waits for Vercel to show the production deployment: PRDT_DEPLOY_VERCEL_WAIT_S (s),
+    default 300 (a Git-integration deployment takes a while to appear)."""
+    try:
+        v = float(os.environ.get("PRDT_DEPLOY_VERCEL_WAIT_S") or 300)
+    except ValueError:
+        return 300.0
+    return v if 0 <= v < float("inf") else 300.0
+
+
+def _vercel_find(vc, sha, cwd):
+    """(0, newest production deployment id | None after the wait) or (failure status, None); looks every 10 s."""
+    end = time.monotonic() + _vercel_wait_s()
+    while True:
+        st, ids = _vercel_lookup(vc, sha, cwd)
+        if st != 0:
+            return st, None
+        if ids:
+            return 0, ids[0]
+        left = end - time.monotonic()
+        if left <= 0:
+            return 0, None
+        time.sleep(min(10.0, left))
+
+
+def _vercel_write_id(root, path, dep):
+    """Write `vercel_deployment: <dep>` into the decision's frontmatter (after `target:`; an existing line is
+    replaced) → the previous value or None. Every other byte stays."""
+    text = path.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    lines = header.split("\n")
+    close = next((i for i in range(1, len(lines)) if lines[i].startswith("---")), len(lines))
+    line, old = f"vercel_deployment: {dep}", None
+    for i in range(1, close):
+        if lines[i].startswith("vercel_deployment:"):
+            old = lines[i][len("vercel_deployment:"):].strip()
+            if old == dep:
+                return old
+            lines[i] = line
+            break
+    else:
+        at = next((i + 1 for i in range(1, close) if lines[i].startswith("target:")), close)
+        lines.insert(at, line)
+    state_write(root, path, "\n".join(lines) + body, create_dirs=False)
+    return old
+
+
+def _vercel_record(root, tid, path, vc, cwd, commit):
+    """After the tag (merge|push ⑥): record the production deployment Vercel made for main's `commit`. The deploy
+    is done whatever happens here, so nothing exits non-zero; `promote` looks the id up again when it is missing."""
+    again = f"`prdt deploy promote {tid}` looks it up again"
+    st, dep = _vercel_find(vc, commit, cwd)
+    if st != 0:
+        print(f"{_vercel_list_fail(vc, st)} — `vercel_deployment` not written; {again}")
+        return
+    if not dep:
+        print(f"Vercel production deployment for {commit[:8]} not found in {_vercel_wait_s():g}s — "
+              f"`vercel_deployment` not written; {again}")
+        return
+    try:
+        old = _vercel_write_id(root, path, dep)
+    except (OSError, UnicodeError, StateLinkError) as e:
+        print(f"vercel_deployment {dep} (main {commit[:8]}) could not be written to {docs_rel(root, path)} ({e}); {again}")
+        return
+    print(f"vercel_deployment: {dep} (main {commit[:8]})" + (f", was {old}" if old and old != dep else ""))
+
+
+def cmd_deploy_promote(args):
+    """`prdt deploy promote <T-NNN>` (T-1581, deploy design §2.1 「`promote`」 ①–⑦): promote, on a Vercel product,
+    the production deployment that decision shipped — only while `<remote>/main` still holds its target tree.
+    Run only after the user's consent in the session (it changes production); it is never that consent."""
+    act = "promote"
+    root = Path(require_root())
+    if args.ref is not None or args.version is not None or args.at is not None:
+        _ship_die(act, "takes only <T-NNN>, the deploy decision (--ref/--version/--at belong to `record`) — nothing sent")
+    tid = args.product
+    if not (isinstance(tid, str) and TICKET_ID_RE.fullmatch(tid)):
+        _ship_die(act, f"usage: prdt deploy {act} <T-NNN> (the shipped `place: deploy` decision) — nothing sent")
+    found = _ship_decision(root, tid)
+    if not found:
+        _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
+    if len(found) > 1:
+        _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    path, fm = found[0]
+    prods = project_products(root)
+    try:
+        dprod = path.relative_to(root / "docs").parts[0] if prods else None
+    except ValueError:
+        dprod = None
+    remote, rerr = deploy_remote(root, dprod)
+    if rerr:
+        _ship_die(act, f"{rerr} — nothing sent")
+    dc = deploy_config(root, dprod)
+    # ① a deploy decision with a target, of a Vercel product
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        _ship_die(act, f"{tid} is not a `type: decision` + `place: deploy` ticket — nothing sent")
+    tgt = fm.get("target")
+    if not (isinstance(tgt, str) and TARGET_HASH_RE.fullmatch(tgt.strip())):
+        _ship_die(act, f"{tid} records no `target:` commit (7-40 hex) — nothing sent")
+    tgt = tgt.strip()
+    vc = dc["vercel"]
+    if not vc:
+        _ship_die(act, f"promote is for a Vercel product: no `deploy.vercel` in {dc['where']} — nothing sent")
+    # ② already shipped: R1 reads its version tag on the deploy remote
+    chk = place_target_check(root, tgt, only_ticket=tid)
+    if chk["ok"]:
+        _ship_die(act, f"{tid} has not shipped (tag {deploy_tag(root, chk['version'])} is not on {remote}); ship it "
+                       f"with `prdt deploy merge|push {tid}` — nothing sent")
+    if chk["missing"] != "used" or chk["ticket"] != tid:
+        _ship_die(act, f"{chk['fact']} — nothing sent")
+    version = chk["version"]
+    prod, bare = split_line_id(version)
+    croot = product_code_root(root, prod)
+    oid, _why = _target_oid(croot, tgt)
+    tree = _target_tree(croot, oid) if oid else None
+    if not tree:
+        _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
+    # ③ production content now: <remote>/main holds the target tree, so promoting its deployment changes nothing
+    # the user confirmed
+    mo = _ship_remote_heads(croot, act, ["main"], remote=remote).get("main")
+    mtree = _target_tree(croot, mo) if mo else None
+    if mtree != tree:
+        _ship_die(act, f"{tid} targets {tree[:8]}, but {remote}/main holds {mtree[:8] if mtree else 'nothing'}; "
+                       f"promoting it would put other content in production — open a new deploy decision (R1) — "
+                       f"nothing sent")
+    # ④ auth, presence only
+    _vercel_auth(act, vc, croot)
+    # ⑤ the id: recorded (checked again against Vercel) or looked up now and recorded
+    rec = fm.get("vercel_deployment")
+    if rec is not None:
+        dep = rec.strip() if isinstance(rec, str) else ""
+        if not VERCEL_DEPLOYMENT_RE.fullmatch(dep):
+            _ship_die(act, f"{tid} `vercel_deployment:` {safe_label(str(rec))} is not a Vercel deployment id — nothing sent")
+        st, ids = _vercel_lookup(vc, mo, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — nothing sent")
+        if dep not in ids:
+            _ship_die(act, f"{tid} records vercel_deployment {dep}, which is not a production deployment of project "
+                           f"{vc['project']} for main {mo[:8]} — nothing sent")
+    else:
+        st, dep = _vercel_find(vc, mo, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — nothing sent")
+        if not dep:
+            _ship_die(act, f"no Vercel production deployment of project {vc['project']} for main {mo[:8]} found in "
+                           f"{_vercel_wait_s():g}s — nothing sent")
+        try:
+            _vercel_write_id(root, path, dep)
+        except (OSError, UnicodeError, StateLinkError) as e:
+            _ship_die(act, f"could not write vercel_deployment {dep} to {docs_rel(root, path)} ({e}) — nothing sent")
+        print(f"vercel_deployment: {dep} (main {mo[:8]})")
+    # ⑥ promote that deployment (no --yes: a preview is never promoted; ⑤ found production ones only)
+    t = max(_ship_net_s(), 240)
+    rc, _ = _vercel_run(["promote", dep, "--non-interactive", *_vercel_scope(vc)], croot, t)
+    if rc != 0:
+        why = f"did not finish in {t:g}s" if rc is None else f"exited {rc}"
+        _ship_die(act, f"vercel promote {why} — re-run `prdt deploy promote {tid}` (it checks again from the start)")
+    # ⑦
+    print(f"promoted {dep} ({tid}, main {mo[:8]})")
+    print(f"Next: live-verify, then `prdt deploy record{'' if not prod else ' ' + prod} --version {bare}`")
+
+
 def cmd_deploy_ship(args):
     """`prdt deploy merge|push <T-NNN>` — send the commit recorded on that closed `place: deploy` decision."""
     act = args.action
@@ -19510,6 +19774,7 @@ def cmd_deploy_ship(args):
     remote, rerr = deploy_remote(root, dprod)
     if rerr:
         _ship_die(act, f"{rerr} — nothing sent")
+    vc = deploy_config(root, dprod)["vercel"]   # T-1581: a Vercel product records its deployment id
     if fm.get("type") != "decision" or fm.get("place") != "deploy":
         _ship_die(act, f"{tid} is not a `type: decision` + `place: deploy` ticket — nothing sent")
     tgt = fm.get("target")
@@ -19570,6 +19835,13 @@ def cmd_deploy_ship(args):
     specs = [("tag " + tag, f"{final or oid}:refs/tags/{tag}")]
     if act == "push" and not resume:
         specs.insert(0, ("main", f"{oid}:refs/heads/main"))
+    if vc:
+        # T-1581: without Vercel auth and access no id can be recorded, so nothing is sent (design §2.1)
+        _vercel_auth(act, vc, croot)
+        st, _ids = _vercel_lookup(vc, oid, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — check this machine's Vercel account has access to that "
+                           f"team and project — nothing sent")
     _ship_dry_run(croot, act, specs, remote)
     if resume:
         # T-1563 resume: an earlier run landed main (merge or push) and stopped before its tag reached origin
@@ -19653,6 +19925,8 @@ def cmd_deploy_ship(args):
         how = f"merged PR #{n} (main {main_now[:8]})"
     _ship_tag(croot, act, tid, tag, main_now, f"{how}", remote)
     print(f"{tid}: {version} shipped — {how}, tree {tree[:8]}; tag {tag} on {main_now[:8]} pushed")
+    if vc:
+        _vercel_record(root, tid, _path, vc, croot, main_now)
     print(f"Next: live-verify, then `{rec}`")
 
 
@@ -25102,11 +25376,14 @@ def main():
                                       "deploy merge|push <T-NNN> (T-1563): send the `target:` commit of that closed "
                                       "`place: deploy` decision to main (merge = its dev→main PR via "
                                       "`gh pr merge --match-head-commit`; push = `<commit>:refs/heads/main`) and tag "
-                                      "main's commit with the decision folder's version — run only after the user's "
-                                      "deploy consent in the session")
-    p.add_argument("action", choices=("record", "merge", "push"))
+                                      "main's commit with the decision folder's version; a Vercel product (`deploy.vercel`) "
+                                      "records the production deployment id as `vercel_deployment:` on the decision. "
+                                      "deploy promote <T-NNN> (T-1581): promote that shipped decision's recorded Vercel "
+                                      "deployment, only while <remote>/main holds its target tree — run only after the "
+                                      "user's deploy consent in the session")
+    p.add_argument("action", choices=("record", "merge", "push", "promote"))
     p.add_argument("product", nargs="?", metavar="product|T-NNN",
-                   help="record: product name (default: the first product) · merge/push: the deploy decision ticket")
+                   help="record: product name (default: the first product) · merge/push/promote: the deploy decision ticket")
     p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")

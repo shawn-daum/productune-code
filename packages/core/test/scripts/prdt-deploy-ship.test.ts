@@ -785,3 +785,200 @@ describe('prdt deploy remote, product tag, own main push (T-1581)', () => {
     expect(seenQ()).toEqual(['refs/tags/v1.2 none', 'refs/tags/v1.2 none'])
   }, T)
 })
+
+// T-1581 slice 2 (deploy design §2.1 「Vercel 배포 id 기록」 · 「`promote`」 · 「Vercel 인증 확인」) and the two QA
+// d-v117-t1581-qa1 fixes. `vercel` is a stub on PATH (every PATH dir holding a real `vercel` is dropped, so no
+// real Vercel call can happen); its `list --json` prints the shape of Vercel CLI 56.4.1
+// (dist/commands/list/index.js: {contextName, deployments: [{id, url, name, state, target, createdAt, creator,
+// meta}], pagination}), with a production deployment for any `--meta githubCommitSha=<sha>`.
+const VERCEL_STUB = `#!/bin/bash
+set -u
+echo "$*" >> "$VERCEL_STUB_LOG"
+case "$1" in
+  whoami) echo "alice alice@example.com"; exit "\${VERCEL_STUB_AUTH:-0}" ;;
+  list)
+    [ -n "\${VERCEL_STUB_LIST_RC:-}" ] && { echo "Error: team-secret-x not accessible" >&2; exit "$VERCEL_STUB_LIST_RC"; }
+    sha=""; for a in "$@"; do case "$a" in githubCommitSha=*) sha="\${a#githubCommitSha=}" ;; esac; done
+    n=$(cat "$VERCEL_STUB_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$VERCEL_STUB_COUNT"
+    if [ -n "$sha" ] && [ "$n" -gt "\${VERCEL_STUB_LATE:-0}" ] && [ -z "\${VERCEL_STUB_NONE:-}" ]; then
+      s8=\${sha:0:8}
+      printf '{"contextName":"acme","deployments":[{"id":"dpl_new%s","url":"m-new.vercel.app","state":"READY","target":"production","createdAt":200,"creator":{"uid":"u1","username":"alice"},"meta":{"githubCommitSha":"%s"}},{"id":"dpl_old%s","url":"m-old.vercel.app","state":"READY","target":"production","createdAt":100,"creator":{"uid":"u1","username":"alice"},"meta":{"githubCommitSha":"%s"}}],"pagination":null}\\n' "$s8" "$sha" "$s8" "$sha"
+    else
+      printf '{"deployments":[],"pagination":null,"contextName":"acme"}\\n'
+    fi ;;
+  promote) echo "promoting for alice"; exit "\${VERCEL_STUB_PROMOTE_RC:-0}" ;;
+  *) exit 2 ;;
+esac
+`
+const NO_VERCEL_PATH = (process.env.PATH ?? '').split(':').filter(d => d && !fs.existsSync(path.join(d, 'vercel'))).join(':')
+
+describe('prdt deploy promote, Vercel deployment id, QA fixes (T-1581 slice 2)', () => {
+  const vsetup = (o: { stub?: boolean; vercel?: unknown } = {}) => {
+    const p = setup()
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {},
+      deploy: { vercel: o.vercel ?? { project: 'minigame', scope: 'acme' } } }) + '\n')
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const vlog = path.join(p.tmp, 'vercel.log'); fs.writeFileSync(vlog, '')
+    if (o.stub !== false) fs.writeFileSync(path.join(p.bin, 'vercel'), VERCEL_STUB, { mode: 0o755 })
+    const env = { PATH: `${p.bin}:${NO_VERCEL_PATH}`, VERCEL_STUB_LOG: vlog, VERCEL_STUB_COUNT: path.join(p.tmp, 'vercel.count'),
+      PRDT_DEPLOY_VERCEL_WAIT_S: '0' }
+    const run = (args: string[], extra: Record<string, string> = {}) => cli(p, args, { ...env, ...extra })
+    const vcalls = () => fs.readFileSync(vlog, 'utf8').split('\n').filter(Boolean)
+    const decision = () => fs.readFileSync(path.join(p.root, 'docs/home/tickets/v1.2/T-9.md'), 'utf8')
+    return { p, run, vcalls, decision }
+  }
+
+  test('QA fix 1: a caller-set ALLOW_MAIN_PUSH reaches no git call of prdt deploy push · merge · record but its own main push and dry run', () => {
+    const realGit = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    expect(realGit).not.toBe('')
+    for (const act of ['push', 'merge']) {
+      const p = setup()
+      p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+      p.put('docs/home/DEPLOY.md', '---\nname: home\n---\n\n# Deploy\n')
+      // a PATH git logging ALLOW_MAIN_PUSH for each top-level call (calls git makes itself — remote helper,
+      // receive-pack — carry the marker and are not logged)
+      const wbin = path.join(p.tmp, 'wbin'); fs.mkdirSync(wbin)
+      const glog = path.join(p.tmp, 'git-env.log'); fs.writeFileSync(glog, '')
+      fs.writeFileSync(path.join(wbin, 'git'), `#!/bin/bash\nif [ -z "\${GITWRAP_IN:-}" ]; then printf '%s | %s\\n' "\${ALLOW_MAIN_PUSH-unset}" "$*" >> '${glog}'; fi\n` +
+        `export GITWRAP_IN=1\nexec '${realGit}' "$@"\n`, { mode: 0o755 })
+      const env = { ALLOW_MAIN_PUSH: '1', PATH: `${wbin}:${p.bin}:${process.env.PATH}` }
+      const r = cli(p, ['deploy', act, 'T-9'], env)
+      expect(r.err).toBe('')
+      expect(r.code).toBe(0)
+      expect(cli(p, ['deploy', 'record'], env).code).toBe(0)
+      const rows = fs.readFileSync(glog, 'utf8').split('\n').filter(Boolean)
+      expect(rows.length).toBeGreaterThan(15)
+      const mainPush = (row: string) => / push .*:refs\/heads\/main$/.test(row)
+      for (const row of rows) expect(row, row).toMatch(mainPush(row) ? /^1 \| / : /^unset \| /)
+      expect(rows.filter(mainPush)).toHaveLength(act === 'push' ? 2 : 0)
+    }
+  }, T)
+
+  test('QA fix 2: R1 with an explicit deploy.remote that is not registered reads as cannot-check — check-place refuses, never passes', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', p.dev]).code).toBe(0)
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'nope' } }) + '\n')
+    const r = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--target', p.dev, '--json'])
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'remote-unreadable', ticket: 'T-9' })
+  }, T)
+
+  test('push on a Vercel product: auth by exit code only, then after the tag writes vercel_deployment (newest production deployment of main), printing id + sha8 only', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const r = run(['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(r.out).toContain(`vercel_deployment: ${id} (main ${p.dev.slice(0, 8)})`)
+    expect(r.out).not.toMatch(/alice|example\.com|dpl_old|vercel\.app/)
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: ${id}$`, 'm'))
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+    const calls = vcalls()
+    expect(calls[0]).toBe('whoami --non-interactive --scope acme')
+    expect(calls.slice(1)).toEqual(Array(2).fill(`list minigame --environment production --meta githubCommitSha=${p.dev} --json --non-interactive --scope acme`))
+    expect(calls.join('\n')).not.toContain('--token')
+    // fmt --check accepts the written key
+    expect(cli(p, ['tickets', 'fmt', 'T-9', '--check']).out).not.toContain('vercel_deployment')
+  }, T)
+
+  test('merge on a Vercel product records the deployment of the merge commit; a deployment that appears late is waited for', () => {
+    const { p, run, decision } = vsetup()
+    const r = run(['deploy', 'merge', 'T-9'], { PRDT_DEPLOY_VERCEL_WAIT_S: '3', VERCEL_STUB_LATE: '2' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const main = remoteRef(p, 'refs/heads/main')!
+    expect(main).not.toBe(p.dev)
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: dpl_new${main.slice(0, 8)}$`, 'm'))
+  }, T)
+
+  test('missing Vercel auth or CLI, or no team access, refuses before anything is sent, naming what the user sets and never a value', () => {
+    for (const [extra, want, stub] of [
+      [{ VERCEL_STUB_AUTH: '1' }, 'Vercel CLI is not logged in on this machine (vercel whoami exited 1)', true],
+      [{}, 'vercel (Vercel CLI) not found on PATH', false],
+    ] as const) {
+      const { p, run, vcalls } = vsetup({ stub })
+      const before = remoteRefs(p)
+      for (const act of ['push', 'merge']) {
+        const r = run(['deploy', act, 'T-9'], extra)
+        expect(r.code).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('`vercel login` (once per machine) or the VERCEL_TOKEN environment variable in your own shell')
+        expect(r.err).toContain('team acme / project minigame — nothing sent')
+        expect(r.err).not.toMatch(/alice|example\.com/)
+        expect(remoteRefs(p)).toBe(before)
+        expect(pushedUrls(p)).toEqual([])
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+      }
+      if (stub) expect(vcalls().every(c => c.startsWith('whoami '))).toBe(true)
+    }
+    const { p, run } = vsetup()
+    const before = remoteRefs(p)
+    const r = run(['deploy', 'push', 'T-9'], { VERCEL_STUB_LIST_RC: '1' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('vercel list for project minigame (scope acme) exited 1 — check this machine\'s Vercel account has access to that team and project — nothing sent')
+    expect(r.err).not.toContain('team-secret-x')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('deployment not found in time: the deploy still exits 0 without the key; promote looks it up, writes it and promotes exactly it', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const r = run(['deploy', 'push', 'T-9'], { VERCEL_STUB_NONE: '1' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain(`Vercel production deployment for ${p.dev.slice(0, 8)} not found in 0s — \`vercel_deployment\` not written; \`prdt deploy promote T-9\` looks it up again`)
+    expect(decision()).not.toContain('vercel_deployment')
+    const miss = run(['deploy', 'promote', 'T-9'], { VERCEL_STUB_NONE: '1' })
+    expect(miss.code).not.toBe(0)
+    expect(miss.err).toContain('nothing sent')
+    expect(vcalls().some(c => c.startsWith('promote'))).toBe(false)
+    const ok = run(['deploy', 'promote', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(ok.code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(decision()).toMatch(new RegExp(`^vercel_deployment: ${id}$`, 'm'))
+    expect(ok.out).toContain(`promoted ${id} (T-9, main ${p.dev.slice(0, 8)})`)
+    expect(ok.out).toContain('Next: live-verify, then `prdt deploy record --version v1.2`')
+    expect(ok.out).not.toMatch(/alice|vercel\.app/)
+    expect(vcalls().filter(c => c.startsWith('promote'))).toEqual([`promote ${id} --non-interactive --scope acme`])
+    expect(vcalls().join('\n')).not.toContain('--token')
+    // the recorded id is checked again, then promoted
+    const again = run(['deploy', 'promote', 'T-9'])
+    expect(again.code).toBe(0)
+    expect(vcalls().filter(c => c.startsWith('promote'))).toHaveLength(2)
+  }, T)
+
+  test('promote refuses, promoting nothing: not shipped yet, not a Vercel product, main holds other content, a recorded id that is not main\'s production deployment, no auth, vercel promote failing', () => {
+    const { p, run, vcalls, decision } = vsetup()
+    const promotes = () => vcalls().filter(c => c.startsWith('promote')).length
+    const fail = (want: string, extra: Record<string, string> = {}) => {
+      const r = run(['deploy', 'promote', 'T-9'], extra)
+      expect(r.code, want).not.toBe(0)
+      expect(r.err).toContain(want)
+      expect(r.err).not.toMatch(/alice|example\.com|team-secret-x/)
+      return r
+    }
+    fail('T-9 has not shipped (tag v1.2 is not on origin); ship it with `prdt deploy merge|push T-9` — nothing sent')
+    expect(run(['deploy', 'push', 'T-9']).code).toBe(0)
+    const id = `dpl_new${p.dev.slice(0, 8)}`
+    expect(decision()).toContain(`vercel_deployment: ${id}`)
+    fail('Vercel CLI is not logged in on this machine', { VERCEL_STUB_AUTH: '1' })
+    fail('vercel promote exited 1', { VERCEL_STUB_PROMOTE_RC: '1' })
+    expect(promotes()).toBe(1)
+    const n = promotes()
+    // a recorded id that the lookup does not return for main's commit
+    const path9 = path.join(p.root, 'docs/home/tickets/v1.2/T-9.md')
+    fs.writeFileSync(path9, decision().replace(id, 'dpl_other1'))
+    fail(`T-9 records vercel_deployment dpl_other1, which is not a production deployment of project minigame for main ${p.dev.slice(0, 8)} — nothing sent`)
+    fs.writeFileSync(path9, decision().replace('dpl_other1', id))
+    // main moved on to other content: promoting T-9's deployment would put other content in production
+    git(p.root, ['checkout', '-q', 'main']); git(p.root, ['reset', '-q', '--hard', p.dev]); p.put('hot.txt', 'x')
+    git(p.root, ['add', 'hot.txt']); git(p.root, ['commit', '-q', '-m', 'hot']); gp(p, ['push', '-q', 'origin', 'main'])
+    fail(`T-9 targets ${tree(p, p.dev).slice(0, 8)}, but origin/main holds ${tree(p, 'refs/heads/main').slice(0, 8)}; promoting it would put other content in production — open a new deploy decision (R1) — nothing sent`)
+    expect(promotes()).toBe(n)
+    // not a Vercel product
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
+    fail('promote is for a Vercel product: no `deploy.vercel` in .prdt/config.json — nothing sent')
+    expect(promotes()).toBe(n)
+  }, T)
+})
