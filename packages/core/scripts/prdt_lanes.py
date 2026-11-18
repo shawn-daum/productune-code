@@ -355,6 +355,64 @@ def resolve_docs_ref(root, rel, product=None):
     return f"docs/{DOCS_SHARED}/{tail}"
 
 
+# THE TICKET-FILE ENUMERATION (T-1561) — the ONE place that decides which ticket md files exist.
+# `prdt schedule`, the statusline and the viewer all take their file set from here
+# (`scan_tickets` for rows, `ticket_listing` for the two display screens); none of them lists a
+# ticket directory itself (T-1514 and T-1518 each patched one screen's own listing).
+#   1. Homes: every product's `docs/<p>/tickets/` plus `docs/_shared/tickets/` (legacy layout:
+#      `docs/tickets/`); a home that is a link to a directory is followed (it is the project's own).
+#   2. Below a home, a file counts iff it is named `T-*.md`, at any depth.
+#   3. SYMLINKS: a link to a file and a link to a directory are FOLLOWED (a linked directory is
+#      walked, a directory visited twice is skipped, so a loop ends) iff the link's real target is
+#      inside the project's `docs/` tree; a broken link or one pointing elsewhere is not a ticket
+#      file, on every screen (the viewer's containment rule, now the schedule's and statusline's).
+#   4. A file reached by two spellings (a link beside its target) is listed once per spelling —
+#      the first spelling of an id wins (`_schedule_tickets`), as for any second file of one id.
+# Without python the three screens cannot ask: see `ticket_listing` consumers (statusline and
+# viewer show no tickets; never a second listing).
+def _docs_bases(root):
+    base = os.path.join(str(root), "docs")
+    return tuple({os.path.realpath(base), os.path.join(os.path.realpath(str(root)), "docs")})
+
+
+def _under(real, bases):
+    return any(real == b or real.startswith(b + os.sep) for b in bases)
+
+
+def ticket_files(root, tdir):
+    """Sorted Paths of the `T-*.md` files under `tdir` (enumeration rule above)."""
+    bases = _docs_bases(root)
+    out = []
+    seen = set()
+    stack = [str(tdir)]
+    while stack:
+        d = stack.pop()
+        try:
+            real_d = os.path.realpath(d)
+            if real_d in seen:
+                continue
+            seen.add(real_d)
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    real = os.path.realpath(e.path)
+                    if not _under(real, bases) or not os.path.exists(real):
+                        continue
+                    is_dir, is_file = os.path.isdir(real), os.path.isfile(real)
+                else:
+                    is_dir, is_file = e.is_dir(follow_symlinks=False), e.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(e.path)
+            elif is_file and e.name.startswith("T-") and e.name.endswith(".md"):
+                out.append(Path(e.path))
+    return sorted(out)
+
+
 def scan_tickets(root):
     """Yield (dict, path, problems[]) per ticket md. Enum violations reported, row still listed.
 
@@ -377,7 +435,7 @@ def _scan_ticket_dir(root, tdir, lines, prefix):
     # `Path.relative_to` walks the parents per file (~40% of this scan on ~1300 tickets);
     # a prefix slice is the same string, `relative_to` stays as the fallback.
     root_prefix = str(root) + os.sep
-    for p in sorted(tdir.rglob("T-*.md")):
+    for p in ticket_files(root, tdir):
         fm, _ = parse_frontmatter(p)
         version = p.parent.name
         # An added line's ticket sits in `docs/tickets/<line>/<version>/` — its
@@ -1188,6 +1246,10 @@ def is_lane_record(row):
     return not (isinstance(lane, str) and lane.strip())
 
 
+def _is_work_row(r):
+    return r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r)
+
+
 def work_ticket_paths(root):
     """T-1518: sorted root-relative paths (a scan_tickets row's `path`) of the ticket md files this module
     counts as work — the first file per id (`_schedule_tickets`), status open|done, not a 자투리 record,
@@ -1195,8 +1257,24 @@ def work_ticket_paths(root):
     The statusline and the viewer count a file iff its path is listed: they read no `id:` and no `lane:`,
     so a file whose id differs from its name, a missing or odd id, a BOM or a second file of one id are
     judged here once, as the schedule judges them."""
-    return sorted(r["path"] for r, _p in _schedule_tickets(root).values()
-                  if r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r))
+    return sorted(r["path"] for r, _p in _schedule_tickets(root).values() if _is_work_row(r))
+
+
+def ticket_listing(root):
+    """T-1561: the ONE ticket-file list the statusline and the viewer read (see THE TICKET-FILE
+    ENUMERATION above) — every file `scan_tickets` found, in its order, as
+    {path (root-relative), id, status, line (None = home | a line / non-first product name),
+    bucket (the version dir name: `v1.17`, `backlog`), version (as a scan row carries it),
+    work (bool: `work_ticket_paths` would list it)}. A second file of an id is listed too, work False."""
+    out, first = [], set()
+    for r, _p, _probs in scan_tickets(Path(root)):
+        shadow = r["id"] in first
+        first.add(r["id"])
+        line, _, bucket = r["version"].rpartition("/")
+        out.append({"path": r["path"], "id": r["id"], "status": r["status"], "line": line or None,
+                    "bucket": bucket, "version": r["version"],
+                    "work": (not shadow) and _is_work_row(r)})
+    return out
 
 
 def _lane_layout(tickets, version, records):

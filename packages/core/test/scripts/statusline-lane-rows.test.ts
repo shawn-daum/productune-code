@@ -397,7 +397,8 @@ describe.skipIf(!PYTHON3)('statusline lane rows (T-1147)', () => {
     })).replace(/\n$/, '').split('\n')
     expect(out).toHaveLength(3)
     expect(out[0]).not.toContain('working')
-    expect(out[1]).toBe('lane: 기본 레인  0/2 | working T-001(developer) T-009(developer)')
+    // T-1561: a prdt_lanes without `ticket_listing` = no enumeration → no ticket facts (0/0), never the statusline's own listing
+    expect(out[1]).toBe('lane: 기본 레인  0/0 | working T-001(developer) T-009(developer)')
     expect(out[2]).toBe('decision 0 | request 0')
   })
 

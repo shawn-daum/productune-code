@@ -167,41 +167,29 @@ function ticketLite(doc) {
 }
 
 /**
+ * T-1561: the ticket files this viewer shows come from `prdt_lanes.ticket_listing` (the ONE enumeration: homes,
+ * `_shared`, the symlink rule) — this module lists no ticket directory. `listing` = that result (collect passes
+ * one for all lines); omitted = asked here. No python3 / module → `null` (see `collectTicketListing`).
  * @returns {{ included: Array, omitted: Array<{bucket:string, count:number, bytes:number, tickets:Array, bodies:Record<string,string>}> }}
  */
-export function collectTickets(repoRoot, currentVersion, { line = null, exclude = [], layout = createDocsLayout(repoRoot) } = {}) {
-  // T-961: an added release line's tickets sit under `docs/tickets/<line>/`;
-  // the home line's own read skips those line directories (`exclude`).
-  // T-1104: in the product layout the roots are the product's `tickets/` and
-  // the shared backlog (`docs/_shared/tickets/`, which holds only `backlog/`
-  // for the home line); the same bucket name in both merges (product first).
-  const roots = layout.layout === 'product'
-    ? [layout.dir('tickets'), ...(line ? [] : [path.join(repoRoot, 'docs', '_shared', 'tickets')])]
-    : [layout.dir('tickets')]
-  // T-746: a project with no ticket yet has no docs/tickets at all — zero
-  // tickets, never an ENOENT that leaves the viewer ungenerated.
-  /** @type {Map<string, string[]>} bucket → bucket dirs (product first) */
-  const bucketDirsByName = new Map()
-  for (const r of roots) {
-    // T-1108: a product layout holds an added product's tickets in `docs/<product>/tickets/` itself, no `<line>/` level.
-    const ticketsRoot = path.join(r, ...(line && layout.layout !== 'product' ? [line] : []))
-    if (!containedDir(repoRoot, ticketsRoot)) continue
-    for (const e of fs.readdirSync(ticketsRoot, { withFileTypes: true })) {
-      if (!(e.isDirectory() || e.isSymbolicLink()) || exclude.includes(e.name)) continue
-      if (!containedDir(repoRoot, path.join(ticketsRoot, e.name))) continue
-      if (!bucketDirsByName.has(e.name)) bucketDirsByName.set(e.name, [])
-      bucketDirsByName.get(e.name).push(path.join(ticketsRoot, e.name))
-    }
+export function collectTickets(repoRoot, currentVersion, { line = null, listing = undefined } = {}) {
+  if (listing === undefined) listing = collectTicketListing(repoRoot)
+  /** @type {Map<string, string[]>} bucket → ticket files, listing order */
+  const filesByBucket = new Map()
+  for (const x of listing || []) {
+    if ((x.line || null) !== (line || null)) continue
+    const abs = path.join(repoRoot, x.path)
+    // The viewer reads only what resolves under `docs/` (T-912); a file the listing names that does not is not shown.
+    if (!containedFile(repoRoot, abs)) continue
+    if (!filesByBucket.has(x.bucket)) filesByBucket.set(x.bucket, [])
+    filesByBucket.get(x.bucket).push(abs)
   }
-  const bucketNames = [...bucketDirsByName.keys()].sort()
+  const bucketNames = [...filesByBucket.keys()].sort()
 
   const included = []
   const omitted = []
   for (const bucket of bucketNames) {
-    const files = []
-    for (const bucketDir of bucketDirsByName.get(bucket)) {
-      for (const f of listContainedFiles(repoRoot, bucketDir, (n) => /^T-.+\.md$/.test(n))) files.push(path.join(bucketDir, f))
-    }
+    const files = filesByBucket.get(bucket)
     const isCurrent = sameVersion(bucket, currentVersion) || bucket === 'backlog'
     if (isCurrent) {
       for (const filePath of files) {
@@ -778,23 +766,35 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
 }
 
 /**
- * T-1518: the ticket FILES the schedule counts as work — `prdt_lanes.work_ticket_paths` (the ONE judge: first file
- * per id, open|done, not a 자투리 record), as repo-relative paths. The viewer reads no `lane:` and no id for this; it
- * counts a ticket only when its `rel` is listed. Without python3 or the module nothing can be asked: `null`, nothing
- * is excluded (a 자투리 record ticket then counts, above the schedule; the statusline falls back the same way).
+ * T-1561: the ONE ticket-file list — `prdt_lanes.ticket_listing` (every file the enumeration found, each with `line`,
+ * `bucket` and `work`). This module walks no ticket directory; the statusline reads the same function. FALLBACK:
+ * without python3 or the module nothing can be asked → `null`: the viewer then shows NO tickets (a warning goes to
+ * stderr), never a second listing that could disagree with the schedule and the statusline.
+ * @returns {Array<{path:string, id:string, status:string|null, line:string|null, bucket:string, version:string, work:boolean}> | null}
+ */
+export function collectTicketListing(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  const warn = () => { process.stderr.write('prdt viewer: python3 ticket enumeration unavailable — tickets not listed\n'); return null }
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return warn()
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.ticket_listing(sys.argv[1])))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env, maxBuffer: 64 * 1024 * 1024 })
+    if (r.status !== 0) return warn()
+    const rows = JSON.parse(r.stdout)
+    return Array.isArray(rows) ? rows.filter((x) => x && typeof x.path === 'string' && typeof x.bucket === 'string') : warn()
+  } catch {
+    return warn()
+  }
+}
+
+/**
+ * T-1518: the ticket FILES the schedule counts as work — the `work` entries of the one listing, as repo-relative
+ * paths. The viewer reads no `lane:` and no id for this; it counts a ticket only when its `rel` is listed. `null`
+ * (no python3) = nothing is listed at all (T-1561), so nothing is counted either.
  * @returns {string[] | null}
  */
-export function collectWorkPaths(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
-  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return null
-  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.work_ticket_paths(sys.argv[1])))'
-  try {
-    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
-    if (r.status !== 0) return null
-    const paths = JSON.parse(r.stdout)
-    return Array.isArray(paths) ? paths.filter((x) => typeof x === 'string') : null
-  } catch {
-    return null
-  }
+export function collectWorkPaths(repoRoot, { scriptsDir, listing } = {}) {
+  const rows = listing === undefined ? collectTicketListing(repoRoot, scriptsDir ? { scriptsDir } : {}) : listing
+  return rows ? rows.filter((x) => x.work).map((x) => x.path).sort() : null
 }
 
 /**
@@ -1003,6 +1003,8 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
   const lineNames = collectLineNames(repoRoot)
   const cfg = readConfig(repoRoot)
   const layout = createDocsLayout(repoRoot)
+  // T-1561: ONE ticket-file listing for the home and every line.
+  const ticketListing = collectTicketListing(repoRoot)
   // T-961: one entry per added release line; [] = single-line, every other
   // field exactly as before.
   const homeEnv = collectEnv(repoRoot, homeEnvDir(repoRoot, cfg))
@@ -1015,7 +1017,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
       stage,
       version,
       prd,
-      tickets: collectTickets(repoRoot, version, { line: name, layout: lineLayout }),
+      tickets: collectTickets(repoRoot, version, { line: name, listing: ticketListing }),
       lanes: collectLanes(repoRoot, name),
       schedule: collectSchedule(repoRoot, name),
       stageHistory: collectStageHistory(repoRoot, name),
@@ -1038,10 +1040,10 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     // T-1104: how this project's docs/ is laid out — render maps As-Is paths and links through it.
     docsLayout: layout,
     prd: homePrd,
-    tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
+    tickets: collectTickets(repoRoot, currentVersion, { listing: ticketListing }),
     lanes: collectLanes(repoRoot),
     schedule: collectSchedule(repoRoot),
-    workPaths: collectWorkPaths(repoRoot),
+    workPaths: collectWorkPaths(repoRoot, { listing: ticketListing }),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
     wiki: collectWiki(repoRoot, layout),
