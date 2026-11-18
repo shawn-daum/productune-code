@@ -16750,27 +16750,45 @@ def _track_run(cmd, cwd, label, env=None):
     return r.returncode
 
 
-def _track_run_tee(cmd, cwd, label, env=None):
+def _track_run_tee(cmd, cwd, label, env=None, timeout=None):
     """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
-    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end."""
+    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end.
+    `timeout` (T-1601, seconds): the run's whole process group is killed when it passes, rc 124."""
+    import signal, threading
     print(f"{label}: {cmd}", flush=True)
     bash = shutil.which("bash")
     argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
     tail = collections.deque(maxlen=5000)
     p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                         text=True, errors="replace")
-    for line in p.stdout:
-        sys.stderr.write(line)
-        sys.stderr.flush()
-        tail.append(line)
-    return p.wait(), "".join(tail)
+                         text=True, errors="replace", start_new_session=timeout is not None)
+    hit = []
+
+    def _kill():
+        hit.append(1)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    timer = threading.Timer(max(0.0, timeout), _kill) if timeout is not None else None
+    if timer:
+        timer.start()
+    try:
+        for line in p.stdout:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            tail.append(line)
+        rc = p.wait()
+    finally:
+        if timer:
+            timer.cancel()
+    return (124 if hit else rc), "".join(tail)
 
 
 # T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
 # by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
-# alone). Only the relevant-tests path's own `vitest run <files>` step is eligible (never --test, track.test,
-# a whole-suite command — the whole-package fallback's bare `vitest run` included — or a package's extra
-# steps): the caller passes the files the step named (`selected`), and every failed file must be one of them. The positive signal is the run's LAST line,
+# alone). Eligible: the relevant-tests path's own `vitest run <files>` step (never a package's extra steps or
+# the whole-package fallback's bare `vitest run`): the caller passes the files the step named (`selected`),
+# and every failed file must be one of them; and (T-1601, below) the whole-suite turbo run. The positive signal is the run's LAST line,
 # `[timeouts] exit 1 is timeout deaths only — …` (scripts/vitest-timeout-tally.ts), which the reporter prints
 # only after every globalSetup verdict (T-450 / T-703 / T-846) has run and nothing but vitest's timeout
 # failures set the exit code. With it, exit 1, exactly one tally / totals block, and vitest's
@@ -16779,7 +16797,7 @@ def _track_run_tee(cmd, cwd, label, env=None):
 # merge fails as before. A real failure is never retried away; unknown shape → no retry.
 TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when a relevant-tests run's exit comes from timeout "
                     "deaths and nothing else (`[timeouts] exit 1 is timeout deaths only`), only those files are "
-                    "re-run, one at a time — all green merges, any other failure fails the merge")
+                    "re-run alone, one at a time, within a total time bound — all green merges, any other failure fails the merge")
 _RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -16823,36 +16841,136 @@ def _track_timeout_only_files(text, rc):
     return files
 
 
+# T-1601 — the whole-suite path. A merge that closes a gate lane, `--full` or `--test` runs the package's whole
+# test command, which is `pnpm test` → `turbo run test`: every line carries `<pkg>:test: `, pnpm adds an
+# `ELIFECYCLE` line, turbo ends with a task summary — so the T-1577 shape check (reporter line last, unprefixed)
+# never matched, and `_track_run` kept no output at all: those merges were never retried. The same rule now
+# reads that shape: each package's lines are judged on their own, every package that failed must be
+# timeout-only, and turbo's `Failed:` list must be exactly those packages; `Tasks: S successful, T total` with
+# S + failed < T means turbo cancelled or never started a task, whose tests did not run → no retry. A
+# package's own steps after `vitest run && …` (the schema guard) never ran when vitest failed: they run after
+# the reruns pass.
+_RE_TASK_LINE = re.compile(r"^(\S+):test: ?(.*)$")
+_RE_TURBO_TASKS = re.compile(r"^\s*Tasks:\s+(\d+) successful, (\d+) total\s*$", re.M)
+_RE_TURBO_FAILED = re.compile(r"^\s*Failed:\s+(\S.*?)\s*$", re.M)
+_RE_TASK_FAILURE_SIGN = re.compile(r"^\s*(?:Test Files|Tests)\s+\d+ failed|^\s*ELIFECYCLE|^\[timeouts\] exit ", re.M)
+
+
+def _track_whole_timeout_only(text, rc):
+    """{package name: [failed files]} when a whole-suite turbo run failed by timeout deaths alone, else None."""
+    text = _RE_ANSI.sub("", text or "")
+    if rc != 1:
+        return None
+    groups = {}
+    for ln in text.splitlines():
+        m = _RE_TASK_LINE.match(ln)
+        if m:
+            groups.setdefault(m.group(1), []).append(m.group(2))
+    failing = {}
+    for name, lines in groups.items():
+        if not _RE_TASK_FAILURE_SIGN.search("\n".join(lines)):
+            continue
+        # pnpm prints its ELIFECYCLE line after the reporter's exit line; nothing else may follow it
+        kept = [ln for ln in lines if ln.strip()]
+        while kept and kept[-1].lstrip().startswith("ELIFECYCLE"):
+            kept.pop()
+        files = _track_timeout_only_files("\n".join(kept), 1)
+        if not files:
+            return None
+        failing[name] = files
+    if not failing:
+        return None
+    tm, fm = _RE_TURBO_TASKS.findall(text), _RE_TURBO_FAILED.findall(text)
+    if len(tm) != 1 or len(fm) != 1:
+        return None
+    failed = [x.strip() for x in fm[0].split(",") if x.strip()]
+    if sorted(failed) != sorted(f"{n}#test" for n in failing):
+        return None
+    if int(tm[0][0]) + len(failed) != int(tm[0][1]):
+        return None
+    return failing
+
+
 _TRACK_RETRY_RULE_SHOWN = []
+TRACK_RETRY_BUDGET_S = 900     # T-1601: the reruns together never take longer than this
 
 
-def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=()):
+def _track_load_text():
+    try:
+        return f"load {os.getloadavg()[0]:.1f}/{os.cpu_count() or '?'} cpus"
+    except (OSError, AttributeError):
+        return "load unknown"
+
+
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=(),
+                        whole=False, log=None, budget_s=None, clock=None, load=_track_load_text):
     """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against;
     `selected` = the test files `cmd` names, relative to its package — empty (a bare `vitest run`, the
-    whole package) → never retried. Returns the exit code the merge decides on."""
+    whole package) → never retried. `whole` (T-1601) = `cmd` is the whole-suite command: its turbo output
+    is read per package instead. Every rerun line goes to `say` and `log` (the merge log). Returns the exit
+    code the merge decides on."""
+    import time
+    clock = clock or time.monotonic
+    budget_s = TRACK_RETRY_BUDGET_S if budget_s is None else budget_s
     rc, text = runner(cmd, cwd, label, env)
     if rc == 0:
         return 0
-    files = _track_timeout_only_files(text, rc)
-    named = {Path(f).as_posix() for f in selected}
-    if not files or not named or any(Path(f).as_posix() not in named for f in files):
-        return rc
-    todo = []
-    for f in files:
-        hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
-        if hit is None:
+    todo, extras = [], []
+    if whole:
+        found = _track_whole_timeout_only(text, rc)
+        if not found:
             return rc
-        todo.append((f, hit[0], hit[1]))
+        for name, files in found.items():
+            cands = [(p, v) for p, v in vitests
+                     if (read_json(Path(p) / "package.json") or {}).get("name") == name]
+            if len(cands) != 1 or any(not (Path(cands[0][0]) / f).is_file() for f in files):
+                return rc
+            todo += [(f, cands[0][0], cands[0][1]) for f in files]
+            extras += [(c, cands[0][0]) for c in _track_pkg_extra_steps(cands[0][0])]
+    else:
+        files = _track_timeout_only_files(text, rc)
+        named = {Path(f).as_posix() for f in selected}
+        if not files or not named or any(Path(f).as_posix() not in named for f in files):
+            return rc
+        for f in files:
+            hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
+            if hit is None:
+                return rc
+            todo.append((f, hit[0], hit[1]))
+
+    def emit(line):
+        say(line)
+        if log:
+            log(line)
     if not _TRACK_RETRY_RULE_SHOWN:
         _TRACK_RETRY_RULE_SHOWN.append(1)
         say(f"retry rule: {TRACK_RETRY_RULE}")
-    say(f"timeout deaths only — re-running {len(todo)} file(s) alone: {', '.join(f for f, _p, _v in todo)}")
+    emit(f"timeout deaths only — re-running {len(todo)} file(s) alone, one at a time, within {budget_s:g} s total "
+         f"({load()}): {', '.join(f for f, _p, _v in todo)}")
+    t0 = clock()
     for f, pkg, vbin in todo:
-        r, _t = runner(" ".join([shlex.quote(vbin), "run", shlex.quote(f)]), pkg, f"retry alone ({f})", env)
+        left = budget_s - (clock() - t0)
+        if left <= 0:
+            emit(f"retry budget of {budget_s:g} s used up before {f} — the merge fails")
+            return 1
+        t1 = clock()
+        r, _t = runner(" ".join([shlex.quote(vbin), "run", "--maxWorkers=1", shlex.quote(f)]), pkg,
+                       f"retry alone ({f})", env, timeout=left)
+        verdict = "pass" if r == 0 else f"FAIL (exit {r}" + (", time bound hit)" if r == 124 else ")")
+        emit(f"retry alone {f}: {verdict} in {clock() - t1:.1f} s ({load()})")
         if r != 0:
-            say(f"retry of {f} failed (exit {r}) — the merge fails")
+            emit(f"retry of {f} failed — the merge fails")
             return r
-    say(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
+    for c, pkg in extras:
+        left = budget_s - (clock() - t0)
+        if left <= 0:
+            emit(f"retry budget of {budget_s:g} s used up before `{c}` — the merge fails")
+            return 1
+        r, _t = runner(c, pkg, f"after the reruns ({Path(pkg).name}: {c})", env, timeout=left)
+        emit(f"{c}: {'pass' if r == 0 else f'FAIL (exit {r})'}")
+        if r != 0:
+            return r
+    emit(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
     return 0
 
 
@@ -16900,6 +17018,20 @@ def _track_run_dir(code):
 
 def _track_record_path(code, tid):
     return _track_run_dir(code) / f"{tid}.json"
+
+
+def _track_merge_log_writer(code, tid):
+    """T-1601: appends one line per call to the merge log of `tid` — $PRDT_HOME/run/track-merge-logs/<key>/<T-NNN>.log
+    (tooling-owned, outside the repo). Never raises: a log that cannot be written must not fail a merge."""
+    def write(line):
+        try:
+            d = prdt_home() / "run" / "track-merge-logs" / _track_run_dir(code).name
+            d.mkdir(parents=True, exist_ok=True)
+            with open(d / f"{tid}.log", "a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {line}\n")
+        except OSError:
+            pass
+    return write
 
 
 def _track_record_write(code, tid, branch, base):
@@ -18038,11 +18170,15 @@ def cmd_track_merge(args):
                     _track_die(f"the setup step failed on the merged tree — {base} is unchanged; "
                                + _track_setup_recovery(tid, branch, wt, setup, args.base))
         tenv, trace_dir = _track_trace_env(wt)
+        merge_log = _track_merge_log_writer(code, tid)
         ran_rel = []    # test files the relevant run ran (a whole run's set is whatever the trace shows)
         if whole:
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
                          "track.test" if explicit else "--full" if full else lane_note)
-            rc = _track_run(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv)
+            # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
+            rc = _track_run_retrying(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv,
+                                     vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
+                                     whole=True, log=merge_log)
             ran = f"tests `{test}`"
         else:
             if lane_note:
@@ -18099,7 +18235,7 @@ def cmd_track_merge(args):
                     for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
                         # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
                         rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
-                                                  selected=named)
+                                                  selected=named, log=merge_log)
                               if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
                         if rc != 0:
                             break

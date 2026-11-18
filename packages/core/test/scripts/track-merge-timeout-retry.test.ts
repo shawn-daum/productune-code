@@ -27,23 +27,31 @@ import importlib.machinery, importlib.util, json, sys
 loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
 spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
-sc = json.loads(sys.argv[3]); calls = []; said = []; texts = []
-def fake(cmd, cwd, label, env=None):
+sc = json.loads(sys.argv[3]); calls = []; said = []; texts = []; logged = []; timeouts = []; clk = [0.0]
+def clock():
+    clk[0] += sc.get("tick", 0.0)
+    return clk[0]
+def fake(cmd, cwd, label, env=None, timeout=None):
     calls.append(cmd)
+    timeouts.append(timeout)
     if len(calls) == 1:
         return sc["first"][0], sc["first"][1]
-    f = cmd.split()[-1]
-    return sc["retries"][f], ""
-def real(cmd, cwd, label, env=None):
+    for f, rc in sc["retries"].items():
+        if cmd.split()[-1] == f:
+            return rc, ""
+    return sc.get("extras", {}).get(cmd, 0), ""
+def real(cmd, cwd, label, env=None, timeout=None):
     calls.append(cmd)
-    rc, text = m._track_run_tee(cmd, cwd, label, env)
+    rc, text = m._track_run_tee(cmd, cwd, label, env, timeout=timeout)
     texts.append(m._RE_ANSI.sub("", text))
     return rc, text
 vbin = sc.get("vbin", "/bin/vitest")
 sel = sc.get("selected", [] if sc.get("real") else ["test/a.test.ts", "test/b.test.ts"])
 rc = m._track_run_retrying(" ".join([vbin, "run", *sel]), sys.argv[2], "t", vitests=[(sys.argv[2], vbin)],
-                           runner=real if sc.get("real") else fake, say=said.append, selected=sel)
-print(json.dumps({"rc": rc, "calls": calls, "said": said, "texts": texts}))
+                           runner=real if sc.get("real") else fake, say=said.append, selected=sel,
+                           whole=sc.get("whole", False), log=logged.append, budget_s=sc.get("budget"), clock=clock,
+                           load=lambda: "load 1.5/14 cpus")
+print(json.dumps({"rc": rc, "calls": calls, "said": said, "texts": texts, "logged": logged, "timeouts": timeouts}))
 `
 
 const EXIT = (deaths: number, files: number) =>
@@ -70,7 +78,7 @@ beforeEach(() => {
 })
 afterEach(() => fs.rmSync(pkg, { recursive: true, force: true }))
 
-type R = { rc: number; calls: string[]; said: string[]; texts: string[] }
+type R = { rc: number; calls: string[]; said: string[]; texts: string[]; logged: string[]; timeouts: (number | null)[] }
 const run = (sc: unknown, dir = pkg): R =>
   JSON.parse(
     // the real runner prints its label line on stdout first; the result is the last line
@@ -168,6 +176,174 @@ describe('anything outside the timeout tally → no retry, the merge fails', () 
   it('an exit line whose counts disagree with the tally → no retry', () => {
     noRetry(1, twoTimeouts().replace('only — 2 in 2', 'only — 3 in 2'))
     noRetry(1, twoTimeouts().replace('only — 2 in 2', 'only — 2 in 1'))
+  })
+})
+
+describe('rerun record (T-1601)', () => {
+  it('reruns at concurrency 1, names files, results and the load, and keeps the same lines in the merge log', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 0, 'test/b.test.ts': 0 } })
+    expect(r.rc).toBe(0)
+    expect(r.calls[1]).toContain('--maxWorkers=1')
+    expect(r.calls[2]).toContain('--maxWorkers=1')
+    const said = r.said.join('\n')
+    expect(said).toContain('load 1.5/14 cpus')
+    expect(said).toMatch(/retry alone test\/a\.test\.ts: pass/)
+    expect(said).toMatch(/retry alone test\/b\.test\.ts: pass/)
+    // everything about the rerun that was printed is in the log (the rule line is printed once, not logged)
+    for (const l of r.logged) expect(r.said).toContain(l)
+    const logged = r.logged.join('\n')
+    expect(logged).toContain('test/a.test.ts, test/b.test.ts')
+    expect(logged).toContain('load 1.5/14 cpus')
+    expect(logged).toMatch(/retry alone test\/b\.test\.ts: pass/)
+  })
+
+  it('a rerun that fails is recorded as failed, with its exit code', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 0, 'test/b.test.ts': 1 } })
+    expect(r.rc).toBe(1)
+    expect(r.logged.join('\n')).toMatch(/retry alone test\/b\.test\.ts: FAIL \(exit 1/)
+  })
+
+  it('the rerun phase has a total time bound: each rerun gets the time left, none left → fails without running it', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 0, 'test/b.test.ts': 0 }, budget: 100, tick: 60 })
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(2) // the first run + a.test.ts; b.test.ts had no time left
+    expect(r.timeouts[1]).toBeGreaterThan(0)
+    expect(r.timeouts[1]).toBeLessThanOrEqual(100)
+    expect(r.logged.join('\n')).toMatch(/retry budget of 100 s used up/)
+  })
+
+  it('a rerun killed by the time bound (exit 124) fails the merge', () => {
+    const r = run({ first: [1, twoTimeouts()], retries: { 'test/a.test.ts': 124, 'test/b.test.ts': 0 } })
+    expect(r.rc).toBe(124)
+    expect(r.calls).toHaveLength(2)
+  })
+})
+
+// `pnpm test` through turbo (the whole-suite path: a merge that closes a gate lane, --full, --test): every line
+// carries `<pkg>:test: `, pnpm adds an ELIFECYCLE line, turbo ends with a task summary. Sample = a real
+// `turbo run test` (2.9.6) where one of two packages timed out.
+const task = (name: string, body: string[]) => body.map((l) => `${name}:test: ${l}`)
+const turboRun = (opts: { groups: string[][]; failed: string[]; successful: number; total: number }) =>
+  [
+    '• turbo 2.9.6',
+    '   • Running test in 2 packages',
+    ...opts.groups.flat(),
+    ' ERROR  run failed: command  exited (1)',
+    '',
+    ` Tasks:    ${opts.successful} successful, ${opts.total} total`,
+    'Cached:    0 cached, 2 total',
+    '  Time:    3.138s ',
+    `Failed:    ${opts.failed.join(', ')}`,
+    '',
+  ].join('\n')
+const timedOutTask = (name: string, rows: string[], files: number) => [
+  ...task(name, [
+    ' Test Files  1 failed | 1 passed (2)',
+    '      Tests  1 failed | 1 passed (2)',
+    '[timeouts] budget: x',
+    '[timeouts] timeout deaths 1 (subprocess 0 · test 1 · hook 0) · assertion failures 0',
+    ...rows.map((r) => `[timeouts]   ${r} — test`),
+    EXIT(rows.length, files),
+    ' ELIFECYCLE  Test failed. See above for more details.',
+  ]),
+]
+const passedTask = (name: string) => task(name, [' Test Files  1 passed (1)', '      Tests  1 passed (1)', 'guard ok'])
+const assertTask = (name: string) =>
+  task(name, [
+    ' Test Files  1 failed | 1 passed (2)',
+    '      Tests  1 failed | 1 passed (2)',
+    '[timeouts] timeout deaths 0 (subprocess 0 · test 0 · hook 0) · assertion failures 1',
+    '[timeouts]   test/a.test.ts > x — assertion',
+    ' ELIFECYCLE  Test failed. See above for more details.',
+  ])
+
+describe('whole-suite path through turbo (T-1601)', () => {
+  const whole = (text: string, retries: Record<string, number> = { 'test/a.test.ts': 0 }, extra: object = {}) =>
+    run({ whole: true, first: [1, text], retries, ...extra }, wholePkg)
+  let wholePkg: string
+  beforeEach(() => {
+    wholePkg = path.join(pkg, 'packages', 'core')
+    fs.mkdirSync(path.join(wholePkg, 'test'), { recursive: true })
+    fs.writeFileSync(path.join(wholePkg, 'test', 'a.test.ts'), '')
+    fs.writeFileSync(
+      path.join(wholePkg, 'package.json'),
+      JSON.stringify({ name: 'core', scripts: { test: 'vitest run && node guard.mjs' } }),
+    )
+  })
+
+  it('one package timed out, the rest passed, every task ran → the file is rerun alone, then the package\'s own extra step runs → lands', () => {
+    const text = turboRun({
+      groups: [timedOutTask('core', ['test/a.test.ts > x'], 1), passedTask('gui')],
+      failed: ['core#test'],
+      successful: 1,
+      total: 2,
+    })
+    const r = whole(text)
+    expect(r.rc).toBe(0)
+    expect(r.calls[1]).toContain('test/a.test.ts')
+    expect(r.calls[1]).toContain('--maxWorkers=1')
+    // `vitest run && node guard.mjs` never reached the guard when vitest failed: it runs now
+    expect(r.calls[2]).toBe('node guard.mjs')
+    expect(r.calls).toHaveLength(3)
+    expect(r.logged.join('\n')).toContain('test/a.test.ts')
+  })
+
+  it('the extra step fails → blocks', () => {
+    const text = turboRun({ groups: [timedOutTask('core', ['test/a.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 1 })
+    const r = whole(text, { 'test/a.test.ts': 0 }, { extras: { 'node guard.mjs': 1 } })
+    expect(r.rc).toBe(1)
+  })
+
+  it('a file that times out again alone → blocks', () => {
+    const text = turboRun({ groups: [timedOutTask('core', ['test/a.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 1 })
+    const r = whole(text, { 'test/a.test.ts': 1 })
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(2)
+  })
+
+  it('another package has an assertion failure → no rerun', () => {
+    const text = turboRun({
+      groups: [timedOutTask('core', ['test/a.test.ts > x'], 1), assertTask('gui')],
+      failed: ['core#test', 'gui#test'],
+      successful: 0,
+      total: 2,
+    })
+    const r = whole(text)
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+  })
+
+  it('a failed task that is not a timeout-only package (turbo Failed: lists one more) → no rerun', () => {
+    const text = turboRun({
+      groups: [timedOutTask('core', ['test/a.test.ts > x'], 1), passedTask('gui')],
+      failed: ['core#test', 'gui#build'],
+      successful: 0,
+      total: 2,
+    })
+    const r = whole(text)
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+  })
+
+  it('tasks turbo cancelled or never started (successful + failed < total) → no rerun, their tests never ran', () => {
+    const text = turboRun({ groups: [timedOutTask('core', ['test/a.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 2 })
+    const r = whole(text)
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+  })
+
+  it('no turbo summary (unknown shape) → no rerun', () => {
+    const text = turboRun({ groups: [timedOutTask('core', ['test/a.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 1 })
+    const r = whole(text.split('\n').filter((l) => !/^(\s*Tasks:|Failed:)/.test(l)).join('\n'))
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+  })
+
+  it('a failed file that is in no vitest package of the tree → no rerun', () => {
+    const text = turboRun({ groups: [timedOutTask('core', ['test/zzz.test.ts > x'], 1)], failed: ['core#test'], successful: 0, total: 1 })
+    const r = whole(text)
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
   })
 })
 
@@ -276,4 +452,75 @@ ${writer === 'config' ? "process.stdout.write('config-writer: exitCode = 1\\n')\
       expect(r.said).toEqual([])
     }, subprocessTimeout('cli') * 3)
   }
+})
+
+// T-1601 fixtures on real vitest: what decides is how the file behaves, not a marker that flips on a rerun.
+//   squeezed.test.ts  times out only while hog.test.ts runs beside it (parallel), passes alone
+//   broken.test.ts    asserts wrong
+//   stuck.test.ts     times out every time, alone too
+describe('fixtures on real vitest (T-1601)', () => {
+  let scratch: string
+  beforeAll(() => {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-retry-fx-'))
+  })
+  afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }))
+
+  const makeFx = (name: string, files: Record<string, string>) => {
+    const dir = path.join(scratch, name)
+    fs.mkdirSync(path.join(dir, 't'), { recursive: true })
+    const busy = path.join(dir, 'busy')
+    const all: Record<string, string> = {
+      'hog.test.ts': `import fs from 'node:fs'
+test('hog', async () => { fs.writeFileSync(${JSON.stringify(busy)}, ''); await new Promise((r) => setTimeout(r, 4000)); fs.rmSync(${JSON.stringify(busy)}, { force: true }) }, 10000)
+`,
+      'squeezed.test.ts': `import fs from 'node:fs'
+test('squeezed', async () => {
+  const until = Date.now() + 2000
+  while (Date.now() < until && !fs.existsSync(${JSON.stringify(busy)})) await new Promise((r) => setTimeout(r, 20))
+  if (fs.existsSync(${JSON.stringify(busy)})) await new Promise((r) => setTimeout(r, 3000))
+})
+`,
+      'broken.test.ts': `test('broken', () => { expect(1).toBe(2) })\n`,
+      'stuck.test.ts': `test('stuck', async () => { await new Promise((r) => setTimeout(r, 3000)) })\n`,
+      ...files,
+    }
+    for (const [f, body] of Object.entries(all)) fs.writeFileSync(path.join(dir, 't', f), body)
+    fs.writeFileSync(
+      path.join(dir, 'vitest.config.ts'),
+      `import { TimeoutTallyReporter } from ${JSON.stringify(TALLY)}
+export default { test: { globals: true, include: ['t/*.test.ts'], testTimeout: 2500,
+  reporters: ['default', new TimeoutTallyReporter({ describe: () => 'fx', maxWorkers: () => 2 })] } }
+`,
+    )
+    return dir
+  }
+  const sel = (...f: string[]) => f.map((x) => `t/${x}.test.ts`)
+  const T = subprocessTimeout('cli') * 3
+
+  it('a file that times out under a parallel run but passes alone lands', () => {
+    const dir = makeFx('squeeze', {})
+    const r = run({ real: true, vbin: VBIN, selected: sel('hog', 'squeezed') }, dir)
+    expect(r.texts[0]).toContain('t/squeezed.test.ts > squeezed — test')
+    expect(r.calls).toHaveLength(2)
+    expect(r.calls[1]).toContain('t/squeezed.test.ts')
+    expect(r.rc).toBe(0)
+    expect(r.logged.join('\n')).toMatch(/retry alone t\/squeezed\.test\.ts: pass/)
+  }, T)
+
+  it('a file with an assertion failure never lands, even beside a timeout', () => {
+    const dir = makeFx('assert', {})
+    const r = run({ real: true, vbin: VBIN, selected: sel('hog', 'squeezed', 'broken') }, dir)
+    expect(r.rc).toBe(1)
+    expect(r.calls).toHaveLength(1)
+    expect(r.logged).toEqual([])
+  }, T)
+
+  it('a file that times out again alone blocks', () => {
+    const dir = makeFx('stuck', {})
+    const r = run({ real: true, vbin: VBIN, selected: sel('stuck') }, dir)
+    expect(r.texts[0].trim().split('\n').at(-1)).toBe(EXIT(1, 1))
+    expect(r.calls).toHaveLength(2)
+    expect(r.rc).not.toBe(0)
+    expect(r.logged.join('\n')).toMatch(/retry alone t\/stuck\.test\.ts: FAIL/)
+  }, T)
 })
