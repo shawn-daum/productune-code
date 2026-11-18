@@ -264,7 +264,7 @@ describe('po habit — Define entry and dispatch failure live in playbooks the h
   })
 
   test('the release-notes rule moved to the retro playbook; patch-cycle points there, not at the habit', () => {
-    const rule = 'Release notes on any version tag cut (`v*` or `<product>/v*`; version close OR patch close): in the SAME change that cuts the tag, add a `## <version>` section, the tag string verbatim, to the product\'s `<codeRoot>/docs/RELEASES.md`'
+    const rule = 'Release notes on every version deploy (`v*` or `<product>/v*`; minor OR patch): a `## <version>` section, the tag string verbatim, in the product\'s `<codeRoot>/docs/RELEASES.md`, committed on `dev` BEFORE the `place: deploy` decision is asked'
     expect(pb('retro')).toContain(rule)
     expect(HABITS.po).not.toContain(rule)
     expect(pb('patch-cycle')).toContain('the release-notes rule applies — `retro` playbook, Rules:')
