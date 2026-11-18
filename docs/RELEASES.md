@@ -16,7 +16,8 @@ Version-by-version release notes for this project.
 >   goes under the lane it serves, or is dropped if minor.
 > - Bugs: minor fixes are omitted. List only a fix a user noticed or that guarded data
 >   or secrets.
-> - One line per item: what changed, as the user sees it. No `###`, no bold, no backticks,
+> - One sentence per item: what was fixed or changed, as the user sees it. No how it works,
+>   no second sentence, no contrast (X 가 아니라 Y · X 대신 Y). No `###`, no bold, no backticks,
 >   no reasons, no ticket ids, no commands for the reader to type.
 > - When: written at release time, in the same change that cuts the `v*` tag. Show the
 >   section to the user and get confirmation before committing it.
