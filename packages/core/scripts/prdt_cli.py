@@ -124,17 +124,11 @@ def _trace_cmd(cmd):
     try:
         pairs = json.loads(raw)
         for out, test in pairs:
-            fd = os.open(os.path.join(out, f"cli-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, (json.dumps([test, "c", cmd]) + "\n").encode("utf-8"))
-            finally:
-                os.close(fd)
-    except (OSError, ValueError, TypeError):
-        pass
+            # the trace dir is a private temp dir outside any .prdt/ — state_append still opens it O_NOFOLLOW (T-1584 ratchet)
+            state_append(out, os.path.join(out, f"cli-{os.getpid()}.jsonl"), json.dumps([test, "c", cmd]) + "\n", mode=0o600)
+    except Exception:
+        pass  # a record that cannot be written is a missing record: the land keeps the test
 
-
-if __name__ != "__main__":
-    _trace_cmd("*")
 
 STAGES = ("define", "build", "ship", "retro", "idle")
 WIKI_TYPES = ("decision", "fact", "learning", "feature", "retro", "term")
@@ -7424,6 +7418,10 @@ def state_append(root, path, text, mode=0o666, create_dirs=True):
     finally:
         os.close(dfd)
     return Path(path)
+
+
+if __name__ != "__main__":
+    _trace_cmd("*")  # T-1584: here, not at the top — state_append must exist
 
 
 def viewer_scratch_safe(root):
@@ -17677,11 +17675,31 @@ TRACK_FS_TRACER = r"""'use strict'
     if (t != null && !pairs.some((p) => Array.isArray(p) && p[0] === OUT && p[1] === t)) pairs = [...pairs, [OUT, t]]
     return pairs.length ? { PRDT_TRACE_CMD: JSON.stringify(pairs) } : null
   }
+  // A spawn whose argv rebuilds the child's environment (`env -i`, `env -u X`, `env -`, `exec -c`) drops
+  // PRDT_TRACE_CMD below it, so the CLI there can never record itself. Fail safe: credit "*" (any command
+  // may have run) to every traced test this process sits under. An explicit env OBJECT is not that case:
+  // the wrapper below injects the variable into it.
+  const REBUILDS_ENV = /(?:^|[^\w.-])env\s+-|\bexec\s+-[a-zA-Z]*c/
+  const markAll = (a, n) => {
+    try {
+      const argv = TAKES_ARGS.has(n) && Array.isArray(a[1]) ? a[1] : []
+      if (!REBUILDS_ENV.test([typeof a[0] === 'string' ? a[0] : '', ...argv.filter((x) => typeof x === 'string')].join(' '))) return
+      const add = cmdEnv()
+      if (!add) return
+      const line = (test) => JSON.stringify([test, 'c', '*']) + '\n'
+      for (const pr of JSON.parse(add.PRDT_TRACE_CMD)) {
+        if (!Array.isArray(pr) || typeof pr[0] !== 'string') continue
+        const f = o.openSync(path.join(pr[0], 'env-' + process.pid + '-' + wt.threadId + '.jsonl'), 'a')
+        try { o.writeSync(f, line(pr[1])) } finally { fs.closeSync(f) }
+      }
+    } catch {}
+  }
   const TAKES_ARGS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork'])
   for (const n of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
     const f = cp[n]
     if (typeof f !== 'function') continue
     const w = function (...a) {
+      markAll(a, n)
       try {
         const add = cmdEnv()
         if (add) {

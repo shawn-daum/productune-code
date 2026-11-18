@@ -1277,6 +1277,31 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     expect(e.h).toBe(crypto.createHash('sha256').update(CMD_PROBE).digest('hex'))
   })
 
+  // T-1584 (QA d-v117-t1584-qa2): a child that rebuilds its env (`env -i`) loses the trace variable, so its
+  // CLI run can never record itself. The tracer sees the argv and records "*" — the test is then never skipped.
+  const ENV_I_PROBE = [
+    "import { test } from 'vitest'",
+    "import { spawnSync } from 'node:child_process'",
+    `const PRDT = ${JSON.stringify(path.join(CORE_ROOT, 'scripts', 'prdt'))}`,
+    "test('features through sh, viewer through env -i', () => {",
+    "  const env = { PATH: process.env.PATH, HOME: process.env.HOME }",
+    "  spawnSync('sh', ['-c', 'exec python3 \"$0\" features --help', PRDT], { env, encoding: 'utf8', timeout: 60000 })",
+    "  spawnSync('env', ['-i', 'PATH=' + process.env.PATH, 'python3', PRDT, 'viewer', '--help'], { encoding: 'utf8', timeout: 60000 })",
+    '})',
+    '',
+  ].join('\n')
+
+  test('T-1584: a spawn whose argv rebuilds the env records "*" for the test, so a viewer-only change keeps it', () => {
+    open('T-1')
+    commit(wt('T-1'), 'pkg/test/envi.test.ts', ENV_I_PROBE, 'test: env -i probe (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    const [m] = mapFile()
+    const e = JSON.parse(fs.readFileSync(m, 'utf8')).tests['pkg/test/envi.test.ts']
+    expect(e.c).toContain('*')
+    expect(e.c).toContain('features')
+  })
+
   test('an unreadable map falls back to the import / name / list selection and still lands', () => {
     commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
     open('T-1')
