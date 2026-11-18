@@ -875,6 +875,13 @@ describe('T-1268: land runs the relevant test set by default', () => {
       '| **합격선** | **레인 A · `docs/artifacts/g.md` 가 있다** |', '', '#### alpha — item', '', 'a', ''].join('\n'))
   }
   const editA = () => commit(wt(), 'pkg/src/a.ts', 'export const a = 2\n', 'feat: a2 (T-1)')
+  const CLI_BODY = [
+    'def helper():', '    return 1', 'def other():', '    return 2',
+    'def cmd_alpha(args):', '    return helper()', 'def cmd_beta(args):', '    return other()',
+    'def main():', '    sub = object()',
+    '    p = sub.add_parser("alpha")', '    p.set_defaults(fn=cmd_alpha)',
+    '    p = sub.add_parser("beta")', '    p.set_defaults(fn=cmd_beta)', '',
+  ].join('\n')
 
   const relevant = projectTemplate('relevant', () => {
     // no `track.test`: the relevant-set default is what runs
@@ -888,6 +895,10 @@ describe('T-1268: land runs the relevant test set by default', () => {
     commit(code, 'pkg/test/b.test.ts', "import { b } from '../src/b'\n", 'test: b')
     commit(code, 'pkg/test/n.test.ts', "// names tool.sh\n", 'test: n')
     commit(code, 'pkg/test/scan.test.ts', "// lists src/ by readdir\n", 'test: scan')
+    // T-1584: a two-command CLI body; alpha reaches `helper`, beta does not; two tests run it through the wrapper
+    commit(code, 'packages/core/scripts/prdt_cli.py', CLI_BODY, 'feat: cli body')
+    commit(code, 'pkg/test/cli-alpha.test.ts', "run('scripts/prdt', 'alpha')\n", 'test: alpha')
+    commit(code, 'pkg/test/cli-beta.test.ts', "run('scripts/prdt', 'beta')\n", 'test: beta')
     cli('track', 'open', 'T-1')
     const bin = path.join(wt(), 'pkg', 'node_modules', '.bin')
     fs.mkdirSync(bin, { recursive: true })
@@ -910,6 +921,28 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(r.out).not.toContain('whole suite')
     expect(r.out).toContain('dev fast-forwarded')
     expect(r.out).toContain('relevant tests (2 file(s)) green')
+  })
+
+  test('T-1584: a CLI-body change reaching one command runs that command\'s wrapper test, skips the other\'s, and prints the skip count', () => {
+    ticket('T-1')
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('the change reaches command(s) alpha')
+    expect(r.out).toContain('pkg: test/cli-alpha.test.ts')
+    expect(r.out).not.toContain('cli-beta.test.ts')
+    expect(r.out).toContain('1 test file(s) that run the CLI through its wrapper skipped')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts')
+  })
+
+  test('T-1584: a CLI-body change not attributable to one command (main() dispatch code) runs both wrapper tests, skips none', () => {
+    ticket('T-1')
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('    sub = object()', '    sub = object(); x = 1'), 'feat: dispatch (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('every command (not attributable to one)')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
+    expect(r.out).not.toContain('skipped:')
   })
 
   test('a bare stem without extension names the file (basename, extension optional)', () => {

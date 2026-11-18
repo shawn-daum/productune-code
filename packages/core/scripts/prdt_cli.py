@@ -17273,7 +17273,10 @@ def _track_vitest_list(vbin, pkg, extra):
 #   tests  — test files (path suffix) that always join the set
 TRACK_RELEVANT_ALIASES = (
     # the CLI runs through the `scripts/prdt` wrapper: 100+ tests exec it, none names prdt_cli.py
-    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": ()},
+    # T-1584 "cli": a test reached only through the wrapper runs when it runs a command the change reaches
+    # (see _track_cli_reach); "reads": names that make a test read the body's whole text — it always runs
+    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": (),
+     "cli": True, "reads": ("prdtSource",)},
     # session-start p<N>.sh parts: read by readdir + /^prdt-session-start-p\d+\.sh$/
     {"glob": "packages/core/scripts/hooks/prdt-session-start-p*.sh", "names": (), "tests": ("test/scripts/session-start-parts.test.ts",)},
     # contract annexes: readdir over discipline/contracts
@@ -17310,14 +17313,210 @@ def _track_names_of(path):
 
 def _track_stem_re(path):
     """The bare stem (basename without extension) as a whole word: `prdt_cli` in `prdt_cli.py`,
-    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop."""
+    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop,
+    and for a short or one-word stem (`cli`, `return`, `config`)."""
     base = path.split("/")[-1]
     if "." not in base.lstrip("."):
         return None
     stem = base.rsplit(".", 1)[0]
-    if len(stem) < 5:     # `a` · `cli` · `app` read as ordinary words — those still match by basename + extension
+    # T-1584: only a compound stem reads as a name. A one-word stem is an ordinary word in test text
+    # (`return.md` matched every JS `return`, 297 tests); it still matches by basename + extension
+    # and by the quoted path pieces (`'moments-m1', 'return'`).
+    if len(stem) < 5 or not re.search(r"[A-Za-z0-9][_-][A-Za-z0-9]|[a-z][A-Z]", stem):
         return None
     return re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+
+
+# Command-scoped selection (T-1584). Most tests exec the CLI through `scripts/prdt`, so naming the
+# wrapper selected ~140 test files for ANY change to the CLI body. For an alias entry with "cli": the
+# diff's changed lines are mapped to the top-level functions and constants that hold them, every function
+# that references one of those (transitively) is reached, and so is each command whose `main()` parser
+# block references a reached name. A test that runs the CLI only through the wrapper (its text names
+# the wrapper, or it was seen to copy/read the body) then runs only when it names a reached command, or
+# a reached function (an in-process caller), or no command at all (what it runs cannot be told).
+# Every command is reached — the old file-level selection — when the change is not attributable:
+# module-level statements, an import-time call, main()'s shared dispatch code, or a body that does not
+# parse. A test whose text names the body itself (`prdt_cli`, `prdtSource`) reads its text: it always runs.
+def _track_diff_lines(wt, base_sha, path):
+    """(old line numbers, new line numbers) the diff base..HEAD changes in `path`, or None when git
+    cannot say. A pure insertion marks no old line, a pure deletion no new line."""
+    r = _tgit(["diff", "-U0", "--no-color", "--no-ext-diff", base_sha, "HEAD", "--", path], wt)
+    if r.returncode != 0:
+        return None
+    old, new = set(), set()
+    for m in re.finditer(r"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", r.stdout):
+        a, b, c, d = int(m[1]), int(m[2] or 1), int(m[3]), int(m[4] or 1)
+        old.update(range(a, a + b))
+        new.update(range(c, c + d))
+    return old, new
+
+
+def _track_py_names(node):
+    import ast
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _track_cli_reach(old_src, new_src, old_lines, new_lines):
+    """(commands, names) a change to the CLI body reaches. `commands` = the top-level command names
+    whose code the change reaches, or None = every command (not attributable); `names` = the top-level
+    functions and constants reached, for tests that call them in-process."""
+    import ast
+    try:
+        trees = [(ast.parse(old_src), old_lines), (ast.parse(new_src), new_lines)]
+    except (SyntaxError, ValueError, TypeError):
+        return None, set(), set()
+
+    def is_main(n):
+        return isinstance(n, ast.FunctionDef) and n.name == "main"
+
+    def blocks_of(main):
+        """[(command or None, stmt)] — a parser block is `p = sub.add_parser("<cmd>", …)` and the
+        `p.<call>(…)` statements after it; every other statement (None) is shared dispatch code."""
+        out, cur, var = [], None, None
+        for s in main.body:
+            v = s.value if isinstance(s, (ast.Assign, ast.Expr)) else None
+            if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                    and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "add_parser"
+                    and v.args and isinstance(v.args[0], ast.Constant) and isinstance(v.args[0].value, str)):
+                cur, var = v.args[0].value, s.targets[0].id
+            elif not (cur and isinstance(s, ast.Expr) and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute)
+                      and isinstance(v.func.value, ast.Name) and v.func.value.id == var):
+                cur = None
+            out.append((cur, s))
+        return out
+
+    def first(n):
+        return min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])])
+
+    def import_time_names(n):
+        """Names a call evaluated at import time can reach: assignment values, decorators, defaults, class bodies."""
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            parts = n.decorator_list + n.args.defaults + [d for d in n.args.kw_defaults if d is not None]
+        elif isinstance(n, ast.ClassDef):
+            parts = n.decorator_list + n.bases + [k.value for k in n.keywords]
+            parts += [p for s in n.body for p in import_time_parts_cls(s)]
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            parts = [n.value] if n.value is not None else []
+        else:
+            parts = []
+        return {x for p in parts if any(isinstance(c, ast.Call) for c in ast.walk(p)) for x in _track_py_names(p)}
+
+    def import_time_parts_cls(s):
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return s.decorator_list + s.args.defaults
+        return [s]
+
+    def targets(n):
+        ts = n.targets if isinstance(n, ast.Assign) else [n.target]
+        return {x.id for t in ts for x in ast.walk(t) if isinstance(x, ast.Name)}
+
+    changed, cmds_changed, every = set(), set(), False
+    for tree, lines in trees:
+        if not lines:
+            continue
+        for i, n in enumerate(tree.body):
+            lo, hi = first(n), n.end_lineno
+            if not any(lo <= ln <= hi for ln in lines):
+                continue
+            if is_main(n):
+                hit = set()
+                for cmd, s in blocks_of(n):
+                    if any(first(s) <= ln <= s.end_lineno for ln in lines):
+                        hit.add(id(s))
+                        if cmd is None:
+                            every = True
+                        else:
+                            cmds_changed.add(cmd)
+                body_lo = first(n.body[0])
+                if any(lo <= ln < body_lo for ln in lines):    # the def line, decorators, docstring
+                    every = True
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                changed.add(n.name)
+            elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+                changed |= targets(n)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                al = [a for a in n.names if any(a.lineno <= ln <= a.end_lineno for ln in lines)] or n.names
+                changed |= {(a.asname or a.name).split(".")[0] for a in al}
+            elif i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+                changed.add("__doc__")
+            else:
+                every = True
+    tree = trees[1][0]
+    refs, import_time, main = {}, set(), None
+    for n in tree.body:
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            continue
+        if is_main(n):
+            main = n
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            refs.setdefault(n.name, set()).update(_track_py_names(n))
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+            for t in targets(n):
+                refs.setdefault(t, set()).update(_track_py_names(n))
+        else:
+            import_time.update(_track_py_names(n))      # any other module-level statement runs at import
+        import_time.update(import_time_names(n))
+    users = {}
+    for name, rs in refs.items():
+        for r in rs:
+            if r != name:
+                users.setdefault(r, set()).add(name)
+    reached, todo = set(changed), list(changed)
+    while todo:
+        for u in users.get(todo.pop(), ()):
+            if u not in reached:
+                reached.add(u)
+                todo.append(u)
+    if import_time & reached:
+        every = True
+    commands = set(cmds_changed)
+    if main is not None:
+        for cmd, s in blocks_of(main):
+            hit = _track_py_names(s) & reached
+            if hit and cmd is None:
+                every = True
+            elif hit:
+                commands.add(cmd)
+    elif reached or cmds_changed:
+        every = True
+    every_cmd = {c for c, _s in blocks_of(main) if c} if main is not None else set()
+    return (None if every else commands), reached, every_cmd
+
+
+def _track_cli_scope(wt, base_sha, path):
+    """(commands or None, reached names, every command name) for a changed CLI body; (None, set(), set())
+    — every command — when either side cannot be read."""
+    old = _tgit(["show", f"{base_sha}:{path}"], wt)
+    lines = _track_diff_lines(wt, base_sha, path)
+    try:
+        new = (Path(wt) / path).read_text(encoding="utf-8")
+    except OSError:
+        return None, set(), set()
+    if old.returncode != 0 or lines is None:
+        return None, set(), set()
+    return _track_cli_reach(old.stdout, new, *lines)
+
+
+def _track_cli_direct(c, al, ns, stem, text):
+    """The test names the body itself (not only its wrapper), or reads its whole text."""
+    own = ns - set(al["names"])
+    return (any(n in text for n in own) or (stem is not None and stem.search(text) is not None)
+            or any(r in text for r in al.get("reads", ())))
+
+
+def _track_cli_keeps(text, scope):
+    """Does a test that runs the CLI only through its wrapper run code the change reaches? Yes when every
+    command is reached, when it names a reached command or calls a reached function, when it names no
+    command (what it runs cannot be told), or when it names a shell script (a hook may run any command)."""
+    commands, reached, every_cmd = scope
+    if commands is None:
+        return True
+    named = {c for c in every_cmd
+             if re.search(r"""['"`]""" + re.escape(c) + r"""(?=['"`\s])""", text)
+             or re.search(r"\bprdt\s+" + re.escape(c) + r"(?![\w-])", text)}
+    if not named or named & commands or re.search(r"[\w-]\.sh\b", text):
+        return True
+    return bool(set(re.findall(r"[A-Za-z_]\w*", text)) & (reached - {"main"}))
 
 
 # Directory scanners (T-1268): a test that lists a SOURCE directory (readdir / walk / glob) is reached by no
@@ -17532,6 +17731,13 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
     plan, named_any, tot, fallback = [], set(), {"changed_tests": 0, "importers": 0, "naming": 0, "scanners": 0, "traced": 0}, {}
     names = {c: _track_names_of(c) for c in changed}
     stems = {c: _track_stem_re(c) for c in changed}
+    # T-1584: a CLI body's wrapper names and recorded reads select by command, not by file
+    cli = {c: (al, _track_cli_scope(wt, base_sha, c)) for c in changed for al in TRACK_RELEVANT_ALIASES
+           if al.get("cli") and fnmatch.fnmatchcase(c, al["glob"])}
+    tot["cli_skipped"] = 0
+    for c, (_al, sc) in cli.items():
+        print(f"{c}: the change reaches " + ("every command (not attributable to one)" if sc[0] is None else
+              f"command(s) {', '.join(sorted(sc[0])) or '(none)'}"), flush=True)
     for pkg in pkgs:
         vbin = _track_vitest_bin(pkg, wt)
         if vbin is None:
@@ -17540,16 +17746,21 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
         changed_abs = {str((Path(wt) / c).resolve()) for c in changed}
         rel_hits = set(_track_vitest_list(vbin, pkg, ["--changed", base_sha]))
         own = {t for t in alltests if str(Path(t).resolve()) in changed_abs}
-        naming, named_here = set(), set()
+        naming, named_here, skipped = set(), set(), set()
         for t in alltests:
             try:
                 text = Path(t).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             for c, ns in names.items():
-                if any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text)):
-                    naming.add(t)
-                    named_here.add(c)
+                if not (any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text))):
+                    continue
+                if c in cli and not _track_cli_direct(c, cli[c][0], ns, stems[c], text) \
+                        and not _track_cli_keeps(text, cli[c][1]):
+                    skipped.add(t)
+                    continue
+                naming.add(t)
+                named_here.add(c)
         named_any |= named_here
         mapped = set()
         for c in changed:
@@ -17571,6 +17782,16 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
             except ValueError:
                 continue
             hits = [c for c in changed if entry and _track_trace_hit(entry, c)]
+            if any(c in cli for c in hits) and t not in naming:
+                try:
+                    text = Path(t).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                kept = [c for c in hits if c not in cli or _track_cli_direct(c, cli[c][0], names[c], stems[c], text)
+                        or _track_cli_keeps(text, cli[c][1])]
+                if len(kept) < len(hits):
+                    skipped.add(t)
+                hits = kept
             if hits:
                 traced.add(t)
                 named_any.update(hits)
@@ -17589,6 +17810,7 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
                 always.add(hit[0])
         extras_due = any(under(c, pkg_rel) for c in changed)
         files = sorted(derived | always)
+        tot["cli_skipped"] += len(skipped - set(files))
         tot["changed_tests"] += len(own)
         tot["importers"] += len(importers - naming)
         tot["naming"] += len(naming - own - rel_hits)
@@ -17724,6 +17946,9 @@ def cmd_track_merge(args):
                 else:
                     print(f"relevant tests: none by import or name — {len(chg)} changed file(s) against {base}; "
                           f"the package's extra test steps still run", flush=True)
+                if tot.get("cli_skipped"):
+                    print(f"{tot['cli_skipped']} test file(s) that run the CLI through its wrapper skipped: "
+                          f"they run none of those commands", flush=True)
                 for pkg, _v, files, _e in plan:
                     for f in files:
                         print(f"  {pkg.relative_to(wt) if pkg != wt else '.'}: {Path(f).relative_to(pkg)}")
