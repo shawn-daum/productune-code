@@ -120,7 +120,7 @@ describe('moment A — a rule-file write whose ticket lacks slots', () => {
     expect(r.code).toBe(0)
     const j = JSON.parse(r.out)
     expect(j.decision).toBe('block')
-    expect(j.reason).toMatch(/^\[prdt rule-draft\] T-31 misses rule-draft slot\(s\): 목적 연결 · 자리 · 사례 결과\. /)
+    expect(j.reason).toMatch(/^\[prdt rule-draft\] T-31 misses slot\(s\): 목적 연결 · 자리 · 사례 결과\. Add each to /)
     expect(j.reason).toContain('docs/tickets/v1.0/T-31.md')
     expect(Buffer.byteLength(j.reason, 'utf-8')).toBeLessThanOrEqual(600)
     expect(hook(p)).toEqual({ out: '', code: 0 }) // never blocks the same edit twice
@@ -136,7 +136,7 @@ describe('moment A — a rule-file write whose ticket lacks slots', () => {
     write('docs/tickets/v1.0/T-33.md', ticket({ id: 'T-33', purpose: PURPOSE }))
     const f = path.join(project, 'code', 'packages', 'core', 'discipline', 'designer', 'habit.md')
     const j = JSON.parse(hook(payload(f, worker({ slug: 'x', ticket: 'T-33' }, 'sa', 'a1'))).out)
-    expect(j.reason).toContain('T-33 misses rule-draft slot(s): 목적 연결 · 장치 후보 · 자리 · 사례 결과')
+    expect(j.reason).toContain('T-33 misses slot(s): 목적 연결 · 장치 후보 · 자리 · 사례 결과')
     expect(hook(payload(f, worker({ slug: 'x', ticket: 'none' }, 'sb', 'a2')))).toEqual({ out: '', code: 0 })
     expect(hook(payload(f))).toEqual({ out: '', code: 0 }) // main session, no track path
   })
@@ -157,7 +157,7 @@ describe('moment A — a rule-file write whose ticket lacks slots', () => {
     ].join('\n')
     write('docs/tickets/v1.0/T-35.md', ticket({ id: 'T-35', purpose: PURPOSE, outcome: half }))
     const r = JSON.parse(hook(payload(path.join(project, 'tracks', 'T-35', 'packages', 'core', 'doctrine.md'))).out)
-    expect(r.reason).toContain('misses rule-draft slot(s): 장치 후보 (≥2) · 자리 (받는 쪽) · 사례 결과 (before · after).')
+    expect(r.reason).toContain('misses slot(s): 장치 후보 (≥2) · 자리 (받는 쪽) · 사례 결과 (before · after).')
   })
 
   test('n/a with a reason passes 장치 후보 and 사례 결과 (a rename or trim)', () => {
@@ -186,7 +186,12 @@ describe('moment D — a rule ticket\'s `## options` table', () => {
     const pl = payload(p, {}, 'Write')
     const j = JSON.parse(hook(pl).out)
     expect(j.reason).toBe('[prdt rule-draft] T-41 `## options` table (A. 막기 · B. 알림) misses: 목적 연결 · 장치 후보 · 자리 · 사례 결과. '
-      + 'Add a column per slot, one cell per option; `n/a: <reason>` for a rename or trim. Shown once.')
+      + 'Fill each as a column named for the slot, a filled cell per option, then continue. '
+      + '목적 연결 = `### 목적` words quoted + the option\'s effect; '
+      + '장치 후보 = the option\'s mechanism, ≥1 hook/gate/check/test; '
+      + '자리 = 행동 순간 · 도착 순간 · 받는 쪽 · 횟수 · 화면 노출, each valued; '
+      + '사례 결과 = `<case> · before <result> · after <result>`, or `n/a: <reason>`.')
+    expect(Buffer.byteLength(j.reason, 'utf-8')).toBeLessThanOrEqual(600)
     expect(hook(pl)).toEqual({ out: '', code: 0 })
   })
 

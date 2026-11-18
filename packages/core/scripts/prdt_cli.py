@@ -23425,13 +23425,23 @@ _RD_RULE_BODY_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])(?:discipline/|overrides/|a
 _RD_RULE_PATH_RE = re.compile(r"(?:^|/)packages/core/(?:discipline/.+|scripts/hooks/.+|doctrine\.md)$")
 _RD_TRACK_RE = re.compile(r"/tracks/(T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5})/")
 _RD_EMPTY_CELLS = {"", "-", "—", "–", "?", "tbd", "todo"}
-# PLACEHOLDER wording — Designer `inject-edit` owns this text (T-1493). Fixed text ≤ 600 B
-# with the slot names and the ticket path substituted.
-RULE_DRAFT_TEXT_A = ("[prdt rule-draft] {tid} misses rule-draft slot(s): {missing}. "
-                     "Fill them in {rel} — `## options` columns, or `- <slot>: …` lines in a key you write — "
-                     "then continue. 장치 후보: ≥2, one not wording; `n/a: <reason>` for a rename or trim. Shown once.")
+# Wording: Designer `inject-edit` (T-1493). ≤ 600 B with all four slot names and the
+# ticket path substituted. Each slot's fill rule is the content check above, in words:
+# 목적 연결 ↔ `### 목적` words · 장치 후보 ↔ ≥2, ≥1 _RD_NONTEXT_RE · 자리 ↔ _RD_PLACE_FIELDS ·
+# 사례 결과 ↔ _RD_BEFORE/_RD_AFTER tokens · `n/a:` ↔ _RD_NA_RE (장치 후보 · 사례 결과 only).
+RULE_DRAFT_TEXT_A = ("[prdt rule-draft] {tid} misses slot(s): {missing}. "
+                     "Add each to {rel} `## outcome` as `- <slot>: …` or `### <slot>`, then continue. "
+                     "목적 연결 = `### 목적` words quoted + this edit's effect; "
+                     "장치 후보 = ≥2 mechanisms joined by ` · `, ≥1 hook/gate/check/test; "
+                     "자리 = 행동 순간 · 도착 순간 · 받는 쪽 · 횟수 · 화면 노출, each valued; "
+                     "사례 결과 = `<case> · before <result> · after <result>`. "
+                     "Rename/trim/refactor: 장치 후보 · 사례 결과 = `n/a: <reason>`.")
 RULE_DRAFT_TEXT_D = ("[prdt rule-draft] {tid} `## options` table ({opts}) misses: {missing}. "
-                     "Add a column per slot, one cell per option; `n/a: <reason>` for a rename or trim. Shown once.")
+                     "Fill each as a column named for the slot, a filled cell per option, then continue. "
+                     "목적 연결 = `### 목적` words quoted + the option's effect; "
+                     "장치 후보 = the option's mechanism, ≥1 hook/gate/check/test; "
+                     "자리 = 행동 순간 · 도착 순간 · 받는 쪽 · 횟수 · 화면 노출, each valued; "
+                     "사례 결과 = `<case> · before <result> · after <result>`, or `n/a: <reason>`.")
 
 
 def _rd_cells(line):
