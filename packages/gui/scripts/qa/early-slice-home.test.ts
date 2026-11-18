@@ -38,17 +38,17 @@ describe('home 「먼저 배포」 line (T-1567)', () => {
     expect(earlySlices({ early: [{ version: 'v1' }] })).toEqual([])
   })
 
-  it('before deploy, from the COLLECTED shape: head · ops ticket · each slice ticket ✓ / … · n/m as compute_schedule says · 배포 전, above the scope card', () => {
+  it('before deploy, from the COLLECTED shape: head · ops ticket · 선행 티켓 n/m 완료 (each slice ticket 완료 / 열림) · 배포 전, above the scope card', () => {
     const h = home(collected([pending]))
     const row = /<div class="home-early">[\s\S]*?<\/div>/.exec(h)?.[0] ?? ''
-    expect(row).toBe('<div class="home-early"><span>먼저 배포 v1.11.4 T-10</span><span>← T-2 ✓ · T-3 … · T-4 …</span><span>1/3</span><span>배포 전</span></div>')
+    expect(row).toBe('<div class="home-early"><span>먼저 배포 v1.11.4 T-10</span><span>선행 티켓 1/3 완료 (T-2 완료 · T-3 열림 · T-4 열림)</span><span>배포 전</span></div>')
     expect(h.indexOf('class="home-early"')).toBeLessThan(h.indexOf('class="cp-h">스코프'))
   })
 
-  it('after deploy: 먼저 배포 <v> · 배포 <day> · 측정 시작 (<ops> acceptance)', () => {
+  it('after deploy: 먼저 배포 <v> · 배포 <day> · <ops> 완료 기준 측정 시작', () => {
     const shipped = { ...pending, deployed: '2026-11-13', decision: 'T-11' }
     const h = home(collected([shipped]))
-    expect(h).toContain('<div class="home-early"><span>먼저 배포 v1.11.4</span><span>배포 2026-11-13</span><span>측정 시작 (T-10 acceptance)</span></div>')
+    expect(h).toContain('<div class="home-early"><span>먼저 배포 v1.11.4</span><span>배포 2026-11-13</span><span>T-10 완료 기준 측정 시작</span></div>')
   })
 
   it('no slice record: no line', () => {

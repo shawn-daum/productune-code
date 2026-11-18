@@ -1667,25 +1667,25 @@ def _mark_early_lanes(lanes, early):
 
 def early_slice_lines(s, lab=str):
     """The `prdt schedule` lines above the lanes, one per slice record of the schedule dict `s`
-    (design §4.2): before deploy `먼저 배포  <v>  <ops>  ← T-a ✓ · T-b …   n/m · 배포 전`, after it
-    `먼저 배포 <v> · 배포 <day> · 측정 시작 (<ops> acceptance)`. `lab` = the caller's safe label."""
+    (design §4.2): before deploy `먼저 배포 <v> · <ops> · 선행 티켓 n/m 완료 (T-a 완료 · T-b 열림) · 배포 전`, after it
+    `먼저 배포 <v> · 배포 <day> · <ops> 완료 기준 측정 시작` (no day → `· 배포됨`). `lab` = the caller's safe label."""
     out = []
     for e in s.get("early") or []:
         if e.get("deployed") is not None:
-            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포"
-            out.append(f"먼저 배포 {lab(e['version'])}{day} · 측정 시작 ({lab(e['ticket'])} acceptance)")
+            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포됨"
+            out.append(f"먼저 배포 {lab(e['version'])}{day} · {lab(e['ticket'])} 완료 기준 측정 시작")
             continue
-        deps = " · ".join(f"{lab(d['id'])} {'✓' if d['status'] == 'done' else '…'}" for d in e["deps"])
-        out.append(f"먼저 배포  {lab(e['version'])}  {lab(e['ticket'])}  ← {deps}   {e['done']}/{e['total']} · 배포 전")
+        deps = " · ".join(f"{lab(d['id'])} {'완료' if d['status'] == 'done' else '열림'}" for d in e["deps"])
+        out.append(f"먼저 배포 {lab(e['version'])} · {lab(e['ticket'])} · 선행 티켓 {e['done']}/{e['total']} 완료 ({deps}) · 배포 전")
     return out
 
 
 def early_lane_cell(ln, lab=str):
-    """The lane-line cell naming the lane's slice tickets: `<v> 먼저 T-a T-b` per patch version; '' when none."""
+    """The lane-line cell naming the lane's slice tickets: `먼저 배포 <v>: T-a · T-b` per patch version; '' when none."""
     by_v = {}
     for t, v in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
         by_v.setdefault(v, []).append(t)
-    return " · ".join(f"{lab(v)} 먼저 " + " ".join(lab(t) for t in ids) for v, ids in by_v.items())
+    return " · ".join(f"먼저 배포 {lab(v)}: " + " · ".join(lab(t) for t in ids) for v, ids in by_v.items())
 
 
 def compute_schedule(root, tickets=None, line=None):

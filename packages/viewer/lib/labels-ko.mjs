@@ -99,7 +99,7 @@ const HOME = {
   stageDone: (done, total) => `티켓 완료 ${done}/${total}`,
   scope: '스코프',
   // T-1567 (deploy design I6 §4.2): the 「먼저」 slice line
-  early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포'), measuring: (t) => `측정 시작 (${t} acceptance)` },
+  early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포됨'), measuring: (t) => `${t} 완료 기준 측정 시작`, depsLabel: (done, total) => `선행 티켓 ${done}/${total} 완료`, done: '완료', open: '열림' },
   laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
   laneNo: (n) => `레인 ${n}`,
