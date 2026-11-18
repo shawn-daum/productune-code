@@ -2,7 +2,8 @@
  * prdt-track-cli-scope.test.ts — T-1584: `prdt track land` selects the tests of a CLI-body change by the
  * commands the change reaches, not by the file. In-process over the selection functions themselves
  * (one python run for every case): a change to one command's code still selects that command's tests;
- * a test that runs only other commands is skipped; anything not attributable reaches every command.
+ * a test RECORDED running only other commands is skipped; a test with no usable record always runs;
+ * anything not attributable reaches every command.
  */
 import path from 'path'
 import { spawnSync } from 'child_process'
@@ -45,17 +46,33 @@ src = json.loads(sys.stdin.read())
 def reach(old, new, ol, nl):
     c, names, every = m._track_cli_reach(old, new, set(ol), set(nl))
     return {"commands": None if c is None else sorted(c), "names": sorted(names), "every": sorted(every)}
-def keeps(scope, text):
-    return m._track_cli_keeps(text, (None if scope["commands"] is None else set(scope["commands"]), set(scope["names"]), set(scope["every"])))
+def keeps(scope, text, ran):
+    return m._track_cli_keeps(text, (None if scope["commands"] is None else set(scope["commands"]), set(scope["names"]), set(scope["every"])),
+                              None if ran is None else set(ran))
 helper = src.replace("    return LIMIT", "    return LIMIT + 1")
 out = {}
 out["helper"] = reach(src, helper, [4], [4])
-out["keep"] = {k: keeps(out["helper"], t) for k, t in {
-    "alpha": "cli('alpha', '--x')",
-    "beta": "cli('beta', '--x')",
-    "none": "cli(...args)",
-    "beta_inprocess": "cli('beta'); python('m.helper()')",
-    "beta_hook": "cli('beta'); run(path.join(HOOKS, 'prdt-gate.sh'))",
+out["keep"] = {k: keeps(out["helper"], t, ran) for k, (t, ran) in {
+    "alpha": ("cli('alpha', '--x')", ["alpha"]),
+    "beta": ("cli('beta', '--x')", ["beta"]),
+    "beta_no_record": ("cli('beta', '--x')", None),
+    "none_text": ("cli(...args)", ["beta"]),
+    # QA d-v117-t1584-qa1: the text names only 'beta'; the run also ran alpha through sh -c "$0"
+    "sh_dollar0": ("cli('beta'); spawnSync('sh', ['-c', 'exec python3 \"$0\" alpha --seed', prdt])", ["beta", "alpha"]),
+    "sh_dollar0_no_record": ("cli('beta'); spawnSync('sh', ['-c', 'exec python3 \"$0\" alpha --seed', prdt])", None),
+    "hook": ("cli('beta'); run(path.join(HOOKS, 'prdt-gate.sh'))", ["beta", "alpha"]),
+    "hook_beta_only": ("cli('beta'); run(path.join(HOOKS, 'prdt-gate.sh'))", ["beta"]),
+    "text_adds": ("cli('alpha')", ["beta"]),
+    "beta_inprocess": ("cli('beta'); python('m.helper()')", ["beta"]),
+}.items()}
+h = "a" * 64
+out["ran"] = {k: (lambda r: None if r is None else sorted(r))(m._track_cli_ran(e, h)) for k, e in {
+    "recorded": {"c": {"beta", "alpha"}, "h": h},
+    "no_entry": None,
+    "no_c": {"c": None, "h": h},
+    "stale": {"c": {"beta"}, "h": "b" * 64},
+    "empty": {"c": set(), "h": h},
+    "star": {"c": {"beta", "*"}, "h": h},
 }.items()}
 out["constant"] = reach(src, src.replace("LIMIT = 3", "LIMIT = 4"), [2], [2])
 out["block"] = reach(src, src.replace('p.add_argument("--x")', 'p.add_argument("--y")'), [17], [17])
@@ -89,15 +106,27 @@ describe('T-1584: a CLI-body change selects tests by the commands it reaches', (
     expect(out.helper.every).toEqual(['alpha', 'beta'])
   })
 
-  test("that command's test still runs; a test of only the other command is skipped", () => {
+  test("a test recorded running that command still runs; one recorded running only the other is skipped", () => {
     expect(out.keep.alpha).toBe(true)
     expect(out.keep.beta).toBe(false)
+    expect(out.keep.hook_beta_only).toBe(false)
   })
 
-  test('a test naming no command, calling a reached function in-process, or running a hook script still runs', () => {
-    expect(out.keep.none).toBe(true)
+  test('the record decides, not the text: a command run through sh -c "$0" or a hook runs the test; no record runs it', () => {
+    expect(out.keep.sh_dollar0).toBe(true)
+    expect(out.keep.sh_dollar0_no_record).toBe(true)
+    expect(out.keep.hook).toBe(true)
+    expect(out.keep.beta_no_record).toBe(true)
+    expect(out.keep.none_text).toBe(false)
+  })
+
+  test('the text only adds: a reached command it names or a reached function it calls in-process keeps it', () => {
+    expect(out.keep.text_adds).toBe(true)
     expect(out.keep.beta_inprocess).toBe(true)
-    expect(out.keep.beta_hook).toBe(true)
+  })
+
+  test('a record is usable only when it matches the test text and names commands, none of them "*"', () => {
+    expect(out.ran).toEqual({ recorded: ['alpha', 'beta'], no_entry: null, no_c: null, stale: null, empty: null, star: null })
   })
 
   test("a constant reaches the commands whose functions read it; a parser-block line reaches that block's command", () => {

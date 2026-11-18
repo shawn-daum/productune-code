@@ -111,6 +111,31 @@ from prdt_lanes import (
 )
 from prdt_safe_fs import note_home_write  # T-1134: self-report machine-home writes to the test tripwire
 
+
+# T-1584: command record for `prdt track land`'s test selection. A land's traced test run hands every
+# process a test spawns PRDT_TRACE_CMD = [[trace dir, test file], …] (one pair per traced run it sits
+# under: a land inside a test inside a land has two); a CLI run appends [test, "c", <top-level command>]
+# to each trace dir, and the land records which commands each test ran. "*" = this body was loaded by an
+# importer (in-process use: any function may run).
+def _trace_cmd(cmd):
+    raw = os.environ.get("PRDT_TRACE_CMD")
+    if not raw:
+        return
+    try:
+        pairs = json.loads(raw)
+        for out, test in pairs:
+            fd = os.open(os.path.join(out, f"cli-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps([test, "c", cmd]) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+if __name__ != "__main__":
+    _trace_cmd("*")
+
 STAGES = ("define", "build", "ship", "retro", "idle")
 WIKI_TYPES = ("decision", "fact", "learning", "feature", "retro", "term")
 PERSONAS = ("po", "designer", "developer", "qa")
@@ -17332,8 +17357,10 @@ def _track_stem_re(path):
 # diff's changed lines are mapped to the top-level functions and constants that hold them, every function
 # that references one of those (transitively) is reached, and so is each command whose `main()` parser
 # block references a reached name. A test that runs the CLI only through the wrapper (its text names
-# the wrapper, or it was seen to copy/read the body) then runs only when it names a reached command, or
-# a reached function (an in-process caller), or no command at all (what it runs cannot be told).
+# the wrapper, or it was seen to copy/read the body) then runs only when a command it was RECORDED running
+# (test-read map "c", T-1584 QA d-v117-t1584-qa1: a text guess missed `exec python3 "$0" features …`) is
+# reached; with no usable record (none, older than the test's text, nothing or "*" recorded) it runs.
+# Its text only adds: a reached command it names, a reached function it calls in-process.
 # Every command is reached — the old file-level selection — when the change is not attributable:
 # module-level statements, an import-time call, main()'s shared dispatch code, or a body that does not
 # parse. A test whose text names the body itself (`prdt_cli`, `prdtSource`) reads its text: it always runs.
@@ -17504,17 +17531,28 @@ def _track_cli_direct(c, al, ns, stem, text):
             or any(r in text for r in al.get("reads", ())))
 
 
-def _track_cli_keeps(text, scope):
-    """Does a test that runs the CLI only through its wrapper run code the change reaches? Yes when every
-    command is reached, when it names a reached command or calls a reached function, when it names no
-    command (what it runs cannot be told), or when it names a shell script (a hook may run any command)."""
+def _track_cli_ran(entry, h):
+    """The commands a test was recorded running (its last green traced run), or None when there is no
+    usable record: no entry, a map written before commands were recorded, a record of other test text than
+    `h` (the file changed since), no command recorded at all, or the body loaded in-process ("*")."""
+    if not entry or entry.get("c") is None or not h or entry.get("h") != h:
+        return None
+    c = entry["c"]
+    return None if not c or "*" in c else c
+
+
+def _track_cli_keeps(text, scope, ran):
+    """Does a test that runs the CLI only through its wrapper run code the change reaches? The commands it
+    ran come from the record (`ran`, _track_cli_ran); without a usable record it always runs. With one, it
+    runs when every command is reached or a command it ran is reached. Its text can only ADD: a reached
+    command it names, or a reached function it calls in-process — never the reason it is skipped."""
     commands, reached, every_cmd = scope
-    if commands is None:
+    if commands is None or ran is None:
         return True
     named = {c for c in every_cmd
              if re.search(r"""['"`]""" + re.escape(c) + r"""(?=['"`\s])""", text)
              or re.search(r"\bprdt\s+" + re.escape(c) + r"(?![\w-])", text)}
-    if not named or named & commands or re.search(r"[\w-]\.sh\b", text):
+    if (set(ran) | named) & commands:
         return True
     return bool(set(re.findall(r"[A-Za-z_]\w*", text)) & (reached - {"main"}))
 
@@ -17553,7 +17591,9 @@ def _track_scanner_list(wt):
 # land adds every test whose recorded reads its diff touches. The map only ADDS to the import / name /
 # list selection: a missing, unreadable or stale map selects exactly what that selection does.
 # Not seen: reads made by a child process a test spawns (the prdt CLI, a hook script) — those stay
-# with the name / alias / list routes.
+# with the name / alias / list routes. Seen for children (T-1584): the prdt command each spawned CLI ran
+# (kind "c", written by the CLI itself — _trace_cmd), and per entry the test file's content hash ("h"),
+# so a record older than the test's current text is never used to skip it.
 TRACK_TEST_MAP = "test-read-map.json"
 TRACK_FS_TRACER = r"""'use strict'
 // prdt test-read trace (T-1286) — written by `prdt track land`, loaded by `--require` via NODE_OPTIONS.
@@ -17625,6 +17665,39 @@ TRACK_FS_TRACER = r"""'use strict'
   for (const n of ['readFile', 'stat', 'lstat', 'access', 'open', 'copyFile', 'realpath']) wrap(pr, n, file)
   for (const n of ['readdir', 'opendir']) wrap(pr, n, listing)
   wrap(pr, 'cp', copy)
+  // T-1584: every process a test spawns carries PRDT_TRACE_CMD = [[trace dir, test file], …], so a prdt CLI
+  // run anywhere below it (`sh -c 'exec python3 "$0" features …'`, a hook, an explicit env) records its
+  // command. A test that itself runs under another traced test (a nested vitest or land) adds its pair to
+  // the inherited ones: the command is credited to both.
+  const cp = require('child_process')
+  const cmdEnv = () => {
+    let pairs = []
+    try { const v = JSON.parse(process.env.PRDT_TRACE_CMD || '[]'); if (Array.isArray(v)) pairs = v } catch {}
+    const st = globalThis.__vitest_worker__, tf = st && st.filepath, t = tf ? rel(tf) : null
+    if (t != null && !pairs.some((p) => Array.isArray(p) && p[0] === OUT && p[1] === t)) pairs = [...pairs, [OUT, t]]
+    return pairs.length ? { PRDT_TRACE_CMD: JSON.stringify(pairs) } : null
+  }
+  const TAKES_ARGS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork'])
+  for (const n of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+    const f = cp[n]
+    if (typeof f !== 'function') continue
+    const w = function (...a) {
+      try {
+        const add = cmdEnv()
+        if (add) {
+          const i = TAKES_ARGS.has(n) && (Array.isArray(a[1]) || (a[1] == null && a.length > 2)) ? 2 : 1
+          const o = a[i], isOpts = !!o && typeof o === 'object' && !Array.isArray(o)
+          const opts = Object.assign({}, isOpts ? o : {})
+          opts.env = Object.assign({}, opts.env || process.env, add)
+          if (isOpts || (o == null && i < a.length)) a[i] = opts
+          else a.splice(i, 0, opts)                       // absent, or a callback where the options go
+        }
+      } catch {}
+      return f.apply(this, a)
+    }
+    Object.defineProperties(w, Object.getOwnPropertyDescriptors(f))
+    cp[n] = w
+  }
   try { require('module').syncBuiltinESMExports() } catch {}   // `import { readFileSync } from 'node:fs'` too
 })()
 """
@@ -17663,7 +17736,19 @@ def _track_test_map_read(code):
             if not all(isinstance(v, list) for v in vals):
                 return {}, "unreadable — tests are chosen by import, name and the declared lists"
             out[t] = {k: {x for x in v if isinstance(x, str)} for k, v in zip(("f", "d", "t"), vals)}
+            # T-1584: the commands the test ran and its text's hash — absent or malformed = no record
+            c, h = e.get("c"), e.get("h")
+            out[t]["c"] = {x for x in c if isinstance(x, str)} if isinstance(c, list) else None
+            out[t]["h"] = h if isinstance(h, str) else None
     return out, f"{len(out)} test file(s), updated {d.get('updated', '?')}"
+
+
+def _track_test_hash(p):
+    """sha256 of a test file's bytes, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _track_trace_hit(entry, c):
@@ -17687,21 +17772,30 @@ def _track_test_map_update(code, wt, trace_dir, ran):
                     t, k, p = json.loads(line)
                 except ValueError:
                     continue      # a worker killed mid-write leaves a torn last line
-                if k in ("f", "d", "t") and isinstance(t, str) and isinstance(p, str):
-                    seen.setdefault(t, {"f": set(), "d": set(), "t": set()})[k].add(p)
+                if k in ("f", "d", "t", "c") and isinstance(t, str) and isinstance(p, str):
+                    seen.setdefault(t, {"f": set(), "d": set(), "t": set(), "c": set()})[k].add(p)
         if not seen:
             print("test-read map: no file reads recorded on this run — map unchanged")
             return
         tests, _ = _track_test_map_read(code)
         for t in ran:
-            tests[t] = {"f": set(), "d": set(), "t": set()}
+            tests[t] = {"f": set(), "d": set(), "t": set(), "c": set()}
         tests.update(seen)
         tests = {t: e for t, e in tests.items() if (Path(wt) / t).is_file()}
+        for t in set(ran) | set(seen):        # T-1584: what this run saw belongs to the test text it ran
+            if t in tests:
+                tests[t]["h"] = _track_test_hash(Path(wt) / t)
+
+        def row(e):
+            r = {k: sorted(e[k]) for k in ("f", "d", "t")}
+            if e.get("c") is not None and e.get("h"):
+                r["c"], r["h"] = sorted(e["c"]), e["h"]
+            return r
         home = prdt_home()
         home.mkdir(parents=True, exist_ok=True)
         state_write(home, _track_run_dir(code) / TRACK_TEST_MAP, json.dumps({
             "schema": 1, "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "tests": {t: {k: sorted(e[k]) for k in ("f", "d", "t")} for t, e in sorted(tests.items())},
+            "tests": {t: row(e) for t, e in sorted(tests.items())},
         }, ensure_ascii=False) + "\n")
         print(f"test-read map: {len(seen)} test file(s) recorded this run, {len(tests)} in the map")
     except Exception as e:     # the tests are green; a map that could not be written must not stop the land
@@ -17747,16 +17841,26 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
         rel_hits = set(_track_vitest_list(vbin, pkg, ["--changed", base_sha]))
         own = {t for t in alltests if str(Path(t).resolve()) in changed_abs}
         naming, named_here, skipped = set(), set(), set()
+
+        def entry_of(t):
+            try:
+                return tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
+            except ValueError:
+                return None
+
+        def ran_of(t, raw):
+            return _track_cli_ran(entry_of(t), hashlib.sha256(raw).hexdigest()) if cli else None
         for t in alltests:
             try:
-                text = Path(t).read_text(encoding="utf-8", errors="replace")
+                raw = Path(t).read_bytes()
             except OSError:
                 continue
+            text = raw.decode("utf-8", errors="replace")
             for c, ns in names.items():
                 if not (any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text))):
                     continue
                 if c in cli and not _track_cli_direct(c, cli[c][0], ns, stems[c], text) \
-                        and not _track_cli_keeps(text, cli[c][1]):
+                        and not _track_cli_keeps(text, cli[c][1], ran_of(t, raw)):
                     skipped.add(t)
                     continue
                 naming.add(t)
@@ -17777,18 +17881,16 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
             fallback[pkg] = unknown
         traced = set()
         for t in alltests:
-            try:
-                entry = tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
-            except ValueError:
-                continue
+            entry = entry_of(t)
             hits = [c for c in changed if entry and _track_trace_hit(entry, c)]
             if any(c in cli for c in hits) and t not in naming:
                 try:
-                    text = Path(t).read_text(encoding="utf-8", errors="replace")
+                    raw = Path(t).read_bytes()
                 except OSError:
-                    text = ""
+                    raw = b""
+                text = raw.decode("utf-8", errors="replace")
                 kept = [c for c in hits if c not in cli or _track_cli_direct(c, cli[c][0], names[c], stems[c], text)
-                        or _track_cli_keeps(text, cli[c][1])]
+                        or _track_cli_keeps(text, cli[c][1], ran_of(t, raw))]
                 if len(kept) < len(hits):
                     skipped.add(t)
                 hits = kept
@@ -24826,6 +24928,8 @@ def cmd_test(args):
 
 
 def main():
+    # T-1584: before parsing — a usage error or `-h` still ran this command's parser block
+    _trace_cmd(next((a for a in sys.argv[1:] if not a.startswith("-")), ""))
     ap = argparse.ArgumentParser(prog="prdt", description=__doc__)
     ap.add_argument("--version", dest="show_version", action="store_true",
                     help="print the installed prdt version and exit")

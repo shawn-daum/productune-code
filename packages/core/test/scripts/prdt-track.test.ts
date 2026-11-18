@@ -883,6 +883,15 @@ describe('T-1268: land runs the relevant test set by default', () => {
     '    p = sub.add_parser("beta")', '    p.set_defaults(fn=cmd_beta)', '',
   ].join('\n')
 
+  // T-1584: the commands each wrapper test ran, as a green traced run records them (test-read map "c" + "h")
+  const recordCommands = (rows: Record<string, string[]>, hash = (t: string) => crypto.createHash('sha256').update(fs.readFileSync(path.join(wt(), t))).digest('hex')) => {
+    const gd = fs.realpathSync(path.resolve(code, git(code, 'rev-parse', '--git-common-dir')))
+    const dir = path.join(home, 'run', 'tracks', crypto.createHash('sha256').update(gd).digest('hex').slice(0, 16))
+    fs.mkdirSync(dir, { recursive: true })
+    const tests = Object.fromEntries(Object.entries(rows).map(([t, c]) => [t, { f: [], d: [], t: [], c, h: hash(t) }]))
+    fs.writeFileSync(path.join(dir, 'test-read-map.json'), JSON.stringify({ schema: 1, updated: 'x', tests }))
+  }
+
   const relevant = projectTemplate('relevant', () => {
     // no `track.test`: the relevant-set default is what runs
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
@@ -923,8 +932,9 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(r.out).toContain('relevant tests (2 file(s)) green')
   })
 
-  test('T-1584: a CLI-body change reaching one command runs that command\'s wrapper test, skips the other\'s, and prints the skip count', () => {
+  test('T-1584: a CLI-body change reaching one command runs the wrapper test recorded running it, skips the one recorded running only the other, and prints the skip count', () => {
     ticket('T-1')
+    recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta'] })
     commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
     const r = cli('track', 'land', 'T-1')
     expect(r.status, r.err).toBe(0)
@@ -933,6 +943,24 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(r.out).not.toContain('cli-beta.test.ts')
     expect(r.out).toContain('1 test file(s) that run the CLI through its wrapper skipped')
     expect(ran().trim()).toBe('test/cli-alpha.test.ts')
+  })
+
+  test.each([
+    ['no command record (map absent)', null],
+    ['a record older than the test text (hash differs)', 'stale'],
+    ['a record of no command at all', 'empty'],
+    ['a record of an in-process load ("*")', 'star'],
+  ])('T-1584: a wrapper test with %s still runs — fail-safe, never skipped', (_n, kind) => {
+    ticket('T-1')
+    if (kind === 'stale') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta'] }, () => 'f'.repeat(64))
+    if (kind === 'empty') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': [] })
+    if (kind === 'star') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta', '*'] })
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('the change reaches command(s) alpha')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
+    expect(r.out).not.toContain('skipped:')
   })
 
   test('T-1584: a CLI-body change not attributable to one command (main() dispatch code) runs both wrapper tests, skips none', () => {
@@ -1222,6 +1250,31 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     expect(r2.status, r2.err).toBe(0)
     expect(r2.out).toContain('pkg: test/probe.test.ts')
     expect(r2.out).toContain('relevant tests (1 file(s)) green')
+  })
+
+  // T-1584 (QA d-v117-t1584-qa1's counterexample shape): the CLI runs through `sh -c 'exec python3 "$0" features …'`
+  // with an explicit env that names no trace variable — the land still records the command, under this test
+  const CMD_PROBE = [
+    "import { test } from 'vitest'",
+    "import { spawnSync } from 'node:child_process'",
+    `const PRDT = ${JSON.stringify(path.join(CORE_ROOT, 'scripts', 'prdt'))}`,
+    "test('runs one prdt command through sh -c', () => {",
+    "  const r = spawnSync('sh', ['-c', 'exec python3 \"$0\" features --help', PRDT], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: 'utf8', timeout: 60000 })",
+    "  if (r.status !== 0) throw new Error(r.stderr)",
+    '})',
+    '',
+  ].join('\n')
+
+  test('T-1584: a land records the prdt command each test ran (through sh -c, explicit env) and the test text hash', () => {
+    open('T-1')
+    commit(wt('T-1'), 'pkg/test/cmd.test.ts', CMD_PROBE, 'test: command probe (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('pkg: test/cmd.test.ts')
+    const [m] = mapFile()
+    const e = JSON.parse(fs.readFileSync(m, 'utf8')).tests['pkg/test/cmd.test.ts']
+    expect(e.c).toEqual(['features'])
+    expect(e.h).toBe(crypto.createHash('sha256').update(CMD_PROBE).digest('hex'))
   })
 
   test('an unreadable map falls back to the import / name / list selection and still lands', () => {
