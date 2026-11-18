@@ -111,6 +111,25 @@ from prdt_lanes import (
 )
 from prdt_safe_fs import note_home_write  # T-1134: self-report machine-home writes to the test tripwire
 
+
+# T-1584: command record for `prdt track land`'s test selection. A land's traced test run hands every
+# process a test spawns PRDT_TRACE_CMD = [[trace dir, test file], …] (one pair per traced run it sits
+# under: a land inside a test inside a land has two); a CLI run appends [test, "c", <top-level command>]
+# to each trace dir, and the land records which commands each test ran. "*" = this body was loaded by an
+# importer (in-process use: any function may run).
+def _trace_cmd(cmd):
+    raw = os.environ.get("PRDT_TRACE_CMD")
+    if not raw:
+        return
+    try:
+        pairs = json.loads(raw)
+        for out, test in pairs:
+            # the trace dir is a private temp dir outside any .prdt/ — state_append still opens it O_NOFOLLOW (T-1584 ratchet)
+            state_append(out, os.path.join(out, f"cli-{os.getpid()}.jsonl"), json.dumps([test, "c", cmd]) + "\n", mode=0o600)
+    except Exception:
+        pass  # a record that cannot be written is a missing record: the land keeps the test
+
+
 STAGES = ("define", "build", "ship", "retro", "idle")
 WIKI_TYPES = ("decision", "fact", "learning", "feature", "retro", "term")
 PERSONAS = ("po", "designer", "developer", "qa")
@@ -6309,6 +6328,16 @@ def cmd_tickets_fmt(args, root):
         "SELECT id, path FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)),
         args.ids).fetchall())
     any_violation = False
+    effect_scope_map = {}
+    if args.check and not args.dry_run:
+        # T-1526 R2: one git log pass for every id the date rule binds (not one per ticket)
+        due = []
+        for tid in args.ids:
+            if tid in hit:
+                fm0, _ = parse_frontmatter(root / hit[tid])
+                if effect_check_due(fm0):
+                    due.append(fm0.get("id") or tid)
+        effect_scope_map = effect_scopes(root, due)
     for tid in args.ids:
         if tid not in hit:
             print(f"{tid} (not found)")
@@ -6347,7 +6376,7 @@ def cmd_tickets_fmt(args, root):
             check_violations += ticket_place_problems(fm)  # T-1497
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
             check_violations += ticket_vercel_deployment_problems(fm)  # T-1581
-            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid)  # T-1440
+            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
                 print(f"{tid}: {v}")
@@ -6930,24 +6959,37 @@ def _effect_order(cls):
 
 
 def effect_scope(root, tid):
-    """(classes, ref, errors) of ticket `tid`: the classes of scope text its own COMMITS changed (code repo:
-    every ref, merges excluded; meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash,
-    `errors` = one line per repo git could not read. An uncommitted change is never scope (whoever's it is):
-    it is the E1 notice (`effect_uncommitted_classes`)."""
-    idre = re.compile(r"(?<![\w-])" + re.escape(tid) + r"(?![\w-])")   # `(T-001a)` is not T-001
-    cls, ref, errors = set(), None, []
+    """(classes, ref, errors) of ticket `tid` — `effect_scopes` for one id."""
+    return effect_scopes(root, [tid])[tid]
+
+
+def effect_scopes(root, tids):
+    """T-1526 R2: {tid: (classes, ref, errors)} for every id in `tids`, from ONE git log per repo.
+    Per ticket: the classes of scope text its own COMMITS changed (code repo: every ref, merges excluded;
+    meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash, `errors` = one line per repo
+    git could not read. An uncommitted change is never scope (whoever's it is): it is the E1 notice
+    (`effect_uncommitted_classes`). A git failure is every id's error, as the per-id run reported it."""
+    tids = list(dict.fromkeys(tids))
+    if not tids:
+        return {}
+    idres = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])") for t in tids}   # `(T-001a)` is not T-001
+    grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
+    cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
     croot = code_root(root)
     if (croot / ".git").exists():
         try:
-            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", "--grep", tid,
+            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", *grep,
                                "--format=%x1e%h%x1f%s", "--name-only"], croot)
             for rec in out.split("\x1e")[1:]:
                 head, _, files = rec.partition("\n")
                 h, _, subj = head.partition("\x1f")
                 trail = _EFFECT_TRAIL_RE.search(subj)
-                if not trail or not idre.search(trail.group(1)):
+                if not trail:
                     continue
                 if subj.split(":")[0].split("(")[0].strip() not in _EFFECT_COMMIT_TYPES:
+                    continue
+                named = [t for t in tids if idres[t].search(trail.group(1))]
+                if not named:
                     continue
                 fl = [f for f in files.splitlines() if f]
                 got = set().union(*(_effect_path_classes(f) for f in fl)) if fl else set()
@@ -6956,10 +6998,12 @@ def effect_scope(root, tid):
                         _effect_show_or_empty(croot, f"{h}:{EFFECT_CLI_PATH}")):
                     got.add("hook text")
                 if got:
-                    cls |= got
-                    ref = ref or h
+                    for t in named:
+                        cls[t] |= got
+                        ref[t] = ref[t] or h
         except _EffectGitError as e:
-            errors.append(f"code repo: {e}")
+            for t in tids:
+                errors[t].append(f"code repo: {e}")
     gd = meta_git_dir(root)
     if gd.is_dir():
         try:
@@ -6967,20 +7011,24 @@ def effect_scope(root, tid):
         except Exception as e:   # its own `git config --file` read can hang or fail like any git run
             prob = f"trust check failed: {e.__class__.__name__}"
         if prob:
-            errors.append(f"meta repo: {prob}")
+            for t in tids:
+                errors[t].append(f"meta repo: {prob}")
         else:
             try:
-                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", "--grep", tid,
+                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", *grep,
                                    "--format=%x1e%h%x1f%s", "--name-only", "--", ".prdt/overrides"], root)
                 for rec in out.split("\x1e")[1:]:
                     head, _, files = rec.partition("\n")
                     h, _, subj = head.partition("\x1f")
-                    if idre.search(subj) and any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
-                        cls.add("override")
-                        ref = ref or h
+                    if any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
+                        for t in tids:
+                            if idres[t].search(subj):
+                                cls[t].add("override")
+                                ref[t] = ref[t] or h
             except _EffectGitError as e:
-                errors.append(f"meta repo: {e}")
-    return _effect_order(cls), ref, errors
+                for t in tids:
+                    errors[t].append(f"meta repo: {e}")
+    return {t: (_effect_order(cls[t]), ref[t], errors[t]) for t in tids}
 
 
 def effect_uncommitted_overrides(root):
@@ -7057,10 +7105,10 @@ def effect_line_findings(body):
     return out
 
 
-def effect_check_problems(root, fm, body, tid):
+def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
-    out of scope."""
-    cls, ref, errors = effect_scope(root, tid)
+    out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
+    cls, ref, errors = scope if scope is not None else effect_scope(root, tid)
     return {"classes": cls, "ref": ref, "findings": effect_line_findings(body) if cls else [], "errors": errors}
 
 
@@ -7132,12 +7180,13 @@ def effect_gate_due(fm):
     return effect_today() >= EFFECT_CHECK_LANDING_DATE or effect_check_due(fm)
 
 
-def effect_report(root, fm, body, tid):
+def effect_report(root, fm, body, tid, scopes=None):
     """(problems, notes) for `fmt --check` · doctor: one `effect check — …` line per finding, and a
-    `not run` note when no scope could be read (never counted as a violation)."""
+    `not run` note when no scope could be read (never counted as a violation). `scopes` = an
+    `effect_scopes()` result covering the due tickets (T-1526 R2: one git pass for all of them)."""
     if not effect_check_due(fm):
         return [], []
-    res = effect_check_problems(root, fm, body, tid)
+    res = effect_check_problems(root, fm, body, tid, (scopes or {}).get(tid))
     probs = [f"effect check — {effect_finding_text(f, res)}" for f in res["findings"]]
     notes = [f"effect check not run — {e}" for e in res["errors"]] if not res["classes"] else []
     return probs, notes
@@ -7221,11 +7270,8 @@ def _effect_notice_lines(root, ev, tid, text, fm):
         already = set(seen.get(key) or [])
         new = [ln for ln in lines if ln not in already]
         if new and seen_p is not None:
-            try:
-                seen[key] = sorted(already | set(new))
-                state_write(prdt_home(), seen_p, json.dumps(seen))   # link-refusing; creates run/prior-tickets
-            except (OSError, StateLinkError):
-                pass
+            seen[key] = sorted(already | set(new))
+            _prior_seen_save(seen_p, seen)
         return new
     except Exception:
         return []
@@ -7525,6 +7571,10 @@ def state_append(root, path, text, mode=0o666, create_dirs=True):
     finally:
         os.close(dfd)
     return Path(path)
+
+
+if __name__ != "__main__":
+    _trace_cmd("*")  # T-1584: here, not at the top — state_append must exist
 
 
 def viewer_scratch_safe(root):
@@ -8844,6 +8894,15 @@ def _prior_seen_path(session):
     return prdt_home() / "run" / "prior-tickets" / f"{s}.json" if s.strip("._") else None
 
 
+def _prior_seen_save(seen_p, seen):
+    """T-1526 R1: the ONE write of run/prior-tickets/<session>.json — link-refusing `state_write`, creates
+    run/prior-tickets. A write that cannot happen is skipped (the next call shows the lines again)."""
+    try:
+        state_write(prdt_home(), seen_p, json.dumps(seen))
+    except (OSError, StateLinkError):
+        pass
+
+
 def _prior_one(ev, f, root, with_notes):
     """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
     `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
@@ -8876,12 +8935,8 @@ def _prior_one(ev, f, root, with_notes):
             return notes, tid, closing
         shown = rows[:_PRIOR_HOOK_MAX_ROWS]
         if seen_p is not None:
-            try:
-                seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
+            _prior_seen_save(seen_p, seen)
     except Exception:
         return notes, tid, closing
     items = [_prior_row(r)[2:] for r in shown]
@@ -9007,11 +9062,7 @@ def _prior_moment_text(ev, tid, closing):
             parts = []   # a parallel call claimed the first arrival
         if done and seen_p is not None:
             seen[done_key] = 1
-            try:
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            _prior_seen_save(seen_p, seen)
         parts += done
         return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
     except Exception:
@@ -14231,7 +14282,7 @@ def ticket_frame_warnings(root, tickets):
 def effect_check_warnings(root, tickets):
     """T-1440: advisory — a closed discipline/hook/override ticket with no valid replay line
     (`effect_report`, the lines `tickets fmt --check` prints)."""
-    warns = []
+    warns, due = [], []
     for r in sorted(tickets, key=lambda r: r["id"]):
         path = root / r["path"]
         try:
@@ -14241,8 +14292,12 @@ def effect_check_warnings(root, tickets):
         fm, _ = parse_frontmatter_text(text)
         if fm.get("status") != "done":
             continue
+        due.append((r, fm, text))
+    # T-1526 R2: one git log pass for every ticket the date rule binds
+    scopes = effect_scopes(root, [r["id"] for r, fm, _t in due if effect_check_due(fm)])
+    for r, fm, text in due:
         _header, body = split_ticket_header_body(text)
-        probs, notes = effect_report(root, fm, body, r["id"])
+        probs, notes = effect_report(root, fm, body, r["id"], scopes)
         for v in probs + notes:
             warns.append(f"effect check: {r['id']} ({r['path']}): {v}")
     return Advisory(warns)
@@ -17400,7 +17455,10 @@ def _track_vitest_list(vbin, pkg, extra):
 #   tests  — test files (path suffix) that always join the set
 TRACK_RELEVANT_ALIASES = (
     # the CLI runs through the `scripts/prdt` wrapper: 100+ tests exec it, none names prdt_cli.py
-    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": ()},
+    # T-1584 "cli": a test reached only through the wrapper runs when it runs a command the change reaches
+    # (see _track_cli_reach); "reads": names that make a test read the body's whole text — it always runs
+    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": (),
+     "cli": True, "reads": ("prdtSource",)},
     # session-start p<N>.sh parts: read by readdir + /^prdt-session-start-p\d+\.sh$/
     {"glob": "packages/core/scripts/hooks/prdt-session-start-p*.sh", "names": (), "tests": ("test/scripts/session-start-parts.test.ts",)},
     # contract annexes: readdir over discipline/contracts
@@ -17437,14 +17495,223 @@ def _track_names_of(path):
 
 def _track_stem_re(path):
     """The bare stem (basename without extension) as a whole word: `prdt_cli` in `prdt_cli.py`,
-    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop."""
+    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop,
+    and for a short or one-word stem (`cli`, `return`, `config`)."""
     base = path.split("/")[-1]
     if "." not in base.lstrip("."):
         return None
     stem = base.rsplit(".", 1)[0]
-    if len(stem) < 5:     # `a` · `cli` · `app` read as ordinary words — those still match by basename + extension
+    # T-1584: only a compound stem reads as a name. A one-word stem is an ordinary word in test text
+    # (`return.md` matched every JS `return`, 297 tests); it still matches by basename + extension
+    # and by the quoted path pieces (`'moments-m1', 'return'`).
+    if len(stem) < 5 or not re.search(r"[A-Za-z0-9][_-][A-Za-z0-9]|[a-z][A-Z]", stem):
         return None
     return re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+
+
+# Command-scoped selection (T-1584). Most tests exec the CLI through `scripts/prdt`, so naming the
+# wrapper selected ~140 test files for ANY change to the CLI body. For an alias entry with "cli": the
+# diff's changed lines are mapped to the top-level functions and constants that hold them, every function
+# that references one of those (transitively) is reached, and so is each command whose `main()` parser
+# block references a reached name. A test that runs the CLI only through the wrapper (its text names
+# the wrapper, or it was seen to copy/read the body) then runs only when a command it was RECORDED running
+# (test-read map "c", T-1584 QA d-v117-t1584-qa1: a text guess missed `exec python3 "$0" features …`) is
+# reached; with no usable record (none, older than the test's text, nothing or "*" recorded) it runs.
+# Its text only adds: a reached command it names, a reached function it calls in-process.
+# Every command is reached — the old file-level selection — when the change is not attributable:
+# module-level statements, an import-time call, main()'s shared dispatch code, or a body that does not
+# parse. A test whose text names the body itself (`prdt_cli`, `prdtSource`) reads its text: it always runs.
+def _track_diff_lines(wt, base_sha, path):
+    """(old line numbers, new line numbers) the diff base..HEAD changes in `path`, or None when git
+    cannot say. A pure insertion marks no old line, a pure deletion no new line."""
+    r = _tgit(["diff", "-U0", "--no-color", "--no-ext-diff", base_sha, "HEAD", "--", path], wt)
+    if r.returncode != 0:
+        return None
+    old, new = set(), set()
+    for m in re.finditer(r"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", r.stdout):
+        a, b, c, d = int(m[1]), int(m[2] or 1), int(m[3]), int(m[4] or 1)
+        old.update(range(a, a + b))
+        new.update(range(c, c + d))
+    return old, new
+
+
+def _track_py_names(node):
+    import ast
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _track_cli_reach(old_src, new_src, old_lines, new_lines):
+    """(commands, names) a change to the CLI body reaches. `commands` = the top-level command names
+    whose code the change reaches, or None = every command (not attributable); `names` = the top-level
+    functions and constants reached, for tests that call them in-process."""
+    import ast
+    try:
+        trees = [(ast.parse(old_src), old_lines), (ast.parse(new_src), new_lines)]
+    except (SyntaxError, ValueError, TypeError):
+        return None, set(), set()
+
+    def is_main(n):
+        return isinstance(n, ast.FunctionDef) and n.name == "main"
+
+    def blocks_of(main):
+        """[(command or None, stmt)] — a parser block is `p = sub.add_parser("<cmd>", …)` and the
+        `p.<call>(…)` statements after it; every other statement (None) is shared dispatch code."""
+        out, cur, var = [], None, None
+        for s in main.body:
+            v = s.value if isinstance(s, (ast.Assign, ast.Expr)) else None
+            if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                    and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "add_parser"
+                    and v.args and isinstance(v.args[0], ast.Constant) and isinstance(v.args[0].value, str)):
+                cur, var = v.args[0].value, s.targets[0].id
+            elif not (cur and isinstance(s, ast.Expr) and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute)
+                      and isinstance(v.func.value, ast.Name) and v.func.value.id == var):
+                cur = None
+            out.append((cur, s))
+        return out
+
+    def first(n):
+        return min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])])
+
+    def import_time_names(n):
+        """Names a call evaluated at import time can reach: assignment values, decorators, defaults, class bodies."""
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            parts = n.decorator_list + n.args.defaults + [d for d in n.args.kw_defaults if d is not None]
+        elif isinstance(n, ast.ClassDef):
+            parts = n.decorator_list + n.bases + [k.value for k in n.keywords]
+            parts += [p for s in n.body for p in import_time_parts_cls(s)]
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            parts = [n.value] if n.value is not None else []
+        else:
+            parts = []
+        return {x for p in parts if any(isinstance(c, ast.Call) for c in ast.walk(p)) for x in _track_py_names(p)}
+
+    def import_time_parts_cls(s):
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return s.decorator_list + s.args.defaults
+        return [s]
+
+    def targets(n):
+        ts = n.targets if isinstance(n, ast.Assign) else [n.target]
+        return {x.id for t in ts for x in ast.walk(t) if isinstance(x, ast.Name)}
+
+    changed, cmds_changed, every = set(), set(), False
+    for tree, lines in trees:
+        if not lines:
+            continue
+        for i, n in enumerate(tree.body):
+            lo, hi = first(n), n.end_lineno
+            if not any(lo <= ln <= hi for ln in lines):
+                continue
+            if is_main(n):
+                hit = set()
+                for cmd, s in blocks_of(n):
+                    if any(first(s) <= ln <= s.end_lineno for ln in lines):
+                        hit.add(id(s))
+                        if cmd is None:
+                            every = True
+                        else:
+                            cmds_changed.add(cmd)
+                body_lo = first(n.body[0])
+                if any(lo <= ln < body_lo for ln in lines):    # the def line, decorators, docstring
+                    every = True
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                changed.add(n.name)
+            elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+                changed |= targets(n)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                al = [a for a in n.names if any(a.lineno <= ln <= a.end_lineno for ln in lines)] or n.names
+                changed |= {(a.asname or a.name).split(".")[0] for a in al}
+            elif i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+                changed.add("__doc__")
+            else:
+                every = True
+    tree = trees[1][0]
+    refs, import_time, main = {}, set(), None
+    for n in tree.body:
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            continue
+        if is_main(n):
+            main = n
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            refs.setdefault(n.name, set()).update(_track_py_names(n))
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+            for t in targets(n):
+                refs.setdefault(t, set()).update(_track_py_names(n))
+        else:
+            import_time.update(_track_py_names(n))      # any other module-level statement runs at import
+        import_time.update(import_time_names(n))
+    users = {}
+    for name, rs in refs.items():
+        for r in rs:
+            if r != name:
+                users.setdefault(r, set()).add(name)
+    reached, todo = set(changed), list(changed)
+    while todo:
+        for u in users.get(todo.pop(), ()):
+            if u not in reached:
+                reached.add(u)
+                todo.append(u)
+    if import_time & reached:
+        every = True
+    commands = set(cmds_changed)
+    if main is not None:
+        for cmd, s in blocks_of(main):
+            hit = _track_py_names(s) & reached
+            if hit and cmd is None:
+                every = True
+            elif hit:
+                commands.add(cmd)
+    elif reached or cmds_changed:
+        every = True
+    every_cmd = {c for c, _s in blocks_of(main) if c} if main is not None else set()
+    return (None if every else commands), reached, every_cmd
+
+
+def _track_cli_scope(wt, base_sha, path):
+    """(commands or None, reached names, every command name) for a changed CLI body; (None, set(), set())
+    — every command — when either side cannot be read."""
+    old = _tgit(["show", f"{base_sha}:{path}"], wt)
+    lines = _track_diff_lines(wt, base_sha, path)
+    try:
+        new = (Path(wt) / path).read_text(encoding="utf-8")
+    except OSError:
+        return None, set(), set()
+    if old.returncode != 0 or lines is None:
+        return None, set(), set()
+    return _track_cli_reach(old.stdout, new, *lines)
+
+
+def _track_cli_direct(c, al, ns, stem, text):
+    """The test names the body itself (not only its wrapper), or reads its whole text."""
+    own = ns - set(al["names"])
+    return (any(n in text for n in own) or (stem is not None and stem.search(text) is not None)
+            or any(r in text for r in al.get("reads", ())))
+
+
+def _track_cli_ran(entry, h):
+    """The commands a test was recorded running (its last green traced run), or None when there is no
+    usable record: no entry, a map written before commands were recorded, a record of other test text than
+    `h` (the file changed since), no command recorded at all, or the body loaded in-process ("*")."""
+    if not entry or entry.get("c") is None or not h or entry.get("h") != h:
+        return None
+    c = entry["c"]
+    return None if not c or "*" in c else c
+
+
+def _track_cli_keeps(text, scope, ran):
+    """Does a test that runs the CLI only through its wrapper run code the change reaches? The commands it
+    ran come from the record (`ran`, _track_cli_ran); without a usable record it always runs. With one, it
+    runs when every command is reached or a command it ran is reached. Its text can only ADD: a reached
+    command it names, or a reached function it calls in-process — never the reason it is skipped."""
+    commands, reached, every_cmd = scope
+    if commands is None or ran is None:
+        return True
+    named = {c for c in every_cmd
+             if re.search(r"""['"`]""" + re.escape(c) + r"""(?=['"`\s])""", text)
+             or re.search(r"\bprdt\s+" + re.escape(c) + r"(?![\w-])", text)}
+    if (set(ran) | named) & commands:
+        return True
+    return bool(set(re.findall(r"[A-Za-z_]\w*", text)) & (reached - {"main"}))
 
 
 # Directory scanners (T-1268): a test that lists a SOURCE directory (readdir / walk / glob) is reached by no
@@ -17481,7 +17748,9 @@ def _track_scanner_list(wt):
 # land adds every test whose recorded reads its diff touches. The map only ADDS to the import / name /
 # list selection: a missing, unreadable or stale map selects exactly what that selection does.
 # Not seen: reads made by a child process a test spawns (the prdt CLI, a hook script) — those stay
-# with the name / alias / list routes.
+# with the name / alias / list routes. Seen for children (T-1584): the prdt command each spawned CLI ran
+# (kind "c", written by the CLI itself — _trace_cmd), and per entry the test file's content hash ("h"),
+# so a record older than the test's current text is never used to skip it.
 TRACK_TEST_MAP = "test-read-map.json"
 TRACK_FS_TRACER = r"""'use strict'
 // prdt test-read trace (T-1286) — written by `prdt track land`, loaded by `--require` via NODE_OPTIONS.
@@ -17553,6 +17822,59 @@ TRACK_FS_TRACER = r"""'use strict'
   for (const n of ['readFile', 'stat', 'lstat', 'access', 'open', 'copyFile', 'realpath']) wrap(pr, n, file)
   for (const n of ['readdir', 'opendir']) wrap(pr, n, listing)
   wrap(pr, 'cp', copy)
+  // T-1584: every process a test spawns carries PRDT_TRACE_CMD = [[trace dir, test file], …], so a prdt CLI
+  // run anywhere below it (`sh -c 'exec python3 "$0" features …'`, a hook, an explicit env) records its
+  // command. A test that itself runs under another traced test (a nested vitest or land) adds its pair to
+  // the inherited ones: the command is credited to both.
+  const cp = require('child_process')
+  const cmdEnv = () => {
+    let pairs = []
+    try { const v = JSON.parse(process.env.PRDT_TRACE_CMD || '[]'); if (Array.isArray(v)) pairs = v } catch {}
+    const st = globalThis.__vitest_worker__, tf = st && st.filepath, t = tf ? rel(tf) : null
+    if (t != null && !pairs.some((p) => Array.isArray(p) && p[0] === OUT && p[1] === t)) pairs = [...pairs, [OUT, t]]
+    return pairs.length ? { PRDT_TRACE_CMD: JSON.stringify(pairs) } : null
+  }
+  // A spawn whose argv rebuilds the child's environment (`env -i`, `env -u X`, `env -`, `exec -c`) drops
+  // PRDT_TRACE_CMD below it, so the CLI there can never record itself. Fail safe: credit "*" (any command
+  // may have run) to every traced test this process sits under. An explicit env OBJECT is not that case:
+  // the wrapper below injects the variable into it.
+  const REBUILDS_ENV = /(?:^|[^\w.-])env\s+-|\bexec\s+-[a-zA-Z]*c/
+  const markAll = (a, n) => {
+    try {
+      const argv = TAKES_ARGS.has(n) && Array.isArray(a[1]) ? a[1] : []
+      if (!REBUILDS_ENV.test([typeof a[0] === 'string' ? a[0] : '', ...argv.filter((x) => typeof x === 'string')].join(' '))) return
+      const add = cmdEnv()
+      if (!add) return
+      const line = (test) => JSON.stringify([test, 'c', '*']) + '\n'
+      for (const pr of JSON.parse(add.PRDT_TRACE_CMD)) {
+        if (!Array.isArray(pr) || typeof pr[0] !== 'string') continue
+        const f = o.openSync(path.join(pr[0], 'env-' + process.pid + '-' + wt.threadId + '.jsonl'), 'a')
+        try { o.writeSync(f, line(pr[1])) } finally { fs.closeSync(f) }
+      }
+    } catch {}
+  }
+  const TAKES_ARGS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork'])
+  for (const n of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+    const f = cp[n]
+    if (typeof f !== 'function') continue
+    const w = function (...a) {
+      markAll(a, n)
+      try {
+        const add = cmdEnv()
+        if (add) {
+          const i = TAKES_ARGS.has(n) && (Array.isArray(a[1]) || (a[1] == null && a.length > 2)) ? 2 : 1
+          const o = a[i], isOpts = !!o && typeof o === 'object' && !Array.isArray(o)
+          const opts = Object.assign({}, isOpts ? o : {})
+          opts.env = Object.assign({}, opts.env || process.env, add)
+          if (isOpts || (o == null && i < a.length)) a[i] = opts
+          else a.splice(i, 0, opts)                       // absent, or a callback where the options go
+        }
+      } catch {}
+      return f.apply(this, a)
+    }
+    Object.defineProperties(w, Object.getOwnPropertyDescriptors(f))
+    cp[n] = w
+  }
   try { require('module').syncBuiltinESMExports() } catch {}   // `import { readFileSync } from 'node:fs'` too
 })()
 """
@@ -17591,7 +17913,19 @@ def _track_test_map_read(code):
             if not all(isinstance(v, list) for v in vals):
                 return {}, "unreadable — tests are chosen by import, name and the declared lists"
             out[t] = {k: {x for x in v if isinstance(x, str)} for k, v in zip(("f", "d", "t"), vals)}
+            # T-1584: the commands the test ran and its text's hash — absent or malformed = no record
+            c, h = e.get("c"), e.get("h")
+            out[t]["c"] = {x for x in c if isinstance(x, str)} if isinstance(c, list) else None
+            out[t]["h"] = h if isinstance(h, str) else None
     return out, f"{len(out)} test file(s), updated {d.get('updated', '?')}"
+
+
+def _track_test_hash(p):
+    """sha256 of a test file's bytes, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _track_trace_hit(entry, c):
@@ -17615,21 +17949,30 @@ def _track_test_map_update(code, wt, trace_dir, ran):
                     t, k, p = json.loads(line)
                 except ValueError:
                     continue      # a worker killed mid-write leaves a torn last line
-                if k in ("f", "d", "t") and isinstance(t, str) and isinstance(p, str):
-                    seen.setdefault(t, {"f": set(), "d": set(), "t": set()})[k].add(p)
+                if k in ("f", "d", "t", "c") and isinstance(t, str) and isinstance(p, str):
+                    seen.setdefault(t, {"f": set(), "d": set(), "t": set(), "c": set()})[k].add(p)
         if not seen:
             print("test-read map: no file reads recorded on this run — map unchanged")
             return
         tests, _ = _track_test_map_read(code)
         for t in ran:
-            tests[t] = {"f": set(), "d": set(), "t": set()}
+            tests[t] = {"f": set(), "d": set(), "t": set(), "c": set()}
         tests.update(seen)
         tests = {t: e for t, e in tests.items() if (Path(wt) / t).is_file()}
+        for t in set(ran) | set(seen):        # T-1584: what this run saw belongs to the test text it ran
+            if t in tests:
+                tests[t]["h"] = _track_test_hash(Path(wt) / t)
+
+        def row(e):
+            r = {k: sorted(e[k]) for k in ("f", "d", "t")}
+            if e.get("c") is not None and e.get("h"):
+                r["c"], r["h"] = sorted(e["c"]), e["h"]
+            return r
         home = prdt_home()
         home.mkdir(parents=True, exist_ok=True)
         state_write(home, _track_run_dir(code) / TRACK_TEST_MAP, json.dumps({
             "schema": 1, "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "tests": {t: {k: sorted(e[k]) for k in ("f", "d", "t")} for t, e in sorted(tests.items())},
+            "tests": {t: row(e) for t, e in sorted(tests.items())},
         }, ensure_ascii=False) + "\n")
         print(f"test-read map: {len(seen)} test file(s) recorded this run, {len(tests)} in the map")
     except Exception as e:     # the tests are green; a map that could not be written must not stop the land
@@ -17659,6 +18002,13 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
     plan, named_any, tot, fallback = [], set(), {"changed_tests": 0, "importers": 0, "naming": 0, "scanners": 0, "traced": 0}, {}
     names = {c: _track_names_of(c) for c in changed}
     stems = {c: _track_stem_re(c) for c in changed}
+    # T-1584: a CLI body's wrapper names and recorded reads select by command, not by file
+    cli = {c: (al, _track_cli_scope(wt, base_sha, c)) for c in changed for al in TRACK_RELEVANT_ALIASES
+           if al.get("cli") and fnmatch.fnmatchcase(c, al["glob"])}
+    tot["cli_skipped"] = 0
+    for c, (_al, sc) in cli.items():
+        print(f"{c}: the change reaches " + ("every command (not attributable to one)" if sc[0] is None else
+              f"command(s) {', '.join(sorted(sc[0])) or '(none)'}"), flush=True)
     for pkg in pkgs:
         vbin = _track_vitest_bin(pkg, wt)
         if vbin is None:
@@ -17667,16 +18017,31 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
         changed_abs = {str((Path(wt) / c).resolve()) for c in changed}
         rel_hits = set(_track_vitest_list(vbin, pkg, ["--changed", base_sha]))
         own = {t for t in alltests if str(Path(t).resolve()) in changed_abs}
-        naming, named_here = set(), set()
+        naming, named_here, skipped = set(), set(), set()
+
+        def entry_of(t):
+            try:
+                return tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
+            except ValueError:
+                return None
+
+        def ran_of(t, raw):
+            return _track_cli_ran(entry_of(t), hashlib.sha256(raw).hexdigest()) if cli else None
         for t in alltests:
             try:
-                text = Path(t).read_text(encoding="utf-8", errors="replace")
+                raw = Path(t).read_bytes()
             except OSError:
                 continue
+            text = raw.decode("utf-8", errors="replace")
             for c, ns in names.items():
-                if any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text)):
-                    naming.add(t)
-                    named_here.add(c)
+                if not (any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text))):
+                    continue
+                if c in cli and not _track_cli_direct(c, cli[c][0], ns, stems[c], text) \
+                        and not _track_cli_keeps(text, cli[c][1], ran_of(t, raw)):
+                    skipped.add(t)
+                    continue
+                naming.add(t)
+                named_here.add(c)
         named_any |= named_here
         mapped = set()
         for c in changed:
@@ -17693,11 +18058,19 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
             fallback[pkg] = unknown
         traced = set()
         for t in alltests:
-            try:
-                entry = tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
-            except ValueError:
-                continue
+            entry = entry_of(t)
             hits = [c for c in changed if entry and _track_trace_hit(entry, c)]
+            if any(c in cli for c in hits) and t not in naming:
+                try:
+                    raw = Path(t).read_bytes()
+                except OSError:
+                    raw = b""
+                text = raw.decode("utf-8", errors="replace")
+                kept = [c for c in hits if c not in cli or _track_cli_direct(c, cli[c][0], names[c], stems[c], text)
+                        or _track_cli_keeps(text, cli[c][1], ran_of(t, raw))]
+                if len(kept) < len(hits):
+                    skipped.add(t)
+                hits = kept
             if hits:
                 traced.add(t)
                 named_any.update(hits)
@@ -17716,6 +18089,7 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
                 always.add(hit[0])
         extras_due = any(under(c, pkg_rel) for c in changed)
         files = sorted(derived | always)
+        tot["cli_skipped"] += len(skipped - set(files))
         tot["changed_tests"] += len(own)
         tot["importers"] += len(importers - naming)
         tot["naming"] += len(naming - own - rel_hits)
@@ -17851,6 +18225,9 @@ def cmd_track_merge(args):
                 else:
                     print(f"relevant tests: none by import or name — {len(chg)} changed file(s) against {base}; "
                           f"the package's extra test steps still run", flush=True)
+                if tot.get("cli_skipped"):
+                    print(f"{tot['cli_skipped']} test file(s) that run the CLI through its wrapper skipped: "
+                          f"they run none of those commands", flush=True)
                 for pkg, _v, files, _e in plan:
                     for f in files:
                         print(f"  {pkg.relative_to(wt) if pkg != wt else '.'}: {Path(f).relative_to(pkg)}")
@@ -25007,6 +25384,8 @@ def cmd_test(args):
 
 
 def main():
+    # T-1584: before parsing — a usage error or `-h` still ran this command's parser block
+    _trace_cmd(next((a for a in sys.argv[1:] if not a.startswith("-")), ""))
     ap = argparse.ArgumentParser(prog="prdt", description=__doc__)
     ap.add_argument("--version", dest="show_version", action="store_true",
                     help="print the installed prdt version and exit")

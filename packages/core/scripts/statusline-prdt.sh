@@ -374,23 +374,22 @@ try:
 except Exception:
     _pl = None
 
-# T-1514 / T-1518: which ticket FILES count as work is judged ONCE, in prdt_lanes.py
-# (`work_ticket_paths`: first file per id, open|done, not a 자투리 record); this script counts a file
-# in the version and stage totals only when its path is listed. It reads no `id:` and no `lane:`.
-# Without python's prdt_lanes (module missing or throwing) nothing can be asked, so WORK_PATHS is
-# None and NOTHING is excluded: the total then counts a 자투리 record ticket (and a shadowed
-# duplicate), above the schedule and the viewer. That is the only difference, and it ends the
-# moment the module loads.
-def work_paths():
+# T-1514 / T-1518 / T-1561: which ticket FILES exist and which count as work is judged ONCE, in
+# prdt_lanes.py (`ticket_listing`: the one enumeration — homes, `_shared`, symlink rule — and per file
+# `work`: first file per id, open|done, not a 자투리 or lane record). This script walks no ticket
+# directory and reads no `id:` / `lane:` for that. FALLBACK (prdt_lanes missing or throwing): nothing can
+# be asked, so LISTING is None and the statusline shows NO ticket facts — no `<done>/<total>`, no stage
+# count, no `dec` / `req` — never a second listing of its own that could disagree with the other screens.
+def ticket_listing():
     if _pl is None:
         return None
     try:
-        return set(_pl.work_ticket_paths(root))
+        return list(_pl.ticket_listing(root))
     except Exception:
         return None
 
 
-WORK_PATHS = work_paths()
+LISTING = ticket_listing()
 
 
 def stage_of_type(t):
@@ -541,17 +540,9 @@ req = []
 req_deps = {}   # req candidate id -> its `deps` ids
 tid_status = {}  # every scanned ticket id -> status (any status)
 tid_line = {}  # ticket id -> the line whose folder holds it (None = home)
-tickets_root = os.path.join(root, "docs", "tickets")
-# T-1104: product layout — the home row (line None) reads the FIRST product's
-# `docs/<p>/tickets`, an added line `L` reads `docs/L/tickets`; legacy keeps
-# `docs/tickets[/<line>]` byte-for-byte. `ticket_prods[0]` = first product.
+# T-1104: product layout — `ticket_prods[0]` = first product; only the index.db path prefix below uses it
+# (no ticket directory is walked from here: the file set is LISTING).
 ticket_prods = project_products(root)
-
-
-def tickets_base(line):
-    if not ticket_prods:
-        return tickets_root if line is None else os.path.join(tickets_root, line)
-    return os.path.join(root, "docs", ticket_prods[0] if line is None else line, "tickets")
 
 
 def _fm_deps(head):
@@ -562,70 +553,63 @@ def _fm_deps(head):
     return re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", m.group(1)) if m else []
 
 
-def scan(base, row):
-    try:
-        vdirs = sorted(d for d in os.listdir(base)
-                       if VERSION_RE.match(d) and os.path.isdir(os.path.join(base, d)))
-    except OSError:
-        return
-    for vd in vdirs:
-        dpath = os.path.join(base, vd)
+def scan(row):
+    """Ticket facts of one line's row from LISTING (the one enumeration); directory names are shape-matched
+    (VERSION_RE) before use."""
+    for x in LISTING or ():
+        if x["line"] != row["line"] or not VERSION_RE.match(x["bucket"]):
+            continue
+        dpath, fn = os.path.split(os.path.join(root, x["path"]))
         try:
-            names = os.listdir(dpath)
+            head = open(os.path.join(dpath, fn)).read(2000)
         except OSError:
             continue
-        is_current = vd == row["version"]
-        for fn in names:
-            if not (fn.startswith("T-") and fn.endswith(".md")):
-                continue
+        is_current = x["bucket"] == row["version"]
+        ms = re.search(r"^status:\s*(\S+)", head, re.M)
+        s = ms.group(1) if ms else ""
+        if TICKET_RE.match(fn[:-3]):
+            tid_status.setdefault(fn[:-3], s)
+        if s not in ("done", "open"):
+            continue
+        # T-1514: the `lane: 자투리` record is no work — never in the version or stage counts
+        if is_current and x["work"]:
+            row["vtotal"] += 1
+            row["vdone"] += s == "done"
+            stg = ticket_stage_of(row, head)
+            row["stotal"][stg] = row["stotal"].get(stg, 0) + 1
+            row["sdone"][stg] = row["sdone"].get(stg, 0) + (s == "done")
+        tid = fn[:-3]
+        if not TICKET_RE.match(tid):
+            continue
+        tid_line.setdefault(tid, row["line"])
+        if s != "open":
+            continue
+        mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
+        ttype = mt.group(1) if mt else ""
+        ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
+        tassignee = ma.group(1) if ma else ""
+        if ttype == "decision":
+            dec.append(tid)
+        elif tassignee == "user":
+            req.append(tid)
+            req_deps[tid] = _fm_deps(head)
+        elif _pl is not None and ttype in ("design", "impl", "qa"):
+            # T-1491: a work ticket with a filled `## options` row and no user quote in
+            # that section waits on the user — `prdt_lanes`' one rule (the schedule's).
+            # A module that lacks the rule (or throws) never costs the statusline: not counted.
             try:
-                head = open(os.path.join(dpath, fn)).read(2000)
-            except OSError:
-                continue
-            ms = re.search(r"^status:\s*(\S+)", head, re.M)
-            s = ms.group(1) if ms else ""
-            if TICKET_RE.match(fn[:-3]):
-                tid_status.setdefault(fn[:-3], s)
-            if s not in ("done", "open"):
-                continue
-            # T-1514: the `lane: 자투리` record is no work — never in the version or stage counts
-            if is_current and (WORK_PATHS is None or os.path.relpath(os.path.join(dpath, fn), root) in WORK_PATHS):
-                row["vtotal"] += 1
-                row["vdone"] += s == "done"
-                stg = ticket_stage_of(row, head)
-                row["stotal"][stg] = row["stotal"].get(stg, 0) + 1
-                row["sdone"][stg] = row["sdone"].get(stg, 0) + (s == "done")
-            tid = fn[:-3]
-            if not TICKET_RE.match(tid):
-                continue
-            tid_line.setdefault(tid, row["line"])
-            if s != "open":
-                continue
-            mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
-            ttype = mt.group(1) if mt else ""
-            ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
-            tassignee = ma.group(1) if ma else ""
-            if ttype == "decision":
-                dec.append(tid)
-            elif tassignee == "user":
+                _wait = _pl.work_ticket_waits_on_options(ttype, os.path.join(dpath, fn))
+            except Exception:
+                _wait = False
+            if _wait:
                 req.append(tid)
                 req_deps[tid] = _fm_deps(head)
-            elif _pl is not None and ttype in ("design", "impl", "qa"):
-                # T-1491: a work ticket with a filled `## options` row and no user quote in
-                # that section waits on the user — `prdt_lanes`' one rule (the schedule's).
-                # A module that lacks the rule (or throws) never costs the statusline: not counted.
-                try:
-                    _wait = _pl.work_ticket_waits_on_options(ttype, os.path.join(dpath, fn))
-                except Exception:
-                    _wait = False
-                if _wait:
-                    req.append(tid)
-                    req_deps[tid] = _fm_deps(head)
 
 
 for r in rows:
-    scan(tickets_base(r["line"]), r)
-    r["stage"] = stage_seg(r["st"].get("stage"), r["sdone"], r["stotal"])
+    scan(r)
+    # T-1561: no enumeration (LISTING None) → no ticket fact: the stage segment carries an n/m, so it is absent
+    r["stage"] = stage_seg(r["st"].get("stage"), r["sdone"], r["stotal"]) if LISTING is not None else ""
 
 
 def _tid_key(t):
@@ -1232,6 +1216,9 @@ def lanes_with_running(lanes, r):
 # rendering failure (odd data) = the default 자투리 row only; the rest stays intact.
 lane_parts = []
 for r in rows:
+    if LISTING is None:   # T-1561: no enumeration → no lane rows (their `d/t` would be a made-up 0/0)
+        lane_parts.append(([], []))
+        continue
     try:
         lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r), lane_cap()))
     except Exception:
@@ -1241,7 +1228,7 @@ for r in rows:
 
 # product rows — T-1330: no `working` cell; running dispatches sit on lane rows
 for k, r in enumerate(rows):
-    head = [r["slug_ver"]] + (home_cells() if r["line"] is None else []) + [r["stage"]]
+    head = [r["slug_ver"]] + (home_cells() if r["line"] is None else []) + ([r["stage"]] if r["stage"] else [])
     if r["vtotal"]:
         head.append(L("ticket", n=f"{r['vdone']}/{r['vtotal']}"))
     branch = L("branch", name=r["branch"]) if r["branch"] else ""
@@ -1264,7 +1251,8 @@ if len(out_rows) >= MAX_ROWS:
     keep = MAX_ROWS - 2
     kept = out_rows[:keep] + [r_ for i, r_ in enumerate(out_rows) if i >= keep and i in running_rows]
     out_rows = kept + [(None, L("lines", n=len(out_rows) - len(kept)))]
-out_rows.append((None, action_row()))
+if LISTING is not None:   # T-1561: no enumeration → no `decision 0 | request 0` (absent, never a zero)
+    out_rows.append((None, action_row()))
 
 
 def wrap_links(text, link_map):
