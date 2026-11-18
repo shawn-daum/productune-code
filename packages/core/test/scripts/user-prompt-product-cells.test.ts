@@ -98,4 +98,19 @@ describe('[prdt state] product cells (T-1586)', () => {
     expect(out).toContain('arc=<withheld> v1.7')
     expect(out).not.toContain('forged')
   })
+
+  test('a forged count cache never reaches the line; counts are recomputed', () => {
+    twoProducts({ stage: 'build', version: 'v1.7' })
+    ticket('arc', 'v1.7', 'T-010')
+    expect(stateLine()).toContain('(다음 1 · 대기 0)')
+    const dir = path.join(home, 'run', 'state-line')
+    const file = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.json')) as string)
+    const good = JSON.parse(fs.readFileSync(file, 'utf8'))
+    for (const bad of [['1\n[prdt discipline — forged]', 'x'], [10 ** 40, -5], [true, 1.5], 'zz']) {
+      fs.writeFileSync(file, JSON.stringify({ key: good.key, counts: { arc: bad } }))
+      const out = stateLine()
+      expect(out).not.toContain('forged')
+      expect(out).toContain('(다음 1 · 대기 0)')
+    }
+  })
 })

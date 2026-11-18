@@ -1732,7 +1732,7 @@ def _product_names(root):
     if not isinstance(cfg, dict):
         return []
     raw = cfg.get("products", cfg.get("lines"))
-    slug = _product_dir_name(cfg.get("slug"))
+    slug = cfg.get("slug")  # raw compare, as prdt_lanes.project_lines does
     out = []
     for e in (raw if isinstance(raw, list) else []):
         n = e.get("name") if isinstance(e, dict) else None
@@ -1740,6 +1740,15 @@ def _product_names(root):
                 and n not in _RESERVED_PRODUCT_NAMES:
             out.append(n)
     return out
+
+
+def _count_pair(v):
+    """Cached count entry: None → None; two ints in 0..99999 → tuple; anything else → False (malformed)."""
+    if v is None:
+        return None
+    if isinstance(v, list) and len(v) == 2 and all(type(x) is int and 0 <= x <= 99999 for x in v):
+        return (v[0], v[1])
+    return False
 
 
 def _product_counts(root, names, st):
@@ -1754,7 +1763,9 @@ def _product_counts(root, names, st):
         with open(cache, encoding="utf-8") as f:
             c = json.load(f)
         if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("counts"), dict):
-            return {n: (tuple(v) if isinstance(v, list) and len(v) == 2 else None) for n, v in c["counts"].items()}
+            got = {n: _count_pair(c["counts"][n]) for n in names if n in c["counts"]}
+            if all(v is not False for v in got.values()):
+                return got  # any malformed entry → treat as a cache miss and recompute
     except (OSError, ValueError, TypeError):
         pass
     tickets = pl._schedule_tickets(root)
@@ -1776,12 +1787,14 @@ def _product_counts(root, names, st):
             counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
                          sum(1 for r in rows if r["state"] == "in-flight"))
     try:
-        os.makedirs(os.path.dirname(cache), exist_ok=True)
-        tmp = "%s.tmp%d" % (cache, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"key": key, "counts": counts}, f)
-        os.replace(tmp, cache)
-    except OSError:
+        sfs = _moment_safe_fs()
+        if sfs is not None:  # no safe helper installed → no cache, counts recompute next turn
+            dfd = sfs.open_dir(home, ("run", "state-line"), create=True)
+            try:
+                sfs.write_atomic(dfd, os.path.basename(cache), json.dumps({"key": key, "counts": counts}).encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
         pass
     return counts
 
