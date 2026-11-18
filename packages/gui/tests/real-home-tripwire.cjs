@@ -416,6 +416,11 @@ function tripwireSurfaces() {
     path.join(h, '.productune'),
     path.join(h, '.prdt'),
     path.join(h, 'productune'),
+    // T-1582: the user's global git config. A test helper (network-remote.ts) once
+    // wrote `url.<tmp>.insteadOf` lines into it through an unsandboxed HOME and no
+    // surface noticed. File-shaped: size + mtime, so any in-place rewrite shows.
+    path.join(h, '.gitconfig'),
+    path.join(h, '.config', 'git', 'config'),
     path.join(h, 'Library', 'Application Support', 'productune'),
     // S10: the third root. Neither HOME nor --user-data-dir moves these.
     ...tripwireSizeOnlyPaths(),

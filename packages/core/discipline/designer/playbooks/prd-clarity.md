@@ -32,7 +32,7 @@ Weights are defaults — a project with no brand surface reweights, and you say 
 ## Loop
 1. Read the existing PRD + `[ctx]` + any `wiki_refs`. Score → `A`.
 2. The first-return gate above outranks this test — while it is unspent, no `A` value returns ready. Otherwise `A ≤ 0.05` → return ready, `A` in `summary`. Else pick the **lowest-clarity × highest-weight** dimension → `needs_info` + ONE `next_question` (≤200 chars, exactly one question). The PO relays and resumes you.
-3. ~5 iterations is a soft wrap-signal, not a cap. On a stop instruction: write the PRD as-is, move unresolved items into `## Open Questions`.
+3. ~5 iterations is a soft wrap-signal, not a cap. On a stop instruction: write the PRD as-is, move unresolved items no `type: decision` ticket holds into `## Open Questions` — never an answered list (`done` decision tickets record it) or a lane-order table (lane records' `bundles:` record it; the PRD keeps the why of that order).
 
 ## Ambiguity classification — the test, not a feeling
 - Run all four conditions on every ambiguity you meet. ANY yes → it stays the user's: `needs_info` + ONE `next_question` (per habit), never a default you picked.
