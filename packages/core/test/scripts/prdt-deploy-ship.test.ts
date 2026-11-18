@@ -194,17 +194,19 @@ describe('prdt deploy push (T-1563)', () => {
     expect(remoteRefs(p)).toBe(before)
   }, T)
 
-  test('the repo pre-push policy stays in force: refused without ALLOW_MAIN_PUSH, no tag; passes with it', () => {
+  // T-1581 (user answer 2026-11-18 "a"): prdt's own main push carries ALLOW_MAIN_PUSH=1, so a hook honoring that
+  // escape passes without the caller setting it; a policy that blocks main outright still refuses, no tag.
+  test('the repo pre-push policy stays in force: a main block without the escape refuses, no tag; the escape passes', () => {
     const p = setup()
     p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
     const hook = path.join(p.root, '.git', 'hooks', 'pre-push')
-    fs.writeFileSync(hook, '#!/bin/sh\n[ "${ALLOW_MAIN_PUSH:-}" = 1 ] || { echo "main push blocked by policy" >&2; exit 1; }\n', { mode: 0o755 })
+    fs.writeFileSync(hook, '#!/bin/sh\nwhile read -r _l _ls remote_ref _rs; do\n  [ "$remote_ref" = refs/heads/main ] || continue\n  [ -z "${HARD:-}" ] && [ "${ALLOW_MAIN_PUSH:-}" = 1 ] || { echo "main push blocked by policy" >&2; exit 1; }\ndone\n', { mode: 0o755 })
     const before = remoteRefs(p)
-    const r = cli(p, ['deploy', 'push', 'T-9'])
+    const r = cli(p, ['deploy', 'push', 'T-9'], { HARD: '1' })
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('main push refused')
     expect(remoteRefs(p)).toBe(before)
-    const ok = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    const ok = cli(p, ['deploy', 'push', 'T-9'])
     expect(ok.code).toBe(0)
     expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
   }, T)
@@ -334,7 +336,8 @@ describe('prdt deploy merge (T-1563)', () => {
 // A deploy that stopped half way: main landed, the tag did not. The re-run sends the tag only.
 describe('prdt deploy resume and the dev branch (T-1563)', () => {
   const HOOK = '#!/bin/sh\nwhile read l ls r rs; do\n  case "$r" in\n' +
-    '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; } ;;\n' +
+    '    refs/heads/main) [ "${MAIN_POLICY:-}" = 1 ] && [ "${ALLOW_MAIN_PUSH:-}" != 1 ] && { echo "main push blocked by policy" >&2; exit 1; }\n' +
+    '      [ "${MAIN_POLICY:-}" = hard ] && { echo "main push blocked outright" >&2; exit 1; } ;;\n' +
     '  esac\ndone\nexit 0\n'
   // main policy: the client pre-push hook; tag block: the server (so the dry run passes and the real tag push fails)
   const hook = (p: P) => {
@@ -387,7 +390,7 @@ describe('prdt deploy resume and the dev branch (T-1563)', () => {
     expect(r.err).not.toContain('nothing sent')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
     expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
-    const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: '1' })   // a main push now would be blocked
+    const ok = cli(p, ['deploy', 'push', 'T-9'], { MAIN_POLICY: 'hard' })   // a main push now would be blocked
     expect(ok.err).toBe('')
     expect(ok.code).toBe(0)
     expect(ok.out).toContain('resumed: tag only')
@@ -563,6 +566,9 @@ describe('prdt deploy QA round 2 (T-1563)', () => {
     expect(ok.out).toContain('T-9: home2/v1.2 shipped')
     expect(ok.out).toContain('prdt deploy record home2 --version v1.2')
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    // T-1581: home2 shares the first product's code repo → its tag is `home2/v1.2` (contracts/git.md)
+    expect(remoteRef(p, 'refs/tags/home2/v1.2')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
   }, T)
 
   test('re-run after the tag landed but its push timed out reports shipped (exit 0, nothing sent); a tag on another tree is R1', () => {
@@ -613,5 +619,169 @@ describe('prdt deploy QA round 2 (T-1563)', () => {
       }
       git(p.root, ['config', '--unset', k])
     }
+  }, T)
+})
+
+// T-1581 (deploy design §2.1, T-1593 G A · user answer 2026-11-18 "a"): each product's deploy remote
+// (`deploy.remote`, default origin, registered remotes only), the per-product tag name (`<product>/vX` for a
+// product sharing its code repo, first product `vX`), and prdt's own main push passing the managed pre-push hook.
+describe('prdt deploy remote, product tag, own main push (T-1581)', () => {
+  const refAt = (p: P, bare: string, ref: string) => {
+    const r = spawnSync('git', ['--git-dir', bare, 'rev-parse', '-q', '--verify', ref], { encoding: 'utf8' })
+    return r.status === 0 ? r.stdout.trim() : null
+  }
+  const withRemote = (p: P, deploy: unknown, extra: Record<string, unknown> = {}) => {
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy, ...extra }) + '\n')
+    git(p.root, ['remote', 'add', 'legacy', 'testgh://github.com/evil/other.git'])
+  }
+  const DEPLOY_MD = '---\nname: home\n---\n\n# Deploy\n'
+
+  test('deploy.remote: push sends main and the tag to that remote only; R1 and record read it; origin untouched', () => {
+    const p = setup()
+    withRemote(p, { remote: 'legacy' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/home/DEPLOY.md', DEPLOY_MD)
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(refAt(p, p.other, 'refs/heads/main')).toBe(p.dev)
+    expect(refAt(p, p.other, 'refs/tags/v1.2')).toBe(p.dev)
+    expect(remoteRefs(p)).toBe(before)
+    expect(pushedUrls(p)).toEqual(['testgh://github.com/evil/other.git'])
+    // R1 on the deploy remote: the same decision is used
+    const again = cli(p, ['deploy', 'push', 'T-9'])
+    expect(again.code).not.toBe(0)
+    expect(again.err).toContain('T-9 already shipped as tag v1.2 on the remote')
+    expect(again.err).toContain(`this deploy is complete (tag on legacy/main ${p.dev.slice(0, 8)}`)
+    // record: what shipped = legacy/main (origin/main is still the base and matches no decision)
+    const rec = cli(p, ['deploy', 'record'])
+    expect(rec.err).toBe('')
+    expect(rec.code).toBe(0)
+    expect(fs.readFileSync(path.join(p.root, 'docs/home/DEPLOY.md'), 'utf8')).toMatch(/deployed: \{version: v1\.2, at: [0-9-]+, ref: v1\.2\}\n/)
+  }, T)
+
+  test('deploy.remote: merge needs that remote dev at the target, merges there through gh --repo of that remote, tags there', () => {
+    const p = setup()
+    withRemote(p, { remote: 'legacy' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const before = remoteRefs(p)
+    const r = cli(p, ['deploy', 'merge', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    const main = refAt(p, p.other, 'refs/heads/main')!
+    expect(git(p.tmp, ['--git-dir', p.other, 'rev-parse', `${main}^{tree}`])).toBe(tree(p, p.dev))
+    expect(refAt(p, p.other, 'refs/tags/v1.2')).toBe(main)
+    expect(fs.readFileSync(p.ghLog, 'utf8')).toContain('--repo=github.com/evil/other')
+    expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('acme/home')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('refused before anything is sent: an unregistered remote (names listed, URL never printed), a bad name, a malformed deploy object', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    git(p.root, ['remote', 'add', 'legacy', 'testgh://github.com/evil/other.git'])
+    const before = remoteRefs(p)
+    const other0 = remoteRefs(p, p.other)
+    const fail = (deploy: unknown, want: string) => {
+      p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy }) + '\n')
+      for (const act of ['push', 'merge']) {
+        const r = cli(p, ['deploy', act, 'T-9'])
+        expect(r.code, `${act} ${JSON.stringify(deploy)}`).not.toBe(0)
+        expect(r.err).toContain(want)
+        expect(r.err).toContain('nothing sent')
+        expect(r.err).not.toContain('testgh://')
+        expect(remoteRefs(p)).toBe(before)
+        expect(remoteRefs(p, p.other)).toBe(other0)
+        expect(fs.readFileSync(p.ghLog, 'utf8')).toBe('')
+      }
+    }
+    fail({ remote: 'nope' }, '`nope` is not a remote of')
+    fail({ remote: 'nope' }, '(registered: legacy, origin); set `deploy.remote` in .prdt/config.json to one of them')
+    fail({ remote: '--upload-pack=x' }, 'is not a remote name')
+    fail(['vercel', 'deploy', '--prod'], '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    fail({ remote: 'origin', target: 'x' }, '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    fail({ remote: 3 }, '`deploy` in .prdt/config.json is not an object with `remote` / `vercel` / `run`')
+    // an added product reads only its own products[] entry: the first product's deploy.remote is not inherited
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'legacy' },
+      products: [{ name: 'home2', deploy: { remote: 'nope' } }] }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { id: 'T-8' }))   // move the decision away from T-9
+    p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('set `deploy.remote` in .prdt/config.json `products[home2]` to one of them')
+    expect(remoteRefs(p)).toBe(before)
+  }, T)
+
+  test('a product sharing the first product code repo tags <product>/vX: the first product vX tag is not its R1; record ref is its tag', () => {
+    const p = setup()
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'home2' }] }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home2/DEPLOY.md', DEPLOY_MD)
+    p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
+    gp(p, ['push', '-q', 'origin', `${p.base}:refs/tags/v1.2`])   // the FIRST product's v1.2, on another tree
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('tag home2/v1.2 on')
+    expect(remoteRef(p, 'refs/tags/home2/v1.2')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.base)
+    const again = cli(p, ['deploy', 'push', 'T-9'])
+    expect(again.code).not.toBe(0)
+    expect(again.err).toContain('T-9 already shipped as tag home2/v1.2 on the remote')
+    const rec = cli(p, ['deploy', 'record', 'home2'])
+    expect(rec.err).toBe('')
+    expect(rec.code).toBe(0)
+    expect(fs.readFileSync(path.join(p.root, 'docs/home2/DEPLOY.md'), 'utf8')).toMatch(/deployed: \{version: v1\.2, at: [0-9-]+, ref: home2\/v1\.2\}\n/)
+  }, T)
+
+  // prdt's managed pre-push hook (the real text, PREPUSH_SCRIPT) behind a wrapper that logs each ref with the
+  // ALLOW_MAIN_PUSH value the hook saw
+  const managed = (p: P) => {
+    const r = spawnSync('python3', ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import prdt_cli; sys.stdout.write(prdt_cli.PREPUSH_SCRIPT)',
+      path.dirname(PRDT_CLI)], { encoding: 'utf8' })
+    expect(r.stdout).toContain('# productune managed pre-push hook')
+    const real = path.join(p.tmp, 'managed-pre-push'); fs.writeFileSync(real, r.stdout, { mode: 0o755 })
+    const log = path.join(p.tmp, 'hook.log'); fs.writeFileSync(log, '')
+    fs.writeFileSync(path.join(p.root, '.git', 'hooks', 'pre-push'),
+      `#!/bin/sh\nin=$(cat)\nprintf '%s\\n' "$in" | while read a b r d; do [ -n "$r" ] && echo "$r \${ALLOW_MAIN_PUSH:-none}" >> '${log}'; done\n` +
+      `printf '%s\\n' "$in" | '${real}' "$@"\n`, { mode: 0o755 })
+    return () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).sort()
+  }
+
+  test('push passes prdt\'s own managed pre-push hook: ALLOW_MAIN_PUSH=1 on its main push only (dry run + push), never on the tag, whatever the caller set', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const seen = managed(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '0' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
+    expect(seen()).toEqual(['refs/heads/main 1', 'refs/heads/main 1', 'refs/tags/v1.2 none', 'refs/tags/v1.2 none'])
+    // a used decision (R1) runs no push at all
+    const again = cli(p, ['deploy', 'push', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    expect(again.code).not.toBe(0)
+    expect(seen()).toHaveLength(4)
+  }, T)
+
+  test('push: the escape is never set before the decision and ship-entry checks pass; merge never sets it (the caller value is dropped)', () => {
+    const p = setup('build', 'v1.3')   // v1.2 has not entered ship
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const seen = managed(p)
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('v1.2 has not entered ship')
+    expect(seen()).toEqual([])
+    const q = setup()
+    q.put('docs/home/tickets/v1.2/T-9.md', dec(q.dev))
+    const seenQ = managed(q)
+    const m = cli(q, ['deploy', 'merge', 'T-9'], { ALLOW_MAIN_PUSH: '1' })
+    expect(m.err).toBe('')
+    expect(m.code).toBe(0)
+    expect(seenQ()).toEqual(['refs/tags/v1.2 none', 'refs/tags/v1.2 none'])
   }, T)
 })
