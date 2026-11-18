@@ -8,7 +8,7 @@
  * writes a project wiki (docs/*\/wiki/**).
  * Rule 3 (T-1564, deploy design §2.2): a deploy command (git push to main, merge into main, gh pr merge,
  * vercel/netlify prod) is denied at every stage inside a prdt project; only the standalone
- * `prdt deploy merge|push|run <T-NNN>` passes (fixed-place-gates-hook.test.ts covers it).
+ * `prdt deploy merge|push|promote <T-NNN>` passes (fixed-place-gates-hook.test.ts covers it).
  *
  * Every run uses a sandbox project + sandbox PRDT_HOME (never ~/.prdt).
  */
@@ -254,7 +254,7 @@ describe.skipIf(!PY)('T-1173 pre-filter — push/merge/vercel/netlify words reac
     for (const w of ['push', 'merge', 'vercel', 'netlify'])
       expect(reached('main', 'Write', { file_path: path.join(scratch, 'a.md'), content: `we ${w} it` }), `Write ${w}`).toBe(false)
     expect(reached('main', 'Edit', { file_path: path.join(scratch, 'a.md'), old_string: 'x', new_string: 'git push origin main' })).toBe(false)
-    for (const w of ['git push origin dev', 'git merge dev', 'vercel deploy', 'netlify status', 'prdt deploy run T-1'])
+    for (const w of ['git push origin dev', 'git merge dev', 'vercel deploy', 'netlify status', 'prdt deploy promote T-1'])
       expect(reached('main', 'Bash', { command: w }), w).toBe(true)
     expect(reached('main', 'Write', { file_path: path.join(ph, 'run', 'x'), content: 'x' })).toBe(true)
   })
@@ -268,14 +268,14 @@ describe.skipIf(!PY)('T-1173 deny wording — each rendered deny equals the appr
 
   test('deploy: PO push · PO gh pr merge · PO local merge · subagent', () => {
     mk('build', 'v1.14')
-    const po = (how: string) => `[prdt deploy guard] denied ${how}: a deploy runs only as \`prdt deploy merge|push|run <T-NNN>\`, the whole `
+    const po = (how: string) => `[prdt deploy guard] denied ${how}: a deploy runs only as \`prdt deploy merge|push|promote <T-NNN>\`, the whole `
       + 'Bash input, which sends the `target:` commit of that closed `place: deploy` decision. Next: `prdt deploy merge <T-NNN>` (dev→main PR) '
       + 'or `prdt deploy push <T-NNN>` (direct push) alone, after the user\'s deploy consent in this session.'
     expect(reason(bash('main', 'git push origin main'))).toBe(po('Bash git push to main'))
     expect(reason(bash('main', 'gh pr merge 12 --merge')))
       .toBe(po('Bash gh pr merge') + ' A PR into a branch other than main: the user merges it themselves.')
     expect(reason(bash('prdt-developer', 'git push origin main')))
-      .toBe('[prdt deploy guard] denied Bash git push to main: a deploy runs only as `prdt deploy merge|push|run <T-NNN>`, the whole Bash input, '
+      .toBe('[prdt deploy guard] denied Bash git push to main: a deploy runs only as `prdt deploy merge|push|promote <T-NNN>`, the whole Bash input, '
         + 'which sends the `target:` commit of that closed `place: deploy` decision. Next: return `blocked` naming this deploy; the PO runs `prdt deploy`.')
     mk('define', '')
     expect(reason(bash('main', 'cd code && git checkout main && git merge dev'))).toBe(po('Bash git merge into main'))

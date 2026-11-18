@@ -154,7 +154,7 @@ describe.skipIf(!PY)('T-1497 Build entry gate — po-state stage → build', () 
 })
 
 // T-1564 (deploy design §2.2 · §2.3 · I3): the T-1497 deploy-decision half of this guard is gone — only the
-// standalone `prdt deploy merge|push|run <T-NNN>` passes, and `prdt deploy` checks its decision by `target:` itself.
+// standalone `prdt deploy merge|push|promote <T-NNN>` passes, and `prdt deploy` checks its decision by `target:` itself.
 describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …` passes', () => {
   const bash = (command: string, who: 'main' | 'prdt-developer' = 'main', env: Record<string, string> = {}) => run('Bash', { command }, who, env)
   beforeEach(() => mk({ stage: 'ship', version: 'v1.2' }))
@@ -187,7 +187,7 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     decision('v1.2', 'deploy', { id: 'T-9' })
     for (const c of ['prdt deploy push T-9 > /tmp/o', 'prdt deploy push T-9; true', 'env prdt deploy merge T-9', 'npx prdt deploy push T-9',
       'bash -c "prdt deploy push T-9"', 'python3 -I /x/prdt deploy push T-9', 'prdt deploy push T-9 --ref v1', 'prdt deploy push "T-9" && echo',
-      'prdt deploy push\nT-9', 'prdt deploy run T-9 | tee x']) {
+      'prdt deploy push\nT-9', 'prdt deploy promote T-9 | tee x']) {
       const why = reason(bash(c))
       expect(why, c).toContain('inside a longer input')
     }
@@ -195,7 +195,7 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
 
   test('the standalone shape passes once the decision folder version entered ship — not po-state\'s version', () => {
     decision('v1.16.4', 'deploy', { id: 'T-9' })
-    for (const c of ['prdt deploy push T-9', '  prdt deploy merge T-9\n', 'prdt deploy run T-9']) {
+    for (const c of ['prdt deploy push T-9', '  prdt deploy merge T-9\n', 'prdt deploy promote T-9']) {
       setState({ stage: 'build', version: 'v1.17' })
       const why = reason(bash(c))
       expect(why, c).toContain('v1.16.4 (the folder of T-9) has not entered ship')
@@ -218,6 +218,42 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     expect(reason(bash('prdt deploy push T-9', 'prdt-developer'))).toContain('Next: return `blocked` naming this deploy; the PO runs ship entry.')
     expect(bash('prdt deploy push T-9', 'main', { PRDT_BIN: '/nonexistent/prdt' })).toBe('')
     expect(reason(bash('git push origin main', 'main', { PRDT_BIN: '/nonexistent/prdt' }))).toContain('[prdt deploy guard]')
+  }, T)
+
+  // dev3 (T-1581 design §2.1 · T-1597 = A): promote is a pass shape; the product is the decision folder's
+  test('standalone `prdt deploy promote <T-NNN>` passes after ship entry of its folder version, like merge|push; `run` is no deploy', () => {
+    decision('v1.16.4', 'deploy', { id: 'T-9' })
+    setState({ stage: 'build', version: 'v1.17' })
+    expect(reason(bash('prdt deploy promote T-9'))).toContain('denied Bash prdt deploy promote T-9: v1.16.4 (the folder of T-9) has not entered ship')
+    for (const c of ['prdt deploy promote T-9 && true', 'env prdt deploy promote T-9', 'npx prdt deploy promote T-9', 'prdt deploy promote T-9 > /tmp/o'])
+      expect(reason(bash(c)), c).toContain('inside a longer input')
+    setState({ stage: 'ship', version: 'v1.16.4' })
+    expect(bash('prdt deploy promote T-9')).toBe('')
+    expect(bash('prdt deploy promote --help')).toBe('')
+    expect(bash('prdt deploy run T-9')).toBe('')   // not a CLI action (argparse refuses it): nothing ships
+  }, T)
+
+  test('a caller-supplied ALLOW_MAIN_PUSH never rides a deploy: prefix, env, export — denied at stage ship', () => {
+    decision('v1.2', 'deploy', { id: 'T-9' })
+    for (const c of ['ALLOW_MAIN_PUSH=1 git push origin main', 'ALLOW_MAIN_PUSH=1 prdt deploy push T-9', 'ALLOW_MAIN_PUSH=1 prdt deploy promote T-9',
+      'env ALLOW_MAIN_PUSH=1 prdt deploy merge T-9', 'export ALLOW_MAIN_PUSH=1; prdt deploy push T-9', 'export ALLOW_MAIN_PUSH=1 && git push origin main'])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
+  }, T)
+
+  test('added product: ship entry is read for <product>/<version> of the decision folder; a deploy object the CLI refuses is left to the command', () => {
+    mk({ stage: 'ship', version: 'v1.2' }, { slug: 'p', products: [{ name: 'home2' }] })
+    put('docs/home2/prd/PRD.md', '# PRD\n')
+    decision('v1.2', 'deploy', { id: 'T-9', product: 'home2' })
+    for (const act of ['push', 'merge', 'promote'])
+      expect(reason(bash(`prdt deploy ${act} T-9`)), act).toContain('home2/v1.2 (the folder of T-9) has not entered ship')
+    setState({ stage: 'ship', version: 'v1.2', products: { home2: { stage: 'ship', version: 'v1.2' } } })
+    expect(bash('prdt deploy promote T-9')).toBe('')
+    setState({ stage: 'ship', version: 'v1.2' })
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-11-18 home2/v1.2 readiness N/A-skip\n')
+    expect(bash('prdt deploy push T-9')).toBe('')
+    put('docs/_shared/wiki/log.md', '# Log\n')
+    put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', deploy: 'bad' }] }))
+    expect(bash('prdt deploy push T-9')).toBe('')   // `prdt deploy` refuses the malformed deploy object itself
   }, T)
 
   // dev2 (QA d-v117-t1564-qa1): shapes an agent writes by habit, all passing on the guard before this change

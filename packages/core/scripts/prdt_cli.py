@@ -6511,9 +6511,15 @@ def ticket_target_problems(fm, options_text):
         return ["target: is for `type: decision` + `place: deploy` only"]
     if not (isinstance(v, str) and TARGET_HASH_RE.fullmatch(v.strip())):
         return [f"target: {v!r} is not a commit hash (7-40 lowercase hex)"]
-    if v.strip() not in (options_text or ""):
+    if not options_have_target(options_text, v.strip()):
         return [f"target: {v.strip()} is not written in `options` (the table the user saw)"]
     return []
+
+
+def options_have_target(options_text, tgt):
+    """True when `tgt` is written in `options` as a whole hex token or the start of one — never a substring
+    inside a longer, different hex (QA d-v117-t1562-qa2)."""
+    return bool(re.search(r"(?<![0-9A-Za-z])" + re.escape(tgt), options_text or ""))
 
 
 VERCEL_DEPLOYMENT_RE = re.compile(r"dpl_[A-Za-z0-9]+", re.ASCII)
@@ -6646,6 +6652,17 @@ def deploy_remote(root, product=None):
     return name, None
 
 
+def deploy_decision_product(root, path):
+    """The product of a deploy decision ticket at `path`: its `docs/<product>/` folder in a products project,
+    else None (T-1581; the deploy guard reads it the same way, T-1564)."""
+    if not project_products(root):
+        return None
+    try:
+        return Path(path).relative_to(Path(root) / "docs").parts[0]
+    except (ValueError, IndexError):
+        return None
+
+
 def deploy_tag(root, version):
     """The version tag name of a deploy decision folder `version` (`v1.2`, or `<product>/v1.2` for an added
     product): `<product>/vX` when that product's code repo (real path) is also another product's of this
@@ -6760,7 +6777,7 @@ def place_target_check(root, sha, only=None, shipped=False, only_ticket=None):
                     consider(("not-closed",) + ctx + (None,))
                 elif not _dec_user_quote(_dec_section(body, "outcome")):
                     consider(("no-quote",) + ctx + (None,))
-                elif tgt.strip() not in (_dec_section(body, "options") or _dec_section(body, "대안")):
+                elif not options_have_target(_dec_section(body, "options") or _dec_section(body, "대안"), tgt.strip()):
                     consider(("no-options",) + ctx + (None,))
                 elif not _releases_pointer(body, version):
                     consider(("no-pointer",) + ctx + (None,))
@@ -20049,11 +20066,7 @@ def cmd_deploy_promote(args):
     if len(found) > 1:
         _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
     path, fm = found[0]
-    prods = project_products(root)
-    try:
-        dprod = path.relative_to(root / "docs").parts[0] if prods else None
-    except ValueError:
-        dprod = None
+    dprod = deploy_decision_product(root, path)
     remote, rerr = deploy_remote(root, dprod)
     if rerr:
         _ship_die(act, f"{rerr} — nothing sent")
@@ -20143,11 +20156,7 @@ def cmd_deploy_ship(args):
         _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
     _path, fm = found[0]
     # T-1581: the decision's product → its deploy remote, resolved before anything else reads a remote
-    prods = project_products(root)
-    try:
-        dprod = _path.relative_to(root / "docs").parts[0] if prods else None
-    except ValueError:
-        dprod = None
+    dprod = deploy_decision_product(root, _path)
     remote, rerr = deploy_remote(root, dprod)
     if rerr:
         _ship_die(act, f"{rerr} — nothing sent")

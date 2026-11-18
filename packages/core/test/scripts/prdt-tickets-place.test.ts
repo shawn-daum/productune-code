@@ -197,6 +197,15 @@ describe('prdt tickets target (T-1562)', () => {
     expect(JSON.parse(r.out)).toMatchObject({ ok: false, missing: 'no-options', ticket: 'T-9' })
   }, T)
 
+  // QA d-v117-t1562-qa2: `target:` matches a whole hex token or a token's prefix in options, never a substring of another hex
+  test('check-place: target inside a longer different hex in options is no-options; a target that prefixes the written hash passes', () => {
+    const p = repo()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { opts: `| A | dev f${p.dev} | recommend |` }))
+    expect(JSON.parse(chk(p, p.merge).out)).toMatchObject({ ok: false, missing: 'no-options', ticket: 'T-9' })
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev.slice(0, 8), { opts: `| A | dev ${p.dev} | recommend |` }))
+    expect(JSON.parse(chk(p, p.merge).out)).toMatchObject({ ok: true, ticket: 'T-9' })
+  }, T)
+
   test('several unused passing decisions: the highest version wins by number (v1.10 after v1.9)', () => {
     const p = repo()
     p.put('docs/home/tickets/v1.9/T-9.md', dec(p.dev).replace('RELEASES.md#v1.2', 'RELEASES.md#v1.9'))
@@ -253,6 +262,10 @@ describe('prdt tickets target (T-1562)', () => {
     expect(out('T-4')).toContain('is not written in `options`')
     expect(out('T-5')).not.toContain('target:')
     expect(out('T-6')).not.toContain('target:')
+    p.put('docs/home/tickets/v1.2/T-7.md', dec('bcdef12', { opts: '| A | dev abcdef1234 | recommend |' }).replace('id: T-9', 'id: T-7'))
+    p.put('docs/home/tickets/v1.2/T-8.md', dec('abcdef1', { opts: '| A | dev abcdef1234 | recommend |' }).replace('id: T-9', 'id: T-8'))
+    expect(out('T-7')).toContain('T-7: target: bcdef12 is not written in `options`')
+    expect(out('T-8')).not.toContain('target:')
   }, T)
 
   // T-1581 (deploy design §2.1 「Vercel 배포 id 기록」): `vercel_deployment:` sits on a deploy decision only, shape dpl_…
