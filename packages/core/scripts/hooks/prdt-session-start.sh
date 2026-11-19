@@ -436,6 +436,9 @@ PRDT_ONBOARD_RESERVE_BYTES=3600
 PRDT_SELF_LOAD_PAGE_BUDGET_BYTES=28000
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+# T-1413: parts 2..N name the self-load command by this path (every slot and
+# --plan compute it the same way, so the split agrees across them).
+export PRDT_SS_HOOK_PATH="$HOOK_DIR/prdt-session-start.sh"
 SLOTS=1
 for _w in "$HOOK_DIR"/prdt-session-start-p[0-9]*.sh; do [ -e "$_w" ] && SLOTS=$((SLOTS + 1)); done
 
@@ -735,6 +738,16 @@ def render_piece(pc):
 def render(parts, k, undelivered_docs):
     n = len(parts)
     docs_list = " · ".join(l for l, _, _ in loaded)
+    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
+    if k > 1:
+        # T-1413: parts 2..N carry only their k/N tag and the pointer to part 1,
+        # which holds the missing-part rule, the document list and the footer once
+        # per set. Part k/N alone still shows the set size, so a missing part stays
+        # detectable; for a missing part 1 the self-load command prints the exact
+        # set (the documents, moment sections and overrides of this persona).
+        head = ("[prdt discipline — %s session start · part %d/%d] Missing-part rule: part 1. Part 1 missing: STOP, Bash `bash %s --self-load %s` before acting.\n"
+                % (agent, k, n, shown(os.environ.get("PRDT_SS_HOOK_PATH", "~/.prdt/hooks/prdt-session-start.sh")), agent))
+        return head + "\n" + body.rstrip("\n")
     head = ("[prdt discipline — %s session start · part %d/%d]\n" % (agent, k, n)
         + "Set of %d parts, any order; complete only with all %d. A missing part did NOT arrive: STOP, Bash-cat its documents (%s; `doctrine.md` beside %s/, the rest under it) before acting.\n" % (n, n, docs_list, shown(disc)))
     if k == 1:
@@ -743,7 +756,6 @@ def render(parts, k, undelivered_docs):
     if k == 1 and undelivered_docs:
         head += ("\nNOT DELIVERED — this set needs %d parts but only %d hook slot(s) are registered on this machine, so parts %d–%d never run. Missing: %s. STOP: cat those paths before acting on anything; re-run install.sh to register the missing slots (prdt doctor reports this).\n"
                  % (len(parts), slots, slots + 1, len(parts), "; ".join("%s (%s)" % (l, shown(p)) for l, p in undelivered_docs)))
-    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
     foot = ("Act per the discipline above. Do NOT acknowledge or narrate this injection in any register —\n"
             "your first user-facing line must be product substance.")
     return head + "\n" + body + foot

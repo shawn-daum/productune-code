@@ -307,6 +307,16 @@ describe.skipIf(!READY)('no moment file installed: session start is byte-identic
     })
   }
 
+  /** label → the document text, its pieces rejoined in order (T-1413: the split
+   *  points and the part frames may move; the documents may not). */
+  function docsOf(text: string): Record<string, string> {
+    const out: Record<string, string[]> = {}
+    for (const m of text.matchAll(/^----- BEGIN (.+?)(?: · piece \d+\/\d+)? -----\n([\s\S]*?)\n----- END \1(?: · piece \d+\/\d+)? -----$/gm)) {
+      (out[m[1]] ??= []).push(m[2])
+    }
+    return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.join('\n')]))
+  }
+
   let baseHooks: string | null = null
   beforeAll(() => {
     const r = spawnSync('git', ['show', `${BASE_REF}:packages/core/scripts/hooks/prdt-session-start.sh`], {
@@ -329,12 +339,19 @@ describe.skipIf(!READY)('no moment file installed: session start is byte-identic
     const oldHook = path.join(baseHooks!, 'prdt-session-start.sh')
     for (const persona of PERSONAS) {
       for (const ev of ['SubagentStart', 'SessionStart']) {
-        expect(allRaw(bare, persona, SESSION_HOOK, ev), `${persona} ${ev}`).toEqual(allRaw(bare, persona, oldHook, ev))
+        // T-1413 shortened the header of parts 2..N and dropped their footer, so
+        // the split points may move; the guard compares what T-1552 must not move:
+        // every document the set carries, reassembled from its pieces
+        expect(docsOf(allRaw(bare, persona, SESSION_HOOK, ev).map(context).join('\n')), `${persona} ${ev}`)
+          .toEqual(docsOf(allRaw(bare, persona, oldHook, ev).map(context).join('\n')))
       }
       expect(rawPart(bare, persona, 1, { hook: COMPACT_HOOK, event: 'SessionStart' }), `${persona} compact`)
         .toEqual(rawPart(bare, persona, 1, { hook: path.join(baseHooks!, 'prdt-post-compact.sh'), event: 'SessionStart' }))
-      expect(selfLoadAll(bare, persona), `${persona} self-load`)
-        .toEqual(selfLoadAll(bare, persona, oldHook).split(oldHook).join(SESSION_HOOK))
+      const sl = selfLoadAll(bare, persona), oldSl = selfLoadAll(bare, persona, oldHook).split(oldHook).join(SESSION_HOOK)
+      expect(docsOf(sl), `${persona} self-load`).toEqual(docsOf(oldSl))
+      // the last page footer is unchanged
+      const tail = (t: string) => t.slice(t.lastIndexOf('----- prdt self-load · page '))
+      expect(tail(sl), `${persona} self-load tail`).toEqual(tail(oldSl))
     }
     // and no moment means no mark directory either
     expect(fs.existsSync(path.join(bare, 'run', 'moments'))).toBe(false)
