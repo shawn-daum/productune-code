@@ -1344,6 +1344,48 @@ def product_code_dir_error(root, product=None, need_dir=True):
     return None
 
 
+def product_code_repos(root):
+    """T-1529: every product's code repo once — [(products, code root)] in product order, the first product's
+    repo (`code_root`) first. Products sharing a repo (an added product without `code.dir`, or one pointing at
+    the same folder) are listed together under it; an added product whose `code` `product_code_dir_error`
+    refuses is left out (doctor's `deploy config` line names it). Legacy layout → [([], code_root)]."""
+    out, seen = [([], code_root(root))], {os.path.realpath(code_root(root)): 0}
+    prods = project_products(root)
+    if prods:
+        out[0][0].append(prods[0])
+    for p in prods[1:]:
+        if product_code_dir_error(root, p):
+            continue
+        c = product_code_root(root, p)
+        k = os.path.realpath(c)
+        if k in seen:
+            out[seen[k]][0].append(p)
+        else:
+            seen[k] = len(out)
+            out.append(([p], c))
+    return out
+
+
+def ticket_product(root, tid):
+    """T-1529: the product whose `docs/<product>/tickets/` holds ticket `tid` (`<tid>.md` or `<tid>-*.md`),
+    else None (legacy layout, or not found)."""
+    for p in project_products(root):
+        d = Path(root) / "docs" / p / "tickets"
+        if d.is_dir() and (any(d.rglob(f"{tid}.md")) or any(d.rglob(f"{tid}-*.md"))):
+            return p
+    return None
+
+
+def ticket_code_root(root, tid):
+    """T-1529: (code root of ticket `tid`'s product, None) | (None, refusal line) — the repo a track or a cloud
+    test of that ticket runs in. A ticket of the first product, or one not found, → `code_root`."""
+    p = ticket_product(root, tid)
+    err = product_code_dir_error(root, p) if p else None
+    if err:
+        return None, f"{tid} belongs to product {p}, whose {err}"
+    return product_code_root(root, p), None
+
+
 def is_physically_split(root):
     """True when config carries a code.dir (physical split); drives meta staging."""
     return code_dir_name(root) is not None
@@ -2019,9 +2061,19 @@ def prepush_reading(root):
 def cmd_attest(args):
     """`prdt attest prepush --blocks-main yes|no --hotfix-escape yes|no --reason …`
     — the one surface that writes `git.prepush_reading`. Reads the hook's bytes
-    to pin the record; executes nothing."""
+    to pin the record; executes nothing. T-1529: `--product P` reads P's own code
+    repo (`product_code_root`); without it, the first product's."""
     root = require_root()
-    st = prepush_status(root)
+    prod = getattr(args, "product", None)
+    if prod:
+        prods = project_products(root)
+        if prod not in prods:
+            sys.exit(f"prdt attest prepush: {safe_label(prod)} is not a product of this project "
+                     f"({', '.join(prods) or 'no products'})")
+        err = product_code_dir_error(root, prod)
+        if err:
+            sys.exit(f"prdt attest prepush: {err} — nothing recorded")
+    st = prepush_status(root, product_code_root(root, prod) if prod else None)
     p, state = st["path"], st["state"]
     if state != "unverified":
         why = {
@@ -2085,7 +2137,7 @@ def cmd_attest(args):
           "`prdt doctor` shows the result." + prepush_delegation_note(body))
 
 
-def prepush_status(root):
+def prepush_status(root, code=None):
     """Where git will REALLY look for the code repo's pre-push hook, and what
     sits there. `git rev-parse --git-path hooks` is git's own resolver, so it
     honors core.hooksPath and linked worktrees (a split project's `code/.git` is
@@ -2118,8 +2170,10 @@ def prepush_status(root):
     own, and executing one is not a lint's business: a pre-push routinely runs a
     test suite, and doctor is a standing diagnostic. So unowned == unverified,
     and it always produces a doctor line. `mentions` below is wording for that
-    line only — never an input to the verdict."""
-    cr = code_root(root)
+    line only — never an input to the verdict.
+
+    T-1529: `code` = the code repo to read (`product_code_repos`); None = the first product's."""
+    cr = code if code is not None else code_root(root)
     r = _git(["rev-parse", "--git-path", "hooks"], cr)
     if r.returncode != 0:
         return {"state": "no-repo", "path": None, "hooks_path": None,
@@ -2158,7 +2212,7 @@ def prepush_status(root):
             "mentions": "ALLOW_MAIN_PUSH" in body and "main" in body}
 
 
-def ensure_prepush_hook(root):
+def ensure_prepush_hook(root, code=None):
     """Install/upgrade the managed hook where it is ours to write. Returns
     {action, state, path, detail}; action ∈ installed | upgraded | ok | skipped.
     Never throws — a git-less machine must not break init or doctor.
@@ -2172,7 +2226,7 @@ def ensure_prepush_hook(root):
     touched and never backed up — silently replacing someone else's hook is how
     a tool breaks a repo it does not own."""
     try:
-        st = prepush_status(root)
+        st = prepush_status(root, code)
         if st["state"] == "no-repo":
             return {"action": "skipped", "detail": "code repo has no git", **st}
         if st["hooks_path"]:
@@ -2204,10 +2258,11 @@ def ensure_prepush_hook(root):
                 "hooks_path": None, "current": False, "detail": str(e)}
 
 
-def prepush_warnings(root):
+def prepush_warnings(root, code=None):
     """doctor lines. The repair IS the finding (it says the block was absent
-    until this run), then the states we must not repair."""
-    res = ensure_prepush_hook(root)
+    until this run), then the states we must not repair. T-1529: `code` = one
+    product's code repo (doctor runs this once per `product_code_repos` entry)."""
+    res = ensure_prepush_hook(root, code)
     p, act, st = res.get("path"), res["action"], res.get("state")
     if act == "installed":
         return [f"git: no pre-push hook was present — main-push block installed at {p} "
@@ -2438,7 +2493,7 @@ def _pr_merge_subject(subject):
     return bool(_PROMOTE_PR_MERGE.match(subject) or _PROMOTE_SQUASH_MERGE.search(subject))
 
 
-def promotion_policy(root):
+def promotion_policy(root, code=None):
     """What THIS repository does to reach `main`, measured rather than assumed.
 
     Returns {"path": "pr"|"no-evidence"|"unknown", "evidence": [str]}.
@@ -2446,9 +2501,10 @@ def promotion_policy(root):
     with). `no-evidence` is NOT `default` (T-564): both local signals are blind
     to branch protection and to a rebase-merged PR history, so their silence
     establishes that nothing was found, never that nothing is there. Naming it
-    `default` is what let the two false negatives (C1/C2) leave no trace."""
-    cr = code_root(root)
-    st = prepush_status(root)
+    `default` is what let the two false negatives (C1/C2) leave no trace.
+    T-1529: `code` = the code repo to read; None = the first product's."""
+    cr = code if code is not None else code_root(root)
+    st = prepush_status(root, cr)
     if st["state"] == "no-repo":
         return {"path": "unknown", "evidence": []}
     evidence = []
@@ -2479,7 +2535,7 @@ def promotion_policy(root):
     return {"path": "pr" if evidence else "no-evidence", "evidence": evidence}
 
 
-def promotion_warnings(root):
+def promotion_warnings(root, code=None):
     """One doctor line for what was MEASURED, in the two shapes the measurement
     can actually take.
 
@@ -2506,7 +2562,7 @@ def promotion_warnings(root):
     rather than for a defect. `pr` stays a ⚠ line on purpose: that one is real
     evidence about how this repository promotes, and it is read in the minutes
     before someone promotes."""
-    pol = promotion_policy(root)
+    pol = promotion_policy(root, code)
     if pol["path"] == "unknown":
         return Skipped("no git repository at the code root — no promotion path to read")
     if pol["path"] != "pr":
@@ -9596,7 +9652,7 @@ def _releases_tokens(text):
 TAG_RE = re.compile(r"^v\d+(?:\.\d+)*$", re.ASCII)
 
 
-def release_notes_gap_warnings(root):
+def release_notes_gap_warnings(root, code=None):
     """A `v*` tag exists with no matching `## <version>` section in RELEASES.md.
 
     contracts §Git and the PO lifecycle both already require the section in the
@@ -9606,8 +9662,9 @@ def release_notes_gap_warnings(root):
     where both the tag and `<codeRoot>/docs/RELEASES.md` live. Matching is exact
     string against the tag — no normalization guessing, since that token IS the
     updater's anchor. Degrade-never-raise: no git, not a repo, or no version-shaped
-    tag → silence, same posture as the rest of the doctor."""
-    cr = code_root(root)
+    tag → silence, same posture as the rest of the doctor. T-1529: `code` = one
+    product's code repo; None = the first product's."""
+    cr = code if code is not None else code_root(root)
     try:
         r = _git(["tag", "--list", "v*"], cr)
     except (OSError, subprocess.SubprocessError):
@@ -9621,7 +9678,11 @@ def release_notes_gap_warnings(root):
     missing = [t for t in tags if t not in have]
     if not missing:
         return []
-    rel = f"{code_dir_name(root)}/docs/RELEASES.md" if code_dir_name(root) else "docs/RELEASES.md"
+    if code is None:
+        rel = f"{code_dir_name(root)}/docs/RELEASES.md" if code_dir_name(root) else "docs/RELEASES.md"
+    else:
+        rel_dir = Path(os.path.relpath(cr, root)).as_posix()
+        rel = "docs/RELEASES.md" if rel_dir == "." else f"{rel_dir}/docs/RELEASES.md"
     return [f"release-notes: tag(s) {' '.join(missing)} cut with no matching "
             f"`## <version>` section in {rel} — contracts requires the section in "
             f"the SAME change that cuts the tag"]
@@ -9752,7 +9813,7 @@ def _readme_git_timeout_s():
         return 10
 
 
-def readme_stale_at_tag_warnings(root):
+def readme_stale_at_tag_warnings(root, code=None):
     """`<codeRoot>/README.md`, evaluated against the newest `v*` tag's own
     tree — never the working tree or the diff (retro.md / patch-cycle.md
     §Rules, 37e98bf). Four predicates, three of them real violations and one
@@ -9785,8 +9846,9 @@ def readme_stale_at_tag_warnings(root):
     there and the answer is unknown, so the check returns `Skipped` naming the
     timed-out call. Before, it fell into the `[]` above and a loaded machine
     printed no stale lines for a README that had them. The budget is
-    `_readme_git_timeout_s()`."""
-    cr = code_root(root)
+    `_readme_git_timeout_s()`. T-1529: `code` = one product's code repo; None =
+    the first product's."""
+    cr = code if code is not None else code_root(root)
     budget = _readme_git_timeout_s()
 
     def timed_out(what):
@@ -9847,7 +9909,11 @@ def readme_stale_at_tag_warnings(root):
         for i in range(1, len(parts)):
             dirs.add("/".join(parts[:i]))
 
-    rel = f"{code_dir_name(root)}/README.md" if code_dir_name(root) else "README.md"
+    if code is None:
+        rel = f"{code_dir_name(root)}/README.md" if code_dir_name(root) else "README.md"
+    else:
+        rel_dir = Path(os.path.relpath(cr, root)).as_posix()
+        rel = "README.md" if rel_dir == "." else f"{rel_dir}/README.md"
     blocks = _readme_runnable_blocks(readme)
 
     # A — repo paths named in a runnable block that don't resolve at the tag.
@@ -16919,7 +16985,9 @@ def _track_ctx(args):
     tid = args.ticket
     if not (isinstance(tid, str) and TRACK_ID_RE.match(tid)):
         _track_die("the ticket id must look like T-NNN", 2)
-    code = code_root(root)
+    code, err = ticket_code_root(root, tid)   # T-1529: the ticket's product repo
+    if err:
+        _track_die(f"{err} — a track is cut from that product's code repo")
     r = _tgit(["rev-parse", "--is-inside-work-tree"], code) if code.is_dir() else None
     if r is None or r.returncode != 0 or r.stdout.strip() != "true":
         _track_die(f"the code checkout {code} is not a git work tree — a track is cut from the code repo")
@@ -21065,6 +21133,7 @@ def cmd_doctor(_args):
     trows = [r for r, _, _ in (scan_tickets(root) or [])]
     tickets = {r["id"]: r for r in trows}
     droot = discipline_root()
+    extra_repos = product_code_repos(root)[1:]   # T-1529: added products' own code repos
 
     # The roster. Order here IS the print order. The second element of every
     # entry is the DECLARED family (T-560) — the one thing a person adding a
@@ -21087,6 +21156,8 @@ def cmd_doctor(_args):
         ("bundle records + carried", FAMILY_PROJECT, lambda: bundle_record_warnings(trows) + carried_entry_warnings(trows)),
         # T-1126: carve-out (2) switched off by a post-read check, or a result ref left undeleted.
         ("cloud tests", FAMILY_PROJECT, lambda: cloud_test_doctor_warnings(root)),
+        *[(f"cloud tests ({', '.join(ps)})", FAMILY_PROJECT, lambda c=c: cloud_test_doctor_warnings(root, c))
+          for ps, c in extra_repos],
         # T-685: same `fmt_ticket_body` transform `tickets fmt --check` reads —
         # advisory, never verdict-changing (a frame slip is a `tickets fmt`
         # away, not a discipline↔execution mismatch); silent on any ticket
@@ -21135,6 +21206,14 @@ def cmd_doctor(_args):
         # question every other FAMILY_DE check asks.
         ("readme vs shipped tag", FAMILY_DE, lambda: readme_stale_at_tag_warnings(root)),
         ("release notes vs cut tags", FAMILY_PROJECT, lambda: release_notes_gap_warnings(root)),
+        # T-1529: the same four checks for every added product's own code repo (a product sharing a
+        # repo is read once, under the repo's first product)
+        *[chk for ps, c in extra_repos for chk in (
+            (f"main-push block ({', '.join(ps)})", FAMILY_DE, lambda c=c: prepush_warnings(root, c)),
+            (f"git promotion path ({', '.join(ps)})", FAMILY_DE, lambda c=c: promotion_warnings(root, c)),
+            (f"readme vs shipped tag ({', '.join(ps)})", FAMILY_DE, lambda c=c: readme_stale_at_tag_warnings(root, c)),
+            (f"release notes vs cut tags ({', '.join(ps)})", FAMILY_PROJECT,
+             lambda c=c: release_notes_gap_warnings(root, c)))],
         # T-1581: a `deploy` object `prdt deploy` would refuse (deploy design §2.1)
         ("deploy config", FAMILY_PROJECT, lambda: deploy_config_warnings(root)),
         # meta backup lag + drift + fixed-path parity (T-428)
@@ -24572,6 +24651,16 @@ def _env_product_code_keys():
     if root:
         d = code_root(root)
         pn = Path(root).name
+        # T-1529: cwd inside an added product's own code repo → that repo, named by the product
+        try:
+            here = Path(os.getcwd()).resolve()
+        except OSError:
+            here = None
+        for ps, c in product_code_repos(root)[1:] if here else []:
+            rc = Path(c).resolve()
+            if here == rc or rc in here.parents:
+                d, pn = Path(c), ps[0]
+                break
     else:
         d = _track_top()
         if not d:
@@ -25330,8 +25419,8 @@ def _cloud_off_record(code):
     return rec if isinstance(rec, dict) else None
 
 
-def cloud_test_doctor_warnings(root):
-    code = code_root(root)
+def cloud_test_doctor_warnings(root, code=None):
+    code = code if code is not None else code_root(root)   # T-1529: one product's code repo
     if not (Path(code) / ".git").exists():
         return []
     out = []
@@ -25726,7 +25815,12 @@ def cmd_test_cloud(args):
     import threading
     t_start = time.time()
     root = require_root()
+    tid = args.ticket
     code = code_root(root)
+    if isinstance(tid, str) and TRACK_ID_RE.match(tid):
+        code, err = ticket_code_root(root, tid)   # T-1529: the ticket's product repo
+        if err:
+            _cloud_die(err, 2)
     if args.reenable:
         p = _cloud_state_dir(code) / "carve-out-off.json"
         if p.exists():
@@ -25735,7 +25829,6 @@ def cmd_test_cloud(args):
         else:
             print("carve-out (2) is not off for this repo")
         return
-    tid = args.ticket
     if not (isinstance(tid, str) and TRACK_ID_RE.match(tid)):
         _cloud_die("the ticket id must look like T-NNN or T-<PREFIX>-<n>", 2)
     if args.shards < 1:
@@ -25911,6 +26004,7 @@ def main():
                    help="does ALLOW_MAIN_PUSH=1 let a hotfix push through it?")
     p.add_argument("--reason", required=True,
                    help="what was read and found — required; a record without one buys no silence")
+    p.add_argument("--product", help="the product whose code repo holds the hook (default: the first product)")
     p.set_defaults(fn=cmd_attest)
     p = sub.add_parser("wiki", help="search (both stores; machine hits prefixed `machine:`) | "
                                     "refs <change_meta JSON> (wiki_refs candidates) | reindex | lint | "
