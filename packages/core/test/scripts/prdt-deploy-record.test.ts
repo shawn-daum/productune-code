@@ -162,6 +162,17 @@ describe('prdt deploy record', () => {
       expect(fs.readFileSync(p.file, 'utf8')).toContain(`deployed: {version: v1.16.4, at: ${today()}, ref: v1.16.4}\n`)
     }, T)
 
+    // T-1603 A4: between the main push and the tag push another clone put v1.2 on a different commit
+    test('remote tag on a commit with another tree than the shipped one: refused, DEPLOY.md untouched', () => {
+      const p = project()
+      git(p.root, ['checkout', '-q', '-b', 'stray', 'dev']); put(p.root, 'stray.txt', 's')
+      git(p.root, ['add', 'stray.txt']); git(p.root, ['commit', '-q', '-m', 'stray'])
+      git(p.root, ['push', '-q', '-f', 'origin', 'HEAD:refs/tags/v1.2']); git(p.root, ['checkout', '-q', 'main'])
+      const err = refuse(p)
+      expect(err).toContain('tag v1.2 on origin')
+      expect(err).toContain('different tree')
+    }, T)
+
     test('no decision whose target tree is origin/main tree → refused, nothing written', () => {
       const p = project()
       put(p.root, 'x.txt', 'x'); git(p.root, ['add', 'x.txt']); git(p.root, ['commit', '-q', '-m', 'more'])

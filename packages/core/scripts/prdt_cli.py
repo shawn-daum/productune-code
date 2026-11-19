@@ -7083,7 +7083,10 @@ def _target_tag_on_remote(root, product, croot, tag):
     rc, out = _target_git(croot, ["ls-remote", "--tags", remote, f"refs/tags/{tag}"], net)
     if rc != 0:
         return None
-    return bool(out.strip())
+    # ls-remote matches a pattern against the END of a ref path, so a decoy `refs/tags/x/refs/tags/<tag>` is
+    # listed too: only the exact ref (or its peeled form) counts as present (T-1603 A9)
+    names = {f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"}
+    return any(len(p) == 2 and p[1] in names for p in (ln.split() for ln in out.splitlines()))
 
 
 def place_target_check(root, sha, only=None, shipped=False, only_ticket=None):
@@ -20306,6 +20309,30 @@ def _deploy_defaults(code, tree, tag, ref, remote="origin"):
     return name
 
 
+def _deploy_remote_tag_tree(code, remote, name, tree):
+    """T-1603 A4: the ref DEPLOY.md gets is read from the local tag, but the remote's copy is what the next deploy
+    sees. When the remote has a tag `name` on a commit with another tree than the shipped one (another clone put
+    it there between the main push and the tag push), refuse rather than write a ref that points elsewhere there.
+    A tag absent on the remote is left as before (not this check's fact)."""
+    try:
+        net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
+    except ValueError:
+        net = 20
+    rc, out = _target_git(code, ["ls-remote", "--tags", remote, f"refs/tags/{name}", f"refs/tags/{name}^{{}}"], net)
+    if rc != 0:
+        _deploy_die(f"could not read tag {safe_label(name)} on {remote} in {code}")
+    refs = dict((p[1], p[0]) for p in (ln.split() for ln in out.splitlines()) if len(p) == 2)
+    oid = refs.get(f"refs/tags/{name}^{{}}") or refs.get(f"refs/tags/{name}")
+    if not oid:
+        return
+    rc, _ = _target_git(code, ["fetch", "-q", "--no-tags", remote, f"refs/tags/{name}"], net)
+    got = _target_tree(code, oid) if rc == 0 else None
+    if got != tree:
+        _deploy_die(f"tag {safe_label(name)} on {remote} points at {oid[:8]}, "
+                    f"{'a different tree' if got else 'a commit that could not be read'} than the shipped one "
+                    f"({tree[:8]}), so the recorded ref would point elsewhere on the remote")
+
+
 def cmd_deploy(args):
     """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`;
     `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563); `promote <T-NNN>` → `cmd_deploy_promote` (T-1581)."""
@@ -20358,6 +20385,7 @@ def cmd_deploy(args):
     if hit is not None and hit[2] == "":
         _deploy_die(f"{shown} writes `deployed:` as a block, not the one-line flow")
     ref = _deploy_defaults(code, tree, tag, args.ref, remote)
+    _deploy_remote_tag_tree(code, remote, ref, tree)
     line = f"deployed: {{version: {version}, at: {at}, ref: {ref}}}"
     if hit is not None:
         s0, s1, _val = hit
@@ -20983,7 +21011,14 @@ def cmd_deploy_ship(args):
             _ship_unknown(act, tid, f"gh pr merge #{n}", m, remote)
         if m.returncode != 0:
             _ship_die(act, f"gh pr merge #{n} refused ({_ship_tail(m)}) — nothing sent")
-        sent = f"PR #{n} merged into main"
+        # the PR may have been retargeted between the list and the merge: the base is what gh says it merged into
+        v = run_gh(["pr", "view", str(n), "--json", "baseRefName", f"--repo={repo}"])
+        try:
+            base = json.loads(v.stdout).get("baseRefName") if v.returncode == 0 else None
+        except (ValueError, AttributeError):
+            base = None
+        sent = (f"PR #{n} merged into {safe_label(base)}" if isinstance(base, str) and base.strip()
+                else f"PR #{n} merged (base branch not read: {_ship_tail(v)})")
         main_now = _ship_remote_heads(croot, act, ["main"], after=(tid, sent), remote=remote).get("main")
         if not main_now or _target_tree(croot, main_now) != tree:
             got = _target_tree(croot, main_now) if main_now else None
