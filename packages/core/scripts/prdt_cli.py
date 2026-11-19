@@ -84,6 +84,8 @@ from prdt_lanes import (
     _version_id_canon,
     compute_lanes,
     compute_schedule,
+    early_lane_cell,
+    early_slice_lines,
     current_product,
     docs_layout,
     docs_path,
@@ -18989,6 +18991,8 @@ def _render_lane(ln, rows, lab, indent=""):
         cells.append("working 0")
     if ln["blockers"]:
         cells.append("blocker " + " ".join(f"{lab(b['id'])} ({b['kind']})" for b in ln["blockers"]))
+    if ln.get("early"):   # T-1567: the lane's slice tickets that ship first (design I6)
+        cells.append(early_lane_cell(ln, lab))
     return " | ".join(cells)
 
 
@@ -19073,6 +19077,8 @@ def _render_schedule(s, stage=None):
         return True
     rows = s["rows"]
     print(f"schedule {lab(s['version'])} — {len(rows)} open ticket(s) in the graph")
+    for el in early_slice_lines(s, lab):   # T-1567: the 「먼저」 slice line above the lanes (design I6)
+        print(el)
     lanes = s.get("lanes") or []
     if real_lanes(lanes):
         return _render_lanes_schedule(s, lab, stage)
