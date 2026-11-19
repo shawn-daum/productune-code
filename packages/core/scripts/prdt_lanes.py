@@ -47,10 +47,41 @@ def prdt_home():
     return Path(env) if env else Path.home() / ".prdt"
 
 
+_TICKET_TEXTS = None   # T-1526 R3: {path: text} while a `_ticket_texts()` scope is open, else None
+
+
+class _ticket_texts:
+    """Scope of one schedule call: every ticket file read through `read_ticket_text` is read from disk once
+    and served from memory after. Re-entrant (an inner scope shares the outer dict); outside a scope every
+    read goes to disk as before."""
+    def __enter__(self):
+        global _TICKET_TEXTS
+        self._outer = _TICKET_TEXTS
+        if _TICKET_TEXTS is None:
+            _TICKET_TEXTS = {}
+        return _TICKET_TEXTS
+
+    def __exit__(self, *_exc):
+        global _TICKET_TEXTS
+        _TICKET_TEXTS = self._outer
+
+
+def read_ticket_text(path):
+    """`Path(path).read_text(encoding="utf-8")`, once per path inside a `_ticket_texts()` scope. Errors
+    (OSError · UnicodeDecodeError) raise as the plain read does and are not cached."""
+    cache = _TICKET_TEXTS
+    if cache is None:
+        return Path(path).read_text(encoding="utf-8")
+    key = str(path)
+    if key not in cache:
+        cache[key] = Path(path).read_text(encoding="utf-8")
+    return cache[key]
+
+
 def parse_frontmatter(path):
     """Minimal YAML-subset frontmatter parser: scalars, [a, b] + block lists, quoted strings."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = read_ticket_text(path)
     except OSError:
         return {}, ""
     return parse_frontmatter_text(text)
@@ -355,6 +386,66 @@ def resolve_docs_ref(root, rel, product=None):
     return f"docs/{DOCS_SHARED}/{tail}"
 
 
+# THE TICKET-FILE ENUMERATION (T-1561) — the ONE place that decides which ticket md files exist.
+# `prdt schedule`, the statusline and the viewer all take their file set from here
+# (`scan_tickets` for rows, `ticket_listing` for the two display screens); none of them lists a
+# ticket directory itself (T-1514 and T-1518 each patched one screen's own listing).
+#   1. Homes: every product's `docs/<p>/tickets/` plus `docs/_shared/tickets/` (legacy layout:
+#      `docs/tickets/`); a home that is a link to a directory is followed (it is the project's own).
+#   2. Below a home, a file counts iff it is named `T-*.md`, at any depth.
+#   3. SYMLINKS: a link to a file and a link to a directory are FOLLOWED (a linked directory is
+#      walked, a directory visited twice is skipped, so a loop ends) iff the link's real target is
+#      inside the project's `docs/` tree; a broken link or one pointing elsewhere is not a ticket
+#      file, on every screen (the viewer's containment rule, now the schedule's and statusline's).
+#   4. A file reached by two spellings (a link beside its target) is listed once per spelling —
+#      the first spelling of an id wins (`_schedule_tickets`), as for any second file of one id.
+# Without python the three screens cannot ask: see `ticket_listing` consumers (statusline and
+# viewer show no tickets; never a second listing).
+def _docs_bases(root):
+    # T-1561: anchored at <realpath(root)>/docs, NOT realpath(docs) — the viewer's containment rule
+    # (collect.mjs realInsideRepo, T-912): a `docs/` that is itself a link out of the repo must not
+    # widen the allowed region, so its tickets count on no screen.
+    return (os.path.join(os.path.realpath(str(root)), "docs"),)
+
+
+def _under(real, bases):
+    return any(real == b or real.startswith(b + os.sep) for b in bases)
+
+
+def ticket_files(root, tdir):
+    """Sorted Paths of the `T-*.md` files under `tdir` (enumeration rule above)."""
+    bases = _docs_bases(root)
+    out = []
+    seen = set()
+    stack = [str(tdir)]
+    while stack:
+        d = stack.pop()
+        try:
+            real_d = os.path.realpath(d)
+            if not _under(real_d, bases) or real_d in seen:
+                continue
+            seen.add(real_d)
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    real = os.path.realpath(e.path)
+                    if not _under(real, bases) or not os.path.exists(real):
+                        continue
+                    is_dir, is_file = os.path.isdir(real), os.path.isfile(real)
+                else:
+                    is_dir, is_file = e.is_dir(follow_symlinks=False), e.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(e.path)
+            elif is_file and e.name.startswith("T-") and e.name.endswith(".md"):
+                out.append(Path(e.path))
+    return sorted(out)
+
+
 def scan_tickets(root):
     """Yield (dict, path, problems[]) per ticket md. Enum violations reported, row still listed.
 
@@ -377,7 +468,7 @@ def _scan_ticket_dir(root, tdir, lines, prefix):
     # `Path.relative_to` walks the parents per file (~40% of this scan on ~1300 tickets);
     # a prefix slice is the same string, `relative_to` stays as the fallback.
     root_prefix = str(root) + os.sep
-    for p in sorted(tdir.rglob("T-*.md")):
+    for p in ticket_files(root, tdir):
         fm, _ = parse_frontmatter(p)
         version = p.parent.name
         # An added line's ticket sits in `docs/tickets/<line>/<version>/` — its
@@ -1188,6 +1279,10 @@ def is_lane_record(row):
     return not (isinstance(lane, str) and lane.strip())
 
 
+def _is_work_row(r):
+    return r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r)
+
+
 def work_ticket_paths(root):
     """T-1518: sorted root-relative paths (a scan_tickets row's `path`) of the ticket md files this module
     counts as work — the first file per id (`_schedule_tickets`), status open|done, not a 자투리 record,
@@ -1195,8 +1290,24 @@ def work_ticket_paths(root):
     The statusline and the viewer count a file iff its path is listed: they read no `id:` and no `lane:`,
     so a file whose id differs from its name, a missing or odd id, a BOM or a second file of one id are
     judged here once, as the schedule judges them."""
-    return sorted(r["path"] for r, _p in _schedule_tickets(root).values()
-                  if r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r))
+    return sorted(r["path"] for r, _p in _schedule_tickets(root).values() if _is_work_row(r))
+
+
+def ticket_listing(root):
+    """T-1561: the ONE ticket-file list the statusline and the viewer read (see THE TICKET-FILE
+    ENUMERATION above) — every file `scan_tickets` found, in its order, as
+    {path (root-relative), id, status, line (None = home | a line / non-first product name),
+    bucket (the version dir name: `v1.17`, `backlog`), version (as a scan row carries it),
+    work (bool: `work_ticket_paths` would list it)}. A second file of an id is listed too, work False."""
+    out, first = [], set()
+    for r, _p, _probs in scan_tickets(Path(root)):
+        shadow = r["id"] in first
+        first.add(r["id"])
+        line, _, bucket = r["version"].rpartition("/")
+        out.append({"path": r["path"], "id": r["id"], "status": r["status"], "line": line or None,
+                    "bucket": bucket, "version": r["version"],
+                    "work": (not shadow) and _is_work_row(r)})
+    return out
 
 
 def _lane_layout(tickets, version, records):
@@ -1594,7 +1705,7 @@ def work_ticket_waits_on_options(ttype, path):
     if ttype not in WORK_TICKET_TYPES:
         return False
     try:
-        return ticket_body_waits_on_options(Path(path).read_text(encoding="utf-8"))
+        return ticket_body_waits_on_options(read_ticket_text(path))
     except (OSError, UnicodeDecodeError):
         return False
 
@@ -1667,30 +1778,36 @@ def _mark_early_lanes(lanes, early):
 
 def early_slice_lines(s, lab=str):
     """The `prdt schedule` lines above the lanes, one per slice record of the schedule dict `s`
-    (design §4.2): before deploy `먼저 배포  <v>  <ops>  ← T-a ✓ · T-b …   n/m · 배포 전`, after it
-    `먼저 배포 <v> · 배포 <day> · 측정 시작 (<ops> acceptance)`. `lab` = the caller's safe label."""
+    (design §4.2): before deploy `먼저 배포 <v> · <ops> · 선행 티켓 n/m 완료 (T-a 완료 · T-b 열림) · 배포 전`, after it
+    `먼저 배포 <v> · 배포 <day> · <ops> 완료 기준 측정 시작` (no day → `· 배포됨`). `lab` = the caller's safe label."""
     out = []
     for e in s.get("early") or []:
         if e.get("deployed") is not None:
-            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포"
-            out.append(f"먼저 배포 {lab(e['version'])}{day} · 측정 시작 ({lab(e['ticket'])} acceptance)")
+            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포됨"
+            out.append(f"먼저 배포 {lab(e['version'])}{day} · {lab(e['ticket'])} 완료 기준 측정 시작")
             continue
-        deps = " · ".join(f"{lab(d['id'])} {'✓' if d['status'] == 'done' else '…'}" for d in e["deps"])
-        out.append(f"먼저 배포  {lab(e['version'])}  {lab(e['ticket'])}  ← {deps}   {e['done']}/{e['total']} · 배포 전")
+        deps = " · ".join(f"{lab(d['id'])} {'완료' if d['status'] == 'done' else '열림'}" for d in e["deps"])
+        out.append(f"먼저 배포 {lab(e['version'])} · {lab(e['ticket'])} · 선행 티켓 {e['done']}/{e['total']} 완료 ({deps}) · 배포 전")
     return out
 
 
 def early_lane_cell(ln, lab=str):
-    """The lane-line cell naming the lane's slice tickets: `<v> 먼저 T-a T-b` per patch version; '' when none."""
+    """The lane-line cell naming the lane's slice tickets: `먼저 배포 <v>: T-a · T-b` per patch version; '' when none."""
     by_v = {}
     for t, v in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
         by_v.setdefault(v, []).append(t)
-    return " · ".join(f"{lab(v)} 먼저 " + " ".join(lab(t) for t in ids) for v, ids in by_v.items())
+    return " · ".join(f"먼저 배포 {lab(v)}: " + " · ".join(lab(t) for t in ids) for v, ids in by_v.items())
 
 
 def compute_schedule(root, tickets=None, line=None):
     """The schedule as one dict (the `--json` shape; text renders from it).
-    `tickets` = a `_schedule_tickets()` result the caller already holds."""
+    `tickets` = a `_schedule_tickets()` result the caller already holds.
+    T-1526 R3: each ticket file is read from disk once per call (`_ticket_texts`)."""
+    with _ticket_texts():
+        return _compute_schedule(root, tickets, line)
+
+
+def _compute_schedule(root, tickets, line):
     import graphlib
     root = Path(root)
     st = read_json(root / ".prdt" / "po-state.json") or {}

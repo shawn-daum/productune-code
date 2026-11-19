@@ -81,7 +81,7 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
 describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
-  test('before deploy: one `early` entry, the one-line text with ✓ / … and n/m · 배포 전', () => {
+  test('before deploy: one `early` entry, the one-line text with 완료 / 열림 and n/m · 배포 전', () => {
     plan()
     const { s, lines } = sched()
     expect(s.early).toEqual([{
@@ -89,7 +89,7 @@ describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
       deps: [{ id: 'T-002', status: 'done', version: 'v0.1' }, { id: 'T-003', status: 'open', version: 'v0.1' },
         { id: 'T-004', status: 'open', version: 'v0.1' }],
     }])
-    expect(lines).toEqual(['먼저 배포  v0.0.1  T-010  ← T-002 ✓ · T-003 … · T-004 …   1/3 · 배포 전'])
+    expect(lines).toEqual(['먼저 배포 v0.0.1 · T-010 · 선행 티켓 1/3 완료 (T-002 완료 · T-003 열림 · T-004 열림) · 배포 전'])
   })
 
   test('first pick: an open slice\'s ready deps rank before every other ready row', () => {
@@ -103,7 +103,7 @@ describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
     const lane = s.lanes.find((l: any) => l.name === '묶음 1 one')
     expect(lane.next).toEqual(['T-003', 'T-004', 'T-005'])
     expect(lane.early).toEqual({ 'T-002': 'v0.0.1', 'T-003': 'v0.0.1', 'T-004': 'v0.0.1' })
-    expect(sched().cells['묶음 1 one']).toBe('v0.0.1 먼저 T-002 T-003 T-004')
+    expect(sched().cells['묶음 1 one']).toBe('먼저 배포 v0.0.1: T-002 · T-003 · T-004')
   })
 
   test('without a slice record the order and shapes are as before (no `early` key anywhere)', () => {
@@ -128,7 +128,7 @@ describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
     expect(s.early).toHaveLength(1)
     expect(s.early[0]).toMatchObject({ ticket: 'T-010', version: 'v0.0.1', done: 3, total: 3, deployed: '2026-11-13', decision: 'T-011' })
     expect(s.early[0].deps.map((d: any) => d.id)).toEqual(['T-002', 'T-003', 'T-004'])
-    expect(lines).toEqual(['먼저 배포 v0.0.1 · 배포 2026-11-13 · 측정 시작 (T-010 acceptance)'])
+    expect(lines).toEqual(['먼저 배포 v0.0.1 · 배포 2026-11-13 · T-010 완료 기준 측정 시작'])
     const lane = s.lanes.find((l: any) => l.name === '묶음 1 one')
     expect(lane.early).toEqual({ 'T-002': 'v0.0.1', 'T-003': 'v0.0.1', 'T-004': 'v0.0.1' })
   })

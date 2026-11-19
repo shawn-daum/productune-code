@@ -183,3 +183,20 @@ exec "${realGit}" "$@"
     }
   }, T)
 })
+
+describe('the last tag is the product own tag (T-1581)', () => {
+  test('a product sharing the first product code repo counts from its last `<product>/vX` tag, not the first product vX', () => {
+    const p = repo()
+    p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'home2' }] }) + '\n')
+    p.put('.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.3', current_task: null,
+      products: { home2: { stage: 'ship', version: 'v1.2' } } }) + '\n')
+    p.put('docs/home2/prd/PRD.md', '# PRD\n')
+    p.put('docs/home2/tickets/v1.2/T-005.md', '---\nid: T-005\nslug: a\ntype: impl\nstatus: done\nassignee: developer\ncreated: 2026-11-16\n---\n')
+    git(p.root, ['tag', 'home2/v1.0', 'dev~3'])   // on `feat: a (T-005)`; the first product v1.1 sits on base
+    const r = cli(p, ['tickets', 'new', '--type', 'decision', '--slug', 'ship', '--place', 'deploy', '--product', 'home2'])
+    expect(r.code, r.err).toBe(0)
+    const dir = path.join(p.root, 'docs/home2/tickets/v1.2')
+    const f = fs.readdirSync(dir).find(n => n !== 'T-005.md')!
+    expect(fs.readFileSync(path.join(dir, f), 'utf8')).toContain('· home2/v1.0 뒤 커밋 3개 · 이 버전 티켓 밖 커밋 2개 · RELEASES.md `## v1.2` 포함 |')
+  }, T)
+})

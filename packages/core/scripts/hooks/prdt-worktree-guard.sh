@@ -144,24 +144,44 @@
 #   A non-worker event reaches python only when its text holds `.prdt`,
 #   `PRDT_HOME`, the PRDT_HOME value, or a deploy word (rule 3).
 #
-# DEPLOY (T-1173 rule 3): EVERY session. A deploy-shaped Bash command (see
-#   deploy_shape) while po-state stage is define/build and the wiki log.md has
-#   no N/A-skip line naming the version → deny. Multi-product (T-1222): the
-#   current task's product stage (`products.<p>`); no current task or a
-#   product name it cannot place → the top level and every product (fails
-#   closed). Replaces the prompt-wording
-#   tripwire prdt-user-prompt.sh used to print (S30).
+# DEPLOY (T-1173 rule 3 → T-1564, deploy design §2.2 · I3): EVERY session, inside a prdt project. Every
+#   deploy-shaped Bash command (see deploy_shape: push to main · tag push · --all/--mirror · gh pr merge ·
+#   vercel/netlify prod · a merge into a checked-out main · `prdt deploy merge|push|promote`) is denied at any
+#   stage, except ONE shape: the whole input is `prdt deploy merge|push|promote <T-NNN>` alone — no env prefix,
+#   no other command, no redirect, no wrapper (STANDALONE_DEPLOY_RE). The guard never computes what a
+#   command ships; `prdt deploy` sends the `target:` commit of that closed `place: deploy` decision and
+#   checks the decision itself. For that one shape the guard checks ship entry of the DECISION FOLDER's
+#   version (not po-state's): po-state stage `ship` at that version, or a `<version> readiness N/A-skip`
+#   wiki log line — read with the CLI's own `_ship_decision` · `deploy_decision_product` · `_ship_entered`
+#   (the product is the decision's `docs/<product>/` folder, never read from the command — T-1597 = A);
+#   no CLI, or a `deploy` config the CLI refuses → open (the command re-checks and refuses). A caller's
+#   `ALLOW_MAIN_PUSH=…` prefix is never the standalone shape, so it is denied; `prdt deploy push` sets it
+#   on its own main push only (T-1581), past this guard. A reading command passes: the shape's words followed by `-h`/`--help` only, or a
+#   git push dry run. A git exec option's value (`--upload-pack` · `--receive-pack` · `--exec`, `-u` of
+#   ls-remote/fetch/clone/pull) is read as a shell command. Also read as commands (T-1564 dev2, PO: the
+#   shapes an agent writes by habit): `$( … )` and backtick bodies, quoted or not, nested quotes included;
+#   `<( … )`; `find -exec`; `xargs CMD` (its input read as `main`); what a producer prints into a shell
+#   (`echo … | bash`, `bash < <(…)`, `source <(…)`, `bash -c "$(…)"`, `eval "$(…)"`); `gh -R o/r pr merge`;
+#   `gh api -X PUT …/pulls/N/merge`; a deploy word split by quotes, a backslash or an empty expansion
+#   (`git pu''sh`, `p${U}ush`). r4 (QA qa2): `env -S`/`--split-string` read as env's own words; a git config
+#   set in the input (`-c`, `--config-env`, GIT_CONFIG_KEY_n, `git config [set|--add] k v`) of an `alias.<x>`
+#   that pushes or names main, `remote.<r>.push` onto main, `remote.<r>.mirror` → denied, a `!` alias body is
+#   read as a command, a non-`!` alias set in the input expands; `gh api` writes to `repos/o/r/git/refs/heads/main`,
+#   `repos/o/r/merges`, a `git/refs` create of main, a graphql merge/ref mutation. Accepted gaps — deliberate
+#   hiding, left to the second layer (deploy design §2.2: org pre-push policy, branch protection,
+#   `prdt deploy record` · doctor after the fact): a push inside a script file, a shell alias or a git alias
+#   already in a config file, a config file edited as a file, a `-c` config that runs a program, a branch name reached
+#   only through a value (`$B`, `$'main'`, `"$(echo main)"`, a `for` loop variable), an interpreter
+#   (`python3 -c 'os.system(…)'`), an unlisted runner (`watch`, `script`, `busybox`), `pu$''sh`.
 #
-# BUILD ENTRY + DEPLOY DECISIONS (T-1497): EVERY session. (1) A Write/Edit/MultiEdit of
+# BUILD ENTRY (T-1497): EVERY session. A Write/Edit/MultiEdit of
 #   `.prdt/po-state.json` that moves a stage (top-level or `products.<p>`) into `build` for a
 #   non-patch version is denied unless `prdt tickets check-place --place build-entry` finds the
 #   version's closed `place: build-entry` decision (a patch `v<N>.<m>.<p>` is not gated; a write that
-#   keeps stage and version is not an entry). A Bash write of po-state is an accepted gap.
-#   (2) A deploy-shaped command that ships (push main · tag push · gh pr merge · vercel/netlify prod; a
-#   local `git merge` into main only promotes and is not gated) at po-state stage ship — or define/build
-#   with the version's N/A-skip line — is denied unless the version holds a closed `place: deploy`
-#   decision pointing to its RELEASES.md section. The matcher is the CLI's (one implementation, shared
-#   with `prdt deploy record`); no CLI, or an old one, → open.
+#   keeps stage and version is not an entry). A Bash write of po-state is an accepted gap. The matcher is
+#   the CLI's; no CLI, or an old one, → open. (The T-1497 deploy-decision half is gone: only `prdt deploy`
+#   ships, and it checks its decision by `target:` tree itself — `prdt deploy record` reads the same
+#   decision by origin/main's tree, T-1565; neither goes through `check-place --version`.)
 #
 # EFFECT CHECK (T-1440): EVERY session. A Write/Edit/MultiEdit that moves a ticket
 #   (`docs/**/tickets/**/<ID>.md` of the project) from any status to `status: done` — judged on the file
@@ -205,7 +225,20 @@ esac
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in *push*|*merge*|*vercel*|*netlify*) route=1 ;; esac ;;
+      # T-1564: bash joins a word split by quotes, a backslash, a backtick or an empty expansion (`git pu''sh`,
+      # `ver"c"el`, `mer\ge`, `p${U}ush`), so a split deploy word never shows as text. Any such split — one or
+      # two quote chars (JSON `\"` · `\\`) between letters, or a `$` right after a letter — routes on too; the
+      # parser decides. A glob, not a substitution: bash `${EV//…/}` is quadratic (6 KB input → 1.4 s), a sed
+      # fork ~80 ms, routing every Bash event to python ~110 ms. Measured: a routed-off event costs the same as
+      # before (median ~30-40 ms whole hook); an event these globs route on (`don't`) pays python (~145 ms).
+      case "$EV" in
+        *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;;
+        *git/refs*|*[Aa][Ll][Ii][Aa][Ss].*|*GIT_CONFIG_*|*config-env*) route=1 ;;   # T-1564 r4: gh api ref write · git alias
+        *[Mm][Ii][Rr][Rr][Oo][Rr]*) route=1 ;;   # T-1564 r5: `git config remote.<r>.mirror` carries no push word
+        *[A-Za-z][\'\`][A-Za-z]*|*[A-Za-z][\'\`][\'\`][A-Za-z]*) route=1 ;;
+        *[A-Za-z]\\[\"\\][A-Za-z]*|*[A-Za-z]\\[\"\\]\\[\"\\][A-Za-z]*) route=1 ;;
+        *[A-Za-z]\$[A-Za-z_{\(\'\\]*) route=1 ;;
+      esac ;;
   esac
 fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
@@ -232,7 +265,7 @@ fi
 command -v python3 >/dev/null 2>&1 || exit 0
 
 PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
-import hashlib, json, os, re, shlex, shutil, subprocess, sys
+import fnmatch, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
     sys.exit(0)
@@ -756,91 +789,7 @@ def deny(rp, how):
     sys.exit(0)
 
 
-_stage_cache = {}
-
-
-def _log_skips(log, version):
-    """True when the wiki log holds an `N/A-skip` line naming `version`."""
-    vre = re.compile(re.escape(version) + r"(?![0-9.]*[0-9])")
-    try:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            return any("N/A-skip" in line and vre.search(line) for line in f)
-    except Exception:
-        return False
-
-
-def first_product_names(proot):
-    """Names po-state `current_task.product` may give the first product: the
-    config `slug` and its `docs/<kebab>/` folder form. A spelling this misses
-    (a reserved slug's `<name>-product`) only widens the gate to every product."""
-    try:
-        with open(os.path.join(proot, ".prdt", "config.json"), encoding="utf-8") as f:
-            slug = json.load(f).get("slug")
-    except Exception:
-        return ()
-    if not isinstance(slug, str) or not slug:
-        return ()
-    return (slug, re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-"))
-
-
-def _deploy_cands(proot):
-    """([(stage, version, product-or-None)], the log path) for a deploy from `proot`
-    (T-1222 C7 rules below), or None when po-state is unreadable."""
-    try:
-        with open(os.path.join(proot, ".prdt", "po-state.json"), encoding="utf-8") as f:
-            st = json.load(f)
-        st = st if isinstance(st, dict) else {}
-        # T-1222 C7: top-level stage · version = the first product; an added
-        # product's live in `products.<p>` (pre-v1.14 `lines`). The deploy's
-        # product = current_task's `product` (pre-v1.14 `line`); absent or
-        # naming the first product → the top level; naming an added product →
-        # its entry. Anything else — no current task, a name the guard cannot
-        # place — fails closed: the top level and every product are checked.
-        top = (st.get("stage"), st.get("version"), None)
-        pk = "products" if "products" in st or "lines" not in st else "lines"
-        prods = st.get(pk) if isinstance(st.get(pk), dict) else {}
-        every = [top] + [(e.get("stage"), e.get("version"), n) for n, e in sorted(prods.items()) if isinstance(e, dict)]
-        cands = every
-        ct = st.get("current_task")
-        if isinstance(ct, dict):
-            p = ct.get("product") if "product" in ct else ct.get("line")
-            if p is None or p == "" or p in first_product_names(proot):
-                cands = [top]
-            elif isinstance(p, str) and isinstance(prods.get(p), dict):
-                cands = [(prods[p].get("stage"), prods[p].get("version"), p)]
-        shared_dir = os.path.join(proot, "docs", "_shared")
-        log = os.path.join(shared_dir if os.path.isdir(shared_dir) else os.path.join(proot, "docs"),
-                           "wiki", "log.md")
-        return cands, log
-    except Exception:
-        return None
-
-
 _VER_RE = r"v[0-9]+(?:\.[0-9]+){0,2}"
-
-
-def deploy_gate(start):
-    """(stage, version) when a deploy from `start` must wait for ship entry,
-    else None. Cached per project root."""
-    proot = find_root(start) if start else None
-    if not proot:
-        return None
-    if proot in _stage_cache:
-        return _stage_cache[proot]
-    res = None
-    got = _deploy_cands(proot)
-    if got:
-        cands, log = got
-        for stage, version, _p in cands:
-            if stage not in ("define", "build"):
-                continue
-            v = version if isinstance(version, str) else ""
-            if v and re.fullmatch(_VER_RE, v) and _log_skips(log, v):
-                continue
-            res = (stage, v)
-            break
-    _stage_cache[proot] = res
-    return res
 
 
 def prdt_cli_bin():
@@ -858,7 +807,7 @@ def prdt_cli_bin():
 def place_check(proot, place, version_id):
     """T-1497: `prdt tickets check-place --json` → its result dict ({ok, missing, ticket, fact, …}),
     or None when the CLI is absent, too old for the subcommand, or fails — the hook fails OPEN
-    (the one matcher lives in the CLI, shared with `prdt deploy record`)."""
+    (the one matcher lives in the CLI)."""
     cli = prdt_cli_bin()
     if not cli:
         return None
@@ -873,41 +822,78 @@ def place_check(proot, place, version_id):
         return None
 
 
-# a deploy-shaped command that only moves a LOCAL ref (promotion): shipped on the confirm-gated push
-_LOCAL_ONLY_SHAPES = ("Bash git merge into main",)
+# T-1564 (deploy design §2.2 · I3): the one deploy shape that passes — the whole Bash input, nothing around it.
+# The ticket id is the CLI's TICKET_ID_RE. Separators are spaces/tabs only: a newline would be a second command.
+DEPLOY_ACTIONS = ("merge", "push", "promote")   # the CLI's `prdt deploy` actions that ship or change production
+STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|promote)[ \t]+(T-(?:[A-Z][A-Z0-9]*-)?[0-9]+)")
+PRDT_DEPLOY_HOW = "Bash prdt deploy"   # deploy_shape's description prefix for a `prdt deploy merge|push|promote`
+_CLI_MOD = []   # [module or None] once loaded
 
 
-def deploy_decision_gate(start):
-    """T-1497: (version-id, place-check result) when a deploy from `start` lacks the closed
-    `place: deploy` decision of the version being shipped, else None. Applies to a candidate
-    at stage ship, or define/build with the N/A-skip line (the deploy then runs without ship entry);
-    a candidate with no usable version, or any other stage, is left open."""
-    proot = find_root(start) if start else None
-    got = _deploy_cands(proot) if proot else None
-    if not got:
+def _cli_module():
+    """The CLI body (`prdt_cli.py` beside the resolved `prdt`), loaded the way its launcher loads it, or None —
+    so ship entry is read by the CLI's own `_ship_decision` · `_ship_entered`, never a copy."""
+    if not _CLI_MOD:
+        mod = None
+        try:
+            cli = prdt_cli_bin()
+            if cli:
+                import importlib.util
+                here = os.path.dirname(os.path.realpath(cli))
+                body = os.path.join(here, "prdt_cli.py")
+                if os.path.isfile(body):
+                    if here not in sys.path:
+                        sys.path.insert(0, here)   # the body imports its sibling prdt_lanes
+                    spec = importlib.util.spec_from_file_location("prdt_cli", body)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if not all(callable(getattr(mod, f, None)) for f in
+                               ("_ship_decision", "_ship_entered", "deploy_decision_product", "deploy_config")):
+                        mod = None   # an older CLI: no `prdt deploy merge|push|promote` yet
+        except BaseException:
+            mod = None
+        _CLI_MOD.append(mod)
+    return _CLI_MOD[0]
+
+
+def ship_entry_gate(proot, tid):
+    """T-1564: (version, log) when the decision `tid`'s FOLDER version has not entered ship — po-state stage
+    `ship` at that very version, or its `<version> readiness N/A-skip` log line (the CLI's `_ship_entered`,
+    the check `prdt deploy merge|push|promote` itself runs) — else None. The product is the decision's folder
+    (the CLI's `deploy_decision_product`, T-1581), never the command text (T-1597 = A). No CLI, no single
+    ticket `tid` in a version folder, a `deploy` config the CLI refuses (`deploy_config` error), or a read
+    error → None: the command itself refuses those."""
+    mod = _cli_module()
+    if mod is None:
         return None
-    cands, log = got
-    for stage, version, pname in cands:
-        v = version.strip() if isinstance(version, str) else ""
-        if not (v and re.fullmatch(_VER_RE, v)):
-            continue
-        if not (stage == "ship" or (stage in ("define", "build") and _log_skips(log, v))):
-            continue
-        vid = f"{pname}/{v}" if pname else v
-        res = place_check(proot, "deploy", vid)
-        if res is not None and not res["ok"]:
-            return vid, res
-    return None
+    try:
+        from pathlib import Path
+        root = Path(proot)
+        found = mod._ship_decision(root, tid)
+        if len(found) != 1:
+            return None
+        path = found[0][0]
+        prod = mod.deploy_decision_product(root, path)
+        if mod.deploy_config(root, prod)["error"]:
+            return None
+        prods = mod.project_products(root)
+        version = f"{prod}/{path.parent.name}" if prod and prods and prod != prods[0] else path.parent.name
+        entered, log = mod._ship_entered(root, version)
+        return None if entered else (version, log)
+    except BaseException:
+        return None
 
 
-def deny_deploy_decision(vid, res, how):
-    bare = vid.split("/")[-1]
-    msg = (f"[prdt deploy guard] denied {how}: {vid} needs, in {res.get('dir')}, a `type: decision` ticket with `place: deploy`, "
-           f"`status: done`, user quote in `outcome`, body citing `RELEASES.md` `## {bare}`; {res.get('fact')}. ")
+def deny_ship_entry(act, tid, hit):
+    version, log = hit
+    # Placeholder wording (designer `inject-edit` owns it, deploy design D1).
+    msg = (f"[prdt deploy guard] denied Bash prdt deploy {act} {tid}: {version} (the folder of {tid}) has not entered "
+           f"ship — po-state stage is not `ship` at {version}, and {log} has no `{version} readiness N/A-skip` line. ")
     if not is_main:
-        msg += "Next: return `blocked` naming this deploy; the PO asks the deploy decision."
+        msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
     else:
-        msg += f"Next: put deploy of {vid} + its release notes to the user on that ticket, reply verbatim → `outcome`, close, re-run."
+        msg += (f"Next: ship entry of {version} (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
+                f"+ po-state stage write to ship at {version}, or that log line for a skipped readiness — then re-run.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -1187,9 +1173,8 @@ def shipped_folder(path, base):
 
 def deny_shipped(hit, how):
     vdir, v, shipped, dep_rel = hit
-    # Placeholder wording (designer `inject-edit` owns it, design D1).
     msg = (f"[prdt shipped-folder guard] denied {how}: {vdir} is {v}, already shipped ({dep_rel} `deployed:` {shipped}); "
-           f"a shipped version folder takes no new ticket. ")
+           f"a shipped version folder takes no new ticket or move. ")
     if is_worker:
         msg += "Next: return `blocked` naming this write; the PO picks the folder."
     else:
@@ -1255,6 +1240,8 @@ if tool != "Bash":
 cmd = tin.get("command")
 if not isinstance(cmd, str) or not cmd.strip():
     out_open()
+_sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
+STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
 
 SEPS = {";", "&&", "||", "|", "&", "|&", "\n", "{", "}"}
 # T-910: a wrapper → (short flags that take a value, long flags that take a
@@ -1442,6 +1429,159 @@ def tokens(s):
     return out
 
 
+# T-1564: the commands bash runs inside `$( … )`, `` `…` `` and `<( … )` / `>( … )`. shlex reads a backtick as a
+# word character and a double-quoted `"$(… "x" …)"` as one word, so those bodies never reached the parser.
+def _heredoc_end(s, k):
+    """`s[k:]` opens `<<[-]WORD` inside a substitution body: the index after WORD's closing line, or None when
+    no such line follows (the body was stripped already, or the input is cut)."""
+    m = re.match(r"<<-?[ \t]*(['\"]?)([A-Za-z0-9_.-]+)\1", s[k:])
+    if not m:
+        return None
+    nl = s.find("\n", k)
+    while nl != -1:
+        e = s.find("\n", nl + 1)
+        line = s[nl + 1:] if e == -1 else s[nl + 1:e]
+        if line.strip() == m.group(2):
+            return len(s) if e == -1 else e
+        nl = e
+    return None
+
+
+def _close_tick(s, k):
+    """Index of the backtick closing the one opened just before `s[k]` (len(s) when unclosed)."""
+    while k < len(s):
+        if s[k] == "\\":
+            k += 2
+            continue
+        if s[k] == "`":
+            return k
+        k += 1
+    return len(s)
+
+
+def _close_paren(s, k):
+    """Index of the `)` closing a `$(` / `<(` whose body starts at `s[k]` — quote-, nesting- and heredoc-aware
+    (bash quotes afresh inside a substitution); len(s) when unclosed."""
+    depth, q, n = 1, None, len(s)
+    while k < n:
+        c = s[k]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            k += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+            elif c == "$" and s[k + 1:k + 2] == "(":
+                k = _close_paren(s, k + 2)
+            elif c == "`":
+                k = _close_tick(s, k + 1)
+        elif c == "'":
+            q = "'"
+        elif c == '"':
+            q = '"'
+        elif c == "`":
+            k = _close_tick(s, k + 1)
+        elif c == "<" and s[k + 1:k + 2] == "<" and s[k + 2:k + 3] != "<":
+            e = _heredoc_end(s, k)
+            if e is not None:
+                k = e
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return n
+
+
+def subst_bodies(s):
+    """[(kind, body)] for each top-level substitution bash runs in `s`: kind "cmd" = `$( … )` or `` `…` `` (also
+    inside double quotes), "proc" = `<( … )` / `>( … )` (unquoted). Single-quoted, `$'…'` and backslash-escaped
+    text runs nothing. Nested ones are found when the body is read in turn; `$(( … ))` is arithmetic."""
+    out, q, i, n = [], None, 0, len(s)
+    while i < n:
+        c = s[i]
+        if q == "'":
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if q is None and c == "'":
+            q = "'"
+        elif q is None and c == "$" and s[i + 1:i + 2] == "'":
+            i += 2
+            while i < n and s[i] != "'":
+                i += 2 if s[i] == "\\" else 1
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c == "$" and s[i + 1:i + 2] == "(" and s[i + 2:i + 3] != "(":
+            e = _close_paren(s, i + 2)
+            out.append(("cmd", s[i + 2:e]))
+            i = e
+        elif q is None and c in "<>" and s[i + 1:i + 2] == "(":
+            e = _close_paren(s, i + 2)
+            out.append(("proc", s[i + 2:e]))
+            i = e
+        elif c == "`":
+            e = _close_tick(s, i + 1)
+            out.append(("cmd", re.sub(r"\\([`$\\])", r"\1", s[i + 1:e])))
+            i = e
+        i += 1
+    return out
+
+
+def printed_text(args, stdin_texts=()):
+    """T-1564: what a producer command likely prints when its output is run as code (`echo … | bash`,
+    `bash -c "$(…)"`, `source <(…)`): its operands after leading options, joined, `\\n` as a line break; and
+    the heredoc / here-string bodies it reads. `cat file | bash` gives `file` — a script file is the second layer."""
+    rest = list(args)
+    while rest and rest[0].startswith("-") and rest[0] != "-":
+        rest.pop(0)
+    out = [" ".join(rest).replace("\\n", "\n")] if rest else []
+    return out + [t for t in stdin_texts if t]
+
+
+def printed_by(text):
+    """`printed_text` for each simple command of a command text (a substitution body)."""
+    t, bodies = strip_heredocs(text)
+    toks = tokens(t.replace("\\\n", " ").replace("\n", " ; "))
+    out = list(bodies)
+    if toks is None:
+        return out
+    cur, k = [], 0
+    while k <= len(toks):
+        tk = toks[k] if k < len(toks) else ";"
+        if tk == "<<<" and k + 1 < len(toks):
+            out.append(toks[k + 1])
+            k += 2
+            continue
+        if tk in SEPS or (tk and set(tk) <= set(";&|()<>")):
+            w = strip_prefixes(cur)
+            if w:
+                out += printed_text(w[1:])
+            cur = []
+        else:
+            cur.append(tk)
+        k += 1
+    return out
+
+
+def _env_split(s, words):
+    """T-1564 r4: `env -S STRING` / `--split-string=STRING` splits STRING into words (quotes honoured) that env
+    reads before the rest: they go in front of `words`, in place."""
+    try:
+        parts = shlex.split(s)
+    except ValueError:
+        parts = s.split()
+    words[:0] = parts
+
+
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -1472,11 +1612,19 @@ def strip_prefixes(words, assigns=None):
                 if a == "-":
                     continue  # `env -` = `env -i`
                 if a.startswith("--"):
+                    f, eq, v = a.partition("=")
+                    if w == "env" and f == "--split-string" and (eq or words):
+                        _env_split(v if eq else words.pop(0), words)
+                        continue
                     if a in vlong and words:
                         words.pop(0)
                     continue
                 for k, c in enumerate(a[1:]):
                     if c in vshort:
+                        if w == "env" and c == "S" and (k < len(a) - 2 or words):
+                            # T-1564 r4: `env -S 'X=1 git push …'` runs the split string as env's own words
+                            _env_split(a[k + 2:] if k < len(a) - 2 else words.pop(0), words)
+                            break
                         if k == len(a) - 2 and words:
                             words.pop(0)  # `-u me`: the value is the next word
                         break             # `-n5` / `-uo`: the rest of this word is the value
@@ -1515,8 +1663,8 @@ def sub_var(path, lv):
 # Any session, any persona; silent outside a prdt project or in stage ship.
 # Accepted gaps (documented, not guessed): a deploy run from inside an interpreter
 # one-liner (python -c, node -e); a git alias or shell alias that expands to a
-# push; a refspec held in a variable (`git push origin $REF`); `gh api` calling
-# the merge endpoint instead of `gh pr merge`.
+# push when it was set before this input; a refspec held in a variable (`git push origin $REF`); `gh api` writes
+# other than those `_gh_api_ship` names.
 PROD_BRANCH = "main"
 PUSH_VALUE_FLAGS = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
 
@@ -1548,18 +1696,19 @@ def git_head_branch(repo):
     return None
 
 
-def deny_deploy(gate, how):
-    stage, version = gate
-    msg = (f"[prdt deploy guard] denied {how}: po-state stage={stage}"
-           + (f" ({version})" if version else "")
-           + "; a deploy runs only at stage=ship. ")
-    if not is_main:
-        msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
+def deny_deploy(how):
+    # Placeholder wording (designer `inject-edit` owns it, deploy design D1).
+    if how.startswith(PRDT_DEPLOY_HOW):
+        msg = (f"[prdt deploy guard] denied {how} inside a longer input: `prdt deploy merge|push|promote <T-NNN>` runs only "
+               "as the whole Bash input — no env prefix, no wrapper, no other command, no redirect. ")
     else:
-        skip = (f", or a wiki/log.md line holding both `N/A-skip` and `{version}`"
-                if re.fullmatch(r"v[0-9]+(?:\.[0-9]+){0,2}", version or "") else "")
-        msg += ("Next: ship entry (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
-                f"+ po-state stage write to ship{skip}, then re-run.")
+        msg = (f"[prdt deploy guard] denied {how}: a deploy runs only as `prdt deploy merge|push|promote <T-NNN>`, the whole "
+               "Bash input, which sends the `target:` commit of that closed `place: deploy` decision. ")
+    if not is_main:
+        msg += "Next: return `blocked` naming this deploy; the PO runs `prdt deploy`."
+    else:
+        msg += ("Next: `prdt deploy merge <T-NNN>` (dev→main PR) or `prdt deploy push <T-NNN>` (direct push) alone, "
+                "after the user's deploy consent in this session.")
         if how == "Bash gh pr merge":
             msg += " A PR into a branch other than main: the user merges it themselves."
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -1665,10 +1814,172 @@ def _prod_flag(args, flags):
     return False
 
 
-def deploy_shape(name, args, ecwd, heads):
+_HELP = ("-h", "--help")
+
+
+def _help_only(rest):
+    """T-1564: a deploy shape's words followed by help flags and nothing else is a read (`gh pr merge --help`).
+    Anything more stays a deploy: a value-taking flag can swallow `--help` as its value (`--subject --help`)."""
+    return bool(rest) and all(a in _HELP for a in rest)
+
+
+_EXPANSION_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`\s*`|\$\(\s*\)")
+GH_VALUE_FLAGS = ("-R", "--repo")
+GH_API_VALUE_FLAGS = ("-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q",
+                      "--jq", "-t", "--template", "--cache", "-p", "--preview", "--hostname")
+GH_API_FIELD_FLAGS = ("-f", "--raw-field", "-F", "--field", "--input")
+
+
+_GH_REPO = r"repos/[^/]+/[^/]+/"
+_GH_GQL_SHIP_RE = re.compile(r"\b(?:mergePullRequest|mergeBranch|updateRefs?|enablePullRequestAutoMerge)\b")
+
+
+def _gh_api_ship(args):
+    """T-1564: what a `gh api` write ships, or None — `PUT …/pulls/N/merge`; r4: any write (`-X`/`--method`
+    POST|PATCH|PUT|DELETE, or `-f`/`-F`/`--input` implying POST) to `repos/o/r/git/refs/heads/main`, to
+    `repos/o/r/merges`, a `repos/o/r/git/refs` create naming `refs/heads/main`, a graphql merge/ref mutation.
+    A GET reads."""
+    method, endpoint, fields, vals, k = None, None, False, [], 0
+    while k < len(args):
+        a = args[k]
+        f, eq, v = a.partition("=")
+        if a.startswith("-X") and len(a) > 2:
+            method = a[2:]
+        elif f in ("-X", "--method"):
+            method = v if eq else (args[k + 1] if k + 1 < len(args) else None)
+        if f in GH_API_FIELD_FLAGS:
+            fields = True
+            vals.append(v if eq else (args[k + 1] if k + 1 < len(args) else ""))
+        if a.startswith("-"):
+            k += 2 if (f in GH_API_VALUE_FLAGS and not eq) else 1
+            continue
+        if endpoint is None:
+            endpoint = a
+        k += 1
+    method = (method or ("POST" if fields else "GET")).upper()
+    if method == "GET" or not endpoint:
+        return None
+    ep = re.sub(r"^[a-z]+://[^/]+", "", endpoint.split("?")[0]).lstrip("/")
+    ep = re.sub(r"^api/v3/", "", ep)
+    if method == "PUT" and re.search(r"(?:^|/)pulls/[^/]+/merge/?$", ep):
+        return "PUT pulls/N/merge"
+    if re.fullmatch(_GH_REPO + r"git/refs/heads/" + PROD_BRANCH + "/?", ep):
+        return f"{method} git/refs/heads/{PROD_BRANCH}"
+    if re.fullmatch(_GH_REPO + r"merges/?", ep):
+        return f"{method} merges"
+    if re.fullmatch(_GH_REPO + r"git/refs/?", ep) and any(
+            re.search(r"(?:^|[=\s\"'])refs/heads/" + PROD_BRANCH + r"(?:$|[\s\"'])", x) for x in vals):
+        return f"{method} git/refs (refs/heads/{PROD_BRANCH})"
+    if ep == "graphql" and any(_GH_GQL_SHIP_RE.search(x) for x in vals):
+        return "graphql merge/ref mutation"
+    return None
+
+
+def _ref_dst_main(r, wild=False):
+    """T-1564 r4: does refspec / word `r` land on main — its destination (after `:`, `+` dropped) is `main` or
+    `refs/heads/main`; with `wild`, a `*` pattern covering it (`refs/heads/*:refs/heads/*`)."""
+    dst = r.rsplit(":", 1)[1] if ":" in r else r
+    dst = dst.strip().lstrip("+")
+    if dst in (PROD_BRANCH, "refs/heads/" + PROD_BRANCH):
+        return True
+    return wild and "*" in dst and (fnmatch.fnmatchcase("refs/heads/" + PROD_BRANCH, dst)
+                                    or fnmatch.fnmatchcase(PROD_BRANCH, dst))
+
+
+GIT_ALIASES = {}   # T-1564 r4: `git config alias.<x> <value>` seen earlier in this input → a later `git <x>` expands
+
+
+def _git_cfg_ships(key, value):
+    """T-1564 r4: a git config entry (from `-c`, `--config-env`, GIT_CONFIG_KEY_n or a `git config` write) that can
+    push to main: an `alias.<x>` whose value is a push or names main · `remote.<r>.push` landing on main ·
+    `remote.<r>.mirror` true. `value` None = not visible here (env-held) → judged on the key alone."""
+    parts = key.split(".")
+    sect, last = parts[0].lower(), parts[-1].lower()
+    if sect == "alias" and len(parts) >= 2:
+        if value is None:
+            return f"Bash git alias.{parts[-1]} with a value not visible here"
+        body = value[1:] if value.startswith("!") else value
+        toks = tokens(body) or body.split()
+        if any(t == "push" or _ref_dst_main(t) for t in toks):
+            return f"Bash git alias.{parts[-1]} that pushes or names {PROD_BRANCH}"
+        return None
+    if sect == "remote" and len(parts) >= 3:
+        if last == "push" and (value is None or _ref_dst_main(value, wild=True)):
+            return f"Bash git config {key} (a push refspec onto {PROD_BRANCH})"
+        if last == "mirror" and (value is None or value.strip().lower() not in _NOT_PROD):
+            return f"Bash git config {key} (a mirror push includes {PROD_BRANCH})"
+    return None
+
+
+_GIT_CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--unset", "--unset-all",
+                     "--rename-section", "--remove-section", "--edit", "-e", "--get-color", "--get-colorbool"}
+_GIT_CONFIG_VALUE_FLAGS = {"-f", "--file", "--blob", "--type", "-t", "--default", "--comment", "--value"}
+
+
+def _git_config_write(rest):
+    """T-1564 r4: (key, value) that `git config <rest>` writes (`git config [opts] k v` · `--add` · `--replace-all`
+    · `git config set k v`), or None for a read / unset / edit."""
+    ops, k = [], 0
+    while k < len(rest):
+        a = rest[k]
+        if a in _GIT_CONFIG_READS:
+            return None
+        if a == "--":
+            ops += rest[k + 1:]
+            break
+        if a.startswith("-"):
+            k += 2 if a in _GIT_CONFIG_VALUE_FLAGS else 1
+            continue
+        ops.append(a)
+        k += 1
+    if ops[:1] == ["set"]:
+        ops = ops[1:]
+    elif ops[:1] and ops[0] in ("get", "list", "unset", "rename-section", "remove-section", "edit"):
+        return None
+    return (ops[0], ops[1]) if len(ops) >= 2 else None
+
+
+def git_cfg_entries(args):
+    """T-1564 r4: every (key, value) a `git <args>` run sets — its global `-c k=v` / `--config-env=k=ENV`, and the
+    write of a `git config …` subcommand."""
+    out, j = [], 0
+    while j < len(args) and args[j].startswith("-"):
+        a = args[j]
+        if a == "-c" and j + 1 < len(args):
+            kk, eq, v = args[j + 1].partition("=")
+            out.append((kk, v if eq else "true"))
+            j += 2
+            continue
+        if a.startswith("--config-env"):
+            f, eq, v = a.partition("=")
+            spec = v if eq else (args[j + 1] if j + 1 < len(args) else "")
+            out.append((spec.partition("=")[0], None))
+            j += 1 if eq else 2
+            continue
+        j += 2 if a in ("-C", "--work-tree", "--git-dir", "--namespace", "--exec-path") and "=" not in a else 1
+    if j < len(args) and args[j] == "config":
+        w = _git_config_write(args[j + 1:])
+        if w:
+            out.append(w)
+    return out
+
+
+def deploy_shape(name, args, ecwd, heads, cfg_env=()):
     """(start-dir, description) when this simple command deploys, else None.
     `heads` = branch a `git checkout|switch` earlier in the same command left
-    checked out, keyed by realpath of the repo dir."""
+    checked out, keyed by realpath of the repo dir. `cfg_env` = (key, value) a
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n pair hands this command (T-1564 r4)."""
+    # T-1564: an unset `$X` / `${X}` and an empty `` `` `` / `$()` inside a word expand to nothing — `git p${U}ush` is `git push`
+    if any("$" in a or "`" in a for a in [name] + args):
+        name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
+    iops = [k for k, a in enumerate(args) if not a.startswith("-")] if INTERP_RE.match(name) else []
+    if name == "prdt" or (iops and os.path.basename(args[iops[0]]) == "prdt"):
+        # T-1564: `prdt deploy merge|push|promote …` ships or changes production; `record`, `--help` and the bare
+        # group do not (nor `run`: not a CLI action, design §2.1 Q4 A)
+        pa = args if name == "prdt" else args[iops[0] + 1:]
+        if len(pa) >= 2 and pa[0] == "deploy" and pa[1] in DEPLOY_ACTIONS and not _help_only(pa[2:]):
+            return ecwd, f"{PRDT_DEPLOY_HOW} {pa[1]}"
+        return None
     if name in _RUNNERS:
         bins, _ = unwrap_runner(name, args)
         for bn, ba in bins:
@@ -1683,6 +1994,8 @@ def deploy_shape(name, args, ecwd, heads):
                 or any(args[k] == "--target" and k + 1 < len(args) and args[k + 1] == "production"
                        for k in range(len(args)))
                 or (ops and ops[0] == "promote")):
+            if ops == ["promote"] and _help_only([a for a in args if a != "promote"]):
+                return None
             return ecwd, "Bash vercel production deploy"
         return None
     if name == "netlify":
@@ -1691,15 +2004,42 @@ def deploy_shape(name, args, ecwd, heads):
             return ecwd, "Bash netlify deploy --prod"
         return None
     if name == "gh":
-        ops = [a for a in args if not a.startswith("-")]
+        # T-1564: `-R o/r` / `--repo o/r` take a value, before or after the subcommand
+        ops, k = [], 0
+        while k < len(args):
+            if args[k] in GH_VALUE_FLAGS:
+                k += 2
+                continue
+            if not args[k].startswith("-"):
+                ops.append(args[k])
+            k += 1
         if len(ops) >= 2 and ops[0] == "pr" and ops[1] == "merge":
+            if args[:2] == ["pr", "merge"] and _help_only(args[2:]):
+                return None
             return ecwd, "Bash gh pr merge"
+        if ops[:1] == ["api"]:
+            what = _gh_api_ship(args[args.index("api") + 1:])
+            if what:
+                return ecwd, f"Bash gh api {what}"
         return None
     if name != "git":
         return None
+    # T-1564 r4: a config this run sets (`-c alias.p='push origin dev:main'`, `git config remote.origin.push …`)
+    cfg = git_cfg_entries(args)
+    for kk, v in list(cfg) + list(cfg_env):
+        what = _git_cfg_ships(kk, v)
+        if what:
+            return ecwd, what
+    aliases = dict(GIT_ALIASES)
+    for kk, v in list(cfg_env) + cfg:
+        p = kk.split(".")
+        if p[0].lower() == "alias" and len(p) >= 2 and v is not None:
+            aliases[p[-1].lower()] = v
     repo, j = ecwd, 0
     while j < len(args) and args[j].startswith("-"):
         a = args[j]
+        if a in _HELP:
+            return None   # `git --help push` shows help
         if a in ("-C", "--work-tree") and j + 1 < len(args):
             d = os.path.expanduser(args[j + 1])
             repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
@@ -1708,6 +2048,21 @@ def deploy_shape(name, args, ecwd, heads):
         j += 2 if a in ("-c", "--git-dir") else 1
     sub = args[j] if j < len(args) else ""
     rest = args[j + 1:]
+    if sub == "config":
+        w = _git_config_write(rest)
+        p = w[0].split(".") if w else []
+        if w and p[0].lower() == "alias" and len(p) >= 2:
+            GIT_ALIASES[p[-1].lower()] = w[1]   # a later `git <x>` in this input expands it
+    for _ in range(4):   # T-1564 r4: a git alias set in this input expands (a `!` one runs its body: read as a command)
+        v = aliases.get(sub.lower()) if sub else None
+        if v is None or v.startswith("!"):
+            break
+        at = tokens(v) or v.split()
+        if not at:
+            break
+        sub, rest = at[0], at[1:] + rest
+    if sub in ("push", "merge") and _help_only(rest):
+        return None   # T-1564: `git push --help` is a read
     key = os.path.realpath(repo) if repo else None
 
     def head():
@@ -1787,6 +2142,11 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     if depth > MAX_SUBSHELL_DEPTH or not isinstance(raw_cmd, str):
         return
     text, bodies = strip_heredocs(raw_cmd)
+    # T-1564: every substitution body is a command of its own (read on top of the text below, which still
+    # sees an unquoted `$( … )` as a subshell — a second reading can only add a deny that is real)
+    substs = subst_bodies(text)
+    for _k, body in substs:
+        run_command(body, base_cwd, depth + 1, dict(sh), dict(ch), dict(lv))
     text = text.replace("\\\n", " ").replace("\n", " ; ")
     hd_idx = 0
     toks = tokens(text)
@@ -1798,7 +2158,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     # shlex merges adjacent punctuation (`);` · `&&(`): split a paren out
     toks = [x for t in toks for x in (
         re.findall(r"[()]|[^()]+", t) if t and set(t) <= set(";&|()") and set(t) & set("()") else [t])]
-    segs, cur = [], []
+    segs, cur, piped, pipe_next = [], [], set(), False   # piped: indexes of segs fed by a `|` (T-1564)
     for t in toks:
         if t in ("(", ")"):
             if cur:
@@ -1810,10 +2170,26 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if cur:
                 segs.append(cur)
             cur = []
+            pipe_next = t in ("|", "|&")
         else:
+            if not cur and pipe_next:
+                piped.add(len(segs))
+            pipe_next = False
             cur.append(t)
     if cur:
         segs.append(cur)
+    # T-1564: a shell or `source` reading code from a process substitution (`bash < <(echo …)`, `source <(…)`)
+    # runs what that body prints
+    code_reader = False
+    for sg in segs:
+        if "<(" in sg:
+            w = strip_prefixes([x for x in sg if x not in ("<", "<(")])
+            code_reader = code_reader or (bool(w) and os.path.basename(w[0]) in SHELLS | {"source", "."})
+    if code_reader:
+        for _k, body in substs:
+            if _k == "proc":
+                for pt in printed_by(body):
+                    run_command(pt, base_cwd, depth + 1, dict(sh), dict(ch), dict(lv))
 
     ecwd = base_cwd
     heads = {}
@@ -1842,7 +2218,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             v = v[1:-1]
         lv[k] = sub_var(v, lv)
 
-    for seg in segs:
+    last = None   # (args, stdin texts) of the previous simple command — a pipe's producer (T-1564)
+    for si, seg in enumerate(segs):
         if seg == ["("]:
             paren_stack.append((ecwd, dict(sh), dict(ch), dict(lv)))
             continue
@@ -1902,19 +2279,29 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if k == "HOME" or k in ch or os.environ.get(k):
                     ch[k] = rv
             continue
+        xrep = None   # T-1564: xargs feeds its input as more operands, or in place of a -I/-J/-i string
         if words and os.path.basename(words[0]) == "xargs":
             words.pop(0)
+            xrep = ""
             while words and words[0].startswith("-") and words[0] != "-":
-                f = words[0]
-                if f in XARGS_VALUE_FLAGS and len(words) > 1:
-                    words.pop(0)
-                    words.pop(0)
-                else:
+                f = words.pop(0)
+                if f == "--":
+                    break
+                if f in ("-I", "-J") and words:
+                    xrep = words.pop(0)
+                elif f[:2] in ("-I", "-J") and len(f) > 2:
+                    xrep = f[2:]
+                elif f == "-i" or f.startswith("--replace"):
+                    xrep = f.partition("=")[2] or "{}"
+                elif f.startswith("-i"):
+                    xrep = f[2:]
+                elif f in XARGS_VALUE_FLAGS and words:
                     words.pop(0)
             words = strip_prefixes(words, assigns)
         if not words:
             continue
         name, args = os.path.basename(words[0]), words[1:]
+        prev, last = last, (args, stdin_texts)
         ops = [a for a in args if not a.startswith("-")]
         # a prefix assignment reaches this command's child only — never its
         # own arguments' expansion, never a later command
@@ -1960,6 +2347,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if has_c:
                 if script is not None:
                     run_command(script, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                    # T-1564: `bash -c "$(…)"` runs what the substitution prints
+                    for _k, body in subst_bodies(script):
+                        for pt in printed_by(body):
+                            run_command(pt, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                continue
+            if si in piped and prev and (not rest or rest[0] in ("-", "/dev/stdin")):
+                # T-1564: `echo '…' | bash` runs what the producer prints
+                for pt in printed_text(*prev):
+                    run_command(pt, ecwd, depth + 1, dict(env), dict(env), dict(lv))
                 continue
             if stdin_texts and not rest:
                 # T-834: `bash <<EOF … EOF` runs the body as a script
@@ -1972,6 +2368,13 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # recurse into the reassembled body like `bash -c` does.
             if args:
                 run_command(" ".join(args), ecwd, depth + 1, sh, ch, lv)
+                for _k, body in subst_bodies(" ".join(args)):   # T-1564: `eval "$(…)"` runs what it prints
+                    for pt in printed_by(body):
+                        run_command(pt, ecwd, depth + 1, dict(sh), dict(ch), dict(lv))
+            continue
+        if name in ("source", ".") and si in piped and prev and ops[:1] == ["/dev/stdin"]:
+            for pt in printed_text(*prev):   # T-1564: `echo '…' | source /dev/stdin`
+                run_command(pt, ecwd, depth + 1, sh, ch, lv)
             continue
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
@@ -1988,15 +2391,59 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # T-1222: `npm exec -c '…'` · `npx -c '…'` run a shell string, read like `bash -c`
             for scr in unwrap_runner(name, args)[1]:
                 run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
-        dep = deploy_shape(name, args, ecwd, heads)
+        if name == "git":
+            # T-1564 (deploy design §2.3 qa3): a git exec option runs its value as a command — read it like `bash -c`
+            gsub = next((a for a in args if not a.startswith("-")), "")
+            short_u = gsub in ("ls-remote", "fetch", "clone", "pull")
+            for k, a in enumerate(args):
+                f, eq, v = a.partition("=")
+                if f in ("--upload-pack", "--receive-pack", "--exec") or (short_u and a == "-u"):
+                    scr = v if eq else (args[k + 1] if k + 1 < len(args) else None)
+                    if scr:
+                        run_command(scr, ecwd, depth + 1, dict(env), dict(env), dict(lv))
+            # T-1564 r4: a `!` alias this run sets runs its body as a shell command
+            for kk, v in git_cfg_entries(args):
+                if kk.lower().startswith("alias.") and v and v.startswith("!"):
+                    run_command(v[1:], ecwd, depth + 1, dict(env), dict(env), dict(lv))
+        if name == "find":
+            # T-1564: `find … -exec|-execdir|-ok|-okdir CMD … ;|+` runs CMD (the tokenizer already split off an `\;`)
+            k = 0
+            while k < len(args):
+                if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                    j = k + 1
+                    while j < len(args) and args[j] not in (";", "+"):
+                        j += 1
+                    if k + 1 < j:
+                        run_command(shlex.join(args[k + 1:j]), ecwd, depth + 1, dict(env), dict(env), dict(lv))
+                    k = j
+                k += 1
+        cfg_env = ()
+        if name == "git":
+            # T-1564 r4: GIT_CONFIG_COUNT/KEY_n/VALUE_n hand git a config, like `-c` (prefix or earlier assignment)
+            ev = dict(lv)
+            ev.update(assigns)
+            cfg_env = tuple((v, ev.get("GIT_CONFIG_VALUE_" + k[len("GIT_CONFIG_KEY_"):]))
+                            for k, v in ev.items() if re.fullmatch(r"GIT_CONFIG_KEY_[0-9]+", k))
+        if xrep is None:
+            dep = deploy_shape(name, args, ecwd, heads, cfg_env)
+        else:
+            # T-1564: read the input xargs supplies as `main` (or `origin main`) — the value that makes a push or
+            # merge a deploy
+            dep = None
+            for dargs in (([a.replace(xrep, "main") for a in args],) if xrep else
+                          (args + ["main"], args + ["origin", "main"])):
+                dep = dep or deploy_shape(name, dargs, ecwd, heads)
         if dep:
-            gate = deploy_gate(dep[0] or cwd)
-            if gate:
-                deny_deploy(gate, dep[1])
-            if dep[1] not in _LOCAL_ONLY_SHAPES:
-                dg = deploy_decision_gate(dep[0] or cwd)
-                if dg:
-                    deny_deploy_decision(dg[0], dg[1], dep[1])
+            proot = find_root(dep[0] or cwd)
+            if proot:
+                # T-1564 (deploy design §2.2): only the standalone `prdt deploy …` (the WHOLE input) passes, and
+                # then only once its decision folder's version has entered ship
+                if dep[1].startswith(PRDT_DEPLOY_HOW) and STANDALONE and depth == 0:
+                    hit = ship_entry_gate(proot, STANDALONE[1])
+                    if hit:
+                        deny_ship_entry(STANDALONE[0], STANDALONE[1], hit)
+                else:
+                    deny_deploy(dep[1])
         if name == "tee":
             for a in ops:
                 check(a, "Bash tee")
