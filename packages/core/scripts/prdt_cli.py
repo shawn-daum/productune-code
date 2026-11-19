@@ -1311,17 +1311,73 @@ def product_code_root(root, product=None):
     return code_root(root)
 
 
+def _norm_remote_url(u, base):
+    """T-1529: a remote URL as one comparable key — scheme, `user@`, port, a trailing `/` and a `.git` suffix
+    dropped, the host lower-cased, scp form `host:path` read as `host/path`; a local path (or `file://`) as its
+    real path (relative to `base`, the repo it is configured in). None for an empty URL."""
+    u = (u or "").strip()
+    if not u:
+        return None
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", u)
+    scp = None if m else re.match(r"^(?:[^@/]+@)?([^/:]+):(?!/)(.*)$", u)
+    if m and m.group(1).lower() != "file":
+        hostpart, _, path = m.group(2).partition("/")
+        host = hostpart.rsplit("@", 1)[-1].rsplit(":", 1)[0].lower() if not hostpart.endswith("]") \
+            else hostpart.rsplit("@", 1)[-1].lower()
+    elif scp and not os.path.exists(os.path.join(str(base), u)):
+        host, path = scp.group(1).lower(), scp.group(2)
+    else:
+        local = m.group(2) if m else u
+        p = os.path.realpath(os.path.join(str(base), os.path.expanduser(local))).rstrip("/")
+        return "file:" + (p[:-4] if p.endswith(".git") else p)
+    path = path.strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{host}/{path.strip('/')}"
+
+
 def code_repo_identity(d):
-    """T-1529: the identity of the git repo folder `d` sits in — the real path of `git rev-parse --show-toplevel`
-    run there (git climbs to the enclosing repo, so two folders of one repo are one identity), else the real path
-    of `d` itself (not a repo, git unable to run). Compare repos by this, never by `d`'s own path."""
-    rc, out = _target_git(d, ["rev-parse", "--show-toplevel"], 10) if Path(d).is_dir() else (None, "")
-    top = (out.strip() if rc == 0 else "") or str(d)
-    try:
-        st = os.stat(top)   # the folder on disk: a symlink or another letter case of one folder is one identity
-        return ("inode", st.st_dev, st.st_ino)
-    except OSError:
-        return ("path", os.path.realpath(top))
+    """T-1529: the identity of the git repo folder `d` sits in — a frozenset of keys, two repos being ONE repo
+    when any key is shared (`same_code_repo`): its checkout (`git rev-parse --show-toplevel`, git climbs to the
+    enclosing repo, so two folders of one checkout are one), its git common dir (every `git worktree` of one repo
+    shares it — QA d-v117-t1529-qa2 a) and each remote's normalized push URL (a second clone of one origin shares
+    it — QA r2 b). Not a repo / git unable to run → `d`'s own folder only. Compare repos by this, never by path."""
+    def _key(kind, p):
+        try:
+            st = os.stat(p)   # the folder on disk: a symlink or another letter case of one folder is one identity
+            return (kind, st.st_dev, st.st_ino)
+        except OSError:
+            return (kind, os.path.realpath(p))
+    rc, out = _target_git(d, ["rev-parse", "--show-toplevel", "--git-common-dir"], 10) if Path(d).is_dir() \
+        else (None, "")
+    lines = out.splitlines() if rc == 0 else []
+    top = (lines[0].strip() if lines else "") or str(d)
+    keys = {_key("top", top)}
+    if len(lines) > 1 and lines[1].strip():
+        keys.add(_key("common", os.path.join(str(d), lines[1].strip())))   # relative to `d` when not absolute
+        rc, out = _target_git(d, ["remote", "-v"], 10)
+        for ln in (out.splitlines() if rc == 0 else []):
+            parts = ln.split()
+            if len(parts) >= 3 and parts[-1] == "(push)":
+                url = _norm_remote_url(parts[1], top)
+                if url:
+                    keys.add(("push", url))
+    return frozenset(keys)
+
+
+def same_code_repo(a, b):
+    """T-1529: the shared keys of two `code_repo_identity` values — non-empty when they are one repository."""
+    return a & b
+
+
+def _same_repo_why(shared):
+    """The reader's words for the keys two repos share (`same_code_repo`)."""
+    why = []
+    if any(k[0] == "common" for k in shared):
+        why.append("the same git common dir (a `git worktree` of it)")
+    urls = sorted(k[1] for k in shared if k[0] == "push")
+    if urls:
+        why.append(f"the same push URL {safe_label(urls[0])}")
+    return " and ".join(why) or "the same checkout"
 
 
 def _is_repo_toplevel(d):
@@ -1336,6 +1392,37 @@ def _is_repo_toplevel(d):
 
 
 def product_code_dir_error(root, product=None):
+    """T-1529: `_product_code_dir_own_error`, else a refusal line when the product's `code.dir` is another
+    checkout (a `git worktree`, a second clone — `code_repo_identity`) of another product's code repo: the
+    same repository without being declared shared (T-1528: no `code.dir`, or the very same folder), so its
+    unprefixed tag and pushes would land in that product's remote (QA d-v117-t1529-qa2). Names both products."""
+    err = _product_code_dir_own_error(root, product)
+    if err or not product:
+        return err
+    prods = project_products(root)
+    cfg = read_json(Path(root) / ".prdt" / "config.json")
+    ents = cfg.get(_products_key(cfg)) if isinstance(cfg, dict) else None
+    e = next((x for x in (ents if isinstance(ents, list) else []) if isinstance(x, dict) and x.get("name") == product), {})
+    if not (isinstance(e.get("code"), dict) and _safe_code_dir(e["code"].get("dir"))):
+        return None   # no code.dir: declared shared with the project code repo (T-1528)
+    mine_dir = product_code_root(root, product)
+    mine = code_repo_identity(mine_dir)
+    mine_top = {k for k in mine if k[0] == "top"}
+    for q in prods:
+        if q == product or _product_code_dir_own_error(root, q):
+            continue
+        theirs = code_repo_identity(product_code_root(root, q))
+        shared = same_code_repo(mine, theirs)
+        if shared and not (mine_top & theirs):
+            where = f".prdt/config.json `{_products_key(cfg)}[{product}]`"
+            return (f"`code.dir` `{safe_label(str(e['code'].get('dir')).strip())}` in {where} is another checkout of "
+                    f"product {q}'s code repository ({safe_label(str(product_code_root(root, q)))}): it has "
+                    f"{_same_repo_why(shared)} — point product {product} at its own repository, or drop its "
+                    f"`code.dir` to share product {q}'s declared repo")
+    return None
+
+
+def _product_code_dir_own_error(root, product=None):
     """T-1529: a refusal line when an added product's config entry SETS `code` but it is not a code repo of its
     own — `code` not an object, a `code.dir` `_safe_code_dir` rejects (empty, absolute, `..`), the project folder
     itself (`.`), a folder that is not there, one whose real path leaves the project (a symlink out), or one that
@@ -1385,9 +1472,9 @@ def product_code_dir_error(root, product=None):
 def product_code_repos(root):
     """T-1529: every product's code repo once — [(products, code root)] in product order, the first product's
     repo (`code_root`) first. Products sharing a repo (an added product without `code.dir`, or one pointing at
-    the same git toplevel, `code_repo_identity`) are listed together under it; an added product whose `code` `product_code_dir_error`
+    the same repo, `same_code_repo`) are listed together under it; an added product whose `code` `product_code_dir_error`
     refuses is left out (doctor's `deploy config` line names it). Legacy layout → [([], code_root)]."""
-    out, seen = [([], code_root(root))], {code_repo_identity(code_root(root)): 0}
+    out, ids = [([], code_root(root))], [code_repo_identity(code_root(root))]
     prods = project_products(root)
     if prods:
         out[0][0].append(prods[0])
@@ -1395,11 +1482,12 @@ def product_code_repos(root):
         if product_code_dir_error(root, p):
             continue
         c = product_code_root(root, p)
-        k = code_repo_identity(c)   # T-1529: one repo = one git toplevel, whatever folder names it
-        if k in seen:
-            out[seen[k]][0].append(p)
+        k = code_repo_identity(c)   # T-1529: one repo = one checkout · common dir · push URL, whatever folder names it
+        i = next((n for n, x in enumerate(ids) if same_code_repo(k, x)), None)
+        if i is not None:
+            out[i][0].append(p)
         else:
-            seen[k] = len(out)
+            ids.append(k)
             out.append(([p], c))
     return out
 
@@ -6821,15 +6909,15 @@ def deploy_decision_product(root, path):
 
 def deploy_tag(root, version):
     """The version tag name of a deploy decision folder `version` (`v1.2`, or `<product>/v1.2` for an added
-    product): `<product>/vX` when that product's code repo (its git toplevel, `code_repo_identity` — T-1529:
-    a folder inside another product's repo is that repo) is also another product's of this project, else `vX`.
+    product): `<product>/vX` when that product's code repo (`code_repo_identity` — T-1529: a folder inside, a
+    worktree or a second clone of another product's repo is that repo) is also another product's of this project, else `vX`.
     The first product keeps `vX` (contracts/git.md; design §2.1)."""
     prod, bare = split_line_id(version)
     prods = project_products(root)
     if not prod or not prods or prod == prods[0] or prod not in prods:
         return bare
     mine = code_repo_identity(product_code_root(root, prod))
-    if any(code_repo_identity(product_code_root(root, p)) == mine for p in prods if p != prod):
+    if any(same_code_repo(code_repo_identity(product_code_root(root, p)), mine) for p in prods if p != prod):
         return f"{prod}/{bare}"
     return bare
 

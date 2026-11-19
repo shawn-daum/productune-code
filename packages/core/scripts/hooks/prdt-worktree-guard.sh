@@ -875,7 +875,8 @@ def ship_entry_gate(proot, tid):
     (the CLI's `deploy_decision_product`, T-1581), never the command text (T-1597 = A). No CLI with
     `prdt deploy` → None (that command cannot run either). T-1529: the check failing — no single ticket `tid`
     in a version folder, the id under two products (`ticket_product`), a `deploy` config the CLI refuses
-    (`deploy_config` error: an added product's `code.dir` that is not its own repo's toplevel, a config product
+    (`deploy_config` error: an added product's `code.dir` that is not its own repo's toplevel or is another
+    checkout — worktree, second clone — of another product's repo, a config product
     name that is not a product key), a read error — → (None, why): the guard denies naming it, never opens."""
     mod = _cli_module()
     if mod is None:
