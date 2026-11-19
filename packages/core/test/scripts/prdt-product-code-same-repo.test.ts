@@ -104,7 +104,7 @@ function refusedNoTag(p: P, o: string, main0: string) {
   expect(cp.code).toBe(1)
   const r = cli(p, ['deploy', 'push', 'T-9'])
   expect(r.code).not.toBe(0)
-  expect(r.out + r.err).toContain("another checkout of product home's code repository")
+  expect(r.out + r.err).toContain('is not a deploy destination of its own')
   expect(git(p, p.base, '--git-dir', o, 'rev-parse', 'main')).toBe(main0)
   expect(git(p, p.base, '--git-dir', o, 'tag')).toBe('v1.0')
 }
@@ -116,7 +116,7 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
     const { code, sha, o, main0 } = homeWithOrigin(p, 'web-wt')
     git(p, code, 'worktree', 'add', '-q', path.join(p.root, 'web-wt'), 'dev')
     deployDecision(p, 'web', 'T-9', sha)
-    expect(codeDirErr(p, 'web')).toContain('git common dir')
+    expect(codeDirErr(p, 'web')).toContain("git common dir with product home's code repository")
     refusedNoTag(p, o, main0)
   }, T)
 
@@ -126,7 +126,7 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
     const { sha, o, main0 } = homeWithOrigin(p, 'web-clone')
     git(p, p.root, 'clone', '-q', o, path.join(p.root, 'web-clone'))
     deployDecision(p, 'web', 'T-9', sha)
-    expect(codeDirErr(p, 'web')).toContain('push URL')
+    expect(codeDirErr(p, 'web')).toContain('deploy remote `origin` and product home')
     refusedNoTag(p, o, main0)
   }, T)
 
@@ -154,11 +154,81 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
     expect(a).toContain('bee'); expect(b).toContain('arc')
   }, T)
 
+  // QA r3 (high): a local clone of home's WORKING checkout (non-bare, on dev — a checkout on main would hide the
+  // push behind receive.denyCurrentBranch) as web's code.dir: web's deploy remote `origin` is home's checkout
+  test('a local clone of the first product\'s non-bare checkout is refused; no tag or main lands in that checkout', () => {
+    const p = sandbox()
+    const { code, sha, o, main0 } = homeWithOrigin(p, 'web-clone')
+    git(p, code, 'checkout', '-q', 'dev')
+    git(p, p.root, 'clone', '-q', code, path.join(p.root, 'web-clone'))
+    deployDecision(p, 'web', 'T-9', sha)
+    const codeMain0 = git(p, code, 'rev-parse', 'main')
+    const err = codeDirErr(p, 'web')
+    expect(err).toContain('web'); expect(err).toContain('home')
+    expect(err).toContain('deploy remote `origin`')
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.code).not.toBe(0)
+    expect(git(p, code, 'tag')).toBe('v1.0')
+    expect(git(p, code, 'rev-parse', 'main')).toBe(codeMain0)
+    expect(git(p, p.base, '--git-dir', o, 'rev-parse', 'main')).toBe(main0)
+    expect(git(p, p.base, '--git-dir', o, 'tag')).toBe('v1.0')
+  }, T)
+
+  /** home (code) with origin home-origin; web-own = a separate repo with its own origin web-origin. */
+  function twoRepos(p: P, webDeploy?: object) {
+    const web: Record<string, unknown> = { name: 'web', code: { dir: 'web-own' } }
+    if (webDeploy) web.deploy = webDeploy
+    base(p, { slug: 'home', code: { dir: 'code' }, products: [web] }, ['home', 'web'])
+    const code = path.join(p.root, 'code'), own = path.join(p.root, 'web-own')
+    repo(p, code); repo(p, own)
+    const ho = origin(p, code, 'home-origin')
+    origin(p, own, 'web-origin')
+    return { code, own, ho }
+  }
+
+  // QA r3 (medium): two separate repos that both keep a third remote are not one destination
+  test('two separate repos sharing a third remote (template) pass; web keeps its unprefixed tag', () => {
+    const p = sandbox()
+    const { code, own } = twoRepos(p)
+    const tpl = path.join(p.base, 'template.git')
+    git(p, p.base, 'init', '-q', '--bare', '-b', 'main', tpl)
+    git(p, code, 'remote', 'add', 'template', tpl)
+    git(p, own, 'remote', 'add', 'template', 'https://github.com/acme/template.git')
+    git(p, code, 'remote', 'add', 'tpl2', 'https://github.com/acme/template.git')
+    expect(codeDirErr(p, 'web')).toBeNull()
+    expect(py(p, 'print(json.dumps([ps for ps, d in c.product_code_repos(R)]))')).toEqual([['home'], ['web']])
+    expect(py(p, 'print(json.dumps(c.deploy_tag(R, "web/v1.2")))')).toBe('v1.2')
+  }, T)
+
+  test('a fork keeping the first product\'s origin as `upstream` passes; deploying to that upstream is refused', () => {
+    const p = sandbox()
+    const { own, ho } = twoRepos(p)
+    git(p, own, 'remote', 'add', 'upstream', ho)
+    expect(codeDirErr(p, 'web')).toBeNull()
+    expect(py(p, 'print(json.dumps(c.deploy_tag(R, "web/v1.2")))')).toBe('v1.2')
+    const p2 = sandbox()
+    const r2 = twoRepos(p2, { remote: 'upstream' })
+    git(p2, r2.own, 'remote', 'add', 'upstream', r2.ho)
+    const err = codeDirErr(p2, 'web')
+    expect(err).toContain('deploy remote `upstream`'); expect(err).toContain('home')
+  }, T)
+
+  test('a destination given as a network URL matches across URL case, scp absolute path and `.GIT`', () => {
+    const p = sandbox()
+    const { code, own } = twoRepos(p)
+    git(p, code, 'remote', 'set-url', 'origin', 'git@github.com:/Acme/Home.GIT')
+    git(p, own, 'remote', 'set-url', 'origin', 'https://github.com/acme/home/')
+    expect(codeDirErr(p, 'web')).toContain('home')
+    git(p, own, 'remote', 'set-url', 'origin', 'https://github.com/acme/web')
+    expect(codeDirErr(p, 'web')).toBeNull()
+  }, T)
+
   test('push URLs compare without scheme, user, `.git` suffix or trailing slash', () => {
     const p = sandbox()
     const n = (u: string) => py(p, `print(json.dumps(c._norm_remote_url(${JSON.stringify(u)}, R)))`)
     const k = n('https://github.com/acme/web.git')
-    for (const u of ['git@github.com:acme/web', 'ssh://git@github.com/acme/web/', 'https://user@GitHub.com/acme/web', 'git://github.com/acme/web.git/'])
+    for (const u of ['git@github.com:acme/web', 'ssh://git@github.com/acme/web/', 'https://user@GitHub.com/acme/web', 'git://github.com/acme/web.git/',
+      'git@github.com:/acme/web.git', 'https://github.com/Acme/Web.GIT', 'ssh://git@github.com:22/ACME/web'])
       expect(n(u), u).toBe(k)
     expect(n('https://github.com/acme/web2.git')).not.toBe(k)
     expect(n(path.join(p.base, 'o.git'))).toBe(n(`file://${path.join(p.base, 'o.git')}/`))
