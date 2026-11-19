@@ -1583,6 +1583,9 @@ def _name_lanes(lanes):
         ln["lane_name"] = nm
         if ln.get("lane_no") is None:
             ln["record_name"], ln["name"] = ln["name"], nm
+            w = ln.get("warning")   # built before naming: `lane <record name>: …` — show the place name, keep the record's
+            if isinstance(w, str) and w.startswith(f"lane {ln['record_name']}:"):
+                ln["warning"] = f"lane {nm} ({ln['record_name']}):" + w[len(f"lane {ln['record_name']}:"):]
 
 
 def unassigned_tickets(tickets, version, lanes):

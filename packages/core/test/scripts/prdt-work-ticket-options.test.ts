@@ -244,7 +244,7 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
     expect(l.blockers).toEqual([{ id: 'T-001', kind: 'request' }])
     const out = run(['schedule']).out
     expect(out).not.toMatch(/next T-001/)
-    expect(out).toMatch(/lane A 0\/2 \| working 0 \| blocker T-001 \(request\)/)
+    expect(out).toMatch(/^기본 0\/2 \| working 0 \| blocker T-001 \(request\)/m)
   })
 
   test('the same ticket answered inside options is lane-ready again; assignee:user keeps its blocker', () => {

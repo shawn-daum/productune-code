@@ -4,6 +4,8 @@
  * `--json` and the dispatch gate's warning. Black-box over the REAL CLI.
  *
  * Design SoT: docs/artifacts/v1.14/lanes-design.html, rules R1–R3 + R6; rev2/rev3 tab 「T-1178 · 레인 = 합격선 + 자투리」 R7–R12 (T-1184).
+ * T-1608 naming: 0–1 lane → `기본`; 2+ lanes → `레인1 레인2 …` (the PRD row's own text stays in `record_name`);
+ * an open ticket in no lane and not in 자투리 is the 「레인 미배정」 warning (`unassigned`), never a lane.
  */
 
 import path from 'path'
@@ -101,30 +103,31 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     writeTicket('v0.1', 'T-003', { deps: '[T-002]' })
     writeTicket('v0.1', 'T-004', { status: 'dropped' })
     writeTicket('v0.1', 'T-005', { deps: '[T-003, T-004]', gate: GATE_A })
-    writeTicket('v0.1', 'T-006', {}) // in no gate lane, no 자투리 record: 기본 (T-1514)
-    const [a, j, ...rest] = lanes()
+    writeTicket('v0.1', 'T-006', {}) // in no gate lane, no 자투리 record: 레인 미배정 (T-1608), in no lane
+    const [a, ...rest] = lanes()
     expect(rest).toEqual([])
-    expect(j).toMatchObject({ name: '기본', besteffort: true, default: true, linked: true, gate_ticket: null, done: 0, total: 1, tickets: ['T-006'], next: ['T-006'] })
-    expect(a).toMatchObject({ name: 'A', gate_ticket: 'T-005', linked: true, done: 1, total: 3, finished: false, working: [], blockers: [] })
+    expect(JSON.parse(run(['schedule', '--json']).out).unassigned).toEqual(['T-006'])
+    expect(a).toMatchObject({ name: '기본', record_name: 'A', gate_ticket: 'T-005', linked: true, done: 1, total: 3, finished: false, working: [], blockers: [] })
     expect(a.tickets).toEqual(['T-001', 'T-002', 'T-003', 'T-005'])
     expect(a.next).toEqual(['T-003'])
     const t = run(['schedule'])
-    expect(t.out).toMatch(/^lane A 1\/3 \| next T-003 \(developer\)$/m)
-    expect(t.out).toMatch(/^lane 기본 0\/1 \| next T-006 \(developer\)$/m)
+    expect(t.out).toMatch(/^기본 1\/3 \| next T-003 \(developer\)$/m)
+    expect(t.out).toMatch(/^warning: 레인 미배정 1 open ticket\(s\).*T-006/m)
     expect(t.out).not.toContain('outside the lanes')
     expect(t.out).not.toContain('dispatch next')
     expect(t.out).toMatch(/^lanes done: \(none\)$/m)
-    expect(t.out).toMatch(/^total 1\/4 = lanes 1\/4 · impl 1\/4$/m)
+    expect(t.out).toMatch(/^total 1\/4 = lanes 1\/3 \+ 레인 미배정 1 · impl 1\/4$/m)
     expect(t.out).toMatch(/^critical path \(2\): T-003 → T-005$/m) // F1 (T-1184 QA): lane mode prints it too
   })
 
-  test('F3 (QA): a row whose text after 레인 starts with `·` has no name — falls back to A/B/C with the note', () => {
+  test('F3 (QA): a row whose text after 레인 starts with `·` has no name — falls back to its place name with the note', () => {
     writePrd([`| **합격선** | **레인 · \`${GATE_A}\` 가 있다 · 둘째 조건** |`])
     writeTicket('v0.1', 'T-001', { gate: GATE_A })
     const [a] = lanes()
-    expect(a.name).toBe('A')
+    expect(a.name).toBe('기본')
+    expect(a.record_name).toBe('A')
     expect(a.unnamed).toBe(true)
-    expect(run(['schedule']).out).toMatch(/^note: lane A has no name$/m)
+    expect(run(['schedule']).out).toMatch(/^note: lane 기본 has no name$/m)
   })
 
   test('F1 (QA): lane mode prints the global first pick and the critical path before the lane blocks', () => {
@@ -138,7 +141,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     expect(fp).toBeGreaterThan(0)
     const cp = out.findIndex((l) => /^critical path \(\d+\): T-002/.test(l))
     expect(cp).toBeGreaterThan(fp)
-    expect(out.findIndex((l) => l.startsWith('lane '))).toBeGreaterThan(cp)
+    expect(out.findIndex((l) => l.startsWith('레인1 '))).toBeGreaterThan(cp)
   })
 
   test('two gates: lanes follow table order, a named lane keeps its name, a row with no path is not linked, a second row on the same ticket is not linked with a warning', () => {
@@ -146,31 +149,32 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     writeTicket('v0.1', 'T-001', { gate: GATE_A })
     writeTicket('v0.1', 'T-002', { gate: GATE_B, deps: '[T-001]' })
     const ls = lanes()
-    expect(ls.map((l: any) => [l.name, l.gate_ticket, l.linked])).toEqual([['A', 'T-001', true], ['B', 'T-002', true], ['C', null, false], ['D', null, false]])
+    expect(ls.map((l: any) => [l.name, l.gate_ticket, l.linked])).toEqual([['레인1', 'T-001', true], ['레인2', 'T-002', true], ['레인3', null, false], ['레인4', null, false]])
     expect(ls[1]).toMatchObject({ done: 0, total: 1, tickets: ['T-002'] }) // R8: T-001 counts once, in the earlier row's lane
     expect(ls[0]).toMatchObject({ done: 0, total: 1, tickets: ['T-001'] })
     expect(ls.map((l: any) => l.unnamed)).toEqual([false, false, true, true])
     expect(ls[3].warning).toMatch(/T-001/)
     const t = run(['schedule']).out
-    expect(t).toMatch(/^lane C not linked$/m)
-    expect(t).toMatch(/^note: lane D: /m)
-    expect(t).toMatch(/^note: lane C has no name$/m)
-    expect(t).toMatch(/^note: lane D has no name$/m)
-    expect(t).not.toMatch(/^note: lane A has no name$/m)
+    expect(t).toMatch(/^레인3 not linked$/m)
+    expect(t).toMatch(/^note: lane 레인4 \(D\): /m)
+    expect(t).toMatch(/^note: lane 레인3 has no name$/m)
+    expect(t).toMatch(/^note: lane 레인4 has no name$/m)
+    expect(t).not.toMatch(/^note: lane 레인1 has no name$/m)
   })
 
   test('R11: a multi-word lane name is read whole', () => {
     writePrd([`| **합격선** | **레인 여러 제품 관측 · \`${GATE_A}\` 가 있다** |`, `| **합격선** | **레인  도구 개선  ·  \`${GATE_B}\` 가 있다** |`])
     writeTicket('v0.1', 'T-001', { gate: GATE_A })
     writeTicket('v0.1', 'T-002', { gate: GATE_B })
-    expect(lanes().map((l: any) => [l.name, l.unnamed])).toEqual([['여러 제품 관측', false], ['도구 개선', false]])
+    // T-1608: the shown name is the place (레인1 레인2); the PRD row's multi-word text is read whole into record_name
+    expect(lanes().map((l: any) => [l.name, l.record_name, l.unnamed])).toEqual([['레인1', '여러 제품 관측', false], ['레인2', '도구 개선', false]])
     const t = run(['schedule']).out
-    expect(t).toMatch(/^lane 여러 제품 관측 0\/1 \| next T-001 \(developer\)$/m)
-    expect(t).toMatch(/^lane 도구 개선 0\/1 \| next T-002 \(developer\)$/m)
+    expect(t).toMatch(/^레인1 0\/1 \| next T-001 \(developer\)$/m)
+    expect(t).toMatch(/^레인2 0\/1 \| next T-002 \(developer\)$/m)
     expect(t).not.toMatch(/has no name/)
   })
 
-  test('R7/R8/R10 (T-1514): 기본 = this version\'s open+done tickets in no gate lane and no 자투리 record; the lane sums equal the version total', () => {
+  test('R7/R8/R10 (T-1608): an open ticket in no gate lane and no 자투리 record is 레인 미배정, not a lane; done ones are in no lane count', () => {
     writePrd([rowA, rowB])
     writeTicket('v0.1', 'T-001', { status: 'done' })
     writeTicket('v0.1', 'T-002', { gate: GATE_A, deps: '[T-001]' })
@@ -180,28 +184,31 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     writeTicket('v0.1', 'T-006', { status: 'dropped' })
     writeTicket('v0.0', 'T-007', {}) // another version: never 기본
     const ls = lanes()
-    expect(ls.map((l: any) => [l.name, l.done, l.total, l.finished])).toEqual([['A', 1, 2, false], ['B', 1, 1, true], ['기본', 1, 2, false]])
-    expect(ls[2].tickets).toEqual(['T-004', 'T-005'])
+    expect(ls.map((l: any) => [l.name, l.done, l.total, l.finished])).toEqual([['레인1', 1, 2, false], ['레인2', 1, 1, true]])
+    // T-1608: no 기본 bucket — T-004 (done) is in no lane's count, T-005 (open) is the 레인 미배정 warning
+    expect(JSON.parse(run(['schedule', '--json']).out).unassigned).toEqual(['T-005'])
+    expect(ls.every((l: any) => !l.tickets.includes('T-005'))).toBe(true)
     const t = run(['schedule']).out
-    expect(t).toMatch(/^lane B 1\/1 \| done$/m)
-    expect(t).toMatch(/^lanes done: B 1\/1$/m)
-    expect(t).toMatch(/^total 3\/5 = lanes 3\/5 · impl 3\/4$/m)
+    expect(t).toMatch(/^레인2 1\/1 \| done$/m)
+    expect(t).toMatch(/^lanes done: 레인2 1\/1$/m)
+    expect(t).toMatch(/^warning: 레인 미배정 1 open ticket\(s\).*T-005/m)
+    expect(t).not.toContain('기본')
   })
 
-  test('R7: every version ticket in a gate lane → no 기본, no 자투리 lane', () => {
+  test('R7: every version ticket in a gate lane → no 레인 미배정 warning, no 자투리 lane; one lane is named 기본', () => {
     writePrd([rowA])
     writeTicket('v0.1', 'T-001', { gate: GATE_A })
-    expect(lanes().map((l: any) => l.name)).toEqual(['A'])
+    expect(lanes().map((l: any) => l.name)).toEqual(['기본'])
     const t = run(['schedule']).out
     expect(t).not.toContain('자투리')
-    expect(t).not.toContain('기본')
+    expect(t).not.toContain('레인 미배정')
   })
 
   test('R10: two finished lanes on one `lanes done:` line, table order, joined with ` · `', () => {
     writePrd([rowA, rowB])
     writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })
     writeTicket('v0.1', 'T-002', { status: 'done', gate: GATE_B })
-    expect(run(['schedule']).out).toMatch(/^lanes done: A 1\/1 · B 1\/1$/m)
+    expect(run(['schedule']).out).toMatch(/^lanes done: 레인1 1\/1 · 레인2 1\/1$/m)
   })
 
   test('R12: a lane queue is `prdt schedule` order (slack, then blocks), not ticket-number order; same-owner runs share one owner tag', () => {
@@ -213,7 +220,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     const [a] = lanes()
     expect(a.ready).toEqual(['T-003', 'T-002'])
     expect(a.next).toEqual(['T-003', 'T-002'])
-    expect(run(['schedule']).out).toMatch(/^lane A 0\/4 \| next T-003 T-002 \(developer\)$/m)
+    expect(run(['schedule']).out).toMatch(/^기본 0\/4 \| next T-003 T-002 \(developer\)$/m)
   })
 
   test('R6: blocked rows name their lane', () => {
@@ -223,7 +230,8 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     writeTicket('v0.1', 'T-003', {})
     writeTicket('v0.1', 'T-004', { deps: '[T-003]' })
     const t = run(['schedule']).out
-    expect(t).toMatch(/^blocked \(deps open\):\n\s+T-001  A  waits T-002\n\s+T-004  기본  waits T-003$/m)
+    expect(t).toMatch(/^blocked \(deps open\):\n\s+T-001  기본  waits T-002\n\s+T-004  -  waits T-003$/m)
+    expect(t).toMatch(/^warning: 레인 미배정 2 open ticket\(s\).*T-003 T-004/m)
   })
 
   test('PO-owned tickets are in the lane and in `next`', () => {
@@ -233,7 +241,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     const [a] = lanes()
     expect(a.next).toEqual(['T-002'])
     expect(a.next_owner).toEqual({ 'T-002': 'po' })
-    expect(run(['schedule']).out).toMatch(/^lane A 1\/2 \| next T-002 \(po\)$/m)
+    expect(run(['schedule']).out).toMatch(/^기본 1\/2 \| next T-002 \(po\)$/m)
   })
 
   test('user-blocked lane: open decision → decision, open user ticket → request, version folder does not matter', () => {
@@ -244,7 +252,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     const [a] = lanes()
     expect(a.blockers).toEqual([{ id: 'T-001', kind: 'decision' }, { id: 'T-002', kind: 'request' }])
     expect(a.next).toEqual([]) // T-003 waits on open deps; the user tickets are not dispatchable
-    expect(run(['schedule']).out).toMatch(/^lane A 0\/2 \| working 0 \| blocker T-001 \(decision\) T-002 \(request\)$/m)
+    expect(run(['schedule']).out).toMatch(/^기본 0\/2 \| working 0 \| blocker T-001 \(decision\) T-002 \(request\)$/m)
   })
 
   test('lane done: done = total > 0 prints only `done`', () => {
@@ -252,7 +260,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })
     const [a] = lanes()
     expect(a).toMatchObject({ done: 1, total: 1, finished: true, next: [], working: [] })
-    expect(run(['schedule']).out).toMatch(/^lane A 1\/1 \| done$/m)
+    expect(run(['schedule']).out).toMatch(/^기본 1\/1 \| done$/m)
   })
 
   test('a live dispatch on a lane ticket is `working` and hides `next`', () => {
@@ -298,7 +306,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     stoppedMarker('T-002', stop, [rec('assistant', stop - 900), rec('user', stop + 800), rec('assistant', stop + 3000), rec('attachment', stop + 4000)])
     const [a] = lanes()
     expect(a.working).toEqual(['T-002'])
-    expect(run(['schedule']).out).toMatch(/^lane A 0\/2 \| working T-002 \(developer\)$/m)
+    expect(run(['schedule']).out).toMatch(/^기본 0\/2 \| working T-002 \(developer\)$/m)
   })
 
   test('T-1387: a worker that truly finished (records after the stop are not assistant turns) leaves `working`', () => {
@@ -325,7 +333,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
   })
 
   describe('T-1145 QA fail rows (R6 / R3 / T-1158 = B)', () => {
-    test('lane mode: no separate `PO work:` line; an out-of-lane PO ticket is in the 기본 queue with its owner', () => {
+    test('lane mode: no separate `PO work:` line; an out-of-lane PO ticket is 레인 미배정, named in the warning, in no lane queue', () => {
       writePrd([rowA])
       writeTicket('v0.1', 'T-001', { gate: GATE_A })
       writeTicket('v0.1', 'T-002', { assignee: 'po' })
@@ -333,7 +341,8 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
       writeTicket('v0.1', 'T-004', {})
       const t = run(['schedule']).out
       expect(t).not.toMatch(/^PO work:/m)
-      expect(t).toMatch(/^lane 기본 0\/3 \| next T-002 \(po\) T-003 T-004 \(developer\)$/m)
+      expect(t).toMatch(/^기본 0\/1 \| next T-001 \(developer\)$/m)
+      expect(t).toMatch(/^warning: 레인 미배정 3 open ticket\(s\).*T-002 T-003 T-004/m)
       expect(t).toMatch(/^waiting on user:/m)
       expect(t).toMatch(/^in flight:/m)
     })
@@ -352,7 +361,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
       liveMarker('T-002', 'developer')
       const [a] = lanes()
       expect(a.working_owner).toEqual({ 'T-002': 'developer' })
-      expect(run(['schedule']).out).toMatch(/^lane A 0\/2 \| working T-002 \(developer\)$/m)
+      expect(run(['schedule']).out).toMatch(/^기본 0\/2 \| working T-002 \(developer\)$/m)
     })
 
     test('T-1158: ready tickets shown while working (text + JSON `ready`), statusline `next` stays empty', () => {
@@ -367,7 +376,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
       expect(a.next).toEqual([])
       expect(a.ready).toEqual(['T-003'])
       expect(a.ready_owner).toEqual({ 'T-003': 'developer' })
-      expect(run(['schedule']).out).toMatch(/^lane A 0\/4 \| working T-002 \(developer\) \| ready T-003 \(developer\)$/m)
+      expect(run(['schedule']).out).toMatch(/^기본 0\/4 \| working T-002 \(developer\) \| ready T-003 \(developer\)$/m)
     })
 
     test('T-1158: idle lane — `ready` equals `next` in JSON, text unchanged', () => {
@@ -376,7 +385,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
       const [a] = lanes()
       expect(a.ready).toEqual(['T-001'])
       expect(a.next).toEqual(['T-001'])
-      expect(run(['schedule']).out).toMatch(/^lane A 0\/1 \| next T-001 \(developer\)$/m)
+      expect(run(['schedule']).out).toMatch(/^기본 0\/1 \| next T-001 \(developer\)$/m)
     })
   })
 
@@ -386,13 +395,13 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
       const ev = { cwd: projectDir, session_id: 's', tool_use_id: 'toolu_1', tool_name: 'Agent', tool_input: { subagent_type: 'prdt-developer', prompt: `[ctx] ${JSON.stringify(ctx)}\n\nx` } }
       return run(['schedule', 'record'], JSON.stringify(ev)).out
     }
-    test('a 기본 dispatch while a gate lane has next and nothing running warns with lane name and next ticket (R9)', () => {
+    test('a dispatch of a 레인 미배정 ticket while a gate lane has next and nothing running warns with lane name and next ticket (R9)', () => {
       writePrd([rowA])
       writeTicket('v0.1', 'T-001', { gate: GATE_A })
       writeTicket('v0.1', 'T-002', {})
       const out = record('s-t-002')
       expect(out).toMatch(/outside the lanes/)
-      expect(out).toMatch(/lane A next T-001/)
+      expect(out).toMatch(/lane 기본 next T-001/)
       expect(out).not.toMatch(/lane 자투리 next/)
     })
     test('an idle 기본 never triggers the warning', () => {
@@ -431,10 +440,12 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes from lane records (T-1359)', () =
     writeTicket('v0.1', 'T-011', {})
     writeTicket('v0.1', 'T-020', {})
     const ls = lanes()
-    expect(ls.map((l) => l.name)).toEqual(['L9 뒤 이름', 'L1 결정/승인', '기본'])
+    // T-1608: two lane records → 레인1 레인2 by gate-ticket order (the record's own `lane:` text in record_name); T-020 is 레인 미배정
+    expect(ls.map((l) => l.name)).toEqual(['레인1', '레인2'])
+    expect(ls.map((l) => l.record_name)).toEqual(['L9 뒤 이름', 'L1 결정/승인'])
+    expect(JSON.parse(run(['schedule', '--json']).out).unassigned).toEqual(['T-020'])
     expect(ls[0]).toMatchObject({ gate_ticket: 'T-002', gate_path: null, linked: true, unnamed: false, tickets: ['T-002', 'T-003'], done: 1, total: 2 })
     expect(ls[1]).toMatchObject({ gate_ticket: 'T-010', gate_path: GATE_A, linked: true, tickets: ['T-010', 'T-011'] })
-    expect(ls[2].tickets).toEqual(['T-020'])
   })
 
   test('records win over the 합격선 table; a body naming the gate path is no gate', () => {
@@ -443,9 +454,9 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes from lane records (T-1359)', () =
     writeTicket('v0.1', 'T-002', { type: 'ops', assignee: 'po', deps: '[T-003]', extra: rec('R1', GATE_A) })
     writeTicket('v0.1', 'T-003', {})
     const ls = lanes()
-    expect(ls.map((l) => l.name)).toEqual(['R1', '기본'])
-    expect(ls[0]).toMatchObject({ gate_ticket: 'T-002', gate_path: GATE_A, tickets: ['T-002', 'T-003'] })
-    expect(ls[1].tickets).toEqual(['T-001'])
+    expect(ls.map((l) => l.name)).toEqual(['기본']) // T-1608: one lane → 기본; T-001 is done, so no 레인 미배정 either
+    expect(ls[0]).toMatchObject({ record_name: 'R1', gate_ticket: 'T-002', gate_path: GATE_A, tickets: ['T-002', 'T-003'] })
+    expect(JSON.parse(run(['schedule', '--json']).out).unassigned).toBeUndefined()
   })
 
   test('a dropped gate ticket takes its lane away; a record in another version is not this version\'s lane', () => {
@@ -456,7 +467,7 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes from lane records (T-1359)', () =
     writeTicket('v0.1', 'T-003', { gate: GATE_A })
     // no live record in v0.1 → the table is read exactly as before
     const ls = lanes()
-    expect(ls.map((l) => l.name)).toEqual(['A', '기본'])
+    expect(ls.map((l) => [l.name, l.record_name])).toEqual([['기본', 'A']])
     expect(ls[0].gate_ticket).toBe('T-003')
   })
 
@@ -465,7 +476,8 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes from lane records (T-1359)', () =
     writeTicket('v0.1', 'T-001', { type: 'ops', assignee: 'po', extra: rec('same') })
     writeTicket('v0.1', 'T-002', { type: 'ops', assignee: 'po', extra: rec('same') })
     const ls = lanes()
-    expect(ls.map((l) => l.name)).toEqual(['same', 'same'])
+    expect(ls.map((l) => l.name)).toEqual(['레인1', '레인2'])
+    expect(ls.map((l) => l.record_name)).toEqual(['same', 'same'])
     expect(ls[0].warning).toBeNull()
     expect(ls[1].warning).toMatch(/same/)
   })
@@ -519,11 +531,13 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes from lane records (T-1359)', () =
 })
 
 // T-1514 (T-1508 = C, docs/productune/artifacts/v1.16.4/default-lane-options.md §(a′) · §(b)): 자투리 is a
-// `lane: 자투리` record whose deps the user chose; a version with lane records shows every ticket in no
-// record as 기본, last. The record ticket itself is no work: no row, no lane cell, no total.
-describe.skipIf(!PYTHON3)('자투리 record and the 기본 rest (T-1514)', () => {
+// `lane: 자투리` record whose deps the user chose. T-1608: a version with a gate lane has NO 기본 bucket for
+// the rest — an open ticket in no lane and not in 자투리 is the 「레인 미배정」 warning; 기본 is only the
+// name of the one gate lane (or the rest of a version with a 자투리 record and no gate lane). The record
+// ticket itself is no work: no row, no lane cell, no total.
+describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-1514 / T-1608)', () => {
   const rec = (name: string) => [`lane: ${name}`]
-  const NOTE = /^note: 기본 \d+ open ticket\(s\) in no lane record and not in 자투리: /m
+  const NOTE = /^warning: 레인 미배정 \d+ open ticket\(s\)/m
   function gate() {
     writeTicket('v0.1', 'T-010', { type: 'ops', assignee: 'po', deps: '[T-011]', extra: rec('L1 묶음') })
     writeTicket('v0.1', 'T-011', {})
@@ -539,49 +553,50 @@ describe.skipIf(!PYTHON3)('자투리 record and the 기본 rest (T-1514)', () =>
   }
   const sched = () => JSON.parse(run(['schedule', '--json']).out)
 
-  test('both: gate lanes, then 자투리 = the record\'s deps, then 기본 last; the record is in no row, cell or total', () => {
+  test('both: the gate lane (기본), then 자투리 = the record\'s deps; the rest is 레인 미배정; the record is in no row, cell or total', () => {
     writePrd([])
     gate(); jat(); chosenAndRest()
     const s = sched()
     expect(s.lanes.map((l: any) => [l.name, l.done, l.total, l.besteffort, l.default === true])).toEqual([
-      ['L1 묶음', 0, 2, false, false], ['자투리', 1, 2, true, false], ['기본', 1, 2, true, true]])
+      ['기본', 0, 2, false, false], ['자투리', 1, 2, true, false]])
+    expect(s.lanes[0].record_name).toBe('L1 묶음')
     expect(s.lanes[1]).toMatchObject({ tickets: ['T-021', 'T-022'], gate_ticket: null, linked: true, next: ['T-021'] })
-    expect(s.lanes[2].tickets).toEqual(['T-030', 'T-031'])
+    expect(s.unassigned).toEqual(['T-030']) // T-031 is done: no warning for it, and in no lane's count
     expect(s.lanes_from).toBe('records')
     expect(s.totals).toMatchObject({ done: 2, total: 6 })
     expect(s.rows.map((r: any) => r.id)).not.toContain('T-020')
     const t = run(['schedule']).out
-    const ls = t.split('\n').filter((l) => l.startsWith('lane '))
-    expect(ls).toEqual(['lane L1 묶음 0/2 | next T-011 (developer)', 'lane 자투리 1/2 | next T-021 (developer)',
-      'lane 기본 1/2 | next T-030 (developer)'])
-    expect(t).toMatch(/^note: 기본 1 open ticket\(s\) in no lane record and not in 자투리: T-030$/m)
-    expect(t).toMatch(/^total 2\/6 = lanes 2\/6 · impl 2\/5$/m)
+    expect(t).not.toMatch(/^lane /m) // T-1608: a lane line is its own name, no `lane ` prefix
+    expect(t).toMatch(/^기본 0\/2 \| next T-011 \(developer\)$/m)
+    expect(t).toMatch(/^자투리 1\/2 \| next T-021 \(developer\)$/m)
+    expect(t).toMatch(/^warning: 레인 미배정 1 open ticket\(s\).*T-030/m)
+    expect(t).toMatch(/^total 2\/6 = lanes 1\/4 \+ 레인 미배정 2 · impl 2\/5$/m)
     expect(t).not.toContain('T-020')
   })
 
-  test('records, no 자투리 record: every ticket in no record is 기본 (never named 자투리), with the note', () => {
+  test('records, no 자투리 record: open tickets in no record are 레인 미배정 (never 자투리, never a 기본 bucket)', () => {
     writePrd([])
     gate(); chosenAndRest()
     const s = sched()
-    expect(s.lanes.map((l: any) => [l.name, l.done, l.total])).toEqual([['L1 묶음', 0, 2], ['기본', 2, 4]])
-    expect(s.lanes[1]).toMatchObject({ besteffort: true, default: true, tickets: ['T-021', 'T-022', 'T-030', 'T-031'] })
+    expect(s.lanes.map((l: any) => [l.name, l.done, l.total])).toEqual([['기본', 0, 2]]) // the one gate lane L1 묶음
+    expect(s.unassigned).toEqual(['T-021', 'T-030'])
     const t = run(['schedule']).out
-    expect(t).not.toContain('자투리 ')
-    expect(t).toMatch(/^lane 기본 2\/4 \| next T-021 T-030 \(developer\)$/m)
-    expect(t).toMatch(/^note: 기본 2 open ticket\(s\) in no lane record and not in 자투리: T-021 T-030$/m)
-    expect(t).toMatch(/^total 2\/6 = lanes 2\/6 · impl 2\/5$/m)
+    expect(t).not.toMatch(/^자투리 /m)
+    expect(t).toMatch(/^기본 0\/2 \| next T-011 \(developer\)$/m)
+    expect(t).toMatch(/^warning: 레인 미배정 2 open ticket\(s\).*T-021 T-030/m)
+    expect(t).toMatch(/^total 2\/6 = lanes 0\/2 \+ 레인 미배정 4 · impl 2\/5$/m) // T-1608: the remainder (4) counts the 2 done tickets in no lane beside the 2 open ones
   })
 
-  test('a 자투리 record and nothing outside: no 기본, no note', () => {
+  test('a 자투리 record and nothing outside: no 레인 미배정 warning', () => {
     writePrd([])
     gate(); jat()
     writeTicket('v0.1', 'T-021', {})
     writeTicket('v0.1', 'T-022', { status: 'done' })
     const s = sched()
-    expect(s.lanes.map((l: any) => l.name)).toEqual(['L1 묶음', '자투리'])
+    expect(s.lanes.map((l: any) => l.name)).toEqual(['기본', '자투리']) // 기본 = the one gate lane (L1 묶음)
+    expect(s.unassigned).toBeUndefined()
     expect(s.totals).toMatchObject({ done: 1, total: 4 })
     const t = run(['schedule']).out
-    expect(t).not.toContain('기본')
     expect(t).not.toMatch(NOTE)
     expect(t).toMatch(/^total 1\/4 = lanes 1\/4 · impl 1\/3$/m)
   })
@@ -607,7 +622,9 @@ describe.skipIf(!PYTHON3)('자투리 record and the 기본 rest (T-1514)', () =>
     jat(); chosenAndRest()
     const s = sched()
     expect(s.lanes.map((l: any) => [l.name, l.tickets])).toEqual([
-      ['A', ['T-001', 'T-021']], ['자투리', ['T-022']], ['기본', ['T-030', 'T-031']]])
+      ['기본', ['T-001', 'T-021']], ['자투리', ['T-022']]])
+    expect(s.lanes[0].record_name).toBe('A')
+    expect(s.unassigned).toEqual(['T-030'])
     expect(s.lanes_from).toBe('table')
   })
 
@@ -647,21 +664,21 @@ describe.skipIf(!PYTHON3)('자투리 record and the 기본 rest (T-1514)', () =>
     expect(d1.out + d1.err).not.toContain('자투리 lane records')
   })
 
-  describe('off-lane dispatch warning: 기본 is treated as 자투리 — never a gate', () => {
+  describe('off-lane dispatch warning: a 자투리 or 레인 미배정 ticket is off-lane — never a gate', () => {
     function record(ticketSlug: string) {
       const ctx = { slug: ticketSlug, goal: 'g', change_meta: { files: [], user_facing: false, risk_flags: [], stage: 'build' }, acceptance: 'a', wiki_refs: [], user_lang: 'ko', prd_path: 'docs/prd/PRD.md#v0.1', dispatch_id: 'd-9' }
       const ev = { cwd: projectDir, session_id: 's', tool_use_id: 'toolu_1', tool_name: 'Agent', tool_input: { subagent_type: 'prdt-developer', prompt: `[ctx] ${JSON.stringify(ctx)}\n\nx` } }
       return run(['schedule', 'record'], JSON.stringify(ev)).out
     }
-    test('a 자투리 ticket and a 기본 ticket warn alike, naming only the idle gate lane; a gate lane ticket does not', () => {
+    test('a 자투리 ticket and a 레인 미배정 ticket warn alike, naming only the idle gate lane; a gate lane ticket does not', () => {
       writePrd([])
       gate(); jat(); chosenAndRest()
       const j = record('s-t-021')
       const d = record('s-t-030')
       for (const out of [j, d]) {
         expect(out).toMatch(/outside the lanes/)
-        expect(out).toMatch(/lane L1 묶음 next T-011/)
-        expect(out).not.toMatch(/lane (자투리|기본) next/)
+        expect(out).toMatch(/lane 기본 next T-011/) // 기본 = the one gate lane (L1 묶음)
+        expect(out).not.toMatch(/lane 자투리 next/)
       }
       expect(j.replace('T-021', 'X')).toBe(d.replace('T-030', 'X'))
       expect(record('s-t-011')).toBe('')

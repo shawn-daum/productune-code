@@ -46,7 +46,7 @@ describe('T-1256 idle Home shows the last closed version', () => {
   })
   it('shows each lane with its gate result', () => {
     const p = progress(html)
-    expect(p).toContain('레인 A')
+    expect(p).toContain('레인 기본')
     expect(p).toContain('2/2')
     expect(p).toContain('합격선 통과')
   })
@@ -62,7 +62,7 @@ describe('T-1376 approved wording', () => {
     const html = mk({ closed: true })
     const p = progress(html)
     expect(p).toContain('완료한 버전 v1.1 · 완료 시점 진행 상황')
-    expect(p).toContain('<span class="sc-lab">레인 A</span>')
+    expect(p).toContain('<span class="sc-lab">레인 기본</span>')
     expect(p).toContain('합격선 통과')
     expect(html).not.toContain('게이트')
     expect(html).toContain('backlog 티켓 2건이 대기 중이에요. 새 버전을 시작하면 이 화면에 그 버전의 진행 상황이 보여요.')
@@ -111,7 +111,7 @@ describe('T-1256 unchanged cases', () => {
 
 // T-1256 round 2: lanes of a closed version whose section left PRD.md (PRD table fallback from prd/versions/), and the single-product page.
 const GATE = 'docs/gates/a.md'
-const rows = `### 합격선\n\n| 항목 | 문언 |\n|:--|:--|\n| **합격선** | **레인 A · \`${GATE}\` 가 돈다** |\n\n`
+const rows = `### 합격선\n\n| 항목 | 문언 |\n|:--|:--|\n| **합격선** | **레인 기본 · \`${GATE}\` 가 돈다** |\n\n`
 function tk(id: string, status: string, extra = '', body = 'body') {
   return `---\nid: ${id}\nslug: s-${id}\ntype: impl\nstatus: ${status}\nassignee: developer\n${extra}---\n${body}\n`
 }
@@ -137,7 +137,7 @@ describe('T-1256 lanes of a closed version from prd/versions/', () => {
     write(root, 'docs/tickets/ntf-archive/v1.1/T-5.md', tk('T-5', 'done'))
     write(root, 'docs/tickets/ntf-archive/v1.1/T-7.md', tk('T-7', 'done', 'deps: [T-5]\n', `gate ${GATE}`))
     const p = progress(render(collectAll(root, { disciplineRoot: path.join(root, 'no-discipline') })))
-    expect(p).toContain('레인 A')
+    expect(p).toContain('레인 기본')
     expect(p).toContain('2/2')
     expect(p).toContain('합격선 통과')
   })
@@ -154,7 +154,7 @@ describe('T-1256 single-product page', () => {
     const p = progress(html)
     expect(p).toContain('v1.1')
     expect(p).toContain('티켓 완료 2/2')
-    expect(p).toContain('레인 A')
+    expect(p).toContain('레인 기본')
     expect(p).toContain('합격선 통과')
     expect(html).toContain('demo 는 지금 진행 중인 버전이 없어요.')
     expect(html).toContain('backlog 티켓 1건이 대기 중이에요.')

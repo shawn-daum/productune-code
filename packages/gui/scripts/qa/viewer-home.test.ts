@@ -357,7 +357,7 @@ describe('home dependency block — lane rows, bundle nodes, waits, critical pat
 
   it('draws one row per lane (레인 1 · 2 · 3 and 자투리) with a bundle node each, the heading naming lane and bundle counts', () => {
     expect(dep).toContain('레인 3 · 묶음 5 · 순서와 기다림')
-    for (const l of ['레인 1', '레인 2', '레인 3', '자투리']) expect(dep).toContain(`>${l}</text>`)
+    for (const l of ['레인1', '레인2', '레인3', '자투리']) expect(dep).toContain(`>${l}</text>`)
     for (const n of ['묶음 2', '묶음 3', '묶음 4', '묶음 5', '묶음 6']) expect(dep).toContain(`>${n}</text>`)
     expect([...wide.matchAll(/class="dg-n[ "]/g)]).toHaveLength(6)
   })

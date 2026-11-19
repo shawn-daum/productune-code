@@ -52,7 +52,7 @@ describe('with lane records', () => {
   })
 
   it('one row per lane, labelled 레인 N, bundles in order joined by →', () => {
-    expect([...scope.matchAll(/class="lr-l">(레인 \d+)</g)].map((m) => m[1])).toEqual(['레인 1', '레인 2'])
+    expect([...scope.matchAll(/class="lr-l">(레인\d+)</g)].map((m) => m[1])).toEqual(['레인1', '레인2'])
     const lane1 = /data-lane-no="1">[\s\S]*?(?=data-lane-no="2")/.exec(scope)![0]
     expect([...lane1.matchAll(/data-lane-bundle="([^"]+)"/g)].map((m) => m[1])).toEqual(['묶음 2 첫째 묶음', '묶음 3 둘째 묶음'])
     expect(lane1).toContain('class="lr-ar" aria-hidden="true">→<')
@@ -67,12 +67,14 @@ describe('with lane records', () => {
   it('a finished bundle and a finished lane carry ✓; the first unfinished bundle is active', () => {
     expect(scope).toMatch(/class="bd bd-done" data-lane-bundle="묶음 2[^"]*"><div class="bd-h"><span class="bd-ok" aria-hidden="true">✓<\/span>/)
     expect(scope).toMatch(/class="bd bd-active" data-lane-bundle="묶음 3/)
-    expect(scope).toMatch(/class="lr lr-done" data-lane-no="2"><div class="lr-h"><span class="lr-l">레인 2<\/span><span class="lr-end">끝 ✓<\/span>/)
+    expect(scope).toMatch(/class="lr lr-done" data-lane-no="2"><div class="lr-h"><span class="lr-l">레인2<\/span><span class="lr-end">끝 ✓<\/span>/)
     expect(/data-lane-no="1">[\s\S]*?(?=data-lane-no="2")/.exec(scope)![0]).not.toContain('lr-end')
   })
 
   it('the loose ticket is a note line, lane records are no work and no square', () => {
-    expect(scope).toContain('기본 0/1 · 레인 기록에 없는 열린 티켓 1')
+    // T-1608: no 기본 bucket and no note line — the loose open ticket is the 「레인 미배정」 warning (prdt schedule · statusline · doctor); the viewer does not show it yet
+    expect(scope).not.toContain('기본 0/1')
+    expect(scope).not.toContain('레인 기록에 없는 열린 티켓')
     expect(scope).not.toContain('T-201')
   })
 

@@ -141,13 +141,13 @@ describe.skipIf(!PYTHON3)('lane record holds bundles (T-1545)', () => {
   test('(4) `prdt schedule` prints one block per lane with its bundles in order', () => {
     plan()
     const out = cli(['schedule']).split('\n')
-    const i = out.indexOf('lane 1')
+    const i = out.indexOf('레인1')
     expect(i).toBeGreaterThan(-1)
     expect(out.slice(i, i + 5)).toEqual([
-      'lane 1',
+      '레인1',
       '  묶음 1 first 0/2 | next T-001 (developer)',
       '  묶음 2 second 0/3 | ready T-002 T-003 (developer)',
-      'lane 2',
+      '레인2',
       '  묶음 3 third 0/2 | next T-004 (developer)',
     ])
     expect(out.join('\n')).not.toContain('기본')
@@ -157,20 +157,20 @@ describe.skipIf(!PYTHON3)('lane record holds bundles (T-1545)', () => {
     plan()
     const r = statusline({ PRDT_LANG: 'ko' })
     expect(r.slice(1, 3)).toEqual([
-      '레인 1 : 묶음 1 first 0/2 → 묶음 2 0/3 | 다음 T-001(developer)',
-      '레인 2 : 묶음 3 third 0/2 | 다음 T-004(developer)',
+      '레인1 : 묶음 1 first 0/2 → 묶음 2 0/3 | 다음 T-001(developer)',
+      '레인2 : 묶음 3 third 0/2 | 다음 T-004(developer)',
     ])
-    expect(statusline()[1]).toBe('lane 1 : 묶음 1 first 0/2 → 묶음 2 0/3 | next T-001(developer)')
+    expect(statusline()[1]).toBe('레인1 : 묶음 1 first 0/2 → 묶음 2 0/3 | next T-001(developer)')
   })
 
   test('statusline: a finished bundle is ✓; a finished lane moves to the done-lanes entry', () => {
     plan({ w1: 'done' })
-    expect(statusline()[1]).toBe('lane 1 : 묶음 1 ✓ 2/2 → 묶음 2 second 0/3 | next T-002(developer)')
+    expect(statusline()[1]).toBe('레인1 : 묶음 1 ✓ 2/2 → 묶음 2 second 0/3 | next T-002(developer)')
     ticket('T-004', { status: 'done' })
     bundle('T-012', '묶음 3 third', '[T-004]', 'done')
     const r = statusline().join('\n')
-    expect(r).toContain('done lanes: lane 2 2/2')
-    expect(r).not.toContain('lane 2 :')
+    expect(r).toContain('done lanes: 레인2 2/2')
+    expect(r).not.toContain('레인2 :')
   })
 
   test('(5) no lane record: schedule output has no `lane_no`, no indent — as before', () => {
@@ -180,8 +180,8 @@ describe.skipIf(!PYTHON3)('lane record holds bundles (T-1545)', () => {
     const s = lanesJson()
     expect(s.lanes.every((l: any) => !('lane_no' in l) && !('current' in l))).toBe(true)
     const out = cli(['schedule'])
-    expect(out).toContain('lane A 0/2 | next T-001')
-    expect(out).toContain('lane B 0/2 | next T-002')
-    expect(statusline()[1]).toBe('lane: A  0/2 | next T-001(developer)')
+    expect(out).toContain('레인1 0/2 | next T-001')
+    expect(out).toContain('레인2 0/2 | next T-002')
+    expect(statusline()[1]).toBe('lane: 레인1  0/2 | next T-001(developer)')
   })
 })
