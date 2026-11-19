@@ -4,9 +4,9 @@
 // the generated page.
 import { describe, it, expect } from 'vitest'
 import { renderPage, TEMPLATE_CSS, buildAnchors } from '@productune/viewer/lib/render.mjs'
-import { collectPrdGatePath, laneRecordFields, scheduleFacts } from '@productune/viewer/lib/collect.mjs'
+import { collectPrdGatePath, laneFacts, laneRecordFields, scheduleFacts } from '@productune/viewer/lib/collect.mjs'
 import { buildLaneGraph } from '@productune/viewer/lib/lane-graph.mjs'
-import { buildHomeGraph, findGateTicket, layoutHomeGraph, waitLists, stageSegments, stageOfTicketType, NODE_W } from '@productune/viewer/lib/home-graph.mjs'
+import { buildHomeGraph, findGateTicket, waitLists, stageSegments, stageOfTicketType } from '@productune/viewer/lib/home-graph.mjs'
 
 type T = { id: string; type?: string; status?: string; assignee?: string; deps?: string[]; prd_item?: string; body?: string }
 const tk = (o: T) => ({
@@ -71,17 +71,6 @@ describe('home graph — which route is drawn (T-796 / T-865)', () => {
     expect(g.nodes.find((n) => n.id === 'T-2')!.waits).toBe(false)
   })
 
-  it('a cycle in deps does not hang the layout', () => {
-    const g = buildHomeGraph({ tickets: [tk({ id: 'T-1', deps: ['T-2'] }), tk({ id: 'T-2', deps: ['T-1'] })], gatePath: '' })
-    expect(() => layoutHomeGraph(g)).not.toThrow()
-  })
-
-  it('a plain chain stays one straight lane', () => {
-    const g = buildHomeGraph({ tickets: [tk({ id: 'T-1' }), tk({ id: 'T-2', deps: ['T-1'] }), tk({ id: 'T-3', deps: ['T-2'] })], gatePath: '' })
-    const l = layoutHomeGraph(g)
-    expect(new Set(l.nodes.map((n) => n.y)).size).toBe(1)
-    expect(l.edges.every((e) => !e.d.includes('Q'))).toBe(true)
-  })
 })
 
 describe('home wait lists — the T-849 rule the statusline dec / req uses', () => {
@@ -157,11 +146,12 @@ describe('findGateTicket — the real gate survives later tickets that merely me
   })
 })
 
-function page(tickets: ReturnType<typeof tk>[], opts: { gatePath?: string; stage?: string; lanes?: unknown[] } = {}) {
+function page(tickets: ReturnType<typeof tk>[], opts: { gatePath?: string; stage?: string; lanes?: unknown[]; schedule?: unknown } = {}) {
   const data = {
     poState: { stage: opts.stage ?? 'build', version: 'v1.12', current_task: null },
     currentVersion: 'v1.12',
     lanes: opts.lanes,
+    schedule: opts.schedule,
     prd: { current: { body: '', rel: 'docs/prd/PRD.md', frontmatter: {} }, closed: [], openItems: [{ key: 'a', label: '기능 화면: 영역 사이드바' }], gatePath: opts.gatePath ?? '' },
     tickets: { included: tickets, omitted: [{ bucket: 'v1.11', count: 1, bytes: 1, tickets: [{ rel: 'docs/tickets/v1.11/T-3.md', frontmatter: { id: 'T-3', slug: 'old-decision', type: 'decision', status: 'open', assignee: 'user' } }], bodies: {} }] },
     wiki: [],
@@ -196,7 +186,7 @@ describe('home screen — T-796 acceptance in the generated page', () => {
     expect(connected.home).toContain('결정사항')
     expect(connected.home).toContain('요청사항')
     expect(connected.home).toContain('dependency')
-    expect(connected.home).toContain('메인 패스 · 크리티컬 패스')
+    expect(connected.home).not.toContain('메인 패스')
   })
   it('T-961 (T-1343 spellings): 결정사항 · 요청사항 sit left of 스코프, dependency stays below', () => {
     const h = connected.home
@@ -207,11 +197,13 @@ describe('home screen — T-796 acceptance in the generated page', () => {
     expect(w).toBeLessThan(sc)
     expect(sc).toBeLessThan(dep)
   })
-  it('before Build: the not-connected notice and 「크리티컬 패스」 only', () => {
-    expect(before.home).toContain('메인 패스가 아직 이어지지 않았어요')
-    expect(before.home).toContain('Build 진입 전')
-    expect(before.home).not.toContain('dg-chip-sp')
-    expect(connected.home).not.toContain('메인 패스가 아직 이어지지 않았어요')
+  it('T-1572: no 「메인 패스」 notice, chip or legend at any stage — before Build included', () => {
+    for (const stage of ['define', 'build', 'ship']) {
+      const h = page([tk({ id: 'T-1' }), tk({ id: 'T-2', deps: ['T-1'] })], { stage }).home
+      expect(h).not.toContain('메인 패스')
+      expect(h).not.toContain('Build 진입')
+      expect(h).not.toContain('cp-spine-none')
+    }
   })
   it('T-904 B: 0 open tickets shows only 「열린 티켓이 없어요.」 at define, build and ship', () => {
     for (const stage of ['define', 'build', 'ship']) {
@@ -220,32 +212,6 @@ describe('home screen — T-796 acceptance in the generated page', () => {
       expect(h).not.toContain('메인 패스가 아직 이어지지 않았어요')
       expect(h).not.toContain('Build 진입 전')
     }
-  })
-  it('T-904 C: Build 진입 때 notice only at define; build and ship get the 아직 없어요 wording', () => {
-    const open = [tk({ id: 'T-1' }), tk({ id: 'T-2', deps: ['T-1'] })]
-    const built = '합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 아직 없어요. 지금은 「크리티컬 패스」만 보여요.'
-    const def = page(open, { stage: 'define' }).home
-    expect(def).toContain('Build 진입 때 생겨요')
-    expect(def).toContain('Build 진입 전')
-    expect(def).not.toContain(built)
-    for (const stage of ['build', 'ship']) {
-      const h = page(open, { stage }).home
-      expect(h).toContain('메인 패스가 아직 이어지지 않았어요. ' + built)
-      expect(h).not.toContain('Build 진입 때 생겨요')
-      expect(h).not.toContain('Build 진입 전')
-    }
-  })
-  it('chips: 「메인 패스」 above the spine, 「합격선」 on the gate; no explanatory tail in the legend', () => {
-    expect(connected.home).toContain('>메인 패스</text>')
-    expect(connected.home).toContain('>합격선</text>')
-    expect(connected.home).toContain('<span class="lgc lgc-gate">합격선</span></span>')
-  })
-  it('every node shows its worker as a lowercase pill and opens its ticket in place', () => {
-    for (const id of ['T-1', 'T-2', 'T-90']) expect(connected.home).toMatch(new RegExp(`class="dg-a dg-btn" data-detail-kind="ticket" data-detail-id="${id}"`))
-    expect(connected.home).toContain('class="dg-role dg-role-developer"')
-    expect(connected.home).toContain('>developer</text>')
-    expect(connected.home).toContain('>user</text>')
-    expect(connected.home).toContain('dg-role-user')
   })
   it('the wait lists list a previous-version decision and each entry opens its detail in place', () => {
     expect(connected.home).toContain('class="cp-went" data-detail-kind="ticket" data-detail-id="T-3"')
@@ -261,8 +227,7 @@ describe('home screen — T-796 acceptance in the generated page', () => {
     expect(connected.html).toContain("'<span class=\"pill pill-user-ink\">user</span>'") // detail panel assignee
   })
   it('thinner arrows and the detail panel keeps its shipped width; × sits left of the title', () => {
-    expect(TEMPLATE_CSS).toMatch(/\.dg-e \{[^}]*stroke-width: 1;/)
-    expect(TEMPLATE_CSS).toMatch(/\.dg-e-sp \{[^}]*stroke-width: 1\.25;/)
+    expect(TEMPLATE_CSS).toMatch(/\.dg-e \{[^}]*stroke-width: 1\.25;/)
     expect(TEMPLATE_CSS).toContain('width: min(820px, 92%)')
     expect(connected.html).toMatch(/<div class="detail-panel-header"><button type="button" class="detail-panel-close"[\s\S]*?<\/button><span class="detail-panel-title">/)
   })
@@ -283,67 +248,10 @@ describe('home fix round 1 (T-881 grill) — what a DOM-free test can pin; width
     expect(TEMPLATE_CSS).toMatch(/\.sc-waits \{ min-width: 0;/)
   })
 
-  it('(2) six edges into one node get six separate vertical channels, all in the gap before the target column', () => {
-    const srcs = ['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6']
-    const g = buildHomeGraph({ tickets: [...srcs.map((id) => tk({ id })), tk({ id: 'T-7', deps: srcs }), gate(['T-7'])], gatePath: GATE })
-    const lay = layoutHomeGraph(g)
-    const target = lay.nodes.find((n) => n.id === 'T-7')!
-    const xs: number[] = []
-    for (const e of lay.edges) {
-      const a = lay.nodes.find((n) => n.id === e.from)!
-      const q = /Q([\d.]+),/.exec(e.d)
-      if (!q) continue
-      const vert = [Number(q[1])]
-      expect(vert[0]).toBeGreaterThan(a.x + NODE_W + 5)
-      expect(vert[0]).toBeLessThan(target.x - 5)
-      xs.push(vert[0])
-    }
-    expect(xs.length).toBeGreaterThanOrEqual(5)
-    const sorted = [...xs].sort((p, q) => p - q)
-    for (let i = 1; i < sorted.length; i++) expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(6)
-  })
-
   it('(3) opening a ticket clears the outline from every clickable [data-detail-kind] that is not a table row, on open and on close', () => {
     const { html } = page([tk({ id: 'T-1' })])
     const clears = html.match(/querySelectorAll\('\.detail-row\.is-open, \[data-detail-kind\]\.is-open'\)/g) || []
     expect(clears.length).toBe(2)
-  })
-
-  it('(4) a first main-path node that also waits on the user keeps 사용자를 기다림 top-left and no two chips overlap', () => {
-    const { home } = page([tk({ id: 'T-1', type: 'decision', assignee: 'user' }), tk({ id: 'T-2', deps: ['T-1'] }), gate(['T-2'])], { gatePath: GATE })
-    const chips = [...home.matchAll(/<rect class="dg-chip dg-chip-(\w+)" height="15" rx="7.5" width="([\d.]+)" x="([\d.-]+)" y="([\d.-]+)">/g)].map((m) => ({ kind: m[1], w: Number(m[2]), x: Number(m[3]), y: Number(m[4]) }))
-    const turn = chips.find((c) => c.kind === 'turn')!
-    const box = /<rect class="dg-box" height="40" rx="8" width="112" x="([\d.-]+)" y="([\d.-]+)"/.exec(home)!
-    expect(turn.x).toBe(Number(box[1]))
-    expect(chips.some((c) => c.kind === 'sp')).toBe(true)
-    for (const a of chips) for (const b of chips) {
-      if (a === b) continue
-      const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + 15 && b.y < a.y + 15
-      expect(overlap).toBe(false)
-    }
-  })
-
-  it('(5) a rider that waits on the user and carries the critical-path label draws 3 chips in two rows, none over the box above or another chip', () => {
-    // Main path T-1 → gate (short); rider chain T-5 → T-8 is longer, so it draws as the critical path.
-    // T-5 is the first rider, assigned to the user (3 chips), and sits under the main-path box T-1 in its column.
-    const home = page(
-      [
-        tk({ id: 'T-1' }), gate(['T-1']),
-        tk({ id: 'T-5', prd_item: 'docs/prd/PRD.md#riders', assignee: 'user' }),
-        tk({ id: 'T-6', deps: ['T-5'], prd_item: 'docs/prd/PRD.md#riders' }),
-        tk({ id: 'T-7', deps: ['T-6'], prd_item: 'docs/prd/PRD.md#riders' }),
-        tk({ id: 'T-8', deps: ['T-7'], prd_item: 'docs/prd/PRD.md#riders' }),
-      ],
-      { gatePath: GATE },
-    ).home
-    const chips = [...home.matchAll(/<rect class="dg-chip dg-chip-(\w+)" height="15" rx="7.5" width="([\d.]+)" x="([\d.-]+)" y="([\d.-]+)">/g)].map((m) => ({ kind: m[1], x: Number(m[3]), y: Number(m[4]), w: Number(m[2]), h: 15 }))
-    const boxes = [...home.matchAll(/<rect class="dg-box" height="40" rx="8" width="112" x="([\d.-]+)" y="([\d.-]+)"/g)].map((m) => ({ x: Number(m[1]), y: Number(m[2]), w: 112, h: 40 }))
-    const hit = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-    expect(chips.map((c) => c.kind).sort()).toEqual(expect.arrayContaining(['turn', 'rider', 'cp']))
-    const threeChip = chips.filter((c) => ['turn', 'rider', 'cp'].includes(c.kind))
-    expect(new Set(threeChip.map((c) => c.y)).size).toBeLessThanOrEqual(2)
-    for (const c of chips) for (const b of boxes) expect(hit(c, b)).toBe(false)
-    for (const a of chips) for (const b of chips) if (a !== b) expect(hit(a, b)).toBe(false)
   })
 })
 
@@ -421,5 +329,113 @@ describe('lane graph — bundle nodes, cross-lane waits, critical path (T-1571, 
     expect(laneRecordFields({ lane_no: 2, lane_pos: 1, lane_record: 'T-1561', current: true })).toEqual({ lane_no: 2, lane_pos: 1, lane_record: 'T-1561', current: true })
     expect(laneRecordFields({ lane_no: 3, lane_pos: 1, lane_record: null, current: false })).toEqual({ lane_no: 3, lane_pos: 1, lane_record: null, current: false })
     expect(laneRecordFields({ name: 'x' })).toEqual({})
+  })
+})
+
+describe('home dependency block — lane rows, bundle nodes, waits, critical path (T-1572, T-1520 V2, option A)', () => {
+  const b = (name: string, lane_no: number, lane_pos: number, tickets: string[]) => ({ name, lane_no, lane_pos, lane_record: 'T-1560', current: true, besteffort: false, linked: true, done: 0, total: tickets.length, tickets, gate_ticket: tickets[tickets.length - 1] })
+  const lanes = [
+    b('묶음 3', 1, 2, ['T-1534']),
+    b('묶음 2', 1, 1, ['T-1413']),
+    b('묶음 6', 2, 2, ['T-1538']),
+    b('묶음 4', 2, 1, ['T-1507', 'T-1515', 'T-1518', 'T-1536']),
+    b('묶음 5', 3, 1, ['T-1537']),
+    { name: '자투리', besteffort: true, linked: true, done: 0, total: 1, tickets: ['T-1526'] },
+  ]
+  const row = (id: string, waits_on: string[] = []) => ({ id, waits_on })
+  const schedule = scheduleFacts({
+    critical_path: ['T-1413', 'T-1507', 'T-1515', 'T-1536'],
+    cp_length: 4,
+    rows: [row('T-1413'), row('T-1507', ['T-1413']), row('T-1515', ['T-1507']), row('T-1518'), row('T-1536', ['T-1515', 'T-1518']), row('T-1526', ['T-1518']), row('T-1534'), row('T-1538'), row('T-1537')],
+  })
+  const open = ['T-1413', 'T-1507', 'T-1515', 'T-1518', 'T-1536', 'T-1526', 'T-1534', 'T-1538', 'T-1537'].map((id) => tk({ id }))
+  const block = (h: string) => /<div class="cp-block"><div class="cp-h">dependency[\s\S]*?<\/ul><\/div>|<div class="cp-block"><div class="cp-h">dependency[\s\S]*?<\/p><\/div>/.exec(h)?.[0] ?? ''
+  const { home } = page(open, { stage: 'define', lanes, schedule })
+  const dep = block(home)
+  const form = (d: string, f: 'w' | 's') => new RegExp(`<svg class="dg-svg dg-${f}"[\\s\\S]*?<\\/svg>`).exec(d)?.[0] ?? ''
+  const wide = form(dep, 'w')
+
+  it('draws one row per lane (레인 1 · 2 · 3 and 자투리) with a bundle node each, the heading naming lane and bundle counts', () => {
+    expect(dep).toContain('레인 3 · 묶음 5 · 순서와 기다림')
+    for (const l of ['레인 1', '레인 2', '레인 3', '자투리']) expect(dep).toContain(`>${l}</text>`)
+    for (const n of ['묶음 2', '묶음 3', '묶음 4', '묶음 5', '묶음 6']) expect(dep).toContain(`>${n}</text>`)
+    expect([...wide.matchAll(/class="dg-n[ "]/g)]).toHaveLength(6)
+  })
+  it('solid → inside a lane, a dashed wait and an accent critical wait between lanes', () => {
+    for (const f of [wide, form(dep, 's')]) {
+      expect([...f.matchAll(/class="dg-e" /g)]).toHaveLength(2) // 묶음 2 → 3, 묶음 4 → 6
+      expect([...f.matchAll(/class="dg-e dg-e-w"/g)]).toHaveLength(1) // T-1526 waits T-1518
+      expect([...f.matchAll(/class="dg-e dg-e-cp"/g)]).toHaveLength(1) // T-1507 waits T-1413, both on the critical path
+    }
+  })
+  it('QA r1: both forms are drawn; the wide one only shows when the card holds it at full size (container rule per column count)', () => {
+    expect(dep).toContain('<div class="dg-wrap dg-c2">')
+    expect(form(dep, 's')).toContain('data-form="s"')
+    expect(TEMPLATE_CSS).toMatch(/\.dg-w \{ display: none; \}/)
+    expect(TEMPLATE_CSS).toContain('@container dg (min-width: 628px) { .dg-c2 > .dg-w { display: block; } .dg-c2 > .dg-s { display: none; } }')
+    expect(TEMPLATE_CSS).toMatch(/\.dg-t \{[^}]*font-size: 11px;/)
+  })
+  it('QA r1: each bundle node carries 「합격선 T-xxxx」 from python\'s gate_ticket and opens that ticket; 자투리 carries its note', () => {
+    expect(wide).toMatch(/<g class="dg-n dg-n-cp dg-btn" transform="translate\(96,83\)" data-detail-kind="ticket" data-detail-id="T-1536" role="button" tabindex="0" aria-label="T-1536 상세 열기"><title>묶음 4<\/title>/)
+    expect(wide).toContain('<text class="dg-g" x="12" y="38"><tspan>합격선</tspan> <tspan class="dg-gid">T-1536</tspan></text>')
+    expect(wide).toMatch(/<title>자투리<\/title>[^]*?<text class="dg-t" x="12" y="35">합격선을 막지 않는 티켓<\/text>/)
+    expect(laneFacts({ name: '묶음 4', gate_ticket: 'T-1536', lane_no: 2 })).toMatchObject({ gate_ticket: 'T-1536', lane_no: 2 })
+    expect(laneFacts({ name: '자투리', gate_ticket: null, besteffort: true })).not.toHaveProperty('gate_ticket')
+  })
+  it('QA r1: a critical-path step inside one lane (묶음 4 → 묶음 6) accents that order edge in both forms', () => {
+    const sched = scheduleFacts({ critical_path: ['T-1413', 'T-1507', 'T-1538'], rows: [row('T-1413'), row('T-1507', ['T-1413']), row('T-1538', ['T-1507'])] })
+    const d = block(page(open, { stage: 'define', lanes, schedule: sched }).home)
+    expect(form(d, 'w')).toContain('<path class="dg-e dg-e-cp" d="M340 112 H378" marker-end="url(#home-dg-wahc)"></path>')
+    expect(form(d, 's')).toMatch(/<path class="dg-e dg-e-cp" d="M\d+ \d+ V\d+" marker-end="url\(#home-dg-sahc\)">/)
+  })
+  it('QA r1: ticket ids and 「외 N건」 never break inside the wait sentences', () => {
+    expect(TEMPLATE_CSS).toContain('.dg-waits .dg-tid, .dg-waits .dg-more { white-space: nowrap; }')
+    expect(TEMPLATE_CSS).not.toMatch(/\.dg-waits li \{[^}]*overflow-wrap: anywhere/)
+  })
+  it('the bundles holding the schedule\'s critical path are accented, no others', () => {
+    const cp = [...wide.matchAll(/<g class="dg-n dg-n-cp[ "][^>]*><title>([^<]*)<\/title>/g)].map((m) => m[1])
+    expect(cp.sort()).toEqual(['묶음 2', '묶음 4'])
+  })
+  it('lists both waits as sentences and the critical path as ticket buttons, in the schedule\'s order', () => {
+    expect(dep).toMatch(/묶음 4 의 <span[^>]*data-detail-id="T-1507"[^>]*>T-1507<\/span> 은 묶음 2 의 <span[^>]*data-detail-id="T-1413"[^>]*>T-1413<\/span> 을 기다려요\./)
+    expect(dep).toMatch(/자투리의 <span[^>]*data-detail-id="T-1526"[^>]*>T-1526<\/span> 은 묶음 4 의 <span[^>]*data-detail-id="T-1518"[^>]*>T-1518<\/span> 을 기다려요\./)
+    const cpl = /class="dg-cpl">([\s\S]*?)<\/li>/.exec(dep)![1]
+    expect([...cpl.matchAll(/data-detail-id="(T-\d+)"/g)].map((m) => m[1])).toEqual(['T-1413', 'T-1507', 'T-1515', 'T-1536'])
+  })
+  it('the legend names the three line kinds; no 메인 패스 notice, chip or legend, no ticket-node markup', () => {
+    for (const t of ['크리티컬 패스', '한 레인 안의 묶음 순서', '다른 레인의 티켓을 기다림']) expect(dep).toContain(t)
+    expect(home).not.toContain('메인 패스')
+    expect(home).not.toContain('dg-chip')
+    expect(home).not.toContain('dg-role')
+  })
+  it('reads the schedule, never recomputes: no critical path and no waits in the schedule → none drawn', () => {
+    const d = block(page(open, { stage: 'define', lanes, schedule: scheduleFacts({ critical_path: [], rows: [] }) }).home)
+    expect(d).not.toContain('dg-e-w')
+    expect(d).not.toContain('dg-e-cp')
+    expect(d).not.toContain('dg-n-cp')
+    expect(d).not.toContain('dg-waits')
+  })
+  it('many waits between the same two bundles are one edge and one sentence; a long bundle name is split into number and title', () => {
+    const long = [b('묶음 2 첫 응답 줄이기', 1, 1, ['T-1', 'T-2', 'T-3']), b('묶음 4 Define 의 묶음', 2, 1, ['T-4', 'T-5', 'T-6', 'T-7', 'T-8', 'T-9'])]
+    const sched = scheduleFacts({ critical_path: [], rows: ['T-4', 'T-5', 'T-6', 'T-7', 'T-8', 'T-9'].map((id, i) => row(id, [['T-1', 'T-2', 'T-3'][i % 3]])) })
+    const d = block(page(['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6', 'T-7', 'T-8', 'T-9'].map((id) => tk({ id })), { lanes: long, schedule: sched }).home)
+    expect([...form(d, 'w').matchAll(/class="dg-e dg-e-w"/g)]).toHaveLength(1)
+    expect([...d.matchAll(/<li>/g)]).toHaveLength(1)
+    expect(d).toContain('<span class="dg-more">외 2건</span>')
+    expect(d).toContain('묶음 4 의 ')
+    expect(d).toContain('>묶음 2</text><text class="dg-c"')
+    expect(d).toContain('>첫 응답 줄이기</text>')
+  })
+  it('a version without lane records draws one row per bundle, no lane labels', () => {
+    const d = block(page([tk({ id: 'T-1' }), tk({ id: 'T-2' })], { lanes: [{ name: 'A', done: 0, total: 1, tickets: ['T-1'] }, { name: 'B', done: 0, total: 1, tickets: ['T-2'] }], schedule: scheduleFacts({ critical_path: [], rows: [row('T-1'), row('T-2')] }) }).home)
+    expect(d).toContain('묶음 2 · 순서와 기다림')
+    expect([...form(d, 'w').matchAll(/class="dg-n[ "]/g)]).toHaveLength(2)
+    expect(d).not.toContain('class="dg-lane"')
+  })
+  it('no open ticket keeps 「열린 티켓이 없어요.」; the CSS draws the wait dashed and the critical path in the accent', () => {
+    expect(block(page([tk({ id: 'T-1', status: 'done' })], { lanes, schedule }).home)).toContain('열린 티켓이 없어요.')
+    expect(TEMPLATE_CSS).toMatch(/\.dg-e-w \{[^}]*stroke-dasharray/)
+    expect(TEMPLATE_CSS).toMatch(/\.dg-e-cp \{[^}]*var\(--accent\)/)
+    expect(TEMPLATE_CSS).toMatch(/\.dg-n-cp \.dg-box \{[^}]*var\(--accent\)/)
   })
 })
