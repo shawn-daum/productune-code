@@ -180,10 +180,10 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
     if (webDeploy) web.deploy = webDeploy
     base(p, { slug: 'home', code: { dir: 'code' }, products: [web] }, ['home', 'web'])
     const code = path.join(p.root, 'code'), own = path.join(p.root, 'web-own')
-    repo(p, code); repo(p, own)
+    repo(p, code); const webSha = repo(p, own)
     const ho = origin(p, code, 'home-origin')
     origin(p, own, 'web-origin')
-    return { code, own, ho }
+    return { code, own, ho, webSha }
   }
 
   // QA r3 (medium): two separate repos that both keep a third remote are not one destination
@@ -233,4 +233,60 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
     expect(n('https://github.com/acme/web2.git')).not.toBe(k)
     expect(n(path.join(p.base, 'o.git'))).toBe(n(`file://${path.join(p.base, 'o.git')}/`))
   }, T)
+
+  // QA r4 (high, d-v117-t1529-qa4): a local deploy remote is the repository git's local transport opens —
+  // `<p>/.git`, `<p>`, `<p>.git/.git`, `<p>.git`, a gitfile — not the literal string of the path
+  describe('a local deploy remote resolves to the repository git would open', () => {
+    const variants: [string, (p: P, ho: string, own: string) => string][] = [
+      ['absolute path without .git', (p, ho) => ho.replace(/\.git$/, '')],
+      ['file:// URL without .git', (p, ho) => `file://${ho.replace(/\.git$/, '')}`],
+      ['relative path without .git', (p, ho, own) => path.relative(own, ho).replace(/\.git$/, '')],
+      ['a gitfile pointing at it', (p, ho) => { const f = path.join(p.base, 'home-link'); fs.writeFileSync(f, `gitdir: ${ho}\n`); return f }],
+    ]
+    for (const [name, url] of variants) {
+      test(`web's deploy remote as ${name} of home's origin is refused; no ref lands in home's origin`, () => {
+        const p = sandbox()
+        const { own, ho, webSha } = twoRepos(p)
+        const u = url(p, ho, own)
+        git(p, own, 'remote', 'set-url', 'origin', u)
+        // git itself opens home's origin through that URL
+        expect(git(p, own, 'ls-remote', 'origin', 'refs/heads/main')).toContain(git(p, p.base, '--git-dir', ho, 'rev-parse', 'main'))
+        deployDecision(p, 'web', 'T-9', webSha)
+        const main0 = git(p, p.base, '--git-dir', ho, 'rev-parse', 'main')
+        const err = codeDirErr(p, 'web')
+        expect(err).toContain('web'); expect(err).toContain('home')
+        expect(err).toContain('both push to')
+        expect(py(p, 'print(json.dumps([ps for ps, d in c.product_code_repos(R)]))')).toEqual([['home']])
+        const r = cli(p, ['deploy', 'push', 'T-9'])
+        expect(r.code).not.toBe(0)
+        expect(r.out + r.err).toContain('is not a deploy destination of its own')
+        expect(git(p, p.base, '--git-dir', ho, 'rev-parse', 'main')).toBe(main0)
+        expect(git(p, p.base, '--git-dir', ho, 'tag')).toBe('v1.0')
+      }, T)
+    }
+
+    test('home origin `<path>` and web origin `<path>.git` are one destination', () => {
+      const p = sandbox()
+      const { code, own, ho } = twoRepos(p)
+      git(p, code, 'remote', 'set-url', 'origin', ho.replace(/\.git$/, ''))
+      git(p, own, 'remote', 'set-url', 'origin', ho)
+      const err = codeDirErr(p, 'web')
+      expect(err).toContain('both push to')
+      expect(py(p, 'print(json.dumps(c.deploy_tag(R, "web/v1.2")))')).toBe('web/v1.2')
+    }, T)
+
+    test('a local deploy remote git would not open is refused with a reason (fail closed), not keyed by its string', () => {
+      const p = sandbox()
+      const { own } = twoRepos(p)
+      fs.writeFileSync(path.join(p.base, 'junk'), 'not a repo\n')
+      fs.mkdirSync(path.join(p.base, 'empty-dir'))
+      for (const u of [path.join(p.base, 'nowhere'), path.join(p.base, 'junk'), path.join(p.base, 'empty-dir'), 'file://' + path.join(p.base, 'nowhere')]) {
+        git(p, own, 'remote', 'set-url', 'origin', u)
+        const err = codeDirErr(p, 'web')
+        expect(err, u).toContain('git would not open as a repository')
+        expect(err, u).toContain('deploy remote `origin`')
+        expect(py(p, 'print(json.dumps([ps for ps, d in c.product_code_repos(R)]))')).toEqual([['home']])
+      }
+    }, T)
+  })
 })

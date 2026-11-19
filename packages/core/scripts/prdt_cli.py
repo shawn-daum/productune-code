@@ -1314,18 +1314,19 @@ def product_code_root(root, product=None):
 def _norm_remote_url(u, base):
     """T-1529: a remote URL as one comparable key — scheme, `user@`, port, a trailing `/` and a `.git` / `.GIT`
     suffix dropped, host and path lower-cased (GitHub · GitLab paths are case-insensitive), scp form `host:path`
-    and `host:/path` read as `host/path`; a local path (or `file://`) as `file:` + its real path (relative to
-    `base`, the repo it is configured in). None for an empty URL."""
+    and `host:/path` read as `host/path` (git's rule: a `:` before any `/` is ssh, whatever is on disk); a local
+    path (or `file://`) as `file:` + its real path (relative to `base`, the repo it is configured in). None for an
+    empty URL."""
     u = (u or "").strip()
     if not u:
         return None
     m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", u)
-    scp = None if m else re.match(r"^(?:[^@/]+@)?([^/:]+):(.*)$", u)
+    scp = None if m else re.match(r"^(?:[^@/]+@)?([^/:]+):(.*)$", u)   # git: a `:` before any `/` = ssh
     if m and m.group(1).lower() != "file":
         hostpart, _, path = m.group(2).partition("/")
         host = hostpart.rsplit("@", 1)[-1].rsplit(":", 1)[0].lower() if not hostpart.endswith("]") \
             else hostpart.rsplit("@", 1)[-1].lower()
-    elif scp and not os.path.exists(os.path.join(str(base), u)):
+    elif scp:
         host, path = scp.group(1).lower(), scp.group(2)
     else:
         local = m.group(2) if m else u
@@ -1363,34 +1364,54 @@ def _deploy_remote_name(root, product=None):
     return r if isinstance(r, str) and r.strip() else "origin"
 
 
+def _local_git_common_dir(p):
+    """T-1529 (QA d-v117-t1529-qa4): the git common dir of the repository git's local transport opens for path
+    `p` (`receive-pack` → `enter_repo`, non-strict): the first of `<p>/.git`, `<p>`, `<p>.git/.git`, `<p>.git`
+    that is a regular file (a gitfile) or a git directory, a gitfile followed — git itself (`--git-dir`) judges
+    each candidate and names the common dir (a worktree's gitdir → its main repo's). None when git would open
+    nothing there (the push would fail)."""
+    p = p.rstrip("/") or "/"
+    for suf in ("/.git", "", ".git/.git", ".git"):
+        c = p + suf
+        if not (os.path.isfile(c) or os.path.isdir(c)):
+            continue
+        rc, out = _target_git("/", [f"--git-dir={c}", "rev-parse", "--path-format=absolute", "--git-common-dir"], 10)
+        if rc == 0 and out.strip():
+            return out.strip()
+        if os.path.isfile(c):
+            return None   # git stops at a regular file; one that is no gitfile opens nothing
+    return None
+
+
 def _push_dest_key(url, base):
     """T-1529: where a push to `url` (configured in the repo at `base`) lands, as one key: a network URL →
-    ("url", `_norm_remote_url`); a local path → the git common dir of the repo at that path (a bare repo is its
-    own common dir; a working checkout's is its `.git`, so a push into another product's checkout matches that
-    product's own repo key), else the path itself."""
+    ("url", `_norm_remote_url`); a local path → the git common dir of the repository git would open there
+    (`_local_git_common_dir`: `.git`-less paths, `<p>.git`, gitfiles as git resolves them; a bare repo is its own
+    common dir, a working checkout's is its `.git`, so a push into another product's checkout matches that
+    product's own repo key); ("unresolved", path) when git would open none — never keyed by its string."""
     n = _norm_remote_url(url, base)
     if not n:
         return None
     if not n.startswith("file:"):
         return ("url", n)
     p = n[len("file:"):]
-    rc, out = _target_git(p, ["rev-parse", "--git-common-dir"], 10) if os.path.isdir(p) else (None, "")
-    c = out.strip() if rc == 0 else ""
-    return _dir_key(os.path.join(p, c) if c else p)
+    c = _local_git_common_dir(p)
+    return _dir_key(c) if c else ("unresolved", p)
 
 
 def code_repo_identity(d, remote="origin"):
     """T-1529: the repo folder `d` sits in, as {own, dest, remote, labels}: `own` = its checkout
     (`git rev-parse --show-toplevel`; git climbs, so two folders of one checkout are one) and its git common dir
     (every `git worktree` of one repo shares it); `dest` = where a deploy push to `remote` (the product's deploy
-    remote, `_deploy_remote_name`) lands — each push URL resolved by `_push_dest_key`. Other remotes (a template,
+    remote, `_deploy_remote_name`) lands — each push URL resolved by `_push_dest_key`; `unresolved` = its local
+    push URLs git would open no repository at (`product_code_dir_error` refuses them). Other remotes (a template,
     a fork's upstream) are not read. Not a repo / git unable to run → `d`'s own folder only. Compare with
     `same_code_repo`, never by path."""
     rc, out = _target_git(d, ["rev-parse", "--show-toplevel", "--git-common-dir"], 10) if Path(d).is_dir() \
         else (None, "")
     lines = out.splitlines() if rc == 0 else []
     top = (lines[0].strip() if lines else "") or str(d)
-    own, common, dest, labels = {_dir_key(top)}, None, set(), {}
+    own, common, dest, labels, unresolved = {_dir_key(top)}, None, set(), {}, []
     labels[_dir_key(top)] = top
     if len(lines) > 1 and lines[1].strip():
         common = _dir_key(os.path.join(str(d), lines[1].strip()))   # relative to `d` when not absolute
@@ -1399,10 +1420,13 @@ def code_repo_identity(d, remote="origin"):
         rc, out = _target_git(d, ["remote", "get-url", "--push", "--all", "--end-of-options", remote], 10)
         for u in (out.splitlines() if rc == 0 else []):
             k = _push_dest_key(u, top)
-            if k:
+            if k and k[0] == "unresolved":
+                unresolved.append(u.strip())
+            elif k:
                 dest.add(k)
                 labels.setdefault(k, k[1] if k[0] in ("url", "path") else u.strip())
-    return {"own": frozenset(own), "common": common, "dest": frozenset(dest), "remote": remote, "labels": labels}
+    return {"own": frozenset(own), "common": common, "dest": frozenset(dest), "remote": remote, "labels": labels,
+            "unresolved": unresolved}
 
 
 def product_repo_identity(root, product=None):
@@ -1487,6 +1511,12 @@ def product_code_dir_error(root, product=None):
         return None   # no code.dir: declared shared with the project code repo (T-1528)
     mine_dir = product_code_root(root, product)
     mine = product_repo_identity(root, product)
+    where = f".prdt/config.json `{_products_key(cfg)}[{product}]`"
+    if mine.get("unresolved"):   # fail closed: no destination to compare (QA d-v117-t1529-qa4)
+        return (f"`code.dir` `{safe_label(str(e['code'].get('dir')).strip())}` in {where} has no deploy destination "
+                f"to judge: product {product}'s deploy remote `{mine['remote']}` pushes to the local path "
+                f"{_path_label(mine['unresolved'][0])}, which git would not open as a repository — point that remote "
+                f"at a repository (or a network URL)")
     for q in prods:
         if q == product or _product_code_dir_own_error(root, q):
             continue
@@ -1496,7 +1526,6 @@ def product_code_dir_error(root, product=None):
             continue   # the very same folder: declared shared (T-1528)
         why = same_code_repo(mine, theirs)
         if why:
-            where = f".prdt/config.json `{_products_key(cfg)}[{product}]`"
             return (f"`code.dir` `{safe_label(str(e['code'].get('dir')).strip())}` in {where} is not a deploy "
                     f"destination of its own: {_same_repo_why(why, mine, theirs, product, q, qdir)} — point product {product} at its own "
                     f"repository and deploy remote, or drop its `code.dir` to share product {q}'s declared repo")
