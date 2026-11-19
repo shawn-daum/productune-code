@@ -99,7 +99,7 @@ const HOME = {
   stageDone: (done, total) => `티켓 완료 ${done}/${total}`,
   scope: '스코프',
   // T-1567 (deploy design I6 §4.2): the 「먼저」 slice line
-  early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포'), measuring: (t) => `측정 시작 (${t} acceptance)` },
+  early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포됨'), measuring: (t) => `${t} 완료 기준 측정 시작`, depsLabel: (done, total) => `선행 티켓 ${done}/${total} 완료`, done: '완료', open: '열림' },
   laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
   laneNo: (n) => `레인 ${n}`,
@@ -113,21 +113,21 @@ const HOME = {
   waitReq: '요청사항',
   waitReqEmpty: '지금 할 일이 없어요.',
   dependency: 'dependency',
-  beforeBuild: 'Build 진입 전',
-  notConnected: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 Build 진입 때 생겨요. 지금은 「크리티컬 패스」만 보여요.',
-  notConnectedBuilt: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 아직 없어요. 지금은 「크리티컬 패스」만 보여요.',
-  // The screen set draws no state for "no open ticket at all"; this line is a
-  // developer-written gap, reported in T-881 unresolved for the designer.
+  // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: '열린 티켓이 없어요.',
-  chipMain: '메인 패스',
-  chipCritical: '크리티컬 패스',
-  chipGate: '합격선',
-  chipRider: '라이더',
-  chipTurn: '사용자를 기다림',
-  legendMainCritical: '메인 패스 · 크리티컬 패스',
-  legendRider: '메인 패스 밖에서 남는 자리에 맡기는 티켓',
-  legendDone: '끝난 티켓',
-  nodeOpen: (id) => `${id} 상세 열기`,
+  depSub: (lanes, bundles) => (lanes > 0 ? `레인 ${lanes} · 묶음 ${bundles} · 순서와 기다림` : `묶음 ${bundles} · 순서와 기다림`),
+  depLane: (n) => `레인 ${n}`,
+  depAria: '레인 · 묶음 순서와 기다림',
+  depLegCp: '크리티컬 패스',
+  depLegOrder: '한 레인 안의 묶음 순서',
+  depLegWait: '다른 레인의 티켓을 기다림',
+  depOwner: (name, jatturi) => (jatturi ? `${name}의` : `${name} 의`),
+  depWaitMid: (name, jatturi) => (jatturi ? `은 ${name}의` : `은 ${name} 의`),
+  depWaitEnd: '을 기다려요.',
+  depMore: (n) => `외 ${n}건`,
+  depGate: '합격선',
+  depCpLine: '크리티컬 패스',
+  depOpen: (id) => `${id} 상세 열기`,
 }
 
 // T-795: the progress matrix's per-item row labels no longer live here as a

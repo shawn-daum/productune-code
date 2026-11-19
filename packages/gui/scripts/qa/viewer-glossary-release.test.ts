@@ -298,14 +298,14 @@ describe('collectReleases — read path and containment (T-883)', () => {
 })
 
 // T-1343: the ko spellings the user picked (T-1341 = A) — 제품 · 결정사항 ·
-// 요청사항 · 페르소나 · 아티팩트, and the rider legend = the term page's definition.
+// 요청사항 · 페르소나 · 아티팩트.
 describe('ko labels follow the picked term spellings (T-1343)', () => {
   it('home, discipline-load, artifact and PRD-reading labels', () => {
     const k = ko as any
     expect(k.HOME.vh.linesHead).toBe('제품')
     expect(k.HOME.waitDec).toBe('결정사항')
     expect(k.HOME.waitReq).toBe('요청사항')
-    expect(k.HOME.legendRider).toBe('메인 패스 밖에서 남는 자리에 맡기는 티켓')
+    expect(k.HOME.legendRider).toBeUndefined() // T-1572: the rider legend left with the ticket diagram
     expect(k.PRD_READING.ticketsHeading).toBe('결정사항')
     expect(k.DISCIPLINE_LOAD.lane1.sub).toContain('페르소나가')
     expect(k.DISCIPLINE_LOAD.menuNote).toContain('페르소나가')
