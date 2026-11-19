@@ -1936,28 +1936,22 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     expect(dispatchOn(proj, SLUG, 'prdt-designer', 'docs/prd/PRD.md#v1.7').deny).toBeTruthy()
   })
 
+  // T-1599: a slug no ticket carries, an ambiguous slug and a non-kebab slug
+  // used to pass here (fail open) — they are denied now (the T-1599 block
+  // below); only an unreadable tickets dir or ticket file still fails open.
   describe('fail open', () => {
-    test('no ticket carries the slug: pass', () => {
-      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
-      expect(dispatchOn(proj, 'some-other-slug')).toEqual({})
-    })
     test('no tickets dir at all: pass', () => {
       expect(dispatchOn(makeProject(), SLUG)).toEqual({})
     })
-    test('two tickets carry the slug: ambiguous, pass', () => {
-      const t = ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH)
-      const proj = projWith({ [REL]: t, 'docs/productune/tickets/backlog/T-1180.md': t.replace('T-1179', 'T-1180') })
-      expect(dispatchOn(proj, SLUG)).toEqual({})
-    })
-    test('a slug that is not kebab-case is never used as a pattern: pass', () => {
-      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
-      expect(dispatchOn(proj, 'viewer-home-.*')).toEqual({})
-    })
-    test('an unreadable ticket: pass', () => {
+    test('an unreadable ticket named by id: the frame check passes (a slug alone cannot prove it: denied, T-1599)', () => {
       const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
       const f = path.join(proj, REL)
       fs.chmodSync(f, 0o000)
-      try { expect(dispatchOn(proj, SLUG)).toEqual({}) } finally { fs.chmodSync(f, 0o644) }
+      try {
+        const named = decision({ cwd: proj, subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, ticket: 'T-1179', slug: SLUG, prd_path: PRD14 }) })
+        expect(named.deny).toBeUndefined()
+        expect(dispatchOn(proj, SLUG).deny).toContain('no ticket')
+      } finally { fs.chmodSync(f, 0o644) }
     })
   })
 
@@ -1972,6 +1966,162 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG, type: 'impl' }, T1179_AT_DISPATCH) })
     const d = denyReason({ cwd: proj, prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14, dispatch_id: '' }) })
     expect(d).toContain(CLAUSE_DISPATCH_ID)
+  })
+})
+
+// ── T-1599: the dispatch names its ticket by id; a hand-made slug never decides ──
+// 2026-11-18: the PO named `[ctx].slug` itself (T-1581 = deploy-run-and-product-
+// tag, sent as deploy-remote-tag-promote); the gate failed open on zero matches,
+// the marker's ticket was `-`, the lane check reported a live lane idle at every
+// Stop and the problem-frame check was off. Now `[ctx].ticket` names an existing
+// ticket file (the enum), the gate reads slug/frame from THAT file, a slug that
+// disagrees is ignored with a one-line notice, an unknown id or a slug no ticket
+// carries is denied before spawn naming open tickets that fit. A correct slug
+// with no ticket still works (backward compatible); only an unreadable tickets
+// dir fails open.
+describe('T-1599: `[ctx].ticket` names the ticket; a made-up slug is denied', () => {
+  const PRD = 'docs/productune/prd/PRD.md#v1.17'
+  const DIRV = 'docs/productune/tickets/v1.17'
+  function tk(id: string, slug: string, o: { status?: string; type?: string; body?: string } = {}): string {
+    return ['---', `id: ${id}`, `slug: ${slug}`, `type: ${o.type ?? 'ops'}`, `status: ${o.status ?? 'open'}`,
+      'assignee: developer', 'created: 2026-11-18', '---', '', o.body ?? '## problem\n\n- plain\n'].join('\n')
+  }
+  function proj(): string {
+    const p = makeProject()
+    const files: Record<string, string> = {
+      [`${DIRV}/T-1581.md`]: tk('T-1581', 'deploy-run-and-product-tag'),
+      [`${DIRV}/T-1599.md`]: tk('T-1599', 'dispatch-slug-ticket-match'),
+      [`${DIRV}/T-1500.md`]: tk('T-1500', 'deploy-old-thing', { status: 'done' }),
+      'docs/productune/tickets/backlog/T-1600.md': tk('T-1600', 'deploy-tag-cleanup'),
+    }
+    for (const [rel, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(p, rel)), { recursive: true })
+      fs.writeFileSync(path.join(p, rel), text)
+    }
+    return p
+  }
+  const send = (p: string, ctx: Ctx, sub = 'prdt-developer', tail = '') =>
+    decision({ cwd: p, subagentType: sub, prompt: `${ctxLine({ ...VALID_CTX, prd_path: PRD, ...ctx })}\n\n${tail}` })
+  const noSlug = (c: Ctx) => { const o = { ...VALID_CTX, prd_path: PRD, ...c }; delete (o as Ctx).slug; return o }
+
+  test('a ticket id alone (no slug) passes — slug is not required once the ticket is named', () => {
+    const p = proj()
+    const d = decision({ cwd: p, prompt: ctxLine(noSlug({ ticket: 'T-1581' })) })
+    expect(d).toEqual({})
+  })
+
+  test('the ticket\'s own slug beside the id: silent pass', () => {
+    expect(send(proj(), { ticket: 'T-1581', slug: 'deploy-run-and-product-tag' })).toEqual({})
+  })
+
+  test('a hand-typed slug that disagrees with the ticket is ignored with ONE notice line naming the ticket\'s slug — never a deny', () => {
+    const d = send(proj(), { ticket: 'T-1581', slug: 'deploy-remote-tag-promote-fix' })
+    expect(d.deny).toBeUndefined()
+    expect(d.warn).toContain('T-1581')
+    expect(d.warn).toContain('deploy-run-and-product-tag')
+    expect(d.warn).not.toContain('deploy-remote-tag-promote-fix') // payload never echoed
+    expect(d.warn!.split('\n')).toHaveLength(1)
+  })
+
+  test('an unknown ticket id is denied before spawn, naming open tickets that fit (prompt-named first, then slug words); done tickets never listed', () => {
+    const d = send(proj(), { ticket: 'T-9999', slug: 'deploy-remote-tag-promote' }, 'prdt-developer', 'Ticket: T-1599 maybe')
+    expect(d.deny).toContain('`[ctx].ticket`')
+    expect(d.deny).toContain('nothing spent')
+    expect(d.deny).toContain('T-1599 (dispatch-slug-ticket-match)')
+    expect(d.deny).toContain('T-1581 (deploy-run-and-product-tag)')
+    expect(d.deny).toContain('T-1600 (deploy-tag-cleanup)')
+    expect(d.deny).not.toContain('T-1500')
+    expect(d.deny).not.toContain('T-9999')
+    expect(d.deny).not.toContain('deploy-remote-tag-promote')
+    expect(d.deny).toContain('prdt dispatch ctx')
+    expect(d.deny!.indexOf('T-1599')).toBeLessThan(d.deny!.indexOf('T-1581'))
+  })
+
+  test('a malformed ticket value is denied and never echoed', () => {
+    for (const t of ['1581', 'T-15x', 'T-1581; rm -rf /', 42]) {
+      const d = send(proj(), { ticket: t })
+      expect(d.deny, String(t)).toContain('`[ctx].ticket`')
+      expect(d.deny).not.toContain('rm -rf')
+    }
+  })
+
+  test('no ticket and a slug no ticket carries (the T-1581 case): denied, naming the ticket that fits', () => {
+    const d = send(proj(), { slug: 'deploy-remote-tag-promote' }, 'prdt-developer', 'Ticket: docs/productune/tickets/v1.17/T-1581.md')
+    expect(d.deny).toContain('T-1581 (deploy-run-and-product-tag)')
+    expect(d.deny).toContain('`[ctx].ticket`')
+  })
+
+  test('the same holds for prdt-designer and prdt-qa dispatches (every marker reads the ticket)', () => {
+    for (const sub of ['prdt-designer', 'prdt-qa']) {
+      expect(send(proj(), { slug: 'made-up-slug' }, sub).deny, sub).toBeTruthy()
+      expect(send(proj(), { ticket: 'T-1599' }, sub).deny, sub).toBeUndefined()
+    }
+  })
+
+  test('`"ticket":"none"` (stage ritual) passes for designer · developer · qa; any other unknown id or a slug alone still denies', () => {
+    for (const sub of ['prdt-designer', 'prdt-developer', 'prdt-qa']) {
+      expect(send(proj(), { ticket: 'none', slug: 'ship-security' }, sub), sub).toEqual({})
+      expect(send(proj(), { ticket: 'None', slug: 'ship-security' }, sub).deny, sub).toContain('not a ticket id')
+      expect(send(proj(), { ticket: 'T-9999' }, sub).deny, sub).toContain('names no ticket file')
+      expect(send(proj(), { slug: 'ship-security' }, sub).deny, sub).toBeTruthy()
+    }
+  })
+
+  test('a non-prdt dispatch and prdt-po are never judged on the ticket', () => {
+    expect(send(proj(), { slug: 'made-up-slug' }, 'prdt-po')).toEqual({})
+  })
+
+  test('backward compatible: a correct slug and no ticket still passes', () => {
+    expect(send(proj(), { slug: 'dispatch-slug-ticket-match' })).toEqual({})
+  })
+
+  test('two tickets carry the slug: denied, naming both — `[ctx].ticket` picks one', () => {
+    const p = proj()
+    fs.writeFileSync(path.join(p, 'docs/productune/tickets/backlog/T-1601.md'), tk('T-1601', 'dispatch-slug-ticket-match'))
+    const d = send(p, { slug: 'dispatch-slug-ticket-match' })
+    expect(d.deny).toContain('T-1599')
+    expect(d.deny).toContain('T-1601')
+    expect(send(p, { ticket: 'T-1601', slug: 'dispatch-slug-ticket-match' })).toEqual({})
+  })
+
+  test('a non-kebab slug is never used as a pattern: denied as matching no ticket', () => {
+    const d = send(proj(), { slug: 'dispatch-.*' })
+    expect(d.deny).toBeTruthy()
+    expect(d.deny).not.toContain('.*')
+  })
+
+  test('fail open only when the project has no readable tickets dir', () => {
+    expect(send(makeProject(), { ticket: 'T-9999' })).toEqual({})
+    expect(send(makeProject(), { slug: 'made-up-slug' })).toEqual({})
+  })
+
+  test('F1: an unreadable version dir and an id not found elsewhere → fail open (not a wrong deny)', () => {
+    const p = proj()
+    const hid = path.join(p, 'docs/productune/tickets/v9.9')
+    fs.mkdirSync(hid, { recursive: true })
+    fs.writeFileSync(path.join(hid, 'T-7777.md'), tk('T-7777', 'hidden-one'))
+    fs.chmodSync(hid, 0o000)
+    try {
+      expect(send(p, { ticket: 'T-7777' })).toEqual({})
+    } finally { fs.chmodSync(hid, 0o755) }
+  })
+
+  test('F2: a ticket path that is a symlink is never followed — treated as no ticket file', () => {
+    const p = proj()
+    const out = path.join(p, 'outside.md')
+    fs.writeFileSync(out, tk('T-7778', 'linked-one'))
+    fs.symlinkSync(out, path.join(p, `${DIRV}/T-7778.md`))
+    const d = send(p, { ticket: 'T-7778' })
+    expect(d.deny).toContain('names no ticket file')
+  })
+
+  test('the problem-frame check reads the ticket the id names, whatever the slug says', () => {
+    const body = '## problem\n\n- 션님 *"레인이 안 보여"*\n\n## acceptance\n\n- x\n'
+    const p = proj()
+    fs.writeFileSync(path.join(p, `${DIRV}/T-1602.md`), tk('T-1602', 'lane-row-missing', { type: 'impl', body }))
+    const d = send(p, { ticket: 'T-1602', slug: 'something-else' })
+    expect(d.deny).toContain('T-1602')
+    expect(d.deny).toContain('### 목적')
   })
 })
 

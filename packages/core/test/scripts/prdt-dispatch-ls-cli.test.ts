@@ -245,3 +245,41 @@ describe.skipIf(!PYTHON3)('prdt dispatch ls (T-695 owed test)', () => {
     expect(gateInFlight()).toBe(0)
   })
 })
+
+// ── T-1599: `prdt dispatch ctx <T-NNN>` — the filled `[ctx]` line ────────────
+describe.skipIf(!PYTHON3)('T-1599: prdt dispatch ctx prints the [ctx] line from the ticket file', () => {
+  function ctxRun(args: string[]) {
+    return spawnSync(PYTHON3 as string, [PRDT_CLI, 'dispatch', 'ctx', ...args], {
+      cwd: projectDir, env: { ...process.env, PRDT_HOME: machineHome, HOME: sandbox }, encoding: 'utf-8', timeout: subprocessTimeout('cli'),
+    })
+  }
+  function seed() {
+    const d = path.join(projectDir, 'docs', 'tickets', 'v1.10')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, 'T-1581.md'), ['---', 'id: T-1581', 'slug: deploy-run-and-product-tag', 'type: impl',
+      'stage: build', 'status: open', 'assignee: developer', 'created: 2026-11-18', '---', '', '## problem', '', '- x', '',
+      '## acceptance', '', '- First line.', '- Second line.', '', '## log', '', '- y', ''].join('\n'))
+    fs.writeFileSync(path.join(projectDir, '.prdt', 'schedule.jsonl'),
+      JSON.stringify({ kind: 'dispatch', dispatch_id: 'd-v110-t1581-dev1' }) + '\n')
+    fs.writeFileSync(path.join(machineHome, 'user-lang'), 'ko\n')
+  }
+  test('slug and prd_path from the ticket, a fresh dispatch_id, user_lang, acceptance bullets — a line the gate accepts as-is', () => {
+    seed()
+    const r = ctxRun(['T-1581'])
+    expect(r.status).toBe(0)
+    expect(r.stdout.startsWith('[ctx] {')).toBe(true)
+    const c = JSON.parse(r.stdout.trim().slice('[ctx] '.length))
+    expect(c).toMatchObject({ ticket: 'T-1581', slug: 'deploy-run-and-product-tag', prd_path: 'docs/prd/PRD.md#v1.10',
+      dispatch_id: 'd-v110-t1581-dev2', user_lang: 'ko', acceptance: ['First line.', 'Second line.'] })
+    expect(c.change_meta.stage).toBe('build')
+    expect(ctxRun(['T-1581', '--persona', 'qa']).stdout).toContain('"dispatch_id":"d-v110-t1581-qa1"')
+  })
+  test('an id with no ticket file exits 1 and prints no [ctx] line', () => {
+    seed()
+    const r = ctxRun(['T-9999'])
+    expect(r.status).toBe(1)
+    expect(r.stdout).toBe('')
+    expect(r.stderr).toContain('no ticket file T-9999.md')
+    expect(ctxRun(['nonsense']).status).toBe(1)
+  })
+})

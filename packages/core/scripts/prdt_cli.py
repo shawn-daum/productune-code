@@ -17317,27 +17317,45 @@ def _track_run(cmd, cwd, label, env=None):
     return r.returncode
 
 
-def _track_run_tee(cmd, cwd, label, env=None):
+def _track_run_tee(cmd, cwd, label, env=None, timeout=None):
     """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
-    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end."""
+    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end.
+    `timeout` (T-1601, seconds): the run's whole process group is killed when it passes, rc 124."""
+    import signal, threading
     print(f"{label}: {cmd}", flush=True)
     bash = shutil.which("bash")
     argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
     tail = collections.deque(maxlen=5000)
     p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                         text=True, errors="replace")
-    for line in p.stdout:
-        sys.stderr.write(line)
-        sys.stderr.flush()
-        tail.append(line)
-    return p.wait(), "".join(tail)
+                         text=True, errors="replace", start_new_session=timeout is not None)
+    hit = []
+
+    def _kill():
+        hit.append(1)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    timer = threading.Timer(max(0.0, timeout), _kill) if timeout is not None else None
+    if timer:
+        timer.start()
+    try:
+        for line in p.stdout:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            tail.append(line)
+        rc = p.wait()
+    finally:
+        if timer:
+            timer.cancel()
+    return (124 if hit else rc), "".join(tail)
 
 
 # T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
 # by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
-# alone). Only the relevant-tests path's own `vitest run <files>` step is eligible (never --test, track.test,
-# a whole-suite command — the whole-package fallback's bare `vitest run` included — or a package's extra
-# steps): the caller passes the files the step named (`selected`), and every failed file must be one of them. The positive signal is the run's LAST line,
+# alone). Eligible: the relevant-tests path's own `vitest run <files>` step (never a package's extra steps or
+# the whole-package fallback's bare `vitest run`): the caller passes the files the step named (`selected`),
+# and every failed file must be one of them; and (T-1601, below) the whole-suite turbo run. The positive signal is the run's LAST line,
 # `[timeouts] exit 1 is timeout deaths only — …` (scripts/vitest-timeout-tally.ts), which the reporter prints
 # only after every globalSetup verdict (T-450 / T-703 / T-846) has run and nothing but vitest's timeout
 # failures set the exit code. With it, exit 1, exactly one tally / totals block, and vitest's
@@ -17346,7 +17364,11 @@ def _track_run_tee(cmd, cwd, label, env=None):
 # merge fails as before. A real failure is never retried away; unknown shape → no retry.
 TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when a relevant-tests run's exit comes from timeout "
                     "deaths and nothing else (`[timeouts] exit 1 is timeout deaths only`), only those files are "
-                    "re-run, one at a time — all green merges, any other failure fails the merge")
+                    "re-run alone, one at a time, within a total time bound — all green merges, any other failure fails the merge. "
+                    "Two paths: the relevant-tests run's own `vitest run <files>` step; and the whole-suite run, only when the "
+                    "command is the default (`pnpm test` / turbo alone — never `--test` / `track.test`) and the root and the "
+                    "failing package's `scripts.test` are `vitest run [&& non-vitest steps]` (no second vitest call, no --config / "
+                    "--project); any other command or script shape is not re-run and blocks")
 _RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -17390,36 +17412,168 @@ def _track_timeout_only_files(text, rc):
     return files
 
 
+# T-1601 — the whole-suite path. A merge that closes a gate lane, `--full` or `--test` runs the package's whole
+# test command, which is `pnpm test` → `turbo run test`: every line carries `<pkg>:test: `, pnpm adds an
+# `ELIFECYCLE` line, turbo ends with a task summary — so the T-1577 shape check (reporter line last, unprefixed)
+# never matched, and `_track_run` kept no output at all: those merges were never retried. The same rule now
+# reads that shape: each package's lines are judged on their own, every package that failed must be
+# timeout-only, and turbo's `Failed:` list must be exactly those packages; `Tasks: S successful, T total` with
+# S + failed < T means turbo cancelled or never started a task, whose tests did not run → no retry. A
+# package's own steps after `vitest run && …` (the schema guard) never ran when vitest failed: they run after
+# the reruns pass.
+_RE_TASK_LINE = re.compile(r"^(\S+):test: ?(.*)$")
+_RE_TURBO_TASKS = re.compile(r"^\s*Tasks:\s+(\d+) successful, (\d+) total\s*$", re.M)
+_RE_TURBO_FAILED = re.compile(r"^\s*Failed:\s+(\S.*?)\s*$", re.M)
+_RE_TASK_FAILURE_SIGN = re.compile(r"^\s*(?:Test Files|Tests)\s+\d+ failed|^\s*ELIFECYCLE|^\[timeouts\] exit ", re.M)
+
+
+def _track_whole_timeout_only(text, rc):
+    """{package name: [failed files]} when a whole-suite turbo run failed by timeout deaths alone, else None."""
+    text = _RE_ANSI.sub("", text or "")
+    if rc != 1:
+        return None
+    groups = {}
+    for ln in text.splitlines():
+        m = _RE_TASK_LINE.match(ln)
+        if m:
+            groups.setdefault(m.group(1), []).append(m.group(2))
+    failing = {}
+    for name, lines in groups.items():
+        if not _RE_TASK_FAILURE_SIGN.search("\n".join(lines)):
+            continue
+        # pnpm prints its ELIFECYCLE line after the reporter's exit line; nothing else may follow it
+        kept = [ln for ln in lines if ln.strip()]
+        while kept and kept[-1].lstrip().startswith("ELIFECYCLE"):
+            kept.pop()
+        files = _track_timeout_only_files("\n".join(kept), 1)
+        if not files:
+            return None
+        failing[name] = files
+    if not failing:
+        return None
+    tm, fm = _RE_TURBO_TASKS.findall(text), _RE_TURBO_FAILED.findall(text)
+    if len(tm) != 1 or len(fm) != 1:
+        return None
+    failed = [x.strip() for x in fm[0].split(",") if x.strip()]
+    if sorted(failed) != sorted(f"{n}#test" for n in failing):
+        return None
+    if int(tm[0][0]) + len(failed) != int(tm[0][1]):
+        return None
+    return failing
+
+
+def _track_script_test(pkg_dir):
+    pj = read_json(Path(pkg_dir) / "package.json")
+    sc = pj.get("scripts") if isinstance(pj, dict) else None
+    t = sc.get("test") if isinstance(sc, dict) else None
+    return t.strip() if isinstance(t, str) else None
+
+
+def _track_vitest_shape_ok(script):
+    """T-1601: `vitest run [&& non-vitest steps]` — the one shape whose rerun-alone loses no step: the first
+    segment is exactly `vitest run` (no --config / --project / file args), and no later segment calls vitest."""
+    if not isinstance(script, str):
+        return False
+    segs = [x.strip() for x in script.split("&&")]
+    if not segs or segs[0] != "vitest run" or any(not x for x in segs):
+        return False
+    return not any(re.search(r"\bvitest\b", x) for x in segs[1:])
+
+
+def _track_whole_rerun_ok(cmd, wt, explicit=False):
+    """T-1601: the whole-suite rerun replaces the command, so it is allowed only when the command IS the default
+    (`<pm> test` or `turbo run test` alone — never `--test` / `track.test`) and the root's `scripts.test` is
+    `turbo run test` alone or the vitest shape. Anything else → no rerun, the merge blocks as before."""
+    if explicit or not isinstance(cmd, str):
+        return False
+    c = cmd.strip()
+    if c != "turbo run test" and c not in ("pnpm test", "yarn test", "npm test"):
+        return False
+    root = _track_script_test(wt)
+    return root == "turbo run test" or _track_vitest_shape_ok(root)
+
+
 _TRACK_RETRY_RULE_SHOWN = []
+TRACK_RETRY_BUDGET_S = 900     # T-1601: the reruns together never take longer than this
 
 
-def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=()):
+def _track_load_text():
+    try:
+        return f"load {os.getloadavg()[0]:.1f}/{os.cpu_count() or '?'} cpus"
+    except (OSError, AttributeError):
+        return "load unknown"
+
+
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=(),
+                        whole=False, log=None, budget_s=None, clock=None, load=_track_load_text):
     """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against;
     `selected` = the test files `cmd` names, relative to its package — empty (a bare `vitest run`, the
-    whole package) → never retried. Returns the exit code the merge decides on."""
+    whole package) → never retried. `whole` (T-1601) = `cmd` is the whole-suite command: its turbo output
+    is read per package instead. Every rerun line goes to `say` and `log` (the merge log). Returns the exit
+    code the merge decides on."""
+    import time
+    clock = clock or time.monotonic
+    budget_s = TRACK_RETRY_BUDGET_S if budget_s is None else budget_s
     rc, text = runner(cmd, cwd, label, env)
     if rc == 0:
         return 0
-    files = _track_timeout_only_files(text, rc)
-    named = {Path(f).as_posix() for f in selected}
-    if not files or not named or any(Path(f).as_posix() not in named for f in files):
-        return rc
-    todo = []
-    for f in files:
-        hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
-        if hit is None:
+    todo, extras = [], []
+    if whole:
+        found = _track_whole_timeout_only(text, rc)
+        if not found:
             return rc
-        todo.append((f, hit[0], hit[1]))
+        for name, files in found.items():
+            cands = [(p, v) for p, v in vitests
+                     if (read_json(Path(p) / "package.json") or {}).get("name") == name]
+            if len(cands) != 1 or any(not (Path(cands[0][0]) / f).is_file() for f in files) \
+                    or not _track_vitest_shape_ok(_track_script_test(cands[0][0])):
+                return rc
+            todo += [(f, cands[0][0], cands[0][1]) for f in files]
+            extras += [(c, cands[0][0]) for c in _track_pkg_extra_steps(cands[0][0])]
+    else:
+        files = _track_timeout_only_files(text, rc)
+        named = {Path(f).as_posix() for f in selected}
+        if not files or not named or any(Path(f).as_posix() not in named for f in files):
+            return rc
+        for f in files:
+            hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
+            if hit is None:
+                return rc
+            todo.append((f, hit[0], hit[1]))
+
+    def emit(line):
+        say(line)
+        if log:
+            log(line)
     if not _TRACK_RETRY_RULE_SHOWN:
         _TRACK_RETRY_RULE_SHOWN.append(1)
         say(f"retry rule: {TRACK_RETRY_RULE}")
-    say(f"timeout deaths only — re-running {len(todo)} file(s) alone: {', '.join(f for f, _p, _v in todo)}")
+    emit(f"timeout deaths only — re-running {len(todo)} file(s) alone, one at a time, within {budget_s:g} s total "
+         f"({load()}): {', '.join(f for f, _p, _v in todo)}")
+    t0 = clock()
     for f, pkg, vbin in todo:
-        r, _t = runner(" ".join([shlex.quote(vbin), "run", shlex.quote(f)]), pkg, f"retry alone ({f})", env)
+        left = budget_s - (clock() - t0)
+        if left <= 0:
+            emit(f"retry budget of {budget_s:g} s used up before {f} — the merge fails")
+            return 1
+        t1 = clock()
+        r, _t = runner(" ".join([shlex.quote(vbin), "run", "--maxWorkers=1", shlex.quote(f)]), pkg,
+                       f"retry alone ({f})", env, timeout=left)
+        verdict = "pass" if r == 0 else f"FAIL (exit {r}" + (", time bound hit)" if r == 124 else ")")
+        emit(f"retry alone {f}: {verdict} in {clock() - t1:.1f} s ({load()})")
         if r != 0:
-            say(f"retry of {f} failed (exit {r}) — the merge fails")
+            emit(f"retry of {f} failed — the merge fails")
             return r
-    say(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
+    for c, pkg in extras:
+        left = budget_s - (clock() - t0)
+        if left <= 0:
+            emit(f"retry budget of {budget_s:g} s used up before `{c}` — the merge fails")
+            return 1
+        r, _t = runner(c, pkg, f"after the reruns ({Path(pkg).name}: {c})", env, timeout=left)
+        emit(f"{c}: {'pass' if r == 0 else f'FAIL (exit {r})'}")
+        if r != 0:
+            return r
+    emit(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
     return 0
 
 
@@ -17467,6 +17621,19 @@ def _track_run_dir(code):
 
 def _track_record_path(code, tid):
     return _track_run_dir(code) / f"{tid}.json"
+
+
+def _track_merge_log_writer(code, tid):
+    """T-1601: appends one line per call to the merge log of `tid` — $PRDT_HOME/run/track-merge-logs/<key>/<T-NNN>.log
+    (tooling-owned, outside the repo). Never raises: a log that cannot be written must not fail a merge."""
+    def write(line):
+        try:
+            home = prdt_home()
+            state_append(home, home / "run" / "track-merge-logs" / _track_run_dir(code).name / f"{tid}.log",
+                         f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {line}\n", mode=0o644)
+        except OSError:
+            pass
+    return write
 
 
 def _track_record_write(code, tid, branch, base):
@@ -18605,11 +18772,15 @@ def cmd_track_merge(args):
                     _track_die(f"the setup step failed on the merged tree — {base} is unchanged; "
                                + _track_setup_recovery(tid, branch, wt, setup, args.base))
         tenv, trace_dir = _track_trace_env(wt)
+        merge_log = _track_merge_log_writer(code, tid)
         ran_rel = []    # test files the relevant run ran (a whole run's set is whatever the trace shows)
         if whole:
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
                          "track.test" if explicit else "--full" if full else lane_note)
-            rc = _track_run(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv)
+            # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
+            rc = _track_run_retrying(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv,
+                                     vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
+                                     whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log)
             ran = f"tests `{test}`"
         else:
             if lane_note:
@@ -18666,7 +18837,7 @@ def cmd_track_merge(args):
                     for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
                         # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
                         rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
-                                                  selected=named)
+                                                  selected=named, log=merge_log)
                               if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
                         if rc != 0:
                             break
@@ -19227,6 +19398,79 @@ def cmd_dispatch_wait(args):
         axes = measure() or axes
 
 
+DISPATCH_ID_PERSONA = {"designer": "des", "developer": "dev", "qa": "qa", "po": "po"}
+
+
+def cmd_dispatch_ctx(args):
+    """`prdt dispatch ctx <T-NNN> [--persona P]` (T-1599) — the `[ctx]` line for
+    one EXISTING ticket, so the PO never types slug or prd_path: `ticket`,
+    `slug` (the ticket's `slug:`), `prd_path` (the ticket's product + that
+    product's open version), a fresh `dispatch_id` (`d-<ver>-t<id>-<persona><n>`,
+    n = 1 + the highest already in schedule.jsonl), `user_lang` (~/.prdt/user-lang),
+    `change_meta.stage` and `acceptance` (the ticket's `## acceptance` bullets).
+    `goal`, `change_meta.files` / `user_facing` / `risk_flags` and `wiki_refs`
+    are left for the PO. Read-only; an id with no ticket file exits 1."""
+    import prdt_lanes as pl
+    tid = (getattr(args, "ticket", None) or "").strip()
+    if not SCHEDULE_ID_RE.match(tid):
+        sys.exit("prdt dispatch ctx: give a ticket id — `prdt dispatch ctx T-NNN`")
+    root = find_project_root()
+    if not root:
+        sys.exit("prdt dispatch ctx: no prdt project here (no .prdt/po-state.json up the tree)")
+    hits = [(r, pth) for r, pth, _pr in pl.scan_tickets(root) if pth.stem == tid]
+    if not hits:
+        sys.exit(f"prdt dispatch ctx: no ticket file {tid}.md in this project — `prdt schedule` lists the open ones")
+    if len(hits) > 1:
+        sys.exit(f"prdt dispatch ctx: {tid} has {len(hits)} ticket files: " + ", ".join(r["path"] for r, _ in hits))
+    row, tpath = hits[0]
+    parts = Path(row["path"]).parts
+    product = parts[1] if len(parts) > 2 and parts[0] == "docs" and parts[2] == "tickets" else None
+    prods = pl.project_products(root)
+    line = None
+    if product is not None:
+        line = product if prods and product != prods[0] else None
+    else:
+        line, _v = pl.split_line_id(row.get("version"))
+    st = pl.read_json(Path(root) / ".prdt" / "po-state.json") or {}
+    _stage, vid, _checks = pl.line_state(st, line)
+    ver = pl.split_line_id(vid)[1] if vid else None
+    if not ver:
+        fv = pl.split_line_id(row.get("version"))[1] or ""
+        fv = fv.split("/")[-1]
+        ver = fv if re.match(r"\Av[0-9]+\.[0-9]+\Z", fv) else None
+    if not ver:
+        sys.exit(f"prdt dispatch ctx: no open version for {tid}'s product in .prdt/po-state.json")
+    prd_path = (f"docs/{product}/prd/PRD.md#{ver}" if product
+                else f"docs/prd/PRD.md#{(line + '/') if line else ''}{ver}")
+    persona = getattr(args, "persona", None) or (row.get("assignee") if row.get("assignee") in ("designer", "developer", "qa") else "developer")
+    stem = "d-" + ver.replace(".", "") + "-" + tid.lower().replace("-", "") + "-" + DISPATCH_ID_PERSONA.get(persona, "dev")
+    used = 0
+    rows, _bad = read_schedule_log(root)
+    for r in rows:
+        m = re.match(re.escape(stem) + r"([0-9]+)\Z", str(r.get("dispatch_id") or ""))
+        if m:
+            used = max(used, int(m.group(1)))
+    try:
+        text = tpath.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    acc, inside = [], False
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            inside = ln[3:].strip().lower().startswith("acceptance")
+            continue
+        if inside and re.match(r"\A- \S", ln):
+            acc.append(ln[2:].strip())
+    fm, _body = pl.parse_frontmatter(tpath)
+    stage = fm.get("stage") if isinstance(fm.get("stage"), str) and fm.get("stage") else (_stage or "")
+    ctx = {"ticket": tid, "slug": row.get("slug") or "", "goal": "",
+           "change_meta": {"files": [], "user_facing": False, "risk_flags": [], "stage": stage},
+           "acceptance": acc, "wiki_refs": [], "user_lang": stored_user_lang() or "en",
+           "prd_path": prd_path, "dispatch_id": f"{stem}{used + 1}"}
+    print("[ctx] " + json.dumps(ctx, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def cmd_dispatch(args):
     """`prdt dispatch ls [--json] [--all]` — markers under
     `<PRDT_HOME>/run/dispatches/` across every project, each with the state the
@@ -19235,9 +19479,12 @@ def cmd_dispatch(args):
         return cmd_dispatch_caps(args)
     if args.action == "wait":
         return cmd_dispatch_wait(args)
+    if args.action == "ctx":
+        return cmd_dispatch_ctx(args)
     if args.action != "ls":
         sys.exit("usage: prdt dispatch ls [--json] [--all] | prdt dispatch caps | "
-                 "prdt dispatch wait [--persona P] [--timeout S] [--interval S]")
+                 "prdt dispatch wait [--persona P] [--timeout S] [--interval S] | "
+                 "prdt dispatch ctx <T-NNN> [--persona P]")
     d = prdt_home() / "run" / "dispatches"
     now = datetime.now(timezone.utc)
     rows, unreadable = [], []
@@ -19548,12 +19795,20 @@ def _ctx_from_prompt(prompt):
 
 
 def schedule_ticket_for_ctx(ctx, tickets):
-    """(ticket_id, source) for a dispatch's `[ctx]`: the ticket whose md `slug`
+    """(ticket_id, source) for a dispatch's `[ctx]`: `[ctx].ticket` (T-1599) →
+    the ticket whose md `slug`
     equals `[ctx].slug` (an open one first, then the highest id) → else a
     `T-NNN` token in dispatch_id · goal · slug (the marker's old heuristic) →
     else (None, None). Twin of prdt-post-dispatch.sh's ticket_from_ctx()."""
     if not isinstance(ctx, dict):
         return None, None
+    # T-1599: `[ctx].ticket` names the ticket (the gate denied an id with no
+    # ticket file before spawn) — it wins, as in ticket_from_ctx().
+    tk = ctx.get("ticket")
+    if isinstance(tk, str) and SCHEDULE_ID_RE.match(tk):
+        return tk, "ticket"
+    if tk == "none":
+        return "none", "ticket"   # explicit ticketless stage ritual — recorded, not guessed
     slug = ctx.get("slug")
     if isinstance(slug, str) and slug.strip():
         hits = [(r["status"] == "open", _ticket_num_key(t), t) for t, (r, _p) in tickets.items()
@@ -19723,7 +19978,8 @@ def _lane_gate_warning(lanes, ticket):
         return None
     parts = "; ".join(f"lane {safe_label(str(ln['name']))} next "
                       + " ".join(_safe_ids(ln["next"])) for ln in idle)
-    return (f"[prdt dispatch gate] outside the lanes: this dispatch sends {_safe_ids([ticket])[0]}, "
+    sent = "ticket none" if ticket == "none" else f"sends {_safe_ids([ticket])[0]}"
+    return (f"[prdt dispatch gate] outside the lanes: this dispatch {sent}, "
             f"which is in no lane, while a lane has work to do and nothing running ({parts}). "
             f"Warning only, this dispatch proceeds (T-765).")
 
@@ -26532,8 +26788,10 @@ def main():
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
                                         "gives it (live · phantom · stale · stopped); caps — every gate axis "
                                         "with value · cap · source · remedy (T-893); wait — block until "
-                                        "every cap over now clears, exit 0 naming them (T-1272); read-only")
-    p.add_argument("action", choices=("ls", "caps", "wait"))
+                                        "every cap over now clears, exit 0 naming them (T-1272); ctx <T-NNN> — the "
+                                        "filled `[ctx]` line for that ticket (T-1599); read-only")
+    p.add_argument("action", choices=("ls", "caps", "wait", "ctx"))
+    p.add_argument("ticket", nargs="?", help="ctx (T-1599): the ticket id whose filled `[ctx]` line to print")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--all", action="store_true", help="include stopped markers")
     p.add_argument("--timeout", type=float, default=None,

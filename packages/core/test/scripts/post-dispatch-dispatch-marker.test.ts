@@ -424,6 +424,25 @@ describe('T-682 slice 3 — the ticket id at SubagentStart (no [ctx] in that eve
     expect(readMarker(prdtHome, 'agent-none').stopped_at).toBeDefined()
   })
 
+  test('T-1599: `[ctx].ticket` wins over a slug that names another ticket and over every token heuristic', () => {
+    const d = path.join(root, 'docs', 'tickets', 'v1.10')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, 'T-700.md'), '---\nid: T-700\nslug: other-thing\nstatus: open\n---\n')
+    const transcript = writeTranscript([
+      { toolUse: 'toolu_t1', ctx: { ticket: 'T-1581', slug: 'other-thing', goal: 'T-111', dispatch_id: 'd-T222-x' } },
+      { toolUse: 'toolu_t2', ctx: { ticket: 'not-an-id', slug: 'other-thing', goal: 'g', dispatch_id: 'd-nomatch' } },
+    ])
+    for (const a of ['agent-t1', 'agent-t2']) expectSilent(subagentStart({ agentId: a, transcriptPath: transcript }))
+    expect(readMarker(prdtHome, 'agent-t1').ticket_id).toBe('T-1581')
+    expect(readMarker(prdtHome, 'agent-t2').ticket_id).toBe('T-700') // a malformed ticket value falls back to the slug
+  })
+
+  test('T-1599: `[ctx].ticket` "none" is recorded as `none` on the marker, never guessed from tokens', () => {
+    const transcript = writeTranscript([{ toolUse: 'toolu_n1', ctx: { ticket: 'none', slug: 's', goal: 'T-111', dispatch_id: 'd-T222-x' } }])
+    expectSilent(subagentStart({ agentId: 'agent-n1', transcriptPath: transcript }))
+    expect(readMarker(prdtHome, 'agent-n1').ticket_id).toBe('none')
+  })
+
   test('heuristic order and F9 boundaries: dispatch_id (hyphen-less) > goal > slug; "GPT-4" is not T-4; "t444" is not a ticket', () => {
     const transcript = writeTranscript([
       { toolUse: 'toolu_1', ctx: { slug: 's', goal: 'T-111: unrelated', dispatch_id: 'd-T222-x' } },
