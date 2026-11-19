@@ -601,11 +601,11 @@ describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-151
     expect(t).toMatch(/^total 1\/4 = lanes 1\/4 · impl 1\/3$/m)
   })
 
-  test('a 자투리 record alone (no gate record, no table): no lane mode — rank list kept, 자투리 + 기본 rows, `records`', () => {
+  test('a 자투리 record alone (no gate record, no table): no lane mode — rank list kept, 기본 + 자투리 rows, `records`', () => {
     writePrd([])
     jat(); chosenAndRest()
     const s = sched()
-    expect(s.lanes.map((l: any) => [l.name, l.done, l.total])).toEqual([['자투리', 1, 2], ['기본', 1, 2]])
+    expect(s.lanes.map((l: any) => [l.name, l.done, l.total])).toEqual([['기본', 1, 2], ['자투리', 1, 2]])
     expect(s.lanes_from).toBe('records')
     const t = run(['schedule']).out
     expect(t).toMatch(/^lane 자투리 1\/2 — 자투리 record, no gate lane in v0\.1$/m)

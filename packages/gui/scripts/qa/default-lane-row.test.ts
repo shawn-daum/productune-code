@@ -61,6 +61,17 @@ describe('T-1513: 기본 — one row, three surfaces', () => {
     expect(viewerRows(p)).toEqual([['기본', '2/4']])
   })
 
+  it('0 records + a 자투리 record (T-1608): 기본 then 자투리 on schedule, statusline ko/en and viewer', () => {
+    const p = project(false, '[T-2]')
+    const sch = schedule(p).split('\n').filter((l) => /^lane (기본|자투리) /.test(l)).map((l) => l.split(' ')[1])
+    expect(sch).toEqual(['기본', '자투리'])
+    const sl = (env: NodeJS.ProcessEnv) => execFileSync('bash', [STATUSLINE], { input: JSON.stringify({ workspace: { current_dir: p.root } }), encoding: 'utf8', env }).replace(OSC8_RE, '$1')
+    const names = (o: string) => o.split('\n').filter((l) => /^(레인|lane): /.test(l)).map((l) => /^(?:레인|lane): (\S+)/.exec(l)![1])
+    expect(names(sl(p.env))).toEqual(['기본', '자투리'])
+    expect(names(sl({ ...p.env, PRDT_LANG: 'en' }))).toEqual(['기본', '자투리'])
+    expect(viewerRows(p).map((r) => r[0])).toEqual(['기본', '자투리'])
+  })
+
   it('schedule keeps the rank list (not lane mode) and adds only the one lane line', () => {
     const out = schedule(project())
     expect(out).toMatch(/^critical path/m)

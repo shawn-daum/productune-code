@@ -1557,7 +1557,9 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
         lane = _lane_new(LANE_DEFAULT_NAME, None, True, version, besteffort=True)
         lane["default"] = True
         _lane_fill(lane, rest, tickets, in_flight, pos)
-        lanes.append(lane)
+        # T-1608: 자투리 is always last — 기본 goes before it
+        at = next((i for i, x in enumerate(lanes) if x["name"] == LANE_BESTEFFORT_NAME and not x.get("default")), len(lanes))
+        lanes.insert(at, lane)
     _name_lanes(lanes)
     return lanes
 

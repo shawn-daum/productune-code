@@ -82,7 +82,7 @@ describe.skipIf(!PYTHON3)('T-1608 lane names', () => {
 
   test('0 lane records, 자투리 record → 기본 / 자투리', () => {
     ticket('T-001'); ticket('T-002'); jatturi('T-003', '[T-002]')
-    expect(names()).toEqual(['자투리', '기본'].sort((a, b) => (a === '자투리' ? 0 : 1) - (b === '자투리' ? 0 : 1)))
+    expect(names()).toEqual(['기본', '자투리'])
   })
 
   test('1 lane record, no 자투리 → the lane is 기본 (not 레인1), schedule head is 기본', () => {
