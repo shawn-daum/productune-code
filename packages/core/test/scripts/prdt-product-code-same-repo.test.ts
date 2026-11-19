@@ -265,6 +265,28 @@ describe('T-1529: a worktree or a second clone of another product\'s repo is tha
       }, T)
     }
 
+    test('a symlinked last segment: `<p>.git` is taken off the literal path, not its realpath (QA r5)', () => {
+      const p = sandbox()
+      const { own, ho, webSha } = twoRepos(p)
+      // URL = <b>/S/foo; S/foo -> T/bar (plain dir); S/foo.git -> home's origin; T/bar.git = web's own origin
+      const S = path.join(p.base, 'S'), T2 = path.join(p.base, 'T')
+      fs.mkdirSync(S); fs.mkdirSync(path.join(T2, 'bar'), { recursive: true })
+      fs.symlinkSync(path.join(T2, 'bar'), path.join(S, 'foo'))
+      fs.symlinkSync(ho, path.join(S, 'foo.git'))
+      fs.renameSync(path.join(p.base, 'web-origin.git'), path.join(T2, 'bar.git'))
+      git(p, own, 'remote', 'set-url', 'origin', path.join(S, 'foo'))
+      const main0 = git(p, p.base, '--git-dir', ho, 'rev-parse', 'main')
+      expect(git(p, own, 'ls-remote', 'origin', 'refs/heads/main')).toContain(main0)   // git opens home's origin
+      deployDecision(p, 'web', 'T-9', webSha)
+      const err = codeDirErr(p, 'web')
+      expect(err).toContain('both push to')
+      const r = cli(p, ['deploy', 'push', 'T-9'])
+      expect(r.code).not.toBe(0)
+      expect(r.out + r.err).toContain('is not a deploy destination of its own')
+      expect(git(p, p.base, '--git-dir', ho, 'rev-parse', 'main')).toBe(main0)
+      expect(git(p, p.base, '--git-dir', ho, 'tag')).toBe('v1.0')
+    }, T)
+
     test('home origin `<path>` and web origin `<path>.git` are one destination', () => {
       const p = sandbox()
       const { code, own, ho } = twoRepos(p)

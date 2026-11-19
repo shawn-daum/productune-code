@@ -1315,8 +1315,9 @@ def _norm_remote_url(u, base):
     """T-1529: a remote URL as one comparable key — scheme, `user@`, port, a trailing `/` and a `.git` / `.GIT`
     suffix dropped, host and path lower-cased (GitHub · GitLab paths are case-insensitive), scp form `host:path`
     and `host:/path` read as `host/path` (git's rule: a `:` before any `/` is ssh, whatever is on disk); a local
-    path (or `file://`) as `file:` + its real path (relative to `base`, the repo it is configured in). None for an
-    empty URL."""
+    path (or `file://`) as `file:` + that path joined to `base` (the repo it is configured in), a trailing `/`
+    stripped and nothing else: NOT realpath'd — git appends `.git` etc. to the literal path, so a symlinked last
+    segment must reach `_local_git_common_dir` as written. None for an empty URL."""
     u = (u or "").strip()
     if not u:
         return None
@@ -1330,7 +1331,7 @@ def _norm_remote_url(u, base):
         host, path = scp.group(1).lower(), scp.group(2)
     else:
         local = m.group(2) if m else u
-        p = os.path.realpath(os.path.join(str(base), os.path.expanduser(local))).rstrip("/")
+        p = os.path.join(str(base), os.path.expanduser(local)).rstrip("/") or "/"
         return "file:" + p
     path = path.strip("/").lower()
     path = path[:-4] if path.endswith(".git") else path
