@@ -1173,9 +1173,8 @@ def shipped_folder(path, base):
 
 def deny_shipped(hit, how):
     vdir, v, shipped, dep_rel = hit
-    # Placeholder wording (designer `inject-edit` owns it, design D1).
     msg = (f"[prdt shipped-folder guard] denied {how}: {vdir} is {v}, already shipped ({dep_rel} `deployed:` {shipped}); "
-           f"a shipped version folder takes no new ticket. ")
+           f"a shipped version folder takes no new ticket or move. ")
     if is_worker:
         msg += "Next: return `blocked` naming this write; the PO picks the folder."
     else:
