@@ -706,7 +706,8 @@ describe('prdt deploy remote, product tag, own main push (T-1581)', () => {
     p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'legacy' },
       products: [{ name: 'home2', deploy: { remote: 'nope' } }] }) + '\n')
     p.put('docs/home2/prd/PRD.md', '# PRD\n')
-    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { id: 'T-8' }))   // move the decision away from T-9
+    fs.rmSync(path.join(p.root, 'docs/home/tickets/v1.2/T-9.md'))   // move the decision away from T-9 (T-1529: one id, one file)
+    p.put('docs/home/tickets/v1.2/T-8.md', dec(p.dev, { id: 'T-8' }))
     p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
     p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
     const r = cli(p, ['deploy', 'push', 'T-9'])

@@ -874,8 +874,9 @@ def ship_entry_gate(proot, tid):
     the check `prdt deploy merge|push|promote` itself runs) — else None. The product is the decision's folder
     (the CLI's `deploy_decision_product`, T-1581), never the command text (T-1597 = A). No CLI with
     `prdt deploy` → None (that command cannot run either). T-1529: the check failing — no single ticket `tid`
-    in a version folder, a `deploy` config the CLI refuses (`deploy_config` error, an added product's unusable
-    `code.dir` included), a read error — → (None, why): the guard denies naming it, never opens."""
+    in a version folder, the id under two products (`ticket_product`), a `deploy` config the CLI refuses
+    (`deploy_config` error: an added product's `code.dir` that is not its own repo's toplevel, a config product
+    name that is not a product key), a read error — → (None, why): the guard denies naming it, never opens."""
     mod = _cli_module()
     if mod is None:
         return None
@@ -886,6 +887,10 @@ def ship_entry_gate(proot, tid):
         if len(found) != 1:
             return (None, f"{len(found) or 'no'} ticket{'s' if len(found) > 1 else ''} {tid} in a version folder of "
                           f"this project's products (the deploy check reads exactly one)")
+        tp = getattr(mod, "ticket_product", None)   # T-1529: an id under two products — the command refuses it
+        tperr = tp(root, tid) if tp else None
+        if isinstance(tperr, tuple) and len(tperr) == 2 and tperr[1]:
+            return (None, tperr[1])
         path = found[0][0]
         prod = mod.deploy_decision_product(root, path)
         err = mod.deploy_config(root, prod)["error"]

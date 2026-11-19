@@ -276,9 +276,16 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     expect(reason(bash('prdt deploy merge T-8'))).toContain('the deploy check could not pass — no ticket T-8 in a version folder')
     decision('v1.2', 'deploy', { id: 'T-9', product: 'home2' })
     put('docs/_shared/wiki/log.md', '# Log\n- 2026-11-18 home2/v1.2 readiness N/A-skip\n')
-    fs.mkdirSync(path.join(root, 'h2'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'h2', 'web'), { recursive: true })
     put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: { dir: 'h2' } }] }))
+    // T-1529 (QA d-v117-t1529-qa1): a folder that is not the toplevel of its own git repo is refused
+    expect(reason(bash('prdt deploy push T-9'))).toContain('the deploy config is refused: `code.dir` `h2` in .prdt/config.json `products[home2]` is not the top folder of its own git repository')
+    expect(spawnSync('git', ['init', '-q', path.join(root, 'h2')]).status).toBe(0)
     expect(bash('prdt deploy push T-9')).toBe('')   // its own code repo folder: passes
+    put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: { dir: 'h2/web' } }] }))
+    expect(reason(bash('prdt deploy push T-9'))).toContain('is not the top folder of its own git repository (git climbs to the repo at ')
+    put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'Home2', code: { dir: 'h2' } }] }))
+    expect(reason(bash('prdt deploy push T-9'))).toContain('names `Home2`, not a product key')
     for (const [dir, fact] of [['../h2', '`code.dir` ../h2 in .prdt/config.json `products[home2]` is not a folder name inside the project'],
       [sb, 'is not a folder name inside the project'], ['nope', '`code.dir` `nope` in .prdt/config.json `products[home2]` is not a folder of the project']]) {
       put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: { dir: dir } }] }))

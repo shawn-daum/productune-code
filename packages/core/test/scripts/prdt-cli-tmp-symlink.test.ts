@@ -68,7 +68,7 @@ const ROWS: Row[] = [
 hook = W / "proj" / "hook"
 os.chmod(hook, 0o755)
 m.require_root = lambda: W / "proj"
-m.prepush_status = lambda root: {"state": "unverified", "path": hook, "executable": True,
+m.prepush_status = lambda root, *a, **k: {"state": "unverified", "path": hook, "executable": True,
                                  "hooks_path": None, "current": False, "mentions": False}
 m.cmd_attest(types.SimpleNamespace(reason="read the hook body", blocks_main="yes", hotfix_escape="yes"))`,
   },
@@ -77,7 +77,7 @@ m.cmd_attest(types.SimpleNamespace(reason="read the hook body", blocks_main="yes
     target: 'proj/hooks/pre-push',
     tmps: ['proj/hooks/pre-push.tmp'],
     call: `
-m.prepush_status = lambda root: {"state": "missing", "path": W / "proj" / "hooks" / "pre-push",
+m.prepush_status = lambda root, *a, **k: {"state": "missing", "path": W / "proj" / "hooks" / "pre-push",
                                  "hooks_path": None, "current": False, "mentions": False,
                                  "executable": False}
 r = m.ensure_prepush_hook(W / "proj")

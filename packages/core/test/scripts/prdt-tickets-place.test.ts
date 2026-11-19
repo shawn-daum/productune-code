@@ -93,6 +93,8 @@ describe('prdt tickets --place (T-1497)', () => {
     p.put('docs/arc/prd/PRD.md', '# PRD\n')
     p.put('docs/arc/tickets/v1.6/T-8.md', '---\nid: T-8\nslug: dep\ntype: decision\nstatus: done\nassignee: user\nplace: deploy\ncreated: 2026-11-13\n---\n\n## outcome\n\n사용자 「배포해」\nNotes: arc/docs/RELEASES.md#v1.6\n')
     p.put('code/docs/RELEASES.md', '# Releases\n\n## v1.6 — x\n')
+    fs.mkdirSync(path.join(p.root, 'arc'), { recursive: true })
+    expect(spawnSync('git', ['init', '-q', path.join(p.root, 'arc')]).status).toBe(0)   // T-1529: code.dir = its own repo's toplevel
     const miss = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json'])
     expect(miss.code).toBe(1)
     expect(JSON.parse(miss.out)).toMatchObject({ ok: false, missing: 'no-section', ticket: 'T-8', dir: 'docs/arc/tickets/v1.6',

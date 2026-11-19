@@ -1311,12 +1311,38 @@ def product_code_root(root, product=None):
     return code_root(root)
 
 
-def product_code_dir_error(root, product=None, need_dir=True):
-    """T-1529: a refusal line when an added product's config entry SETS `code` but `product_code_root` cannot use
-    it — `code` not an object, a `code.dir` `_safe_code_dir` rejects (empty, absolute, `..`) or, with `need_dir`,
-    a folder that is not there — else None. `product_code_root` reads the project (first product's) repo for
-    those, so a deploy check refuses instead (QA d-v1164-t1528-qa1). No `code` / no `code.dir` = the product
-    shares the project code repo (T-1528), not an error; the first product is never judged here."""
+def code_repo_identity(d):
+    """T-1529: the identity of the git repo folder `d` sits in — the real path of `git rev-parse --show-toplevel`
+    run there (git climbs to the enclosing repo, so two folders of one repo are one identity), else the real path
+    of `d` itself (not a repo, git unable to run). Compare repos by this, never by `d`'s own path."""
+    rc, out = _target_git(d, ["rev-parse", "--show-toplevel"], 10) if Path(d).is_dir() else (None, "")
+    top = (out.strip() if rc == 0 else "") or str(d)
+    try:
+        st = os.stat(top)   # the folder on disk: a symlink or another letter case of one folder is one identity
+        return ("inode", st.st_dev, st.st_ino)
+    except OSError:
+        return ("path", os.path.realpath(top))
+
+
+def _is_repo_toplevel(d):
+    """True when folder `d` is the top folder of its own git repo (`git -C d rev-parse --show-toplevel` is `d`,
+    compared as the same folder on disk — symlinks and a case-insensitive volume included)."""
+    rc, out = _target_git(d, ["rev-parse", "--show-toplevel"], 10)
+    top = out.strip() if rc == 0 else ""
+    try:
+        return bool(top) and os.path.samefile(top, d)
+    except OSError:
+        return False
+
+
+def product_code_dir_error(root, product=None):
+    """T-1529: a refusal line when an added product's config entry SETS `code` but it is not a code repo of its
+    own — `code` not an object, a `code.dir` `_safe_code_dir` rejects (empty, absolute, `..`), the project folder
+    itself (`.`), a folder that is not there, one whose real path leaves the project (a symlink out), or one that
+    is not the toplevel of its own git repo (git would climb to the enclosing repo: `docs`, `.prdt`, a subfolder
+    of another product's repo — QA d-v117-t1529-qa1) — else None. `product_code_root` would read the wrong repo
+    for those, so every per-product check refuses instead (QA d-v1164-t1528-qa1). No `code` / no `code.dir` = the
+    product shares the project code repo (T-1528), not an error; the first product is never judged here."""
     prods = project_products(root)
     if not product or not prods or product == prods[0]:
         return None
@@ -1339,17 +1365,29 @@ def product_code_dir_error(root, product=None, need_dir=True):
     if d is None:
         return (f"`code.dir` {safe_label(str(c.get('dir')))} in {where} is not a folder name inside the project "
                 f"(empty, absolute or `..`)")
-    if need_dir and not (Path(root) / d).is_dir():
-        return f"`code.dir` `{safe_label(d)}` in {where} is not a folder of the project"
+    lab = safe_label(d)
+    if os.path.normpath(d) == ".":
+        return f"`code.dir` `{lab}` in {where} is the project folder itself, not a code repo of its own"
+    full = Path(root) / d
+    if not full.is_dir():
+        return f"`code.dir` `{lab}` in {where} is not a folder of the project"
+    real, proot = os.path.realpath(full), os.path.realpath(root)
+    if not real.startswith(proot.rstrip(os.sep) + os.sep):
+        return f"`code.dir` `{lab}` in {where} resolves outside the project ({safe_label(real)})"
+    if not _is_repo_toplevel(full):
+        rc, out = _target_git(full, ["rev-parse", "--show-toplevel"], 10)
+        top = out.strip() if rc == 0 else ""
+        enc = f"git climbs to the repo at {safe_label(top)}" if top else "it is in no git repository"
+        return f"`code.dir` `{lab}` in {where} is not the top folder of its own git repository ({enc})"
     return None
 
 
 def product_code_repos(root):
     """T-1529: every product's code repo once — [(products, code root)] in product order, the first product's
     repo (`code_root`) first. Products sharing a repo (an added product without `code.dir`, or one pointing at
-    the same folder) are listed together under it; an added product whose `code` `product_code_dir_error`
+    the same git toplevel, `code_repo_identity`) are listed together under it; an added product whose `code` `product_code_dir_error`
     refuses is left out (doctor's `deploy config` line names it). Legacy layout → [([], code_root)]."""
-    out, seen = [([], code_root(root))], {os.path.realpath(code_root(root)): 0}
+    out, seen = [([], code_root(root))], {code_repo_identity(code_root(root)): 0}
     prods = project_products(root)
     if prods:
         out[0][0].append(prods[0])
@@ -1357,7 +1395,7 @@ def product_code_repos(root):
         if product_code_dir_error(root, p):
             continue
         c = product_code_root(root, p)
-        k = os.path.realpath(c)
+        k = code_repo_identity(c)   # T-1529: one repo = one git toplevel, whatever folder names it
         if k in seen:
             out[seen[k]][0].append(p)
         else:
@@ -1367,19 +1405,31 @@ def product_code_repos(root):
 
 
 def ticket_product(root, tid):
-    """T-1529: the product whose `docs/<product>/tickets/` holds ticket `tid` (`<tid>.md` or `<tid>-*.md`),
-    else None (legacy layout, or not found)."""
+    """T-1529: (product, None) — the product whose `docs/<product>/tickets/` holds ticket `tid` (`<tid>.md` or
+    `<tid>-*.md`, any folder) — (None, None) when none does (legacy layout, or not found), (None, refusal line
+    naming every file) when more than one product does (a stray copy would pick a repo by product order —
+    QA d-v117-t1529-qa1)."""
+    hits = {}
     for p in project_products(root):
         d = Path(root) / "docs" / p / "tickets"
-        if d.is_dir() and (any(d.rglob(f"{tid}.md")) or any(d.rglob(f"{tid}-*.md"))):
-            return p
-    return None
+        if d.is_dir():
+            fs_ = sorted(set(d.rglob(f"{tid}.md")) | set(d.rglob(f"{tid}-*.md")))
+            if fs_:
+                hits[p] = fs_
+    if len(hits) > 1:
+        files = ", ".join(docs_rel(root, f) for fl in hits.values() for f in fl)
+        return None, (f"ticket {tid} is found under {len(hits)} products ({', '.join(hits)}): {files} — "
+                      f"one id names one ticket; rename or remove the stray file")
+    return (next(iter(hits)) if hits else None), None
 
 
 def ticket_code_root(root, tid):
     """T-1529: (code root of ticket `tid`'s product, None) | (None, refusal line) — the repo a track or a cloud
-    test of that ticket runs in. A ticket of the first product, or one not found, → `code_root`."""
-    p = ticket_product(root, tid)
+    test of that ticket runs in. A ticket of the first product, or one not found, → `code_root`; an id under two
+    products, or a product whose `code.dir` is refused, → the refusal."""
+    p, err = ticket_product(root, tid)
+    if err:
+        return None, err
     err = product_code_dir_error(root, p) if p else None
     if err:
         return None, f"{tid} belongs to product {p}, whose {err}"
@@ -6540,7 +6590,7 @@ def place_decision_check(root, place, version_id):
     # T-1528: the RELEASES.md of the version's own product (`<p>/v…` → p's code.dir), never always the first's
     rel_root = product_code_root(root, split_line_id(version_id)[0])
     # T-1529: a `code.dir` product_code_root cannot use reads the first product's repo — refuse, never fall back
-    cerr = product_code_dir_error(root, split_line_id(version_id)[0], need_dir=False) if place == "deploy" else None
+    cerr = product_code_dir_error(root, split_line_id(version_id)[0]) if place == "deploy" else None
     if cerr:
         return {"ok": False, "place": place, "version": version_id, "missing": "code-dir", "ticket": None,
                 "status": None, "dir": rel, "fact": cerr}
@@ -6708,8 +6758,10 @@ def deploy_config(root, product=None):
                        if isinstance(e, dict) and e.get("name") == product), {})
         where = f".prdt/config.json `{key}[{product}]`"
     out = {"remote": "origin", "explicit": False, "vercel": None, "where": where, "error": None}
-    # T-1529: an added product whose `code.dir` cannot be used would deploy from the first product's repo
-    cerr = product_code_dir_error(root, product)
+    # T-1529: an added product whose `code.dir` cannot be used would deploy from the first product's repo; a
+    # config entry whose name is not a product key leaves its product on that repo too
+    cerr = config_product_name_error(root) if prods else None
+    cerr = cerr or product_code_dir_error(root, product)
     if cerr:
         out["error"] = cerr
         return out
@@ -6769,23 +6821,47 @@ def deploy_decision_product(root, path):
 
 def deploy_tag(root, version):
     """The version tag name of a deploy decision folder `version` (`v1.2`, or `<product>/v1.2` for an added
-    product): `<product>/vX` when that product's code repo (real path) is also another product's of this
-    project, else `vX`. The first product keeps `vX` (contracts/git.md; design §2.1)."""
+    product): `<product>/vX` when that product's code repo (its git toplevel, `code_repo_identity` — T-1529:
+    a folder inside another product's repo is that repo) is also another product's of this project, else `vX`.
+    The first product keeps `vX` (contracts/git.md; design §2.1)."""
     prod, bare = split_line_id(version)
     prods = project_products(root)
     if not prod or not prods or prod == prods[0] or prod not in prods:
         return bare
-    mine = os.path.realpath(product_code_root(root, prod))
-    if any(os.path.realpath(product_code_root(root, p)) == mine for p in prods if p != prod):
+    mine = code_repo_identity(product_code_root(root, prod))
+    if any(code_repo_identity(product_code_root(root, p)) == mine for p in prods if p != prod):
         return f"{prod}/{bare}"
     return bare
 
 
 def deploy_config_warnings(root):
-    """`prdt doctor`: one line per product whose `deploy` object `prdt deploy` would refuse (design §2.1)."""
+    """`prdt doctor`: one line per product whose `deploy` object `prdt deploy` would refuse (design §2.1) — a
+    refusal every product shares (a config product name that is not a product key, T-1529) once."""
     prods = project_products(root) or [None]
-    return [f"deploy: {dc['error']} — `prdt deploy` refuses it until fixed"
-            for dc in (deploy_config(root, p) for p in prods) if dc["error"]]
+    out = []
+    for dc in (deploy_config(root, p) for p in prods):
+        line = f"deploy: {dc['error']} — `prdt deploy` refuses it until fixed" if dc["error"] else None
+        if line and line not in out:
+            out.append(line)
+    return out
+
+
+def config_product_name_error(root):
+    """T-1529: a refusal line when `.prdt/config.json` `products[]` (pre-v1.14 `lines`) names a product whose
+    string `name` is not a product key (kebab-case, never `v<digit>…` or `backlog`) — e.g. `Home2` — else None.
+    `project_products` skips such an entry, so its `code` / `deploy` would silently not apply to the `docs/home2/`
+    product it was meant for: that product would deploy from the first product's repo (QA d-v117-t1529-qa1)."""
+    cfg = read_json(Path(root) / ".prdt" / "config.json")
+    if not isinstance(cfg, dict):
+        return None
+    key = _products_key(cfg)
+    ents = cfg.get(key)
+    bad = [e["name"] for e in (ents if isinstance(ents, list) else [])
+           if isinstance(e, dict) and isinstance(e.get("name"), str) and not LINE_NAME_RE.match(e["name"])]
+    if not bad:
+        return None
+    return (f".prdt/config.json `{key}` names {', '.join(f'`{safe_label(n)}`' for n in bad)}, not a product key "
+            f"(kebab-case, never `v<digit>…` or `backlog`) — its `code` / `deploy` reach no product")
 
 
 def _target_tag_on_remote(root, product, croot, tag):
@@ -20185,6 +20261,9 @@ def cmd_deploy_promote(args):
         _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
     if len(found) > 1:
         _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    _tp, tperr = ticket_product(root, tid)   # T-1529: an id under two products is refused, never guessed
+    if tperr:
+        _ship_die(act, f"{tperr} — nothing sent")
     path, fm = found[0]
     dprod = deploy_decision_product(root, path)
     remote, rerr = deploy_remote(root, dprod)
@@ -20274,6 +20353,9 @@ def cmd_deploy_ship(args):
         _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
     if len(found) > 1:
         _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    _tp, tperr = ticket_product(root, tid)   # T-1529: an id under two products is refused, never guessed
+    if tperr:
+        _ship_die(act, f"{tperr} — nothing sent")
     _path, fm = found[0]
     # T-1581: the decision's product → its deploy remote, resolved before anything else reads a remote
     dprod = deploy_decision_product(root, _path)
