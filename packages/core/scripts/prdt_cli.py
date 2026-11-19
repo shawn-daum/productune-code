@@ -24193,18 +24193,23 @@ def _rd_claim(ev, key):
     home = prdt_home()
     if not home.is_dir():
         return False
-    fd, _bad = state_open_dir(home, ("run", "rule-draft", sid), create=True)
-    if fd is None:
-        return False
     name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    # T-1493: the once-mark goes through state_append (link-refusing, O_APPEND). Each caller appends its own
+    # nonce line; the file's first line names the one winner, so of N parallel callers exactly one is True.
+    nonce = os.urandom(12).hex()
     try:
-        nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        os.close(nfd)
-        return True
-    except OSError:
+        state_append(home, home / "run" / "rule-draft" / sid / name, nonce + "\n", mode=0o600)
+        fd, _bad = state_open_dir(home, ("run", "rule-draft", sid), create=False)
+        if fd is None:
+            return False
+        try:
+            rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        finally:
+            os.close(fd)
+        with os.fdopen(rfd, "r", encoding="utf-8") as f:
+            return f.readline().strip() == nonce
+    except (OSError, StateLinkError):
         return False
-    finally:
-        os.close(fd)
 
 
 def _rd_touched(ti, tool):
