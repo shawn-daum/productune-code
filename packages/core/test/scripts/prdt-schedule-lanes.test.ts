@@ -570,7 +570,7 @@ describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-151
     expect(t).toMatch(/^기본 0\/2 \| next T-011 \(developer\)$/m)
     expect(t).toMatch(/^자투리 1\/2 \| next T-021 \(developer\)$/m)
     expect(t).toMatch(/^warning: 레인 미배정 1 open ticket\(s\).*T-030/m)
-    expect(t).toMatch(/^total 2\/6 = lanes 1\/4 \+ 레인 미배정 2 · impl 2\/5$/m)
+    expect(t).toMatch(/^total 2\/6 = lanes 1\/4 \+ 레인 미배정 1 \+ 1 done outside the lanes · impl 2\/5$/m) // T-1608: 레인 미배정 = the warning's open count; the done T-031 in no lane is named apart
     expect(t).not.toContain('T-020')
   })
 
@@ -584,7 +584,7 @@ describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-151
     expect(t).not.toMatch(/^자투리 /m)
     expect(t).toMatch(/^기본 0\/2 \| next T-011 \(developer\)$/m)
     expect(t).toMatch(/^warning: 레인 미배정 2 open ticket\(s\).*T-021 T-030/m)
-    expect(t).toMatch(/^total 2\/6 = lanes 0\/2 \+ 레인 미배정 4 · impl 2\/5$/m) // T-1608: the remainder (4) counts the 2 done tickets in no lane beside the 2 open ones
+    expect(t).toMatch(/^total 2\/6 = lanes 0\/2 \+ 레인 미배정 2 \+ 2 done outside the lanes · impl 2\/5$/m) // T-1608: 레인 미배정 2 = the warning's count; the 2 done tickets in no lane are named apart
   })
 
   test('a 자투리 record and nothing outside: no 레인 미배정 warning', () => {

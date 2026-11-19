@@ -2660,6 +2660,21 @@ function ticketButtonAttrs(id) {
  * No gate lanes → one default line holding every ticket of the version.
  */
 function homeScope(data, currentTickets) {
+  const html = homeScopeBody(data, currentTickets)
+  const warn = homeUnassigned(data, currentTickets)
+  return warn ? html.replace(/<\/div>$/, `${warn}</div>`) : html
+}
+
+/** T-1608: the 레인 미배정 warning — the schedule's own `unassigned` ids (open, in no lane, not in 자투리), each a ticket button. */
+function homeUnassigned(data, currentTickets) {
+  const open = new Set(currentTickets.map((t) => t.frontmatter.id))
+  const ids = (Array.isArray(data.schedule?.unassigned) ? data.schedule.unassigned : []).filter((id) => open.has(id))
+  if (ids.length === 0) return ''
+  const btn = (id) => `<span class="mono sc-btn" ${ticketButtonAttrs(id)}>${escapeHtml(id)}</span>`
+  return `<p class="e-note e-warn" data-lane-unassigned>${escapeHtml(HOME.unassigned(ids.length))} · ${ids.map(btn).join(' ')} · ${escapeHtml(HOME.unassignedHint)}</p>`
+}
+
+function homeScopeBody(data, currentTickets) {
   const grouped = laneGroups(data)
   if (grouped) return homeLaneScope(data, currentTickets, grouped)
   const openItems = data.prd.openItems || []
@@ -3335,6 +3350,7 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .sqs { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
 .sqs .stage-sq { cursor: pointer; }
 .e-note { font-size: 11px; color: var(--text-quaternary); margin: var(--space-10) 0 0; }
+.e-warn { color: var(--text-secondary); }
 .sc-waits-row { margin: var(--space-16) 0 0; padding: var(--space-16) 0 0; border-top: 1px solid var(--border-item); }
 .sc-waits-row .sc-waits { flex-direction: row; gap: var(--space-24); border-right: 0; padding-right: 0; }
 .sc-waits-row .sc-waits > div { flex: 1 1 0; min-width: 0; }

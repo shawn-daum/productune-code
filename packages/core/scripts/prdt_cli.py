@@ -19705,9 +19705,13 @@ def _render_lanes_schedule(s, lab, stage=None):
         print(f"lanes: from the PRD 합격선 table, no `lane:` record in {lab(s['version'])} — "
               f"write the records (build-entry step 4)")
     tot = s.get("totals") or {}
-    un_total = tot.get("total", 0) - sum(ln["total"] for ln in lanes)
+    # T-1608: 레인 미배정 = the warning's open tickets only; the remainder (done tickets in no lane) is its own plain term
+    rest = tot.get("total", 0) - sum(ln["total"] for ln in lanes)
+    un_n = len(unassigned)
+    rest_done = rest - un_n
     print(f"total {tot.get('done', 0)}/{tot.get('total', 0)} = lanes {sum(ln['done'] for ln in lanes)}/"
-          f"{sum(ln['total'] for ln in lanes)}" + (f" + 레인 미배정 {un_total}" if un_total > 0 and s.get("unassigned") else "")
+          f"{sum(ln['total'] for ln in lanes)}" + (f" + 레인 미배정 {un_n}" if un_n > 0 else "")
+          + (f" + {rest_done} done outside the lanes" if rest_done > 0 else "")
           + f" · impl {tot.get('impl_done', 0)}/{tot.get('impl_total', 0)}")
     blocked = [r for r in rows if r["state"] == "blocked" or (r["state"] == "po" and r["waits_on"])]
     if blocked:

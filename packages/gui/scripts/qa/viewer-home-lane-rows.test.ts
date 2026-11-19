@@ -72,7 +72,8 @@ describe('with lane records', () => {
   })
 
   it('the loose ticket is a note line, lane records are no work and no square', () => {
-    // T-1608: no 기본 bucket and no note line — the loose open ticket is the 「레인 미배정」 warning (prdt schedule · statusline · doctor); the viewer does not show it yet
+    // T-1608: no 기본 bucket and no note line — the loose open ticket is the 「레인 미배정」 warning, shown on the viewer home like prdt schedule · statusline
+    expect(html).toMatch(/<p class="e-note e-warn" data-lane-unassigned>레인 미배정 1 · <span class="mono sc-btn" data-detail-kind="ticket" data-detail-id="T-90"/)
     expect(scope).not.toContain('기본 0/1')
     expect(scope).not.toContain('레인 기록에 없는 열린 티켓')
     expect(scope).not.toContain('T-201')

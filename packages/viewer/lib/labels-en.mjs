@@ -69,6 +69,8 @@ const HOME = {
   scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
   laneNo: (n) => `레인${n}`,
   laneEnd: 'Done ✓',
+  unassigned: (n) => `unassigned ${n}`, // T-1608: same words as the statusline `lane.unassigned`
+  unassignedHint: 'Put each in a lane record or the 자투리 record',
   jatturi: '자투리', // the lane name prdt_lanes.LANE_BESTEFFORT_NAME gives it (data, not translated)
   jatturiNote: 'Tickets that do not block the gate',
   scopeSub: (n) => `${n} PRD items this version`,
@@ -264,7 +266,7 @@ const IDLE = {
   prdDetail: (lastClosed) => `${lastClosed ? `The finished ${lastClosed} is in the list on the left. ` : ''}An in-progress section appears once a new version starts.`,
   prdSideLabel: 'No section in progress',
   lastHead: (version) => `Finished version ${version} · progress at completion`,
-  lastLane: (name) => `Lane ${name}`,
+  lastLane: (name) => name, // T-1608: a lane name is data (기본 · 레인N · 자투리), not prefixed
   lastGatePass: 'Gate passed',
   lastGateOpen: 'Gate not passed',
   lastDetail: (backlog) => `${backlog > 0 ? `${backlog} backlog ticket${backlog === 1 ? ' is' : 's are'} waiting. ` : ''}Once a new version starts, this screen shows that version's progress.`,

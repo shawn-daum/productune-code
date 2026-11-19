@@ -698,7 +698,7 @@ export const INSTALL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
  * re-derived in JS. Any failure (or a dependency cycle) is `{critical_path: [], cp_length: 0, rows: []}`.
  */
 export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
-  const none = { critical_path: [], cp_length: 0, rows: [] }
+  const none = { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
   if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return none
   const code = 'import sys,json\nsys.path.insert(0,sys.argv[3])\nimport prdt_lanes as m\nprint(json.dumps(m.compute_schedule(sys.argv[1], line=sys.argv[2] or None), ensure_ascii=False))'
   try {
@@ -712,11 +712,12 @@ export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(
 
 /** The schedule JSON → the fields the viewer keeps (pure; exported for the test). */
 export function scheduleFacts(s) {
-  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, rows: [] }
+  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
   const strs = (a) => (Array.isArray(a) ? a.map(String) : [])
   return {
     critical_path: strs(s.critical_path),
     cp_length: Number(s.cp_length) || 0,
+    unassigned: strs(s.unassigned), // T-1608: open tickets in no lane (레인 미배정), the one computation's ids
     rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
   }
 }

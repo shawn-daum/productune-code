@@ -45,6 +45,12 @@ describe('T-1415: scope block, one line per lane', () => {
   const root = project()
   const data = collectAll(root)
   const html = page(data)
+  it('T-1608: T-4 (open, in no lane) is the 레인 미배정 warning with a ticket button; the done T-6 is not named', () => {
+    const w = /<p class="e-note e-warn" data-lane-unassigned>([^]*?)<\/p>/.exec(html)?.[1] ?? ''
+    expect(w).toContain('레인 미배정 1')
+    expect(w).toContain('data-detail-kind="ticket" data-detail-id="T-4"')
+    expect(w).not.toContain('T-6')
+  })
   const scope = /<div class="sc-e">[\s\S]*?<\/div><\/div><\/div>/.exec(html)![0]
   const rows = [...scope.matchAll(/<div class="e-row"><span class="e-lab" title="([^"]*)">[^<]*<\/span><span class="e-sq">(.*?)<\/span><span class="mono e-n">(\d+\/\d+)<\/span><\/div>/g)].map((m) => ({ name: m[1], sq: [...m[2].matchAll(/data-detail-id="([^"]+)"/g)].map((x) => x[1]), n: m[3] }))
 

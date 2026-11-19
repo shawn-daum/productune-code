@@ -104,6 +104,8 @@ const HOME = {
   scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
   laneNo: (n) => `레인${n}`,
   laneEnd: '끝 ✓',
+  unassigned: (n) => `레인 미배정 ${n}`, // T-1608: same words as the statusline `lane.unassigned`
+  unassignedHint: '레인 기록이나 자투리 기록에 넣어야 해요',
   jatturi: '자투리',
   jatturiNote: '합격선을 막지 않는 티켓',
   scopeSub: (n) => `이번 버전 PRD ${n}항목`,
@@ -371,7 +373,7 @@ const IDLE = {
   prdSideLabel: '진행 중인 섹션 없음',
   // T-1256: the last closed version's progress as at close, shown while the product is idle.
   lastHead: (version) => `완료한 버전 ${version} · 완료 시점 진행 상황`,
-  lastLane: (name) => `레인 ${name}`,
+  lastLane: (name) => name, // T-1608: the lane name already says 레인 (기본 · 레인N · 자투리)
   lastGatePass: '합격선 통과',
   lastGateOpen: '합격선 미통과',
   // T-1376 A: the sentence under the last-version block (homeDetail stays for a product with no closed version).
