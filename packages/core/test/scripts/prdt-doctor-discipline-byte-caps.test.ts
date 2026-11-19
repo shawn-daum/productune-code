@@ -65,12 +65,15 @@ let machineHome: string
 let projectDir: string
 
 /** Pads `path` (already existing, real content) to exactly `budget + delta` bytes. */
-function padTo(filePath: string, budget: number, delta: number, fill = 'x') {
+function padTo(filePath: string, budget: number, delta: number, fill = 'x', lineBytes = 0) {
   const data = fs.readFileSync(filePath, 'utf8')
   const cur = Buffer.byteLength(data, 'utf8')
   const target = budget + delta
   if (target < cur) throw new Error(`${filePath} is already ${cur} B, past target ${target} B — pick a bigger budget/delta`)
-  fs.writeFileSync(filePath, data + fill.repeat(target - cur))
+  let pad = fill.repeat(target - cur)
+  // lineBytes > 0: a newline every lineBytes bytes, same total (single-byte fill only)
+  if (lineBytes > 0) pad = pad.replace(new RegExp(`(.{${lineBytes - 1}}).`, 'g'), '$1\n')
+  fs.writeFileSync(filePath, data + pad)
 }
 
 type Run = { raw: string; violations: number; warnings: string[] }
@@ -151,7 +154,11 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
   describe('po/habit.md — its OWN budget, independent of worker_habit_bytes', () => {
     test(`fires at ${PO_HABIT_BYTES + 1} B`, () => {
       const base = doctor().violations
-      padTo(path.join(disciplineDir, 'po', 'habit.md'), PO_HABIT_BYTES, 1)
+      // T-1413: po/habit.md now sits ~10 KB under its budget; padding that gap as
+      // ONE line would also trip the delivery check (a line larger than a part is
+      // withheld) — a second, separate violation. Pad in short lines so only the
+      // byte cap under test moves.
+      padTo(path.join(disciplineDir, 'po', 'habit.md'), PO_HABIT_BYTES, 1, 'x', 100)
       const r = doctor()
       expect(r.warnings.some((w) => w.includes('po/habit.md is') && w.includes("CAPS['po_habit_bytes']"))).toBe(true)
       expect(r.violations).toBe(base + 1)

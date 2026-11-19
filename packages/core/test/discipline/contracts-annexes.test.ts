@@ -54,12 +54,22 @@ const ANNEXES: readonly string[] = fs
   .sort()
 const annex = (n: string) => read(path.join(ANNEX_DIR, `${n}.md`))
 const POINTER_RE = /`contracts\/([a-z-]+)\.md`/g
+// T-1413 (3f411fa0): clauses moved from contracts.md and po/habit.md into
+// `discipline/moments/<m>.md` — the frame a hook renders at the moment the act
+// happens (its `hot_for` sections ride the session start instead). A pin
+// follows its rule there; an annex pointed at only from a moment is reachable.
+const MOMENT_DIR = path.join(DISC, 'moments')
+const MOMENTS = Object.fromEntries(
+  fs.readdirSync(MOMENT_DIR).filter((f) => f.endsWith('.md')).map((f) => [f.replace(/\.md$/, ''), read(path.join(MOMENT_DIR, f))]),
+) as Record<string, string>
+const moment = (m: string) => MOMENTS[m] ?? ''
+const POINTING_TEXT = [CONTRACTS, ...Object.values(MOMENTS)].join('\n')
 
 describe('contracts annexes — every pointer resolves, every annex is pointed at', () => {
-  test('the annex dir and contracts.md name the same set — no orphan file, no unregistered annex', () => {
+  test('the annex dir and contracts.md + the moment files name the same set — no orphan file, no unregistered annex', () => {
     expect(ANNEXES.length).toBeGreaterThan(0)
-    const registered = [...new Set([...CONTRACTS.matchAll(POINTER_RE)].map((m) => m[1]))].sort()
-    expect(registered, 'annex files on disk vs `contracts/<name>.md` pointers in contracts.md').toEqual([...ANNEXES])
+    const registered = [...new Set([...POINTING_TEXT.matchAll(POINTER_RE)].map((m) => m[1]))].sort()
+    expect(registered, 'annex files on disk vs `contracts/<name>.md` pointers in contracts.md + moments/').toEqual([...ANNEXES])
   })
 
   test('every `contracts/<name>.md` pointer in contracts.md and the four habits resolves to a file', () => {
@@ -70,8 +80,8 @@ describe('contracts annexes — every pointer resolves, every annex is pointed a
     for (const n of seen) expect(fs.existsSync(path.join(ANNEX_DIR, `${n}.md`)), `dead pointer contracts/${n}.md`).toBe(true)
   })
 
-  test('every annex is reachable from contracts.md itself — no orphan cold document', () => {
-    for (const n of ANNEXES) expect(CONTRACTS, `contracts.md never points at contracts/${n}.md`).toContain(`\`contracts/${n}.md\``)
+  test('every annex is reachable from contracts.md or a moment file — no orphan cold document', () => {
+    for (const n of ANNEXES) expect(POINTING_TEXT, `neither contracts.md nor a moment file points at contracts/${n}.md`).toContain(`\`contracts/${n}.md\``)
   })
 
   test('every annex declares name / section / when frontmatter, name matching the file', () => {
@@ -132,17 +142,10 @@ describe('what a persona needs before it can act stayed hot in contracts.md', ()
     // §Return: the QA pointer that replaces the extras line (the required keys
     // get their own line-scoped test below — T-613)
     'QA live/smoke extras: `contracts/return-envelope.md`',
-    // §Fixed paths: the read-FIRST duty
-    // (the validity-tag vocabulary is NOT here any more — see the designer-habit
-    // test below: it is spec-AUTHORING vocabulary and moved with the rest of it)
-    'read it FIRST, before touching that feature',
-    // §Tickets: the enum and the body shape
-    '`status` is the whole enum.',
-    // §DoD: the check itself
-    '- Not done until: build green · lint clean · typecheck clean · relevant tests green · acceptance verified against the ticket.',
     // §Git: residence + hard rule + every-commit rules + the consent gate (floor)
-    '`main` is the deploy branch, reached ONLY by promoting `dev → main`',
-    '**Hard rules**: never push `main` directly',
+    // (T-1413 3f411fa0 reworded the first two; the rule is the same)
+    '`main` = deploy branch, reached ONLY by promoting `dev → main`',
+    '- `main` direct push: never',
     '- Stage explicitly — never `git add .` / `git add -A`.',
     '- No push / promote-to-main / PR / force-push / tag push / destructive git without explicit user instruction.',
   ]
@@ -153,6 +156,24 @@ describe('what a persona needs before it can act stayed hot in contracts.md', ()
         protects: 'a persona needs this clause BEFORE it can act, so it stays in the injected hot text — moving it to an annex is the regression',
       }),
     )
+
+  // T-1413 (3f411fa0): the read-FIRST duty, the status enum and the DoD check
+  // moved from contracts.md into the `ticket` moment, whose `shared` · `done`
+  // sections ride every worker session start (hot_for) and whose frame reaches
+  // the PO when a ticket is written.
+  test('the ticket moment carries read-FIRST, the status enum and the DoD check, hot for every worker', () => {
+    const t = moment('ticket')
+    for (const h of [
+      'read it FIRST, before touching that feature',
+      '`status` is the whole enum.',
+      '- Done only with: build green · lint clean · typecheck clean · relevant tests green · acceptance verified against the ticket.',
+    ])
+      pin(t, h, {
+        file: 'discipline/moments/ticket.md',
+        protects: 'a worker needs this clause BEFORE it can act; it moved to the ticket moment whose sections ride the worker session start',
+      })
+    expect(t).toMatch(/^hot_for: \{shared: \[designer, developer, qa\], done: \[designer, developer, qa\]\}$/m)
+  })
 
   // T-613: pinned as four key literals scoped to the `- Required:` LINE, not as
   // one long sentence. The property is "all four keys with their caps are still
@@ -228,9 +249,12 @@ describe('po habit — Define entry and dispatch failure live in playbooks the h
   const pb = (n: string) => read(path.join(DISC, 'po', 'playbooks', `${n}.md`))
   const menu = read(path.join(DISC, 'po', 'playbooks', '_index.md'))
 
-  test('the habit names both playbooks (PO playbooks load only when the habit calls them by name)', () => {
-    expect(HABITS.po).toContain('Define entry loads the `define-entry` playbook — the direction fork there comes BEFORE any `prd-clarity` dispatch')
-    expect(HABITS.po).toContain('the `dispatch-failure` playbook')
+  // T-1413 (3f411fa0): the habit no longer names them; the moment that fires at
+  // the act does — stage entry names `define-entry`, a failed return names
+  // `dispatch-failure`.
+  test('the moments name both playbooks (PO playbooks load only when something calls them by name)', () => {
+    expect(moment('stage')).toContain('Define entry → `define-entry`; its direction fork comes BEFORE any `prd-clarity` dispatch')
+    expect(moment('return')).toContain('→ `dispatch-failure`')
     expect(menu).toMatch(/^\| define-entry \| /m)
     expect(menu).toMatch(/^\| dispatch-failure \| /m)
   })
@@ -258,9 +282,11 @@ describe('po habit — Define entry and dispatch failure live in playbooks the h
       expect(p).toContain(s)
       expect(HABITS.po).not.toContain(s)
     }
-    expect(HABITS.po).toMatch(/[Pp]robe with `prdt preflight <model>` before spawning at any floor above sonnet\./)
-    // recognition stays hot: the habit still says what a failed dispatch looks like
-    expect(HABITS.po).toContain('no valid envelope back (empty stdout · first char not `{` · tool-invocation error) or a safety refusal in place of the work — is PO-detected and PO-initiated')
+    // T-1413: the probe moved to the dispatch moment (its Skill section is hot for po)
+    expect(moment('dispatch')).toContain('- Floor above sonnet → `prdt preflight <model>` before spawning.')
+    expect(moment('dispatch')).toMatch(/^hot_for: \{skill: \[po\]/m)
+    // recognition: the return moment says what a failed dispatch looks like
+    expect(moment('return')).toContain('- No valid envelope (empty stdout · first char other than `{` · tool-invocation error) or a safety refusal in place of the work → `dispatch-failure` (second opening: quota kill); you detect and start it.')
   })
 
   test('the release-notes rule moved to the retro playbook; patch-cycle points there, not at the habit', () => {
@@ -272,10 +298,13 @@ describe('po habit — Define entry and dispatch failure live in playbooks the h
   })
 
   test('recognition-teaching rules stayed in the resident layer (fact--discipline-editing)', () => {
-    expect(HABITS.po).toContain('- Stage regression = a decision-reversal event, not a lifecycle path.')
-    expect(HABITS.po).toContain('- **Deploy IS ship.**')
-    expect(HABITS.po).toContain('- The starting `version` is fixed at project init — preserve it.')
-    expect(HABITS.po).toContain('- Ship patch loop (in-ship, pre-close)')
+    // T-1413 (3f411fa0) reworded; Deploy IS ship moved to the git moment (Think
+    // hot for po), the fixed starting version to the stage moment
+    expect(HABITS.po).toContain('- Stage regression = decision-reversal event, not a lifecycle path.')
+    expect(moment('git')).toContain('- Deploy IS ship: deploy-shaped request')
+    expect(moment('git')).toMatch(/^hot_for: \{think: \[po\]\}$/m)
+    expect(moment('stage')).toContain('`version` = fixed at project init')
+    expect(HABITS.po).toContain('- Ship patch loop (in ship, pre-close)')
   })
 })
 
@@ -308,8 +337,9 @@ describe('worker habits point at the annex where their own act needs it', () => 
     const row = annex('fixed-paths').split('\n').find((l) => l.startsWith('|') && l.includes('`docs/_shared/features/<feature>.md`'))!
     pinAbsent(row, '`(vX~', { file: 'discipline/contracts/fixed-paths.md (the Fixed paths feature-spec row)', protects: 'no dual text — authoring vocabulary lives at the authoring site only' })
   })
-  test('po habit: isolation triggers pointer', () => {
-    expect(HABITS.po).toContain('Worktree isolation only on the 3 contract triggers, through `prdt track` (`contracts/git.md`)')
+  // T-1413 (3f411fa0): moved to the git moment, whose Think section is hot for po
+  test('po: isolation triggers pointer (git moment)', () => {
+    expect(moment('git')).toContain('- Worktree isolation only on the 3 contract triggers, via `prdt track` (`contracts/git.md`)')
   })
 })
 

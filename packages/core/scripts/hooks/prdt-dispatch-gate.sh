@@ -849,14 +849,14 @@ for ln in lines[end + 1:]:
     if keep:
         out.append(ln.rstrip())
 text = "\n".join(out).strip("\n")
-if not text.strip():
-    sys.exit(1)
 try:
     rows = [ln for ln in open(menu, encoding="utf-8").read().split("\n") if ln.startswith("|")]
 except OSError:
     rows = []
+if not text.strip() and not rows:
+    sys.exit(1)
 if rows:
-    text += "\n\nprdt-%s playbook menu:\n%s" % (persona, "\n".join(rows))
+    text = ((text + "\n\n") if text.strip() else "") + "prdt-%s playbook menu:\n%s" % (persona, "\n".join(rows))
 b = text.encode("utf-8")
 if len(b) > 12000:
     text = b[:12000].decode("utf-8", "ignore") + "\n… (cut; the rest: %s)" % path

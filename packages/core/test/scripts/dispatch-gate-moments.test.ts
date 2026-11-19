@@ -368,3 +368,33 @@ describe('T-1555 B: a rule-text designer dispatch needs `### 확인`', () => {
     expect(h.updatedInput.model).toBe('opus')
   })
 })
+
+describe('T-1413: a dispatch frame whose every section the PO already carries still brings the menu', () => {
+  const ALL_HOT = `---
+moment: dispatch
+persona: po
+event: PostToolUse · PreToolUse (backstop)
+hook: prdt-user-prompt.sh · prdt-dispatch-gate.sh
+fires_on: "Bash \`prdt tickets new\`"
+hot_for: {think: [po]}
+---
+## Think
+- HOT-FOR-PO-LINE
+`
+  test('the deny carries the dispatched persona menu rows alone, and marks', () => {
+    const home = makeHome({ 'dispatch.md': ALL_HOT })
+    const d = hso(run(home, { cwd: makeProject(), sid: 's-t1413a', model: 'opus' }))
+    expect(d.permissionDecision).toBe('deny')
+    const r = d.permissionDecisionReason as string
+    expect(r).toContain('prdt-developer playbook menu:\n| playbook |')
+    expect(r).toContain('| plan-first |')
+    expect(r).not.toContain('HOT-FOR-PO-LINE')
+    expect(fs.existsSync(path.join(home, 'run', 'moments', 's-t1413a', 'dispatch'))).toBe(true)
+  })
+  test('no menu rows and an all-hot body → no frame, no deny, no mark', () => {
+    const home = makeHome({ 'dispatch.md': ALL_HOT })
+    fs.writeFileSync(path.join(home, 'discipline', 'developer', 'playbooks', '_index.md'), '# no rows\n')
+    expect(hso(run(home, { cwd: makeProject(), sid: 's-t1413b', model: 'opus' })).permissionDecision).toBeUndefined()
+    expect(fs.existsSync(path.join(home, 'run', 'moments', 's-t1413b', 'dispatch'))).toBe(false)
+  })
+})

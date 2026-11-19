@@ -641,6 +641,20 @@ except Exception as e:
 if spliced:
     at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "contracts"), len(loaded))
     loaded[at:at] = spliced
+# T-1413 menus at the moment: in a project with a po-state (PRDT_SS_PO_STATE=1,
+# set by the bash wrapper from the session cwd), the po session start leaves out
+# the po menu when the stage moment parses clean (that frame carries the po rows)
+# and the three worker menus when the dispatch moment parses clean (that frame
+# carries them). No po-state, a moment fault, a moment with errors, or self-load:
+# every menu stays here, since no hook would render them.
+menus_at_moment = []
+if persona == "po" and mode in ("render", "plan") and os.environ.get("PRDT_SS_PO_STATE") == "1" and moments_error is None:
+    clean = {m["moment"] for m in moments if not m["errors"]}
+    if "stage" in clean:
+        menus_at_moment.append("po playbook menu")
+    if "dispatch" in clean:
+        menus_at_moment += [p + " playbook menu" for p in ("designer", "developer", "qa")]
+    loaded = [x for x in loaded if x[0] not in menus_at_moment]
 def heading(line):
     h = line[3:].strip() if line.startswith("## ") else ""
     for sep in (" — ", " - ", ":", " ("):
@@ -849,12 +863,19 @@ if mode == "plan":
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
                         "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
                         "sections": m["sections"]} for m in moments],
-           "moments_error": moments_error}
+           "moments_error": moments_error, "menus_at_moment": menus_at_moment}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):
     sys.stdout.write(rendered[part - 1])
 '
+
+# T-1413: does the session cwd sit in a prdt project (po-state)? Only there do
+# the stage / dispatch moments fire, so only there may the po menus leave the
+# session start. --plan measures from the shell cwd, a hook run from its event cwd.
+SS_PO_STATE=""
+[ -n "$(find_proj "${EVENT_CWD:-$PWD}")" ] && SS_PO_STATE=1
+export PRDT_SS_PO_STATE="$SS_PO_STATE"
 
 if [ -n "$PLAN_PERSONA" ]; then
   python3 -I -c "$PRDT_PARTS_PY" plan "$PLAN_PERSONA" "prdt-$PLAN_PERSONA" 1 "$SLOTS" \

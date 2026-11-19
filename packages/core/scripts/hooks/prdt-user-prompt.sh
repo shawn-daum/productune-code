@@ -893,10 +893,9 @@ def _moment_disc():
 
 
 def _moment_file(name):
-    """(persona list, body) of `moments/<name>.md` for PO, or None: absent,
-    unreadable, no frontmatter, `moment:` not naming the file, persona not po,
-    or nothing left once the sections session start already carries for po are
-    dropped."""
+    """Body of `moments/<name>.md` for PO, the sections session start already
+    carries for po dropped ('' when that leaves nothing), or None: absent,
+    unreadable, no frontmatter, `moment:` not naming the file, persona not po."""
     if not MOMENT_NAME_RE.match(name):
         return None
     path = os.path.join(_moment_disc(), "moments", name + ".md")
@@ -928,8 +927,29 @@ def _moment_file(name):
             skip = ln[3:].strip().lower() in hot
         if not skip:
             out.append(ln)
-    body = "\n".join(out).strip()
-    return body or None
+    # T-1413: a valid file whose every section po already carries is '' (its
+    # frame still carries the menu rows), never None
+    return "\n".join(out).strip()
+
+
+# T-1413: the menus the po session start leaves out (prdt-session-start.sh,
+# PRDT_PARTS_PY) ride these frames: stage → the po menu, dispatch → the three
+# worker menus. Rows only (lines opening with `|`), same form as the dispatch gate.
+MOMENT_MENUS = {"stage": ("po",), "dispatch": ("designer", "developer", "qa")}
+
+
+def _moment_menu_rows(name):
+    blocks = []
+    for p in MOMENT_MENUS.get(name, ()):
+        try:
+            with open(os.path.join(_moment_disc(), p, "playbooks", "_index.md"), "rb") as f:
+                rows = [ln.rstrip() for ln in f.read(MOMENT_READ_MAX).decode("utf-8", "replace").split("\n")
+                        if ln.startswith("|")]
+        except OSError:
+            continue
+        if rows:
+            blocks.append("prdt-%s playbook menu:\n%s" % (p, "\n".join(rows)))
+    return "\n\n".join(blocks)
 
 
 def _moment_dir(sid):
@@ -1220,6 +1240,10 @@ def moment_ctx(evname):
                             or MOMENT_RULE_BODY.search(tt)):
                         continue
                 body = _moment_file(name)
+                if body is None:
+                    continue
+                menu = _moment_menu_rows(name)
+                body = "\n\n".join(x for x in (body, menu) if x)
                 if not body:
                     continue
                 # stage re-arrives on every key change, so its mark only records
