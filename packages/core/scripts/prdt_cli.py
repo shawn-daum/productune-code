@@ -17239,10 +17239,9 @@ def _track_merge_log_writer(code, tid):
     (tooling-owned, outside the repo). Never raises: a log that cannot be written must not fail a merge."""
     def write(line):
         try:
-            d = prdt_home() / "run" / "track-merge-logs" / _track_run_dir(code).name
-            d.mkdir(parents=True, exist_ok=True)
-            with open(d / f"{tid}.log", "a", encoding="utf-8") as fh:
-                fh.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {line}\n")
+            home = prdt_home()
+            state_append(home, home / "run" / "track-merge-logs" / _track_run_dir(code).name / f"{tid}.log",
+                         f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {line}\n", mode=0o644)
         except OSError:
             pass
     return write
