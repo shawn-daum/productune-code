@@ -82,6 +82,9 @@ function unsanitizedCopy(): string {
   fs.writeFileSync(p, weak, { mode: 0o755 })
   // T-1015: labels come from the sibling catalog.
   fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt-messages.json'), path.join(dir, 'prdt-messages.json'))
+  // T-1561: ticket facts (lane rows, dec/req row) come from the sibling prdt_lanes.py; without
+  // it LISTING is None, those rows are absent and the control's row count no longer shows a leak.
+  fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_lanes.py'), path.join(dir, 'prdt_lanes.py'))
   return p
 }
 
