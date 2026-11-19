@@ -2666,8 +2666,8 @@ function homeScope(data, currentTickets) {
   const work = currentTickets.filter((t) => t.frontmatter.status === 'open' || t.frontmatter.status === 'done')
   const byId = new Map(work.map((t) => [t.frontmatter.id, t]))
   const lanes = Array.isArray(data.lanes) ? data.lanes : []
-  // T-1513: a version with no lane record and no 합격선 row arrives as one computed 「기본 레인」 — no fallback line here.
-  // T-1524: an empty lane list while the version has work = the lane read failed — one 기본 레인 over every ticket (the statusline's fallback, same d/t)
+  // T-1513: a version with no lane record and no 합격선 row arrives as one computed 「기본」 — no fallback line here.
+  // T-1524: an empty lane list while the version has work = the lane read failed — one 기본 over every ticket (the statusline's fallback, same d/t)
   const lines = lanes.length === 0 && work.length > 0
     ? [{ name: HOME.laneDefault, tickets: work, done: work.filter((t) => t.frontmatter.status === 'done').length, total: work.length }]
     : lanes.map((l) => ({ name: l.name, tickets: l.tickets.map((id) => byId.get(id)).filter(Boolean), done: l.done, total: l.total }))
@@ -2693,7 +2693,7 @@ function homeScope(data, currentTickets) {
 function laneGroups(data) {
   const graph = buildLaneGraph({ lanes: Array.isArray(data.lanes) ? data.lanes : [] })
   if (graph.lanes.length === 0 || graph.lanes.some((l) => l.no === null)) return null
-  const groups = graph.lanes.map((l) => ({ no: l.no, bundles: l.bundles.map((n) => ({ lane: n, finished: n.finished, current: n.current })), finished: l.bundles.every((n) => n.finished) }))
+  const groups = graph.lanes.map((l) => ({ no: l.no, name: l.name || '', bundles: l.bundles.map((n) => ({ lane: n, finished: n.finished, current: n.current })), finished: l.bundles.every((n) => n.finished) }))
   return { groups, extras: graph.besteffort, bundleCount: graph.lanes.reduce((n, l) => n + l.bundles.length, 0) }
 }
 
@@ -2714,13 +2714,11 @@ function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
   }
   const laneRow = (g) => {
     const cells = g.bundles.map((b) => box(b.lane, b.finished ? 'bd-done' : b.current ? 'bd-active' : 'bd-queued', b.finished)).join('<span class="lr-ar" aria-hidden="true">→</span>')
-    return `<div class="lr${g.finished ? ' lr-done' : ''}" data-lane-no="${g.no}"><div class="lr-h"><span class="lr-l">${HOME.laneNo(g.no)}</span>${g.finished ? `<span class="lr-end">${HOME.laneEnd}</span>` : ''}</div><div class="lr-b${g.bundles.length === 1 ? ' lr-b1' : ''}">${cells}</div></div>`
+    return `<div class="lr${g.finished ? ' lr-done' : ''}" data-lane-no="${g.no}"><div class="lr-h"><span class="lr-l">${escapeHtml(g.name || HOME.laneNo(g.no))}</span>${g.finished ? `<span class="lr-end">${HOME.laneEnd}</span>` : ''}</div><div class="lr-b${g.bundles.length === 1 ? ' lr-b1' : ''}">${cells}</div></div>`
   }
   const jat = extras.find((l) => l.name === HOME.jatturi)
-  const dflt = extras.find((l) => l.name === HOME.laneDefault)
   const jatRow = jat ? `<div class="lr lr-j"><div class="lr-h"><span class="lr-l">${HOME.jatturi}</span></div><div class="lr-b lr-b1"><div class="bd bd-j"><div class="bd-h"><span class="bd-t">${HOME.jatturiNote}</span></div><div class="bd-f"><span class="sqs">${squares(jat)}</span><span class="bd-c">${jat.done}/${jat.total}</span></div></div></div></div>` : ''
-  const note = dflt && dflt.total > dflt.done ? `<p class="e-note">${HOME.defaultNote(dflt.done, dflt.total, dflt.total - dflt.done)}</p>` : ''
-  return `<div class="sc-e sc-lanes"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSubLanes(groups.length, bundleCount)}</span></div><div class="lrs">${groups.map(laneRow).join('')}${jatRow}</div>${note}</div>`
+  return `<div class="sc-e sc-lanes"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSubLanes(groups.length, bundleCount)}</span></div><div class="lrs">${groups.map(laneRow).join('')}${jatRow}</div></div>`
 }
 
 /** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call. */
@@ -2789,7 +2787,7 @@ function dgNode(b, p, nodeW, cls) {
 
 /** The dependency block's two SVGs (wide · stacked) from `buildLaneGraph`'s output; `cols` picks the container rule. */
 function laneDiagramSvg(graph, dgId) {
-  const rows = [...graph.lanes.map((l) => ({ label: l.no !== null ? HOME.depLane(l.no) : '', bundles: l.bundles })), ...graph.besteffort.map((n) => ({ label: n.name, bundles: [n] }))]
+  const rows = [...graph.lanes.map((l) => ({ label: l.no !== null ? l.name || HOME.depLane(l.no) : '', bundles: l.bundles })), ...graph.besteffort.map((n) => ({ label: n.name, bundles: [n] }))]
   const cols = Math.max(1, ...rows.map((r) => r.bundles.length))
   const cpBundles = new Set(graph.criticalPath.map((n) => n.bundle).filter(Boolean))
   // a step of the schedule's critical path from one bundle into the next (T-1502 in 묶음 4 → T-1529 in 묶음 6)

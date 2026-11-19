@@ -914,7 +914,7 @@ links = {}  # ticket_id -> resolved viewer link target (T-805), filled in as seg
 # import keeps python's bytecode cache (spawning the 20k-line `prdt` recompiled it on
 # every render). Read-only: nothing is written. A missing/stale module or any failure =
 # no lane rows (degrade silently). T-1330: read in every stage; a version with no gate
-# lane gets the module's own default 기본 레인 (T-1513) — no second computation here.
+# lane gets the module's own default 기본 (T-1513) — no second computation here.
 
 
 def read_lanes():
@@ -935,12 +935,16 @@ def read_lanes():
             sched = prdt_lanes.compute_schedule(root, tickets=tickets, line=ln)
             lanes = [x for x in (sched.get("lanes") if isinstance(sched.get("lanes"), list) else [])
                      if isinstance(x, dict)]
+            un = [t for t in (sched.get("unassigned") if isinstance(sched.get("unassigned"), list) else [])
+                  if isinstance(t, str) and TICKET_RE.match(t)]
         except Exception:
             continue
         out[ln] = lanes
+        unassigned_data[ln] = un
     return out
 
 
+unassigned_data = {}  # T-1608: {line: [open ticket ids in no lane]} — the 레인 미배정 row
 lane_data = read_lanes()
 
 
@@ -1020,8 +1024,10 @@ def fit(build, tail=""):
 
 def lane_name(lane):
     """R11: the 합격선 name whole (words included); the 자투리 lane's fixed label."""
-    if lane.get("_group") is True:   # T-1545: a lane record's row
-        return L("lane.no", n=lane["lane_no"])
+    if lane.get("_group") is True:   # T-1545: a lane record's row (T-1608: its computed name, 기본 or 레인N)
+        return lane.get("lane_name") or L("lane.no", n=lane["lane_no"])
+    if lane.get("unassigned") is True:   # T-1608
+        return L("lane.unassigned", n=int(lane.get("count") or 0))
     if lane.get("default") is True:
         return L("lane.default")
     return L("lane.besteffort") if lane.get("besteffort") is True else (clean(lane.get("name"), cap=10**6) or "?")
@@ -1033,6 +1039,17 @@ def lane_text(lane, cap):
     beside `working`), then blockers. `lane: NAME  d/t` is never cut; to fit
     `cap` the working ids fold 3 → 2 → 1 + `+N` → persona off → ids as `+N` →
     one blocker id + `+N` (kind kept) → `…` cut."""
+    if lane.get("unassigned") is True:   # T-1608: 레인 미배정 N | working … | ids (never a lane's d/t)
+        un_ids, work = _ids(lane.get("ids")), _ids(lane.get("working"))
+        bits = [lane_name(lane)]
+        if work:
+            bits.append(L("lane.work") + " " + " ".join(work))
+        shown, extra = collapse(un_ids, 3)
+        if shown:
+            bits.append(" ".join(shown) + (f" +{extra}" if extra else ""))
+        for t in work + shown:
+            links.setdefault(t, ticket_link_target(idx, t))
+        return clean(" | ".join(bits), cap=cap, bar=True)
     group = lane.get("_group") is True
     head = lane["_head"] if group else L("lane", name=lane_name(lane)) + "  "
     if not lane.get("linked"):
@@ -1130,15 +1147,16 @@ def group_lane_records(lanes):
                 parts.append(f"{nm} {cnt}")
             else:
                 parts.append(f"{short_bundle(nm)} {cnt}")
-        g["_head"] = L("lane.no", n=n) + " : " + " → ".join(parts)
+        g["lane_name"] = next((b.get("lane_name") for b in bs if isinstance(b.get("lane_name"), str) and b.get("lane_name")), None)
+        g["_head"] = lane_name(g) + " : " + " → ".join(parts)
     return out
 
 
 def lane_block(lanes, cap):
     """([finished entries], [(lane, text)]) for one product: T-1202 = B — every
-    finished gate lane (never 자투리 · 기본 레인) is an `NAME d/t` entry the product's FIRST
+    finished gate lane (never 자투리 · 기본) is an `NAME d/t` entry the product's FIRST
     row carries as `done lanes: …`, table order; then one row per other lane,
-    자투리 then 기본 레인 last (T-1514). The row cap (MAX_ROWS) counts these rows too (T-1330)."""
+    자투리 then 기본 last (T-1514). The row cap (MAX_ROWS) counts these rows too (T-1330)."""
     lanes = group_lane_records(lanes)
     done = [x for x in lanes if x.get("finished") is True and x.get("besteffort") is not True]
     ents = [clean(f"{lane_name(x)} {int(x.get('done') or 0)}/{int(x.get('total') or 0)}", cap=10**6) for x in done]
@@ -1191,24 +1209,29 @@ out_rows = []
 running_rows = set()  # T-1442: indexes of out_rows holding a running dispatch id
 
 
-def lanes_with_running(lanes, r):
+def lanes_with_running(lanes, r, un_ids=()):
     """T-1330: the product row has no `working` cell — every running dispatch of the
     product sits on a lane row. One no lane row holds (another version's ticket, a
-    finished lane, a lane read that failed) joins the 기본 레인 (T-1514: nobody placed
+    finished lane, a lane read that failed) joins the 기본 (T-1514: nobody placed
     it — never the user's 자투리), made when absent; a failed lane read leaves one
-    default 기본 레인 over the version's counts."""
+    default 기본 over the version's counts."""
     lanes = [dict(x) for x in lanes]
     if not lanes:
         lanes = [{"besteffort": True, "default": True, "linked": True, "done": r["vdone"], "total": r["vtotal"], "working": []}]
+    gated = any(x.get("besteffort") is not True for x in lanes)   # T-1608: with a gate lane there is no 기본 bucket
     held = {t for x in lanes if x.get("linked") and not (x.get("finished") is True and x.get("besteffort") is not True)
             for t in _ids(x.get("working"))}
     extra = [tid for tid, _ in running if line_of(tid) == r["line"] and tid not in held]
     if extra:
         be = next((x for x in lanes if x.get("default") is True), None)
-        if be is None:
+        if be is None and not gated:
             be = {"besteffort": True, "default": True, "linked": True, "done": 0, "total": 0, "working": []}
             lanes.append(be)
-        be["working"] = _ids(be.get("working")) + extra
+        if be is not None:
+            be["working"] = _ids(be.get("working")) + extra
+    if gated and (un_ids or extra):   # T-1608: 레인 미배정 row — a warning, never a lane's count
+        lanes.append({"besteffort": True, "unassigned": True, "linked": True, "ids": list(un_ids),
+                      "count": len(set(un_ids) | set(extra)), "working": extra})
     return lanes
 
 
@@ -1220,7 +1243,7 @@ for r in rows:
         lane_parts.append(([], []))
         continue
     try:
-        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r), lane_cap()))
+        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r, unassigned_data.get(r["line"], ())), lane_cap()))
     except Exception:
         lane_parts.append(lane_block(lanes_with_running([], r), lane_cap()))
 

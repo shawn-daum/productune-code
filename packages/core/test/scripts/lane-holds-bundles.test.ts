@@ -2,7 +2,7 @@
  * lane-holds-bundles.test.ts — T-1545 (T-1467 I3, design prd-hand-structures-to-records §4):
  * a lane record (`bundles: [ids]`, no `lane:`) holds bundle records in order. `compute_lanes` adds
  * lane_no · lane_pos · lane_record · current to the flat bundle list (C1: a later bundle's `next`
- * is empty until the one before it is done); lane records are no work (no 기본 레인, no total);
+ * is empty until the one before it is done); lane records are no work (no 기본, no total);
  * `prdt schedule` prints a block per lane and the statusline one row per lane; a version with no
  * lane record prints as before. Drives the REAL prdt CLI and statusline-prdt.sh.
  */
@@ -116,7 +116,7 @@ describe.skipIf(!PYTHON3)('lane record holds bundles (T-1545)', () => {
     expect(l[1].next).toEqual(['T-002', 'T-003'])
   })
 
-  test('(3) lane records are no work — not 기본 레인, not in totals, not schedule rows', () => {
+  test('(3) lane records are no work — not 기본, not in totals, not schedule rows', () => {
     plan()
     const s = lanesJson()
     expect(s.lanes.some((l: any) => l.default)).toBe(false)
@@ -150,7 +150,7 @@ describe.skipIf(!PYTHON3)('lane record holds bundles (T-1545)', () => {
       'lane 2',
       '  묶음 3 third 0/2 | next T-004 (developer)',
     ])
-    expect(out.join('\n')).not.toContain('기본 레인')
+    expect(out.join('\n')).not.toContain('기본')
   })
 
   test('(4) statusline: one row per lane — current bundle named, later bundle number + n/m, `다음` = current bundle head', () => {

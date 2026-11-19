@@ -257,19 +257,19 @@ describe('home fix round 1 (T-881 grill) — what a DOM-free test can pin; width
 
 describe('home scope: one line per lane, lane numbers only (T-1415, shape E)', () => {
   const scope = (tickets: ReturnType<typeof tk>[], lanes?: unknown[]) => /<div class="sc-e"><div class="cp-h">스코프[\s\S]*?<\/div><\/div>(?=<\/div>|<div class="cp-block">)/.exec(page(tickets, { lanes }).home)?.[0] ?? ''
-  it('no lane record and no 합격선 row (T-1513): the computed 「기본 레인」 draws one line holding every ticket (decisions included), n/m of that line', () => {
+  it('no lane record and no 합격선 row (T-1513): the computed 「기본」 draws one line holding every ticket (decisions included), n/m of that line', () => {
     const tickets = [tk({ id: 'T-1', status: 'done' }), tk({ id: 'T-2' }), tk({ id: 'T-3', type: 'decision' })]
-    const s = scope(tickets, [{ name: '기본 레인', besteffort: true, linked: true, done: 1, total: 3, tickets: ['T-1', 'T-2', 'T-3'] }])
+    const s = scope(tickets, [{ name: '기본', besteffort: true, linked: true, done: 1, total: 3, tickets: ['T-1', 'T-2', 'T-3'] }])
     expect([...s.matchAll(/class="e-row"/g)]).toHaveLength(1)
-    expect(s).toContain('기본 레인')
+    expect(s).toContain('기본')
     expect(s).toContain('1/3')
     expect(s).toContain('data-detail-id="T-3"')
   })
-  it('no lanes and no tickets draws no row — no 0/0 line (T-1513); a failed read with tickets draws one 기본 레인 row (T-1524)', () => {
+  it('no lanes and no tickets draws no row — no 0/0 line (T-1513); a failed read with tickets draws one 기본 row (T-1524)', () => {
     expect([...scope([]).matchAll(/class="e-row"/g)]).toHaveLength(0)
     const s = scope([tk({ id: 'T-1' })])
     expect([...s.matchAll(/class="e-row"/g)]).toHaveLength(1)
-    expect(s).toContain('title="기본 레인"')
+    expect(s).toContain('title="기본"')
   })
   it('drops the item rows, the 「PRD 항목 밖 티켓」 row, the decision note and every explanatory line', () => {
     const s = scope([tk({ id: 'T-1', prd_item: 'v1.12#a' }), tk({ id: 'T-2', prd_item: 'nope' }), tk({ id: 'T-3', type: 'decision' })])

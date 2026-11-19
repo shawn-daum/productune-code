@@ -14609,6 +14609,26 @@ def jatturi_lookalike_doctor_warnings(trows):
             for t, v in sorted(jatturi_lookalike_warnings(tickets), key=lambda x: _ticket_num_key(x[0]))]
 
 
+def lane_unassigned_doctor_warnings(root):
+    """T-1608: an open version ticket in no lane (a gate lane exists) and not in the 자투리 record —
+    named by id per product line, so a forgotten placement is never silent. Same computation as
+    `prdt schedule` (`unassigned`)."""
+    out = []
+    try:
+        lines = [None] + list(project_line_names(root))
+    except Exception:
+        lines = [None]
+    for ln in lines:
+        try:
+            s = compute_schedule(root, line=ln)
+        except Exception:
+            continue
+        for t in s.get("unassigned") or []:
+            out.append(f"lane: 레인 미배정 {safe_label(t)} ({safe_label(str(s.get('version')))}) — in no lane record "
+                       f"and not in the 자투리 record; put it in one")
+    return out
+
+
 def duplicate_ticket_id_warnings(tickets):
     """Standard doctor warnings — non-blocking, never a gate.
 
@@ -15709,7 +15729,7 @@ def _build_gate_met(root, line, ver_tickets, version):
     if gate:
         # T-1214 (C2): a 합격선 lane with no gate ticket can never finish — name it.
         # A lane record (T-1359) is its own gate ticket, so only table lanes reach this.
-        unlinked = [safe_label(str(ln["name"])) for ln in gate if not ln.get("linked")]
+        unlinked = [safe_label(str(ln.get("record_name") or ln["name"])) for ln in gate if not ln.get("linked")]   # T-1608: the PRD row's own name
         note = (f"stage: {version} 합격선 lane {', '.join(unlinked)} not linked (no gate path, or no "
                 f"{version} ticket names it) — Ship-entry signal not raised until it links") if unlinked else None
         met = all(ln["finished"] for ln in gate)
@@ -19608,7 +19628,7 @@ def _render_lane(ln, rows, lab, indent=""):
     queue (`next` / `ready`) in `prdt schedule` order (R12). T-1545: a bundle of a lane record
     (`lane_no`) prints as `<indent><bundle name> d/t | …` under its `lane N` head line; a bundle
     behind the lane's current one shows `ready` (its `next` is empty until the bundle before it is done)."""
-    head = indent + (lab(ln['name']) if ln.get("lane_no") is not None else f"lane {lab(ln['name'])}")
+    head = indent + lab(ln['name'])   # T-1608: the lane's own name (기본 · 레인1 · 자투리), no `lane ` prefix
     if not ln["linked"]:
         return f"{head} not linked"
     head += f" {ln['done']}/{ln['total']}"
@@ -19652,21 +19672,20 @@ def _render_lanes_schedule(s, lab, stage=None):
         no = ln.get("lane_no")
         if no is not None and no not in shown_no:
             shown_no.add(no)   # T-1545: one block per lane record — `lane N`, then its bundles in order
-            print(f"lane {lab(no)}")
+            print(lab(ln.get("lane_name") or f"레인{no}"))
         print(_render_lane(ln, rows, lab, indent="  " if no is not None else ""))
         if ln.get("unnamed"):
             print(f"note: lane {lab(ln['name'])} has no name")
         if ln["warning"]:
             print(f"note: {lab(ln['warning'])}")
-        if ln.get("default") is True:
-            # T-1514: open tickets nobody placed — in no lane record and not in the 자투리 record
-            unplaced = [t for t in ln["tickets"] if t in row_ids]
-            if unplaced:
-                print(f"note: {lab(ln['name'])} {len(unplaced)} open ticket(s) in no lane record and not in "
-                      f"자투리: " + " ".join(lab(t) for t in unplaced))
         for t in ln["tickets"]:
             lane_of.setdefault(t, ln["name"])
-    outside = [r for r in rows if r["id"] not in lane_of]
+    unassigned = [t for t in (s.get("unassigned") or []) if t in row_ids]
+    if unassigned:
+        # T-1608: open tickets in no lane record and not in the 자투리 record — a warning, in no lane's count
+        print(f"warning: 레인 미배정 {len(unassigned)} open ticket(s), in no lane and not in 자투리: "
+              + " ".join(lab(t) for t in unassigned) + " — the PO puts each in a lane record or the 자투리 record")
+    outside = [r for r in rows if r["id"] not in lane_of and r["id"] not in unassigned]
     if outside:
         print(f"outside the lanes — {len(outside)} open ticket(s): " + " ".join(lab(r["id"]) for r in outside))
     # T-1544 (T-1467 I2): a bundle-record lane carries its gate-met day (`_gate_day`); table lanes none
@@ -19676,7 +19695,7 @@ def _render_lanes_schedule(s, lab, stage=None):
     for no in sorted({ln["lane_no"] for ln in lanes if ln.get("lane_no") is not None}):
         mine = [ln for ln in lanes if ln.get("lane_no") == no]
         if all(ln["finished"] for ln in mine):
-            done.append({"name": f"lane {no}", "done": sum(ln["done"] for ln in mine),
+            done.append({"name": mine[0].get("lane_name") or f"레인{no}", "done": sum(ln["done"] for ln in mine),
                          "total": sum(ln["total"] for ln in mine), "day": _gate_day(mine)})
     print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}"
                                        + (f" {lab(ln['day'])}" if ln["day"] else "") for ln in done)
@@ -19686,8 +19705,10 @@ def _render_lanes_schedule(s, lab, stage=None):
         print(f"lanes: from the PRD 합격선 table, no `lane:` record in {lab(s['version'])} — "
               f"write the records (build-entry step 4)")
     tot = s.get("totals") or {}
+    un_total = tot.get("total", 0) - sum(ln["total"] for ln in lanes)
     print(f"total {tot.get('done', 0)}/{tot.get('total', 0)} = lanes {sum(ln['done'] for ln in lanes)}/"
-          f"{sum(ln['total'] for ln in lanes)} · impl {tot.get('impl_done', 0)}/{tot.get('impl_total', 0)}")
+          f"{sum(ln['total'] for ln in lanes)}" + (f" + 레인 미배정 {un_total}" if un_total > 0 and s.get("unassigned") else "")
+          + f" · impl {tot.get('impl_done', 0)}/{tot.get('impl_total', 0)}")
     blocked = [r for r in rows if r["state"] == "blocked" or (r["state"] == "po" and r["waits_on"])]
     if blocked:
         print("blocked (deps open):")
@@ -19718,10 +19739,10 @@ def _render_schedule(s, stage=None):
     lanes = s.get("lanes") or []
     if real_lanes(lanes):
         return _render_lanes_schedule(s, lab, stage)
-    for ln in lanes:   # T-1513: the default 기본 레인 — one line, the rank list below stays
+    for ln in lanes:   # T-1513: the default 기본 — one line, the rank list below stays
         if len(lanes) == 1 and ln.get("default") is True:
             print(f"lane {lab(ln['name'])} {ln['done']}/{ln['total']} — no lane record in {lab(s['version'])}")
-        else:   # T-1514: a 자투리 record and no gate lane — its row (and the 기본 레인 rest) above the same rank list
+        else:   # T-1514: a 자투리 record and no gate lane — its row (and the 기본 rest) above the same rank list
             print(f"lane {lab(ln['name'])} {ln['done']}/{ln['total']} — "
                   + ("tickets in no 자투리 record" if ln.get("default") is True else "자투리 record")
                   + f", no gate lane in {lab(s['version'])}")
@@ -20050,7 +20071,7 @@ def schedule_record(ev, now=None):
     tline = split_line_id(tickets[ticket][0]["version"])[0] if ticket in tickets else None
     if tline is not None and tline in project_line_names(root):
         lanes = compute_schedule(root, tickets, line=tline).get("lanes")
-    lanes = real_lanes(lanes)   # T-1513: the default 기본 레인 is no lane mode
+    lanes = real_lanes(lanes)   # T-1513: the default 기본 is no lane mode
     if lanes:
         # T-1145 / R6: with lanes the critical-path deviation warning does not apply
         # (riders run beside the lanes by rule) — warn only when an out-of-lane ticket is
@@ -21689,6 +21710,8 @@ def cmd_doctor(_args):
         ("duplicate ticket id", FAMILY_PROJECT, lambda: duplicate_ticket_id_warnings(trows)),
         # T-1514: one 자투리 lane record per version — two hide which list the user chose.
         ("jatturi lane record", FAMILY_PROJECT, lambda: jatturi_record_warnings(trows) + jatturi_lookalike_doctor_warnings(trows)),
+        # T-1608: open tickets in no lane (레인 미배정) while a lane record exists.
+        ("lane unassigned", FAMILY_PROJECT, lambda: lane_unassigned_doctor_warnings(root)),
         # T-1543: lane record `bundles:` / bundle record shape · `carried:` entry shape (design §4 · §2).
         ("bundle records + carried", FAMILY_PROJECT, lambda: bundle_record_warnings(trows) + carried_entry_warnings(trows)),
         # T-1126: carve-out (2) switched off by a post-read check, or a result ref left undeleted.

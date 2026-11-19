@@ -93,14 +93,14 @@ const LANES = `print(json.dumps({k: [l["name"] for l in m.compute_schedule(root,
 
 describe.skipIf(!PYTHON3)('T-1214 per-product readers', () => {
   test('(a) compute_schedule(line=arch) reads the arch PRD — its lane, not []', () => {
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
   })
 
   test('(b) current_task.product = arch does not move the home product\'s lanes', () => {
     state('arch')
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
     state('home')
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
   })
 
   test('(c) prd_layout_warnings compares the home PRD with the home version whatever the current product', () => {
@@ -128,7 +128,7 @@ describe.skipIf(!PYTHON3)('T-1214 per-product readers', () => {
     expect(rec('s-t-010')).toBe('')                       // a lane-R ticket: in its own product's lane
     const out = rec('s-t-011')                            // arch 자투리 while lane R has next T-010
     expect(out).toMatch(/outside the lanes/)
-    expect(out).toMatch(/lane R next T-010/)
+    expect(out).toMatch(/lane 기본 next T-010/)   // T-1608: one lane = 기본 (it was R)
     expect(out).not.toMatch(/lane H/)
   })
 

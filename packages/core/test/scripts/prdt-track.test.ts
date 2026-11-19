@@ -1110,7 +1110,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     editA()
     const r = cli('track', 'land', 'T-1')
     expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('whole suite: closes lane A): pnpm test')
+    expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
     expect(ran()).toBe('')
     expect(r.out).toContain('dev fast-forwarded')
   })
@@ -1126,7 +1126,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     editA()
     const r = cli('track', 'land', 'T-1')
     expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('whole suite: closes lane A): pnpm test')
+    expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
   })
 
   test('a land that leaves another open impl ticket in the lane is not lane-closing', () => {
@@ -1140,9 +1140,9 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(ran().trim()).toBe('test/a.test.ts')
   })
 
-  // T-1514: 기본 레인 and the 자투리 record lane are never gate lanes — landing their last open impl ticket closes no lane.
+  // T-1514: 기본 and the 자투리 record lane are never gate lanes — landing their last open impl ticket closes no lane.
   for (const jat of [false, true]) {
-    test(`T-1514: the last open impl ticket of ${jat ? 'the 자투리 record lane' : 'the 기본 레인'} is not lane-closing`, () => {
+    test(`T-1514: the last open impl ticket of ${jat ? 'the 자투리 record lane' : 'the 기본'} is not lane-closing`, () => {
       ticket('T-5', { gate: 'docs/artifacts/g.md' }) // gate lane A, open, holds only T-5
       ticket('T-1')
       if (jat) {

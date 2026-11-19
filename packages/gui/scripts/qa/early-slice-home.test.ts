@@ -14,7 +14,7 @@ function home(schedule: unknown) {
   const data = {
     poState: { stage: 'build', version: 'v1.12', current_task: null },
     currentVersion: 'v1.12',
-    lanes: [{ name: '기본 레인', besteffort: true, linked: true, done: 0, total: 1, tickets: ['T-1'] }],
+    lanes: [{ name: '기본', besteffort: true, linked: true, done: 0, total: 1, tickets: ['T-1'] }],
     schedule,
     prd: { current: { body: '', rel: 'docs/prd/PRD.md', frontmatter: {} }, closed: [], openItems: [], gatePath: '' },
     tickets: { included: [tk('T-1')], omitted: [] },

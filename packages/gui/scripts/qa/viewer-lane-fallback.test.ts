@@ -1,4 +1,4 @@
-// T-1524: a failed lane read still draws one 기본 레인 row (statusline parity); the idle last-version card leaves out the 자투리 record.
+// T-1524: a failed lane read still draws one 기본 row (statusline parity); the idle last-version card leaves out the 자투리 record.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -27,9 +27,9 @@ describe('T-1524 C1: lane read failure', () => {
   const data = collectAll(root, { disciplineRoot: path.join(root, 'no-discipline') }) as Record<string, unknown>
   data.lanes = [] // what collectLanes returns when python3 / prdt_lanes fails
   const scope = /<div class="sc-e">[\s\S]*?<\/div><\/div><\/div>/.exec(render(data))![0]
-  it('one 기본 레인 row over every ticket of the version, d/t without the 자투리 record', () => {
+  it('one 기본 row over every ticket of the version, d/t without the 자투리 record', () => {
     const rows = [...scope.matchAll(/<span class="e-lab" title="([^"]*)">[\s\S]*?<span class="mono e-n">(\d+\/\d+)<\/span>/g)].map((m) => [m[1], m[2]])
-    expect(rows).toEqual([['기본 레인', '1/3']])
+    expect(rows).toEqual([['기본', '1/3']])
     expect([...scope.matchAll(/data-detail-id="([^"]+)"/g)].map((m) => m[1]).sort()).toEqual(['T-1', 'T-2', 'T-3'])
   })
 })

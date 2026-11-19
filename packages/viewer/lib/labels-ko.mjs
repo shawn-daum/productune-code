@@ -100,13 +100,12 @@ const HOME = {
   scope: '스코프',
   // T-1567 (deploy design I6 §4.2): the 「먼저」 slice line
   early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포됨'), measuring: (t) => `${t} 완료 기준 측정 시작`, depsLabel: (done, total) => `선행 티켓 ${done}/${total} 완료`, done: '완료', open: '열림' },
-  laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
-  laneNo: (n) => `레인 ${n}`,
+  laneNo: (n) => `레인${n}`,
   laneEnd: '끝 ✓',
   jatturi: '자투리',
   jatturiNote: '합격선을 막지 않는 티켓',
-  defaultNote: (done, total, open) => `기본 레인 ${done}/${total} · 레인 기록에 없는 열린 티켓 ${open}`,
   scopeSub: (n) => `이번 버전 PRD ${n}항목`,
   waitDec: '결정사항',
   waitDecEmpty: '기다리는 결정이 없어요.',
@@ -116,7 +115,7 @@ const HOME = {
   // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: '열린 티켓이 없어요.',
   depSub: (lanes, bundles) => (lanes > 0 ? `레인 ${lanes} · 묶음 ${bundles} · 순서와 기다림` : `묶음 ${bundles} · 순서와 기다림`),
-  depLane: (n) => `레인 ${n}`,
+  depLane: (n) => `레인${n}`,
   depAria: '레인 · 묶음 순서와 기다림',
   depLegCp: '크리티컬 패스',
   depLegOrder: '한 레인 안의 묶음 순서',

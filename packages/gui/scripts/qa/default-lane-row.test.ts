@@ -1,5 +1,5 @@
 // T-1513 (T-1508 C, I1): a version with no lane record and no PRD 합격선 row — `prdt schedule`, the statusline and the
-// viewer home show the same single row 「기본 레인」 with the same d/t (this version's open+done tickets).
+// viewer home show the same single row 「기본」 with the same d/t (this version's open+done tickets).
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -51,14 +51,14 @@ function viewerRows(p: ReturnType<typeof project>) {
   return [...scope.matchAll(/<span class="e-lab" title="([^"]*)">[^<]*<\/span><span class="e-sq">.*?<\/span><span class="mono e-n">(\d+\/\d+)<\/span>/g)].map((m) => [m[1], m[2]])
 }
 
-describe('T-1513: 기본 레인 — one row, three surfaces', () => {
-  it('no record, no 합격선 row: schedule · statusline · viewer show 「기본 레인」 2/4', () => {
+describe('T-1513: 기본 — one row, three surfaces', () => {
+  it('no record, no 합격선 row: schedule · statusline · viewer show 「기본」 2/4', () => {
     const p = project()
     const out = schedule(p)
-    expect(out).toContain(`lane 기본 레인 2/4 — no lane record in ${VERSION}`)
-    expect(statusline(p)).toMatch(/레인: 기본 레인 {2}2\/4/)
+    expect(out).toContain(`lane 기본 2/4 — no lane record in ${VERSION}`)
+    expect(statusline(p)).toMatch(/레인: 기본 {2}2\/4/)
     expect(statusline(p)).not.toContain('자투리')
-    expect(viewerRows(p)).toEqual([['기본 레인', '2/4']])
+    expect(viewerRows(p)).toEqual([['기본', '2/4']])
   })
 
   it('schedule keeps the rank list (not lane mode) and adds only the one lane line', () => {
@@ -73,8 +73,8 @@ describe('T-1513: 기본 레인 — one row, three surfaces', () => {
 })
 
 // T-1514 (T-1508 = C): with lane records, 자투리 = the `lane: 자투리` record's deps and every ticket in no record is
-// 기본 레인, last — the same rows and d/t on all three surfaces; the record ticket is counted on none.
-describe('T-1514: 자투리 record and 기본 레인 — same rows on three surfaces', () => {
+// 기본, last — the same rows and d/t on all three surfaces; the record ticket is counted on none.
+describe('T-1514: 자투리 record and 기본 — same rows on three surfaces', () => {
   const surfaces = (p: ReturnType<typeof project>) => {
     const sch = schedule(p).split('\n').filter((l) => l.startsWith('lane ')).map((l) => /^lane (.+?) (\d+\/\d+)/.exec(l)!.slice(1, 3))
     const sl = statusline(p).split('\n').filter((l) => l.startsWith('레인: ')).map((l) => /^레인: (.+?) {2}(\d+\/\d+)/.exec(l)!.slice(1, 3))
@@ -87,22 +87,22 @@ describe('T-1514: 자투리 record and 기본 레인 — same rows on three surf
     expect(view).toEqual(want)
   }
 
-  it('records and a 자투리 record: 묶음, 자투리, 기본 레인 last; the record is in no count', () => {
+  it('records and a 자투리 record: 묶음, 자투리, 기본 last; the record is in no count', () => {
     const p = project(true, '[T-3]')
-    same(p, [['묶음', '0/2'], ['자투리', '1/2'], ['기본 레인', '1/1']])
-    expect(schedule(p)).toMatch(/^note: 기본 레인 1 open ticket\(s\)|^total 2\/5 = lanes 2\/5/m)
+    same(p, [['묶음', '0/2'], ['자투리', '1/2'], ['기본', '1/1']])
+    expect(schedule(p)).toMatch(/^note: 기본 1 open ticket\(s\)|^total 2\/5 = lanes 2\/5/m)
     expect(schedule(p)).not.toContain('T-8')
     expect(statusline(p)).toMatch(/총 티켓 2\/5|2\/5/)
     expect(pageIdentityOf(collectAll(p.root)).card).toMatchObject({ done: 2, total: 5 })
   })
 
-  it('records, no 자투리 record: the rest is 기본 레인, never 자투리', () => {
+  it('records, no 자투리 record: the rest is 기본, never 자투리', () => {
     const p = project(true)
-    same(p, [['묶음', '0/2'], ['기본 레인', '2/3']])
+    same(p, [['묶음', '0/2'], ['기본', '2/3']])
     expect(statusline(p)).not.toContain('자투리')
   })
 
-  it('a 자투리 record and nothing outside: no 기본 레인 row', () => {
+  it('a 자투리 record and nothing outside: no 기본 row', () => {
     const p = project(false, '[T-1, T-2, T-3, T-4]')
     same(p, [['자투리', '2/4']])
     expect(pageIdentityOf(collectAll(p.root)).card).toMatchObject({ done: 2, total: 4 })

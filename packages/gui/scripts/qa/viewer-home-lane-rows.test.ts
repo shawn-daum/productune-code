@@ -72,7 +72,7 @@ describe('with lane records', () => {
   })
 
   it('the loose ticket is a note line, lane records are no work and no square', () => {
-    expect(scope).toContain('기본 레인 0/1 · 레인 기록에 없는 열린 티켓 1')
+    expect(scope).toContain('기본 0/1 · 레인 기록에 없는 열린 티켓 1')
     expect(scope).not.toContain('T-201')
   })
 

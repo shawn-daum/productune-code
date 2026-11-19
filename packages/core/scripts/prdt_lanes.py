@@ -1139,8 +1139,10 @@ _GATE_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # R7/R11: the 자투리 lane's fixed name (statusline label `statusline.lane.besteffort`).
 LANE_BESTEFFORT_NAME = "자투리"
 # T-1513: the one lane of a version with no lane record and no PRD 합격선 row — every
-# open+done ticket of the version. `besteffort: true` (never a gate) + `default: true`.
-LANE_DEFAULT_NAME = "기본 레인"
+# open+done ticket of the version (T-1608: also the bucket of a version with only a 자투리 record). `besteffort: true` (never a gate) + `default: true`.
+LANE_DEFAULT_NAME = "기본"
+# T-1608: with 2+ lanes a lane is named by its place — 레인1 레인2 … (no separate 기본 bucket).
+LANE_NUMBER_PREFIX = "레인"
 
 
 LANE_HEADING_RE = re.compile(r"^###\s+합격선(\s|$)")
@@ -1272,7 +1274,7 @@ def is_lane_record(row):
     """T-1545 (T-1467 I3, design §4): a LANE record — a ticket carrying `bundles:` (the ordered ids of
     its bundle records) and no `lane:` value (a ticket with both is read as a bundle record; `prdt
     doctor` names it). It holds bundles, it is no work: never a schedule node, a lane member, the
-    기본 레인 or a total. Reads the scan row's `bundles`, never the `ticket_records` side table."""
+    기본 or a total. Reads the scan row's `bundles`, never the `ticket_records` side table."""
     if not isinstance(row, dict) or not isinstance(row.get("bundles"), list):
         return False
     lane = row.get("lane")
@@ -1453,7 +1455,8 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
     gate ticket's deps closure holds it (R8). T-1514 (T-1508 = C): the `lane: 자투리`
     record's deps closure not held by a gate lane is the 자투리 lane (never a gate,
     the record ticket itself never counted); this version's open+done tickets in no
-    lane are the 기본 레인 (`besteffort` + `default`), last, present only when non-empty."""
+    lane are, with no gate lane, the 기본 lane (`besteffort` + `default`); with one they are 레인 미배정
+    (`unassigned_tickets`, T-1608). T-1608 naming: `_name_lanes`."""
     records = _lane_records(tickets, version)
     jat = [r for r in records if is_jatturi_record(tickets[r[2]][0])]
     records = [r for r in records if not is_jatturi_record(tickets[r[2]][0])]
@@ -1462,7 +1465,7 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
     if not rows and not jat:
         if closed:
             return []
-        # T-1513: no record, no 합격선 row — one 기본 레인 over the version's open+done tickets
+        # T-1513: no record, no 합격선 row — one 기본 over the version's open+done tickets
         every = [t for t, (r, _p) in tickets.items() if r["version"] == version and r["status"] in ("open", "done")
                  and not is_lane_record(r)]
         if not every:
@@ -1548,22 +1551,66 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
     rest = [t for t, (r, _p) in tickets.items()
             if r["version"] == version and r["status"] in ("open", "done") and t not in claimed
             and not is_jatturi_record(r) and not is_lane_record(r)]
-    if rest:
-        # T-1514: no lane holds these and the user did not put them in 자투리 — 기본 레인
+    if rest and not any(not x["besteffort"] for x in lanes):
+        # T-1514: a version with only a 자투리 record: what it does not hold is the one 기본 lane.
+        # T-1608: with a gate lane these are NOT a lane — `unassigned_tickets` names them (레인 미배정).
         lane = _lane_new(LANE_DEFAULT_NAME, None, True, version, besteffort=True)
         lane["default"] = True
         _lane_fill(lane, rest, tickets, in_flight, pos)
         lanes.append(lane)
+    _name_lanes(lanes)
     return lanes
+
+
+def _name_lanes(lanes):
+    """T-1608: the user's lane naming rule. Gate lanes are counted by place (a lane record's bundles are
+    ONE lane, `lane_no`; a bundle record or 합격선 row with no lane record is one lane each): 0–1 → 기본,
+    2+ → 레인1 레인2 … Every gate lane gets `lane_name`; a lane with no `lane_no` takes it as `name`
+    too (`record_name` keeps the record's own `lane:` text). A bundle of a lane record keeps its bundle
+    `name`. The 자투리 lane and the default bucket keep their own names."""
+    keys = []
+    for ln in lanes:
+        if ln["besteffort"]:
+            continue
+        k = ("n", ln["lane_no"]) if ln.get("lane_no") is not None else ("i", id(ln))
+        if k not in keys:
+            keys.append(k)
+    for ln in lanes:
+        if ln["besteffort"]:
+            continue
+        k = ("n", ln["lane_no"]) if ln.get("lane_no") is not None else ("i", id(ln))
+        nm = LANE_DEFAULT_NAME if len(keys) <= 1 else f"{LANE_NUMBER_PREFIX}{keys.index(k) + 1}"
+        ln["lane_name"] = nm
+        if ln.get("lane_no") is None:
+            ln["record_name"], ln["name"] = ln["name"], nm
+
+
+def unassigned_tickets(tickets, version, lanes):
+    """T-1608: ids of this version's OPEN work tickets in no lane while a gate lane exists — the
+    「레인 미배정」 warning (never counted into a lane; the 자투리 record's deps are placed). [] when
+    no gate lane exists (the one 기본 lane holds everything)."""
+    if not any(not x.get("besteffort") for x in lanes):
+        return []
+    held = {t for x in lanes for t in x["tickets"]}
+    return sorted((t for t, (r, _p) in tickets.items()
+                   if r["version"] == version and r["status"] == "open" and t not in held
+                   and not is_jatturi_record(r) and not is_lane_record(r)), key=_ticket_num_key)
 
 
 def real_lanes(lanes):
     """Lane mode needs at least one gate lane (T-1514). [] when every lane is besteffort — the
-    default 기본 레인 and/or the 자투리 lane (a version with no gate record and no 합격선 row keeps
-    its rank list and the critical-path warning); else `lanes` whole (the 자투리 and 기본 레인 rows
+    default 기본 and/or the 자투리 lane (a version with no gate record and no 합격선 row keeps
+    its rank list and the critical-path warning); else `lanes` whole (the 자투리 and 기본 rows
     beside gate lanes are lane rows)."""
     lanes = [x for x in (lanes or []) if isinstance(x, dict)]
     return [] if all(x.get("besteffort") is True for x in lanes) else lanes
+
+
+def _mark_unassigned(out, tickets, version):
+    """T-1608: `unassigned` (ids) only when non-empty — a version without one keeps its shape."""
+    ids = unassigned_tickets(tickets, version, out["lanes"])
+    if ids:
+        out["unassigned"] = ids
 
 
 def lanes_for(root, line=None, version=None):
@@ -1860,6 +1907,7 @@ def _compute_schedule(root, tickets, line):
         out["cycle"] = list(e.args[1]) if len(e.args) > 1 else []
         out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight)
         _mark_early_lanes(out["lanes"], early)
+        _mark_unassigned(out, tickets, version)
         return out
 
     succ = {t: [] for t in nodes}
@@ -1936,6 +1984,7 @@ def _compute_schedule(root, tickets, line):
     out.update(critical_path=chain, cp_length=length if length > 0 else 0, rows=rows)
     out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight, [r["id"] for r in rows])
     _mark_early_lanes(out["lanes"], early)
+    _mark_unassigned(out, tickets, version)
     if out["lanes"]:
         # T-1365: where the lanes came from — `records` (gate tickets' `lane:`) or the PRD `table`
         # T-1514: a 자투리 record alone leaves a 합격선 table in charge (`table`); with no table either → `records`

@@ -65,13 +65,12 @@ const HOME = {
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
   early: { head: 'Early deploy', pending: 'Not deployed', shipped: (at) => (at ? `Deployed ${at}` : 'Deployed'), measuring: (t) => `Measuring ${t} acceptance`, depsLabel: (done, total) => `Prerequisites ${done}/${total} done`, done: 'done', open: 'open' },
-  laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
-  laneNo: (n) => `Lane ${n}`,
+  laneNo: (n) => `레인${n}`,
   laneEnd: 'Done ✓',
   jatturi: '자투리', // the lane name prdt_lanes.LANE_BESTEFFORT_NAME gives it (data, not translated)
   jatturiNote: 'Tickets that do not block the gate',
-  defaultNote: (done, total, open) => `기본 레인 ${done}/${total} · ${open} open ticket(s) in no lane record`,
   scopeSub: (n) => `${n} PRD items this version`,
   waitDec: 'Waiting for my decision',
   waitDecEmpty: 'No decision is waiting.',
@@ -81,7 +80,7 @@ const HOME = {
   // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: 'No open tickets.',
   depSub: (lanes, bundles) => (lanes > 0 ? `${lanes} ${lanes === 1 ? 'lane' : 'lanes'} · ${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits` : `${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits`),
-  depLane: (n) => `Lane ${n}`,
+  depLane: (n) => `레인${n}`,
   depAria: 'Lane and bundle order, and waits',
   depLegCp: 'Critical path',
   depLegOrder: 'Bundle order inside one lane',
