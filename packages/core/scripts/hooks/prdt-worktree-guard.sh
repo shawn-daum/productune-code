@@ -154,7 +154,9 @@
 #   version (not po-state's): po-state stage `ship` at that version, or a `<version> readiness N/A-skip`
 #   wiki log line — read with the CLI's own `_ship_decision` · `deploy_decision_product` · `_ship_entered`
 #   (the product is the decision's `docs/<product>/` folder, never read from the command — T-1597 = A);
-#   no CLI, or a `deploy` config the CLI refuses → open (the command re-checks and refuses). A caller's
+#   no CLI with `prdt deploy` → open (nothing can ship); the check failing — no single decision `<T-NNN>`, a
+#   `deploy` config the CLI refuses (an added product's unusable `code.dir` included), a read error — → denied
+#   naming it (T-1529: it used to open, leaving only the command's own refusal). A caller's
 #   `ALLOW_MAIN_PUSH=…` prefix is never the standalone shape, so it is denied; `prdt deploy push` sets it
 #   on its own main push only (T-1581), past this guard. A reading command passes: the shape's words followed by `-h`/`--help` only, or a
 #   git push dry run. A git exec option's value (`--upload-pack` · `--receive-pack` · `--exec`, `-u` of
@@ -179,7 +181,8 @@
 #   non-patch version is denied unless `prdt tickets check-place --place build-entry` finds the
 #   version's closed `place: build-entry` decision (a patch `v<N>.<m>.<p>` is not gated; a write that
 #   keeps stage and version is not an entry). A Bash write of po-state is an accepted gap. The matcher is
-#   the CLI's; no CLI, or an old one, → open. (The T-1497 deploy-decision half is gone: only `prdt deploy`
+#   the CLI's; no CLI, or an old one, → open; a CLI that runs but gives no result (non-JSON exit, a bad
+#   product key) → denied naming it (T-1529), as is a `prdt deploy` whose ship-entry check cannot pass. (The T-1497 deploy-decision half is gone: only `prdt deploy`
 #   ships, and it checks its decision by `target:` tree itself — `prdt deploy record` reads the same
 #   decision by origin/main's tree, T-1565; neither goes through `check-place --version`.)
 #
@@ -805,9 +808,10 @@ def prdt_cli_bin():
 
 
 def place_check(proot, place, version_id):
-    """T-1497: `prdt tickets check-place --json` → its result dict ({ok, missing, ticket, fact, …}),
-    or None when the CLI is absent, too old for the subcommand, or fails — the hook fails OPEN
-    (the one matcher lives in the CLI)."""
+    """T-1497: `prdt tickets check-place --json` → its result dict ({ok, missing, ticket, fact, …}).
+    None only when there is no CLI, or one too old for the subcommand (argparse names it an invalid
+    choice) — the hook is open there. T-1529: a CLI that ran and gave no result dict (a non-JSON exit, a
+    bad product key, a timeout) → {"ok": False, "error": why}: the gate denies naming it, never opens."""
     cli = prdt_cli_bin()
     if not cli:
         return None
@@ -816,10 +820,18 @@ def place_check(proot, place, version_id):
         env["PRDT_META_BACKUP"] = "0"  # a gate lookup never triggers the meta backup tick
         r = subprocess.run([cli, "tickets", "check-place", "--place", place, "--version", version_id, "--json"],
                            cwd=proot, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, env=env)
+    except Exception as e:
+        return {"ok": False, "error": f"`prdt tickets check-place` did not run ({type(e).__name__})"}
+    if "invalid choice: 'check-place'" in (r.stderr or ""):
+        return None   # an older CLI without the subcommand
+    try:
         res = json.loads(r.stdout)
-        return res if isinstance(res, dict) and isinstance(res.get("ok"), bool) else None
-    except Exception:
-        return None
+    except ValueError:
+        res = None
+    if isinstance(res, dict) and isinstance(res.get("ok"), bool):
+        return res
+    tail = ((r.stderr or r.stdout or "").strip().splitlines() or ["no output"])[-1][:160]
+    return {"ok": False, "error": f"`prdt tickets check-place` gave no result (exit {r.returncode}: {tail})"}
 
 
 # T-1564 (deploy design §2.2 · I3): the one deploy shape that passes — the whole Bash input, nothing around it.
@@ -860,9 +872,10 @@ def ship_entry_gate(proot, tid):
     """T-1564: (version, log) when the decision `tid`'s FOLDER version has not entered ship — po-state stage
     `ship` at that very version, or its `<version> readiness N/A-skip` log line (the CLI's `_ship_entered`,
     the check `prdt deploy merge|push|promote` itself runs) — else None. The product is the decision's folder
-    (the CLI's `deploy_decision_product`, T-1581), never the command text (T-1597 = A). No CLI, no single
-    ticket `tid` in a version folder, a `deploy` config the CLI refuses (`deploy_config` error), or a read
-    error → None: the command itself refuses those."""
+    (the CLI's `deploy_decision_product`, T-1581), never the command text (T-1597 = A). No CLI with
+    `prdt deploy` → None (that command cannot run either). T-1529: the check failing — no single ticket `tid`
+    in a version folder, a `deploy` config the CLI refuses (`deploy_config` error, an added product's unusable
+    `code.dir` included), a read error — → (None, why): the guard denies naming it, never opens."""
     mod = _cli_module()
     if mod is None:
         return None
@@ -871,29 +884,37 @@ def ship_entry_gate(proot, tid):
         root = Path(proot)
         found = mod._ship_decision(root, tid)
         if len(found) != 1:
-            return None
+            return (None, f"{len(found) or 'no'} ticket{'s' if len(found) > 1 else ''} {tid} in a version folder of "
+                          f"this project's products (the deploy check reads exactly one)")
         path = found[0][0]
         prod = mod.deploy_decision_product(root, path)
-        if mod.deploy_config(root, prod)["error"]:
-            return None
+        err = mod.deploy_config(root, prod)["error"]
+        if err:
+            return (None, f"the deploy config is refused: {err}")
         prods = mod.project_products(root)
         version = f"{prod}/{path.parent.name}" if prod and prods and prod != prods[0] else path.parent.name
         entered, log = mod._ship_entered(root, version)
         return None if entered else (version, log)
-    except BaseException:
-        return None
+    except BaseException as e:
+        why = " ".join(str(e).split())[:160]
+        return (None, f"the ship-entry check failed ({type(e).__name__}{': ' + why if why else ''})")
 
 
 def deny_ship_entry(act, tid, hit):
     version, log = hit
     # Placeholder wording (designer `inject-edit` owns it, deploy design D1).
-    msg = (f"[prdt deploy guard] denied Bash prdt deploy {act} {tid}: {version} (the folder of {tid}) has not entered "
-           f"ship — po-state stage is not `ship` at {version}, and {log} has no `{version} readiness N/A-skip` line. ")
-    if not is_main:
-        msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
+    if version is None:
+        msg = (f"[prdt deploy guard] denied Bash prdt deploy {act} {tid}: the deploy check could not pass — {log}. ")
+        msg += ("Next: return `blocked` naming this deploy and that fact." if not is_main
+                else "Next: fix that, then re-run.")
     else:
-        msg += (f"Next: ship entry of {version} (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
-                f"+ po-state stage write to ship at {version}, or that log line for a skipped readiness — then re-run.")
+        msg = (f"[prdt deploy guard] denied Bash prdt deploy {act} {tid}: {version} (the folder of {tid}) has not entered "
+               f"ship — po-state stage is not `ship` at {version}, and {log} has no `{version} readiness N/A-skip` line. ")
+        if not is_main:
+            msg += "Next: return `blocked` naming this deploy; the PO runs ship entry."
+        else:
+            msg += (f"Next: ship entry of {version} (PO habit Deploy IS ship) — readiness pass (`readiness-dispatch`) "
+                    f"+ po-state stage write to ship at {version}, or that log line for a skipped readiness — then re-run.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -976,6 +997,15 @@ def build_entry_gate(target):
 
 
 def deny_build_entry(vid, res):
+    if res.get("error"):   # T-1529: the check itself failed — deny naming it
+        msg = (f"[prdt build-entry guard] denied po-state write: stage → `build` for {vid} could not be checked — "
+               f"{res['error']}. ")
+        msg += ("Next: return `blocked` naming this write and that fact." if is_worker
+                else "Next: fix that (a product key is kebab-case), then re-run.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "permissionDecision": "deny",
+                                                 "permissionDecisionReason": msg}}))
+        sys.exit(0)
     msg = (f"[prdt build-entry guard] denied po-state write: stage → `build` for {vid} needs, in {res.get('dir')}, a `type: decision` "
            f"ticket with `place: build-entry`, `status: done`, user quote in `outcome`; {res.get('fact')}. ")
     if is_worker:

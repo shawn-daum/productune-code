@@ -1311,6 +1311,39 @@ def product_code_root(root, product=None):
     return code_root(root)
 
 
+def product_code_dir_error(root, product=None, need_dir=True):
+    """T-1529: a refusal line when an added product's config entry SETS `code` but `product_code_root` cannot use
+    it — `code` not an object, a `code.dir` `_safe_code_dir` rejects (empty, absolute, `..`) or, with `need_dir`,
+    a folder that is not there — else None. `product_code_root` reads the project (first product's) repo for
+    those, so a deploy check refuses instead (QA d-v1164-t1528-qa1). No `code` / no `code.dir` = the product
+    shares the project code repo (T-1528), not an error; the first product is never judged here."""
+    prods = project_products(root)
+    if not product or not prods or product == prods[0]:
+        return None
+    cfg = read_json(Path(root) / ".prdt" / "config.json")
+    if not isinstance(cfg, dict):
+        return None
+    key = _products_key(cfg)
+    ents = cfg.get(key)
+    e = next((x for x in (ents if isinstance(ents, list) else [])
+              if isinstance(x, dict) and x.get("name") == product), None)
+    if e is None or "code" not in e:
+        return None
+    where = f".prdt/config.json `{key}[{product}]`"
+    c = e["code"]
+    if not isinstance(c, dict):
+        return f"`code` in {where} is not an object with `dir`"
+    if "dir" not in c:
+        return None
+    d = _safe_code_dir(c.get("dir"))
+    if d is None:
+        return (f"`code.dir` {safe_label(str(c.get('dir')))} in {where} is not a folder name inside the project "
+                f"(empty, absolute or `..`)")
+    if need_dir and not (Path(root) / d).is_dir():
+        return f"`code.dir` `{safe_label(d)}` in {where} is not a folder of the project"
+    return None
+
+
 def is_physically_split(root):
     """True when config carries a code.dir (physical split); drives meta staging."""
     return code_dir_name(root) is not None
@@ -1380,7 +1413,10 @@ def trust_accept_project(root):
     PO at codeRoot and exact-cwd keying means parent trust does not inherit."""
     if _inside_track_worktree(Path(root).resolve()):
         return   # T-1112: never a trust entry for a track worktree folder
-    for p in {str(Path(root)), str(code_root(root))}:
+    # T-1529: each added product's own code repo too (a session spawned there gets the same trust)
+    extra = {str(product_code_root(root, p)) for p in project_products(root)[1:]
+             if not product_code_dir_error(root, p)}
+    for p in {str(Path(root)), str(code_root(root))} | extra:
         set_trust_accepted(p)
 
 
@@ -6447,6 +6483,11 @@ def place_decision_check(root, place, version_id):
         rel = str(tdir)
     # T-1528: the RELEASES.md of the version's own product (`<p>/v…` → p's code.dir), never always the first's
     rel_root = product_code_root(root, split_line_id(version_id)[0])
+    # T-1529: a `code.dir` product_code_root cannot use reads the first product's repo — refuse, never fall back
+    cerr = product_code_dir_error(root, split_line_id(version_id)[0], need_dir=False) if place == "deploy" else None
+    if cerr:
+        return {"ok": False, "place": place, "version": version_id, "missing": "code-dir", "ticket": None,
+                "status": None, "dir": rel, "fact": cerr}
     rel_file = rel_root / "docs" / "RELEASES.md"
     try:
         rel_shown = str(rel_file.relative_to(root))
@@ -6611,6 +6652,11 @@ def deploy_config(root, product=None):
                        if isinstance(e, dict) and e.get("name") == product), {})
         where = f".prdt/config.json `{key}[{product}]`"
     out = {"remote": "origin", "explicit": False, "vercel": None, "where": where, "error": None}
+    # T-1529: an added product whose `code.dir` cannot be used would deploy from the first product's repo
+    cerr = product_code_dir_error(root, product)
+    if cerr:
+        out["error"] = cerr
+        return out
     if "deploy" not in holder:
         return out
     d = holder.get("deploy")

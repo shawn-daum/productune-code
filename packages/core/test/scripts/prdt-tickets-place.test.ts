@@ -105,6 +105,20 @@ describe('prdt tickets --place (T-1497)', () => {
     p.put('.prdt/config.json', JSON.stringify({ slug: 'home', code: { dir: 'code' }, products: [{ name: 'arc' }] }) + '\n')
     expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json']).code).toBe(0)
   }, T)
+
+  test('T-1529: an added product whose code.dir is rejected is refused, never read from the first product\'s repo', () => {
+    const p = project()
+    p.put('docs/arc/prd/PRD.md', '# PRD\n')
+    p.put('docs/arc/tickets/v1.6/T-8.md', '---\nid: T-8\nslug: dep\ntype: decision\nstatus: done\nassignee: user\nplace: deploy\ncreated: 2026-11-13\n---\n\n## outcome\n\n사용자 「배포해」\nNotes: RELEASES.md#v1.6\n')
+    p.put('code/docs/RELEASES.md', '# Releases\n\n## v1.6 — x\n')   // the first product's repo holds a `## v1.6`
+    for (const code of [{ dir: '../arc' }, { dir: '/abs/arc' }, { dir: '' }, 'arc']) {
+      p.put('.prdt/config.json', JSON.stringify({ slug: 'home', code: { dir: 'code' }, products: [{ name: 'arc', code }] }) + '\n')
+      const r = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json'])
+      expect(r.code, JSON.stringify(code)).toBe(1)
+      expect(JSON.parse(r.out), JSON.stringify(code)).toMatchObject({ ok: false, missing: 'code-dir' })
+      expect(JSON.parse(r.out).fact, JSON.stringify(code)).toContain('.prdt/config.json `products[arc]`')
+    }
+  }, T)
 })
 
 // T-1562: a `place: deploy` decision records the confirmed commit in `target:`; check-place --target compares trees

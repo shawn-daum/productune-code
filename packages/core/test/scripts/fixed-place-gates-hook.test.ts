@@ -144,6 +144,14 @@ describe.skipIf(!PY)('T-1497 Build entry gate — po-state stage → build', () 
     expect(why).toContain('Next: return `blocked` naming this write; the PO asks Build entry.')
   }, T)
 
+  // T-1529 (QA d-v1164-t1528-qa1): a po-state product key that is not kebab made check-place exit with a
+  // non-JSON error, and the guard let the write through
+  test('denies naming the failure when check-place runs but gives no result (a non-kebab product key)', () => {
+    const why = reason(writeState({ stage: 'define', version: 'v1.2', products: { Arc: { stage: 'build', version: 'v1.3' } } }))
+    expect(why).toContain('[prdt build-entry guard] denied po-state write: stage → `build` for Arc/v1.3 could not be checked — `prdt tickets check-place` gave no result (exit 1: ')
+    expect(why).toContain('is not a version id')
+  }, T)
+
   test('fails OPEN when the prdt CLI is unusable (explicit PRDT_BIN missing)', () => {
     expect(writeState({ stage: 'build', version: 'v1.2' }, 'main', { PRDT_BIN: '/nonexistent/prdt' })).toBe('')
   }, T)
@@ -240,7 +248,7 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
       expect(reason(bash(c)), c).toContain('[prdt deploy guard]')
   }, T)
 
-  test('added product: ship entry is read for <product>/<version> of the decision folder; a deploy object the CLI refuses is left to the command', () => {
+  test('added product: ship entry is read for <product>/<version> of the decision folder; a deploy object the CLI refuses is denied (T-1529)', () => {
     mk({ stage: 'ship', version: 'v1.2' }, { slug: 'p', products: [{ name: 'home2' }] })
     put('docs/home2/prd/PRD.md', '# PRD\n')
     decision('v1.2', 'deploy', { id: 'T-9', product: 'home2' })
@@ -253,7 +261,33 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     expect(bash('prdt deploy push T-9')).toBe('')
     put('docs/_shared/wiki/log.md', '# Log\n')
     put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', deploy: 'bad' }] }))
-    expect(bash('prdt deploy push T-9')).toBe('')   // `prdt deploy` refuses the malformed deploy object itself
+    // T-1529 (QA d-v117-t1564-qa2 row a): the guard used to open here, leaving only the command's refusal
+    expect(reason(bash('prdt deploy push T-9'))).toBe('[prdt deploy guard] denied Bash prdt deploy push T-9: the deploy check could not pass — '
+      + 'the deploy config is refused: `deploy` in .prdt/config.json `products[home2]` is not an object with `remote` / `vercel` / `run`. Next: fix that, then re-run.')
+    expect(reason(bash('prdt deploy push T-9', 'prdt-developer'))).toContain('Next: return `blocked` naming this deploy and that fact.')
+  }, T)
+
+  // T-1529: the ship-entry check failing for any reason denies, naming the failure — never opens
+  test('the deploy check failing denies naming it: no such decision, a non-kebab product folder, a code.dir the CLI cannot use', () => {
+    mk({ stage: 'ship', version: 'v1.2' }, { slug: 'p', products: [{ name: 'home2' }] })
+    put('docs/home2/prd/PRD.md', '# PRD\n')
+    expect(reason(bash('prdt deploy push T-77'))).toContain('denied Bash prdt deploy push T-77: the deploy check could not pass — no ticket T-77 in a version folder')
+    decision('v1.2', 'deploy', { id: 'T-8', product: 'Arc' })   // not a product key: never read as a decision folder
+    expect(reason(bash('prdt deploy merge T-8'))).toContain('the deploy check could not pass — no ticket T-8 in a version folder')
+    decision('v1.2', 'deploy', { id: 'T-9', product: 'home2' })
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-11-18 home2/v1.2 readiness N/A-skip\n')
+    fs.mkdirSync(path.join(root, 'h2'), { recursive: true })
+    put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: { dir: 'h2' } }] }))
+    expect(bash('prdt deploy push T-9')).toBe('')   // its own code repo folder: passes
+    for (const [dir, fact] of [['../h2', '`code.dir` ../h2 in .prdt/config.json `products[home2]` is not a folder name inside the project'],
+      [sb, 'is not a folder name inside the project'], ['nope', '`code.dir` `nope` in .prdt/config.json `products[home2]` is not a folder of the project']]) {
+      put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: { dir: dir } }] }))
+      const why = reason(bash('prdt deploy push T-9'))
+      expect(why, dir).toContain('the deploy check could not pass — the deploy config is refused: `code.dir` ')
+      expect(why, dir).toContain(fact)
+    }
+    put('.prdt/config.json', JSON.stringify({ slug: 'p', products: [{ name: 'home2', code: 'h2' }] }))
+    expect(reason(bash('prdt deploy push T-9'))).toContain('`code` in .prdt/config.json `products[home2]` is not an object with `dir`')
   }, T)
 
   // dev2 (QA d-v117-t1564-qa1): shapes an agent writes by habit, all passing on the guard before this change
