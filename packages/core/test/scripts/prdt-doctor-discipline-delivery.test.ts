@@ -221,7 +221,14 @@ describe.skipIf(!READY)('doctor prints what the hook commands emit (T-580)', () 
       for (const [i, n] of sizes.entries()) expect(n, `${persona} part ${i + 1}`).toBeLessThanOrEqual(8000)
       // and the documents figure is exactly the set the parts carry: doctrine,
       // contracts, the persona's habit, its menu(s) — each without its trailing newlines
-      const menus = persona === 'po' ? PERSONAS : [persona]
+      // T-1413: in a project with a po-state (this sandbox) the po session start
+      // leaves each menu to its moment frame when that moment parses clean — count
+      // only the menus the slots actually emitted, and require that the po set is
+      // all-or-per-moment (the worker trio moves together).
+      const emittedMenus = PERSONAS.filter((m) => emitted.some((e) => e.includes(`----- BEGIN ${m} playbook menu`)))
+      const menus = persona === 'po' ? emittedMenus : [persona]
+      if (persona !== 'po') expect(emittedMenus).toEqual([persona])
+      else expect(['designer', 'developer', 'qa'].filter((m) => emittedMenus.includes(m as Persona)).length % 3).toBe(0)
       const docs = [
         path.join(sandbox, 'doctrine.md'),
         path.join(disciplineDir, 'contracts.md'),
