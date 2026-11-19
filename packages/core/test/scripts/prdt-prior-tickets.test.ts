@@ -61,6 +61,9 @@ beforeAll(() => {
   fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh'), path.join(prdtHome, 'hooks', 'prdt-session-start.sh'))
   fs.chmodSync(path.join(prdtHome, 'hooks', 'prdt-session-start.sh'), 0o755)
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(prdtHome, 'discipline'), { recursive: true })
+  // the repo's canonical moments/ is removed: the fix-history rows are pinned on
+  // their own; the moment frame is driven by the fixture the moment block installs
+  fs.rmSync(path.join(prdtHome, 'discipline', 'moments'), { recursive: true, force: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(prdtHome, 'doctrine.md'))
 
   project = path.join(sandbox, 'proj')

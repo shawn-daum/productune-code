@@ -229,7 +229,24 @@ describe.skipIf(!READY)('doctor prints what the hook commands emit (T-580)', () 
         ...menus.map((m) => path.join(disciplineDir, m, 'playbooks', '_index.md')),
       ]
       const docBytes = docs.reduce((a, f) => a + Buffer.byteLength(fs.readFileSync(f, 'utf8').replace(/\n+$/, ''), 'utf8'), 0)
-      expect(c.docs, `${persona}: documents carried`).toBe(docBytes)
+      // …plus the moment sections hot for this persona (T-1552 hot_for splice), read
+      // back from what the slots EMITTED: each `moment <name>` document is its
+      // pieces' bodies rejoined line by line, and every one of its lines is a line
+      // of that moment file — so the figure is the output's, not the plan's.
+      const momentDocs = new Map<string, string[]>()
+      for (const ctx of emitted) {
+        for (const m of ctx.matchAll(/^----- BEGIN moment ([a-z0-9-]+)(?: · piece \d+\/\d+)? -----\n([\s\S]*?)\n----- END moment \1(?: · piece \d+\/\d+)? -----$/gm)) {
+          momentDocs.set(m[1], [...(momentDocs.get(m[1]) ?? []), m[2]])
+        }
+      }
+      let momentBytes = 0
+      for (const [name, bodies] of momentDocs) {
+        const text = bodies.join('\n')
+        const fileLines = new Set(fs.readFileSync(path.join(disciplineDir, 'moments', `${name}.md`), 'utf8').split('\n'))
+        for (const l of text.split('\n')) expect(fileLines.has(l), `${persona}: moment ${name} line from its file: ${l}`).toBe(true)
+        momentBytes += Buffer.byteLength(text, 'utf8')
+      }
+      expect(c.docs, `${persona}: documents carried`).toBe(docBytes + momentBytes)
     }
     // one doctor run + every registered slot × four personas (48 real hook launches):
     // measured 212 s at load average 12, so this test carries its own budget

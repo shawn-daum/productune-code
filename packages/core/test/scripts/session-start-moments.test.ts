@@ -88,9 +88,13 @@ hot_for: {shared: [qa]}
 - SHARED-LINE dispatch
 `
 
+/** A PRDT_HOME with the repo's real discipline MINUS its canonical moments/ —
+ *  every test here installs the moment files it reasons about (fixtures), so the
+ *  "no moment file" baseline stays a baseline whatever the repo ships. */
 function mkHome(prefix: string): string {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
+  fs.rmSync(path.join(home, 'discipline', 'moments'), { recursive: true, force: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   return home
 }
@@ -434,6 +438,7 @@ describe.skipIf(!READY)('doctor: moment hooks installed, never-fired moments (T-
     disciplineDir = path.join(sandbox, 'discipline')
     fs.cpSync(path.join(CORE_ROOT, 'discipline'), disciplineDir, { recursive: true })
     fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(sandbox, 'doctrine.md'))
+    fs.rmSync(path.join(disciplineDir, 'moments'), { recursive: true, force: true })   // fixtures only, never the repo's
     fs.mkdirSync(path.join(disciplineDir, 'moments'))
     fs.writeFileSync(path.join(disciplineDir, 'moments', 'ticket.md'), TICKET)
     fs.writeFileSync(path.join(disciplineDir, 'moments', 'dispatch.md'), DISPATCH)
