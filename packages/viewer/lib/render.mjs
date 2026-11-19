@@ -1305,10 +1305,10 @@ export const LINE_SECTIONED_STORES = ['home', 'prd', 'ticket', 'feature', 'artif
  */
 export function lineViews(data) {
   if (!Array.isArray(data.lines) || data.lines.length === 0) return []
-  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
+  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, schedule: data.schedule, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
   return [
     home,
-    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
+    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, schedule: l.schedule, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
   ]
 }
 
@@ -2958,6 +2958,21 @@ function homeDeployHead(data) {
   return `${head}<hr class="vh-sep"><div class="vh-lines"><div class="vh-lines-h">${V.linesHead}<small>${rows.length}</small></div><table class="vh-table"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div><hr class="vh-sep">`
 }
 
+/** T-1567 (deploy design I6 §4.2): one line per 「먼저」 slice record, above the scope card — `data.schedule.early` as
+ *  collect.mjs stored it (`scheduleForView` mapped it once; never re-mapped here). */
+function homeEarly(data) {
+  const rows = Array.isArray(data.schedule?.early) ? data.schedule.early : []
+  if (rows.length === 0) return ''
+  const E = HOME.early
+  const line = (e) => {
+    const cells = e.deployed !== null
+      ? [`${E.head} ${e.version}`, E.shipped(e.deployed), E.measuring(e.ticket)]
+      : [`${E.head} ${e.version} ${e.ticket}`, `${E.depsLabel(e.done, e.total)} (${e.deps.map((d) => `${d.id} ${d.done ? E.done : E.open}`).join(' · ')})`, E.pending]
+    return `<div class="home-early">${cells.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</div>`
+  }
+  return rows.map(line).join('')
+}
+
 function homeProgressBody(data) {
   // T-1514: the `lane: 자투리` record is no work — never a square, a count or a graph node
   const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isNotWork(data, t))
@@ -2968,7 +2983,7 @@ function homeProgressBody(data) {
 <div class="dash-card-title">${svgIcon(STORE_ICON_PATHS.home, 14)} <span>${HOME.working}</span></div>
 ${homeDeployHead(data)}
 ${homeStageBar(currentTickets, data.poState?.stage || '?', data.stageHistory)}
-${scopeBlock}
+${homeEarly(data)}${scopeBlock}
 ${homeDependency(data, currentTickets)}
 </div>`
 }
@@ -3245,6 +3260,9 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .vh-none { font-size: 12px; color: var(--text-tertiary); border: 1px dashed var(--border-item); border-radius: 100px; padding: 0 8px; }
 .vh-m { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); }
 .vh-hint { margin: -4px 0 var(--space-12); font-size: 12px; color: var(--text-tertiary); }
+/* T-1567: the 「먼저」 slice line above the scope card — existing tokens only. */
+.home-early { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: var(--space-12) 0 0; font-size: 12px; color: var(--text-secondary); }
+.home-early span:first-child { font-weight: 600; color: var(--text-primary); }
 .vh-sep { border: none; border-top: 1px solid var(--border-item); margin: 14px 0; }
 .vh-lines-h { font-size: 12px; font-weight: 600; margin-bottom: var(--space-8); }
 .vh-lines-h small { margin-left: 6px; color: var(--text-tertiary); font-weight: 400; }

@@ -17,7 +17,8 @@ import fs from 'fs'
 import os from 'os'
 import crypto from 'crypto'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE = path.resolve(__dirname, '..', '..')
@@ -86,14 +87,22 @@ function marker(ticketId: string, persona = 'developer') {
   }))
 }
 
-beforeEach(() => {
-  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1147-')))
+// T-1584: the init'd project + home is built once per file and cloned per test.
+const tpl = fileTemplate('prdt-t1147-', (r) => {
+  tmpRoot = fs.realpathSync(r)
   root = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
   fs.mkdirSync(prdtHome, { recursive: true })
   cli(['init', '--json', '--slug', 'proj', '--yes'])
   fs.rmSync(path.join(root, 'docs', 'tickets'), { recursive: true, force: true })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  tmpRoot = fs.realpathSync(tpl.clone())
+  root = path.join(tmpRoot, 'proj')
+  prdtHome = path.join(tmpRoot, 'home')
 })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
@@ -386,10 +395,11 @@ describe.skipIf(!PYTHON3)('statusline lane rows (T-1147)', () => {
       input: JSON.stringify({ workspace: { current_dir: root } }), encoding: 'utf8',
       env: { ...process.env, HOME: tmpRoot, PRDT_HOME: prdtHome, PRDT_LANG: 'en' } as NodeJS.ProcessEnv, timeout: subprocessTimeout('cli'),
     })).replace(/\n$/, '').split('\n')
-    expect(out).toHaveLength(3)
+    // T-1561: a prdt_lanes without `ticket_listing` = no enumeration → no ticket fact at all
+    // (no stage n/m, no lane row, no `decision 0 | request 0`) — absent, never a zero
+    expect(out).toHaveLength(1)
     expect(out[0]).not.toContain('working')
-    expect(out[1]).toBe('lane: 기본 레인  0/2 | working T-001(developer) T-009(developer)')
-    expect(out[2]).toBe('decision 0 | request 0')
+    expect(out[0]).not.toMatch(/\d+\/\d+|lane:|decision|request|stage:/)
   })
 
   test('QA 4: doctor tracks prdt_lanes.py as a bin helper module', () => {

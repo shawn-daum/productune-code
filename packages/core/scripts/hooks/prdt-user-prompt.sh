@@ -52,6 +52,14 @@ esac
 # resolver hook next to this file — the mirror dir, so both come from one install.
 PRDT_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 export PRDT_HOOK_DIR
+# T-1553: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or a source
+# checkout one level up from hooks/) — the moment stage-state write goes through
+# it; empty when absent, and the `stage` moment then stays silent.
+PRDT_SAFE_DIR=""
+for _d in "$PRDT_HOOK_DIR/../bin" "$PRDT_HOOK_DIR/.."; do
+  [ -f "$_d/prdt_safe_fs.py" ] && { PRDT_SAFE_DIR="$(cd -P -- "$_d" 2>/dev/null && pwd -P)"; break; }
+done
+export PRDT_SAFE_DIR
 printf '%s' "$EVENT_JSON" | python3 -I -c "$(sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d')"
 exit 0
 # The heredoc below is never executed (`exit 0` above): it only keeps the python
@@ -816,9 +824,419 @@ def post_tool_main():
             ctx += "\n" + LANG_MIDTURN_NOTICE % lang
     except Exception:
         pass
+    mctx = moment_ctx("PostToolUse")
+    if mctx:
+        ctx += "\n" + mctx
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
+
+
+# ── T-1553 (T-1207 M3): the situation moments ─────────────────────────────────
+# `discipline/moments/<moment>.md` (the T-1552 registry) names this hook for
+# reply · stage · dispatch · rule-text · return. When the moment arrives and its
+# file is installed, the file's body rides this hook's additionalContext, once per
+# session (the per-session mark `prdt moment mark` writes; a compaction empties
+# it, so the next arrival renders again) — `stage` alone re-arrives whenever the
+# stage key changes. The mark is written FIRST and a refusal (exit != 0: no such
+# moment file, bad session id, no run dir) keeps the moment silent.
+# Round 2 (QA round 1): the once-per-session moments CLAIM their mark
+# (`prdt moment mark --claim`, dev's moment_mark claim=True, O_EXCL): of N hook
+# runs racing on one first arrival exactly one gets exit 0 and renders; the
+# others get MOMENT_LOST_EXIT (a distinct code, not an error) and stay silent.
+# Every mark call and the return-queue lock wait share ONE deadline per hook run
+# (MOMENT_BUDGET_S); past it the remaining moments are skipped and the hook's
+# other output stands. The CLI runs with PRDT_META_BACKUP=0 (contracts §Git: a
+# per-turn hook never triggers the meta backup tick).
+# Fail closed (the M2 rule): ANY failure in this code returns "" — the prompt and
+# its existing [prdt …] lines are never touched by a moment. With no moment file
+# installed the function returns "" before reading anything else, so the hook's
+# output is byte-identical to the one before this ticket.
+MOMENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
+MOMENT_SID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+# the PostToolUse path exits before the module-level STAGES · VERSION_RE · TICKET_RE
+# below exist, so the moment code carries its own copies (same shapes)
+MOMENT_STAGES = ("define", "build", "ship", "retro", "idle")
+MOMENT_VERSION_RE = re.compile(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z")
+MOMENT_TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
+MOMENT_READ_MAX = 65536
+MOMENT_BUDGET_S = 4.0        # all moment marks + queue lock wait in one hook run, together
+MOMENT_LOST_EXIT = 3         # `prdt moment mark --claim`: the mark already existed (lost claim)
+MOMENT_LOCK_WAIT_S = 1.0     # return-queue lock: bounded LOCK_NB retry, then skip
+MOMENT_LOCK_STEP_S = 0.05
+MOMENT_RESP_MAX = 20000
+# a cross-session relay wraps the hand-back: "Another Claude session sent a
+# message:\n<agent-message from=…>" (1 061 of 1 084 relayed prompts measured on
+# this machine, 2026-11-17, are hand-backs in that shape). The prefix is dropped
+# before the shape check; a `<cross-session-message …>` after it is another
+# SESSION talking, not a worker's return, and is deliberately not a `return`.
+MOMENT_RELAY_PREFIX = re.compile(r"\AAnother Claude session sent a message:[ \t]*\r?\n?")
+MOMENT_QUEUE_FILE = "return-queue"   # T-1554's writer, prdt-return-check.sh
+MOMENT_STAGE_FILE = "stage-state"   # in the session's mark dir; emptied with the marks
+MOMENT_REPLY_CMD = re.compile(r"\bprdt\s+wordlist\s+check\b")
+MOMENT_DISPATCH_CMD = re.compile(
+    r"\bprdt\s+(?:tickets\s+(?:new|fmt|options)|track\s+open|schedule|wiki\s+refs|dispatch\s+caps)\b")
+MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
+MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
+MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
+
+
+def _moment_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def _moment_disc():
+    d = os.environ.get("PRDT_DISCIPLINE")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.join(_moment_home(), "discipline")
+
+
+def _moment_file(name):
+    """(persona list, body) of `moments/<name>.md` for PO, or None: absent,
+    unreadable, no frontmatter, `moment:` not naming the file, persona not po,
+    or nothing left once the sections session start already carries for po are
+    dropped."""
+    if not MOMENT_NAME_RE.match(name):
+        return None
+    path = os.path.join(_moment_disc(), "moments", name + ".md")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        text = f.read(MOMENT_READ_MAX).decode("utf-8", "replace")
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 3)
+    if end < 0:
+        return None
+    fm = {}
+    for ln in text[4:end].split("\n"):
+        m = re.match(r"\A([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)\Z", ln)
+        if m:
+            fm[m.group(1)] = m.group(2).strip()
+    if fm.get("moment") != name:
+        return None
+    if "po" not in re.findall(r"[a-z]+", fm.get("persona", "")):
+        return None
+    hot = set()   # `hot_for: {shared: [po, …]}` — headings whose section po's session start carries
+    for k, ps in re.findall(r"([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]", fm.get("hot_for", "")):
+        if "po" in re.findall(r"[a-z]+", ps):
+            hot.add(k.lower())
+    out, skip = [], False
+    for ln in text[end + 5:].split("\n"):
+        if ln.startswith("## "):
+            skip = ln[3:].strip().lower() in hot
+        if not skip:
+            out.append(ln)
+    body = "\n".join(out).strip()
+    return body or None
+
+
+def _moment_dir(sid):
+    return os.path.join(_moment_home(), "run", "moments", sid)
+
+
+def _moment_cli():
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    for c in (os.path.join(hd, "..", "bin", "prdt"), os.path.join(hd, "..", "prdt"),
+              os.path.join(_moment_home(), "bin", "prdt")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _moment_left(deadline):
+    return deadline - time.monotonic()
+
+
+def _moment_mark(name, sid, deadline, claim=True):
+    """'claimed' (this run recorded the first arrival — render), 'lost' (the mark
+    already existed: a parallel run claimed it), 'error' (refused, no CLI, timed
+    out) or 'budget' (the run's moment deadline is spent — nothing called)."""
+    cli = _moment_cli()
+    if not cli:
+        return "error"
+    left = _moment_left(deadline)
+    if left <= 0.05:
+        return "budget"
+    env = dict(os.environ, PRDT_META_BACKUP="0")
+    argv = [sys.executable, cli, "moment", "mark", name, "--session", sid] + (["--claim"] if claim else [])
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=left, env=env)
+    except subprocess.TimeoutExpired:
+        return "budget"
+    if r.returncode == 0:
+        return "claimed"
+    return "lost" if r.returncode == MOMENT_LOST_EXIT else "error"
+
+
+def _moment_return_queued(sid, deadline):
+    """True when the session's return-queue holds at least one row. Read under a
+    SHARED lock taken with a bounded non-blocking retry (MOMENT_LOCK_WAIT_S, and
+    never past the run's deadline); a lock held past that, an absent queue, a
+    link anywhere on the path or any read failure → False (skip, never wait)."""
+    import fcntl
+    d = _moment_dir(sid)
+    if os.path.islink(d) or not os.path.isdir(d):
+        return False
+    try:
+        fd = os.open(os.path.join(d, MOMENT_QUEUE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        stop = min(time.monotonic() + MOMENT_LOCK_WAIT_S, deadline)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if stop - time.monotonic() < MOMENT_LOCK_STEP_S:
+                    return False
+                time.sleep(MOMENT_LOCK_STEP_S)
+        data = os.read(fd, 1 << 20).decode("utf-8", "replace")
+    finally:
+        os.close(fd)   # closing drops the lock
+    for line in data.splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("agent_id"), str):
+            return True
+    return False
+
+
+def _moment_stage_read(sid):
+    try:
+        fd = os.open(os.path.join(_moment_dir(sid), MOMENT_STAGE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, 128).decode("utf-8", "replace").strip()
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+
+
+def _moment_safe_fs():
+    """prdt_safe_fs (link-refusing walk + atomic write), or None when not installed."""
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return None
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    import prdt_safe_fs
+    return prdt_safe_fs
+
+
+def _moment_stage_write(sid, key):
+    sfs = _moment_safe_fs()
+    dfd = sfs.open_dir(_moment_home(), ("run", "moments", sid), create=False)
+    try:
+        sfs.write_atomic(dfd, MOMENT_STAGE_FILE, (key + "\n").encode("utf-8"), 0o600)
+    finally:
+        os.close(dfd)
+
+
+def _moment_open_count(root):
+    """Open tickets across every tickets home; None when any read fails."""
+    n = 0
+    try:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = [os.path.join(tickets_root, v) for v in sorted(os.listdir(tickets_root))
+                         if MOMENT_VERSION_RE.match(v) and os.path.isdir(os.path.join(tickets_root, v))]
+            except FileNotFoundError:
+                continue
+            for vd in vdirs:
+                for fn in os.listdir(vd):
+                    if not (fn.endswith(".md") and MOMENT_TICKET_RE.match(fn[:-3])):
+                        continue
+                    with open(os.path.join(vd, fn), errors="replace") as f:
+                        head = f.read(600)
+                    ms = re.search(r"^status:\s*(\S+)", head, re.M)
+                    if ms and ms.group(1) == "open":
+                        n += 1
+    except Exception:
+        return None
+    return n
+
+
+def _moment_stage_key():
+    """Stage key the `stage` moment compares against the session's last one:
+    the po-state stage, `|no-open` appended while no ticket is open."""
+    with open(state_path) as f:
+        st_ = json.load(f)
+    stg = st_.get("stage") if isinstance(st_, dict) else None
+    if stg not in MOMENT_STAGES:
+        return None
+    n = _moment_open_count(os.path.dirname(os.path.dirname(state_path)))
+    return stg + ("|no-open" if n == 0 else "")
+
+
+def _moment_tool_text(ev_):
+    """The tool's response as one bounded string."""
+    r = ev_.get("tool_response")
+    if not isinstance(r, str):
+        r = json.dumps(r, ensure_ascii=False) if r is not None else ""
+    return r[:MOMENT_RESP_MAX]
+
+
+def _moment_ticket_text(ev_, cmd, path):
+    """Text of the ticket a dispatch-moment tool call touched, '' when none found."""
+    root = os.path.dirname(os.path.dirname(state_path))
+    if path:
+        try:
+            with open(path, errors="replace") as f:
+                return f.read(MOMENT_READ_MAX)
+        except OSError:
+            ti = ev_.get("tool_input")
+            c = ti.get("content") or ti.get("new_string") if isinstance(ti, dict) else None
+            return c if isinstance(c, str) else ""
+    ids = []
+    for t in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\b", (cmd or "") + "\n" + _moment_tool_text(ev_)):
+        if t not in ids and MOMENT_TICKET_RE.match(t):
+            ids.append(t)
+    for tid in ids[:5]:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = sorted(v for v in os.listdir(tickets_root) if MOMENT_VERSION_RE.match(v))
+            except OSError:
+                continue
+            for v in vdirs:
+                p = os.path.join(tickets_root, v, tid + ".md")
+                if os.path.isfile(p):
+                    with open(p, errors="replace") as f:
+                        return f.read(MOMENT_READ_MAX)
+    return ""
+
+
+def _moment_is_handback(prompt):
+    """A worker's return as a prompt: `<agent-message from=…`, bare or behind the
+    cross-session relay line (MOMENT_RELAY_PREFIX)."""
+    if not isinstance(prompt, str):
+        return False
+    return MOMENT_RELAY_PREFIX.sub("", prompt, count=1).startswith("<agent-message from=")
+
+
+def _moment_candidates(evname):
+    """Moments this event may carry, in order. `return?` = the return moment,
+    due only when the session's return-queue holds a row (read later, under the
+    run's deadline, and only while `return` is not yet marked)."""
+    out = []
+    if evname == "UserPromptSubmit":
+        out.append("stage")
+        out.append("return" if _moment_is_handback(ev.get("prompt")) else "return?")
+        return out
+    tool = ev.get("tool_name")
+    if tool == "Agent":
+        out.append("return?")   # a foreground return reaches the PO only as this tool's result
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    cmd = ti.get("command") if tool == "Bash" and isinstance(ti.get("command"), str) else ""
+    path = ti.get("file_path") if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str) else ""
+    if cmd and MOMENT_REPLY_CMD.search(cmd):
+        out.append("reply")
+    if (path and path.endswith("/.prdt/po-state.json")) or (cmd and "po-state" in cmd):
+        out.append("stage")
+    if (cmd and MOMENT_DISPATCH_CMD.search(cmd)) or (path and MOMENT_TICKET_PATH.search(path)):
+        out.append("dispatch")
+        out.append("rule-text")
+    return out
+
+
+# T-1559 (T-1207 M9): override lines `- @<moment>: …` ride the moment frame, machine
+# block then project block, each rendered by its own hook (`--moment <m>`), which owns
+# the header and the `| ` gutter — nothing of the file reaches this context but their
+# output. A layer whose po file holds no line marked for this moment costs no
+# subprocess and adds 0 B; a hook that fails or overruns adds nothing.
+MOMENT_OV_MARK = r"^[ \t]*[-*][ \t]+@%s:(?:[ \t]|$)"
+MOMENT_OV_TIMEOUT_S = 5.0
+
+
+def _moment_overrides(name):
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    proj = os.path.dirname(os.path.dirname(state_path)) if state_path else ""
+    blocks = []
+    for script, f in (("prdt-overrides-inject.sh", os.path.join(_moment_home(), "overrides", "po.md")),
+                      ("prdt-project-overrides-inject.sh",
+                       os.path.join(proj, ".prdt", "overrides", "po.md") if proj else "")):
+        try:
+            if not f or not os.path.isfile(f):
+                continue
+            with open(f, "rb") as fh:
+                text = fh.read(MOMENT_READ_MAX * 4).decode("utf-8", "replace")
+            if not re.search(MOMENT_OV_MARK % re.escape(name), text, re.M):
+                continue
+            hook = os.path.join(hd, script)
+            if not os.path.isfile(hook):
+                continue
+            argv = ["bash", hook, "--moment", name, "--persona", "po"]
+            if script.startswith("prdt-project"):
+                argv += ["--cwd", proj]
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=MOMENT_OV_TIMEOUT_S)
+            if r.returncode == 0 and r.stdout.strip():
+                blocks.append(r.stdout.rstrip("\n"))
+        except Exception:
+            continue
+    return "\n".join(blocks)
+
+
+def moment_ctx(evname):
+    """The moment frames this event carries, joined, '' for none or on any failure."""
+    try:
+        mdir = os.path.join(_moment_disc(), "moments")
+        if not os.path.isdir(mdir) or not any(n.endswith(".md") and not n.startswith(".")
+                                              for n in os.listdir(mdir)):
+            return ""
+        sid = ev.get("session_id")
+        if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
+            return ""
+        if evname == "UserPromptSubmit" and ev.get("agent_type") not in (None, "", "prdt-po"):
+            return ""
+        deadline = time.monotonic() + MOMENT_BUDGET_S
+        out = []
+        ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+        cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
+        path = ti.get("file_path") if isinstance(ti.get("file_path"), str) else ""
+        for name in _moment_candidates(evname):
+            if _moment_left(deadline) <= 0.05:
+                break   # budget spent: the remaining moments are skipped
+            try:
+                key = None
+                queued = name.endswith("?")
+                name = name.rstrip("?")
+                if name == "stage":
+                    key = _moment_stage_key()
+                    if key is None or _moment_stage_read(sid) == key or _moment_safe_fs() is None:
+                        continue
+                elif os.path.lexists(os.path.join(_moment_dir(sid), name)):
+                    continue
+                if queued and not _moment_return_queued(sid, deadline):
+                    continue
+                if name == "rule-text":
+                    tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
+                    if not (re.search(r"^feature:\s*discipline\s*$", tt[:1500], re.M)
+                            or MOMENT_RULE_BODY.search(tt)):
+                        continue
+                body = _moment_file(name)
+                if not body:
+                    continue
+                # stage re-arrives on every key change, so its mark only records
+                # that it fired (exit 0 either way); the others claim it once
+                if _moment_mark(name, sid, deadline, claim=(name != "stage")) != "claimed":
+                    continue
+                if key is not None:
+                    _moment_stage_write(sid, key)
+                out.append("[prdt moment %s]\n%s" % (name, body))
+                ov = _moment_overrides(name)
+                if ov:
+                    out.append(ov)
+            except Exception:
+                continue
+        return "\n".join(out)
+    except Exception:
+        return ""
 
 
 # project root: walk the WHOLE ancestor chain from the event cwd and take the
@@ -1290,7 +1708,129 @@ def rider_stages():
 
 
 _rider = rider_stages()
-lines = [f"[prdt state] stage={stage} · version={version} · current_task={task}"
+
+
+# ── T-1586: one cell per ADDED product ──────────────────────────────────────────
+# The top-level fields above are the first product only; a second product the PO is not
+# looking at used to be absent from this line (diagnosis multi-product-po-diagnosis §3.1,
+# A1+A2). One cell per config-declared added product: `<name>=<stage> <version>`, plus
+# `(다음 N · 대기 N)` in build, `(결정 N · 진행 N)` in define (counts from the schedule
+# rows — the same rows the lane check reads; 다음 = ready rows whose owner is a worker,
+# 대기 = rows waiting on the user, 결정 = open decision rows, 진행 = in-flight rows). A
+# single-product project (no `products` in config) adds 0 B. Counts are recomputed only
+# when `schedule_inputs_key` changes, the last result kept under $PRDT_HOME/run/state-line/
+# (lane-check's cache pattern, T-1427).
+_RESERVED_PRODUCT_NAMES = ("prd", "tickets", "artifacts", "wiki", "features", "archive", "po", "designer", "developer", "qa")
+
+
+def _product_names(root):
+    try:
+        with open(os.path.join(root, ".prdt", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    raw = cfg.get("products", cfg.get("lines"))
+    slug = cfg.get("slug")  # raw compare, as prdt_lanes.project_lines does
+    out = []
+    for e in (raw if isinstance(raw, list) else []):
+        n = e.get("name") if isinstance(e, dict) else None
+        if isinstance(n, str) and _PROD_NAME_RE.match(n) and n not in out and n != slug \
+                and n not in _RESERVED_PRODUCT_NAMES:
+            out.append(n)
+    return out
+
+
+def _count_pair(v):
+    """Cached count entry: None → None; two ints in 0..99999 → tuple; anything else → False (malformed)."""
+    if v is None:
+        return None
+    if isinstance(v, list) and len(v) == 2 and all(type(x) is int and 0 <= x <= 99999 for x in v):
+        return (v[0], v[1])
+    return False
+
+
+def _product_counts(root, names, st):
+    """{name: (a, b) | None} — build: (next, wait); define: (decisions, running); other stage None."""
+    pl = _load_lanes()
+    if pl is None:
+        return {}
+    key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    cache = os.path.join(home, "run", "state-line", hashlib.sha256(root.encode("utf-8", "replace")).hexdigest()[:16] + ".json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            c = json.load(f)
+        if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("counts"), dict):
+            got = {n: _count_pair(c["counts"][n]) for n in names if n in c["counts"]}
+            if all(v is not False for v in got.values()):
+                return got  # any malformed entry → treat as a cache miss and recompute
+    except (OSError, ValueError, TypeError):
+        pass
+    tickets = pl._schedule_tickets(root)
+    counts = {}
+    for n in names:
+        stg = pl.line_state(st, n)[0]
+        if stg not in ("build", "define"):
+            counts[n] = None
+            continue
+        try:
+            rows = pl.compute_schedule(root, tickets=tickets, line=n).get("rows") or []
+        except Exception:
+            counts[n] = None
+            continue
+        if stg == "build":
+            counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
+                         sum(1 for r in rows if r["state"] == "waiting-user"))
+        else:
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+                         sum(1 for r in rows if r["state"] == "in-flight"))
+    try:
+        sfs = _moment_safe_fs()
+        if sfs is not None:  # no safe helper installed → no cache, counts recompute next turn
+            dfd = sfs.open_dir(home, ("run", "state-line"), create=True)
+            try:
+                sfs.write_atomic(dfd, os.path.basename(cache), json.dumps({"key": key, "counts": counts}).encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
+        pass
+    return counts
+
+
+def product_cells(root, st):
+    names = _product_names(root)
+    if not names:
+        return []
+    try:
+        counts = _product_counts(root, names, st)
+    except Exception:
+        counts = {}
+    pk = "products" if "products" in st or "lines" not in st else "lines"
+    ps = st.get(pk) if isinstance(st.get(pk), dict) else {}
+    cells = []
+    for n in names:
+        e = ps.get(n) if isinstance(ps.get(n), dict) else {}
+        stg = coerce(f"{n}.stage", e.get("stage"), lambda v: v in STAGES)
+        ver = coerce(f"{n}.version", e.get("version"), lambda v: VERSION_RE.match(v) is not None)
+        cell = f"{n}={stg} {ver}"
+        c = counts.get(n)
+        if c and stg == "build":
+            cell += f" (다음 {c[0]} · 대기 {c[1]})"
+        elif c and stg == "define":
+            cell += f" (결정 {c[0]} · 진행 {c[1]})"
+        cells.append(cell)
+    return cells
+
+
+try:
+    _cells = product_cells(os.path.dirname(os.path.dirname(state_path)), st)
+except Exception:
+    _cells = []
+lines = [f"[prdt state] stage={stage} · version={version}"
+         + "".join(f" · {c}" for c in _cells)
+         + f" · current_task={task}"
          f" · dec={fmt_waiting(_dec)} · req={fmt_waiting(_req)}"
          + (f" · rider.stages={_rider}" if _rider else "")]
 
@@ -1495,6 +2035,10 @@ if os.path.exists(flags_path):
             "(per-prompt cap, or a queue entry whose shape did not match — `.prdt/` is "
             "project-local, so an off-shape entry is dropped rather than rendered)."
         )
+
+_moment_text = moment_ctx("UserPromptSubmit")
+if _moment_text:
+    lines.append(_moment_text)
 
 print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",

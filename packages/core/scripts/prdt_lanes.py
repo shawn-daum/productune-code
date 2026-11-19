@@ -47,10 +47,41 @@ def prdt_home():
     return Path(env) if env else Path.home() / ".prdt"
 
 
+_TICKET_TEXTS = None   # T-1526 R3: {path: text} while a `_ticket_texts()` scope is open, else None
+
+
+class _ticket_texts:
+    """Scope of one schedule call: every ticket file read through `read_ticket_text` is read from disk once
+    and served from memory after. Re-entrant (an inner scope shares the outer dict); outside a scope every
+    read goes to disk as before."""
+    def __enter__(self):
+        global _TICKET_TEXTS
+        self._outer = _TICKET_TEXTS
+        if _TICKET_TEXTS is None:
+            _TICKET_TEXTS = {}
+        return _TICKET_TEXTS
+
+    def __exit__(self, *_exc):
+        global _TICKET_TEXTS
+        _TICKET_TEXTS = self._outer
+
+
+def read_ticket_text(path):
+    """`Path(path).read_text(encoding="utf-8")`, once per path inside a `_ticket_texts()` scope. Errors
+    (OSError · UnicodeDecodeError) raise as the plain read does and are not cached."""
+    cache = _TICKET_TEXTS
+    if cache is None:
+        return Path(path).read_text(encoding="utf-8")
+    key = str(path)
+    if key not in cache:
+        cache[key] = Path(path).read_text(encoding="utf-8")
+    return cache[key]
+
+
 def parse_frontmatter(path):
     """Minimal YAML-subset frontmatter parser: scalars, [a, b] + block lists, quoted strings."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = read_ticket_text(path)
     except OSError:
         return {}, ""
     return parse_frontmatter_text(text)
@@ -355,6 +386,66 @@ def resolve_docs_ref(root, rel, product=None):
     return f"docs/{DOCS_SHARED}/{tail}"
 
 
+# THE TICKET-FILE ENUMERATION (T-1561) — the ONE place that decides which ticket md files exist.
+# `prdt schedule`, the statusline and the viewer all take their file set from here
+# (`scan_tickets` for rows, `ticket_listing` for the two display screens); none of them lists a
+# ticket directory itself (T-1514 and T-1518 each patched one screen's own listing).
+#   1. Homes: every product's `docs/<p>/tickets/` plus `docs/_shared/tickets/` (legacy layout:
+#      `docs/tickets/`); a home that is a link to a directory is followed (it is the project's own).
+#   2. Below a home, a file counts iff it is named `T-*.md`, at any depth.
+#   3. SYMLINKS: a link to a file and a link to a directory are FOLLOWED (a linked directory is
+#      walked, a directory visited twice is skipped, so a loop ends) iff the link's real target is
+#      inside the project's `docs/` tree; a broken link or one pointing elsewhere is not a ticket
+#      file, on every screen (the viewer's containment rule, now the schedule's and statusline's).
+#   4. A file reached by two spellings (a link beside its target) is listed once per spelling —
+#      the first spelling of an id wins (`_schedule_tickets`), as for any second file of one id.
+# Without python the three screens cannot ask: see `ticket_listing` consumers (statusline and
+# viewer show no tickets; never a second listing).
+def _docs_bases(root):
+    # T-1561: anchored at <realpath(root)>/docs, NOT realpath(docs) — the viewer's containment rule
+    # (collect.mjs realInsideRepo, T-912): a `docs/` that is itself a link out of the repo must not
+    # widen the allowed region, so its tickets count on no screen.
+    return (os.path.join(os.path.realpath(str(root)), "docs"),)
+
+
+def _under(real, bases):
+    return any(real == b or real.startswith(b + os.sep) for b in bases)
+
+
+def ticket_files(root, tdir):
+    """Sorted Paths of the `T-*.md` files under `tdir` (enumeration rule above)."""
+    bases = _docs_bases(root)
+    out = []
+    seen = set()
+    stack = [str(tdir)]
+    while stack:
+        d = stack.pop()
+        try:
+            real_d = os.path.realpath(d)
+            if not _under(real_d, bases) or real_d in seen:
+                continue
+            seen.add(real_d)
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    real = os.path.realpath(e.path)
+                    if not _under(real, bases) or not os.path.exists(real):
+                        continue
+                    is_dir, is_file = os.path.isdir(real), os.path.isfile(real)
+                else:
+                    is_dir, is_file = e.is_dir(follow_symlinks=False), e.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(e.path)
+            elif is_file and e.name.startswith("T-") and e.name.endswith(".md"):
+                out.append(Path(e.path))
+    return sorted(out)
+
+
 def scan_tickets(root):
     """Yield (dict, path, problems[]) per ticket md. Enum violations reported, row still listed.
 
@@ -377,7 +468,7 @@ def _scan_ticket_dir(root, tdir, lines, prefix):
     # `Path.relative_to` walks the parents per file (~40% of this scan on ~1300 tickets);
     # a prefix slice is the same string, `relative_to` stays as the fallback.
     root_prefix = str(root) + os.sep
-    for p in sorted(tdir.rglob("T-*.md")):
+    for p in ticket_files(root, tdir):
         fm, _ = parse_frontmatter(p)
         version = p.parent.name
         # An added line's ticket sits in `docs/tickets/<line>/<version>/` — its
@@ -854,24 +945,63 @@ def _code_git_common_dir(root):
         return None
 
 
+PROC_TABLE_ENV = "PRDT_TEST_PROC_TABLE"
+# process_args' answer for a pid that is alive (os.kill succeeded) whose command line could not
+# be read (`ps` timed out or failed). Callers count it as RUNNING: under load the real `ps`
+# overruns its 2 s budget, and reading that as "not running" made the lane check block the PO
+# while a merge or a dispatch wait was live (T-1373).
+PROC_UNREADABLE = "\0unreadable"
+# _merging_ticket's answer when the merge lock's pid is alive but its arguments are unreadable:
+# a merge IS running, of an unknown ticket. Never a ticket id.
+MERGING_UNKNOWN = "?"
+
+
+def process_args(pid):
+    """The command line of the live process `pid`; None = dead (or not ours); PROC_UNREADABLE =
+    alive, command line unreadable. `PRDT_TEST_PROC_TABLE` names a file of `<pid> <args>` lines
+    read INSTEAD of this machine's process table: a pid absent from it is dead, args `?` is
+    unreadable. Tests set it (T-1373): a spawned `ps`, stub or real, overran its 2 s budget
+    under load, so the answer moved with whatever else the machine was running."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    table = os.environ.get(PROC_TABLE_ENV)
+    if table:
+        try:
+            with open(table, encoding="utf-8") as f:
+                for line in f:
+                    p, _, args = line.rstrip("\n").partition(" ")
+                    if p == str(pid):
+                        return PROC_UNREADABLE if args == "?" else args
+        except OSError:
+            pass
+        return None
+    try:
+        os.kill(pid, 0)
+    except Exception:  # dead; PermissionError: another user's pid — not ours
+        return None
+    try:
+        return subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
+                              timeout=2).stdout
+    except Exception:
+        return PROC_UNREADABLE
+
+
 def _merging_ticket(root):
     """The ticket a live `prdt track merge` (or `land`) of this project's code repo
     is merging now — read from the merge lock's pid and that process's arguments —
-    or None."""
+    MERGING_UNKNOWN when that pid is alive but its arguments unreadable, or None."""
     gd = _code_git_common_dir(root)
     if gd is None:
         return None
     try:
         pid = int((gd / TRACK_LAND_LOCK).read_text(encoding="utf-8").split()[0])
-        if pid <= 0:
-            return None
-        os.kill(pid, 0)
-        args = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True,
-                              timeout=2).stdout
-    except PermissionError:
-        return None
     except Exception:
         return None
+    args = process_args(pid)
+    if args is None:
+        return None
+    if args == PROC_UNREADABLE:
+        return MERGING_UNKNOWN
     m = TRACK_MERGE_ARGS_RE.search(args)
     t = TICKET_ARG_RE.search(m.group(1)) if m else None
     return t.group(1) if t else None
@@ -921,6 +1051,24 @@ def _qa_passed(env):
     rows = env.get("results")
     return isinstance(rows, list) and bool(rows) and all(
         isinstance(r, dict) and r.get("verdict") == "pass" for r in rows)
+
+
+def open_track_tickets(root, ids, status=None):
+    """T-1373: the ids among `ids` with an open track — a `prdt track open` worktree at
+    `<project root>/tracks/<T-NNN>` (its `.git` a file, as git writes for a worktree) — whose
+    ticket is `status: open`. The worktree stays from `open` until `prdt track merge` removes
+    it (or `drop`), so it covers a ticket being worked, under QA, waiting for its merge, and
+    merging. A worktree left behind by a done or dropped ticket is not a track (it would keep a
+    lane silent with nothing running). `status` = {id: status}; None → the ticket files are read,
+    only when some worktree exists."""
+    base = Path(root) / "tracks"
+    hits = {t for t in (ids or ()) if isinstance(t, str) and TICKET_ARG_RE.fullmatch(t)
+            and (base / t / ".git").is_file()}
+    if not hits:
+        return hits
+    if status is None:
+        status = {t: row["status"] for t, (row, _p) in _schedule_tickets(root).items()}
+    return {t for t in hits if status.get(t) == "open"}
 
 
 def settled_tickets(root, ids):
@@ -986,6 +1134,8 @@ LANE_GATE_PATH_RE = re.compile(r"`(docs/[^`\s]+)`")
 LANE_NAME_RE = re.compile(r"^레인\s+([^\s·].*?)\s*·")
 
 
+# T-1544: a bundle record's `closed:` read as a day (YYYY-MM-DD) — else no date (`?`).
+_GATE_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # R7/R11: the 자투리 lane's fixed name (statusline label `statusline.lane.besteffort`).
 LANE_BESTEFFORT_NAME = "자투리"
 # T-1513: the one lane of a version with no lane record and no PRD 합격선 row — every
@@ -1129,6 +1279,10 @@ def is_lane_record(row):
     return not (isinstance(lane, str) and lane.strip())
 
 
+def _is_work_row(r):
+    return r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r)
+
+
 def work_ticket_paths(root):
     """T-1518: sorted root-relative paths (a scan_tickets row's `path`) of the ticket md files this module
     counts as work — the first file per id (`_schedule_tickets`), status open|done, not a 자투리 record,
@@ -1136,8 +1290,24 @@ def work_ticket_paths(root):
     The statusline and the viewer count a file iff its path is listed: they read no `id:` and no `lane:`,
     so a file whose id differs from its name, a missing or odd id, a BOM or a second file of one id are
     judged here once, as the schedule judges them."""
-    return sorted(r["path"] for r, _p in _schedule_tickets(root).values()
-                  if r["status"] in ("open", "done") and not is_jatturi_record(r) and not is_lane_record(r))
+    return sorted(r["path"] for r, _p in _schedule_tickets(root).values() if _is_work_row(r))
+
+
+def ticket_listing(root):
+    """T-1561: the ONE ticket-file list the statusline and the viewer read (see THE TICKET-FILE
+    ENUMERATION above) — every file `scan_tickets` found, in its order, as
+    {path (root-relative), id, status, line (None = home | a line / non-first product name),
+    bucket (the version dir name: `v1.17`, `backlog`), version (as a scan row carries it),
+    work (bool: `work_ticket_paths` would list it)}. A second file of an id is listed too, work False."""
+    out, first = [], set()
+    for r, _p, _probs in scan_tickets(Path(root)):
+        shadow = r["id"] in first
+        first.add(r["id"])
+        line, _, bucket = r["version"].rpartition("/")
+        out.append({"path": r["path"], "id": r["id"], "status": r["status"], "line": line or None,
+                    "bucket": bucket, "version": r["version"],
+                    "work": (not shadow) and _is_work_row(r)})
+    return out
 
 
 def _lane_layout(tickets, version, records):
@@ -1339,6 +1509,10 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
             _lane_fill(lane, link(lane, gate), tickets, in_flight, pos)
             if gate in layout:
                 lane["lane_no"], lane["lane_pos"], lane["lane_record"] = layout[gate]
+            # T-1544 (T-1467 I2, design §1): a bundle record's `closed:` is that bundle's gate-met day.
+            # The key exists only on bundle-record lanes; a missing or non-day value → None (`?` on output).
+            day = str(tickets[gate][0].get("closed") or "").strip()
+            lane["gate_closed"] = day if _GATE_DAY_RE.match(day) else None
         _lane_mark_current(lanes)
         rows = []
     for name, gpath, named in rows:
@@ -1531,14 +1705,109 @@ def work_ticket_waits_on_options(ttype, path):
     if ttype not in WORK_TICKET_TYPES:
         return False
     try:
-        return ticket_body_waits_on_options(Path(path).read_text(encoding="utf-8"))
+        return ticket_body_waits_on_options(read_ticket_text(path))
     except (OSError, UnicodeDecodeError):
         return False
 
 
+# ── T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice ────────────────
+# Design SoT: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §4.1–4.2.
+# A slice shipped ahead of its version is recorded as a `type: ops` ticket in the patch folder
+# (another version folder of the same line) whose `deps` are the slice tickets of the current
+# version. Once the deploy decision closes, the slice tickets move to the patch folder; the
+# `prd_item: <current version>#<key>` on the ops ticket is then what still ties it here. The
+# `place: deploy` decision in its `deps` is the deploy record, never a slice ticket.
+def _same_version(a, b):
+    la, va = split_line_id(a)
+    lb, vb = split_line_id(b)
+    ca = _version_id_canon(va)
+    return la == lb and ca is not None and ca == _version_id_canon(vb)
+
+
+def early_slices(tickets, version):
+    """[{ticket, version, status, deps:[{id, status, version}], done, total, deployed, decision}] —
+    the 「먼저」 slice records of `version` in ticket-number order. `deployed` = the `closed` day of the
+    done `place: deploy` decision in the record's deps (None before deploy; "" when it has no day)."""
+    if not version:
+        return []
+    vline = split_line_id(version)[0]
+    out = []
+    for t in sorted(tickets, key=_ticket_num_key):
+        r, p = tickets[t]
+        rline, rbare = split_line_id(r["version"])
+        if (r["type"] != "ops" or r["status"] not in ("open", "done") or rline != vline
+                or rbare == "backlog" or _version_id_canon(rbare) is None
+                or not _version_id_canon(rbare) < (_version_id_canon(split_line_id(version)[1]) or ())):
+            continue  # X1: the patch folder is an EARLIER version than the one the slice belongs to
+        deps = [d for d in dict.fromkeys(r["deps"]) if d in tickets and d != t]
+        fm = None
+        tied = any(tickets[d][0]["version"] == version for d in deps)
+        if not tied:
+            fm = parse_frontmatter(p)[0]
+            m = PRD_ITEM_RE.match(fm.get("prd_item").strip()) if isinstance(fm.get("prd_item"), str) else None
+            tied = bool(m) and _same_version(m.group(1), version)
+        if not tied:
+            continue
+        slice_, decision, deployed = [], None, None
+        for d in deps:
+            dr = tickets[d][0]
+            if dr["type"] == "decision" and parse_frontmatter(tickets[d][1])[0].get("place") == "deploy":
+                if dr["status"] == "done" and decision is None:
+                    decision, deployed = d, (dr.get("closed") or "")
+                continue
+            if dr["status"] == "dropped":
+                continue
+            slice_.append({"id": d, "status": dr["status"], "version": dr["version"]})
+        out.append({"ticket": t, "version": r["version"], "status": r["status"], "deps": slice_,
+                    "done": sum(1 for d in slice_ if d["status"] == "done"), "total": len(slice_),
+                    "deployed": deployed, "decision": decision})
+    return out
+
+
+def _mark_early_lanes(lanes, early):
+    """Each lane gets `early: {ticket id: patch version}` for the slice tickets it holds (only when any)."""
+    of = {}
+    for e in early:
+        for d in e["deps"]:
+            of.setdefault(d["id"], e["version"])
+    for ln in lanes:
+        mine = {t: of[t] for t in ln.get("tickets") or [] if t in of}
+        if mine:
+            ln["early"] = mine
+
+
+def early_slice_lines(s, lab=str):
+    """The `prdt schedule` lines above the lanes, one per slice record of the schedule dict `s`
+    (design §4.2): before deploy `먼저 배포 <v> · <ops> · 선행 티켓 n/m 완료 (T-a 완료 · T-b 열림) · 배포 전`, after it
+    `먼저 배포 <v> · 배포 <day> · <ops> 완료 기준 측정 시작` (no day → `· 배포됨`). `lab` = the caller's safe label."""
+    out = []
+    for e in s.get("early") or []:
+        if e.get("deployed") is not None:
+            day = f" · 배포 {lab(e['deployed'])}" if e["deployed"] else " · 배포됨"
+            out.append(f"먼저 배포 {lab(e['version'])}{day} · {lab(e['ticket'])} 완료 기준 측정 시작")
+            continue
+        deps = " · ".join(f"{lab(d['id'])} {'완료' if d['status'] == 'done' else '열림'}" for d in e["deps"])
+        out.append(f"먼저 배포 {lab(e['version'])} · {lab(e['ticket'])} · 선행 티켓 {e['done']}/{e['total']} 완료 ({deps}) · 배포 전")
+    return out
+
+
+def early_lane_cell(ln, lab=str):
+    """The lane-line cell naming the lane's slice tickets: `먼저 배포 <v>: T-a · T-b` per patch version; '' when none."""
+    by_v = {}
+    for t, v in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
+        by_v.setdefault(v, []).append(t)
+    return " · ".join(f"먼저 배포 {lab(v)}: " + " · ".join(lab(t) for t in ids) for v, ids in by_v.items())
+
+
 def compute_schedule(root, tickets=None, line=None):
     """The schedule as one dict (the `--json` shape; text renders from it).
-    `tickets` = a `_schedule_tickets()` result the caller already holds."""
+    `tickets` = a `_schedule_tickets()` result the caller already holds.
+    T-1526 R3: each ticket file is read from disk once per call (`_ticket_texts`)."""
+    with _ticket_texts():
+        return _compute_schedule(root, tickets, line)
+
+
+def _compute_schedule(root, tickets, line):
     import graphlib
     root = Path(root)
     st = read_json(root / ".prdt" / "po-state.json") or {}
@@ -1571,6 +1840,16 @@ def compute_schedule(root, tickets=None, line=None):
                     and not is_lane_record(tickets[d][0]):
                 stack.append(d)
     out["missing_deps"].sort(key=lambda m: (_ticket_num_key(m["ticket"]), _ticket_num_key(m["dep"])))
+    # T-1567: 「먼저」 slice records — the key only when one exists, so a version without one keeps its shape
+    early = early_slices(tickets, version)
+    if early:
+        out["early"] = early
+    early_of = {}
+    for e in early:
+        for d in e["deps"]:
+            early_of.setdefault(d["id"], e["version"])
+    # an OPEN slice record's tickets rank first (`first pick`, spare-capacity Fill (1))
+    first = {d["id"] for e in early if e["status"] == "open" for d in e["deps"]}
     preds = {t: sorted({d for d in r["deps"] if d in nodes and d != t} | ({t} if t in r["deps"] else set()))
              for t, (r, _) in nodes.items()}
 
@@ -1580,6 +1859,7 @@ def compute_schedule(root, tickets=None, line=None):
     except graphlib.CycleError as e:
         out["cycle"] = list(e.args[1]) if len(e.args) > 1 else []
         out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight)
+        _mark_early_lanes(out["lanes"], early)
         return out
 
     succ = {t: [] for t in nodes}
@@ -1632,11 +1912,13 @@ def compute_schedule(root, tickets=None, line=None):
                      "assignee": r["assignee"], "state": state, "slack": ls[t] - es[t],
                      "es": es[t], "ls": ls[t], "blocks": len(below[t]), "waits_on": waits,
                      "prd_item": prd_item, "prd_order": prd_order, "rank": None})
+        if t in early_of:
+            rows[-1]["early"] = early_of[t]
 
     def tie(row):
         return (-row["blocks"], row["prd_order"] if row["prd_order"] is not None else math.inf,
                 _ticket_num_key(row["id"]))
-    rows.sort(key=lambda row: (row["slack"], tie(row)))
+    rows.sort(key=lambda row: (row["id"] not in first, row["slack"], tie(row)))
     rank = 0
     for row in rows:
         if row["state"] == "ready":
@@ -1653,6 +1935,7 @@ def compute_schedule(root, tickets=None, line=None):
         chain.append(cur)
     out.update(critical_path=chain, cp_length=length if length > 0 else 0, rows=rows)
     out["lanes"] = compute_lanes(root, tickets, st, line, version, in_flight, [r["id"] for r in rows])
+    _mark_early_lanes(out["lanes"], early)
     if out["lanes"]:
         # T-1365: where the lanes came from — `records` (gate tickets' `lane:`) or the PRD `table`
         # T-1514: a 자투리 record alone leaves a 합격선 table in charge (`table`); with no table either → `records`

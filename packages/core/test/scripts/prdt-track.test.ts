@@ -17,8 +17,10 @@
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
+import crypto from 'crypto'
 import { spawnSync } from 'child_process'
-import { test, expect, describe, beforeEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -108,11 +110,17 @@ function initMetaGit(root: string) {
   metaGit(root, 'commit', '-q', '-m', 'chore: init meta')
 }
 
-/** A split project: meta root is NOT a git work tree; the code repo is `code/` on `dev`. */
-function makeProject(split = true) {
-  proj = tmp('prdt-t775-proj-')
-  home = tmp('prdt-t775-home-')
-  userHome = tmp('prdt-t775-user-')
+/** A split project: meta root is NOT a git work tree; the code repo is `code/` on `dev`.
+ * `root` given (a template build): proj · home · user sit under it as siblings. */
+function makeProject(split = true, root?: string) {
+  if (root) {
+    proj = path.join(root, 'proj'); home = path.join(root, 'home'); userHome = path.join(root, 'user')
+    for (const d of [proj, home, userHome]) fs.mkdirSync(d, { recursive: true })
+  } else {
+    proj = tmp('prdt-t775-proj-')
+    home = tmp('prdt-t775-home-')
+    userHome = tmp('prdt-t775-user-')
+  }
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'),
     JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.11', current_task: null }))
@@ -129,8 +137,34 @@ function makeProject(split = true) {
 
 const wt = (t = 'T-1') => path.join(proj, 'tracks', t)
 
+// T-1584: each describe's setup (makeProject + its own extra steps, e.g. `track open`) is built
+// ONCE per file into a template and cloned per test (cloneTree repoints absolute paths). The
+// track record dir is keyed by the sha256 of the code repo's git dir path, so a clone renames it
+// to its own key. `track open` stays fresh where it is the subject (describe 'prdt track open').
+let sandbox: string | null = null
+const templates: Array<{ dispose(): void }> = []
+function projectTemplate(name: string, extra: (root: string) => void = () => {}): () => void {
+  const t = fileTemplate(`prdt-t775-${name}-`, (r) => { const root = fs.realpathSync(r); makeProject(true, root); extra(root) })
+  templates.push(t)
+  return () => {
+    sandbox = fs.realpathSync(t.clone())
+    proj = path.join(sandbox, 'proj'); home = path.join(sandbox, 'home'); userHome = path.join(sandbox, 'user')
+    code = path.join(proj, 'code')
+    const records = path.join(home, 'run', 'tracks')
+    if (fs.existsSync(records)) {
+      const keys = fs.readdirSync(records)
+      if (keys.length !== 1) throw new Error(`template track records: expected one repo key, got ${keys.length}`)
+      const key = crypto.createHash('sha256').update(fs.realpathSync(path.join(code, '.git'))).digest('hex').slice(0, 16)
+      if (keys[0] !== key) fs.renameSync(path.join(records, keys[0]), path.join(records, key))
+    }
+  }
+}
+afterEach(() => { if (sandbox) fs.rmSync(sandbox, { recursive: true, force: true }); sandbox = null })
+afterAll(() => { for (const t of templates) t.dispose() })
+
 describe('prdt track open', () => {
-  beforeEach(() => makeProject())
+  const fresh = projectTemplate('open')
+  beforeEach(() => fresh())
 
   test('cuts <meta root>/tracks/<T> on track/<T> from dev, runs the setup step — with a meta root that is not a git work tree', () => {
     expect(spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: proj, env: env() }).status).not.toBe(0)
@@ -213,7 +247,8 @@ describe('prdt track open', () => {
 })
 
 describe('prdt track review', () => {
-  beforeEach(() => { makeProject(); cli('track', 'open', 'T-1') })
+  const opened = projectTemplate('review', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   test('shows the diff (committed + uncommitted), a clean merge preview, and the out-of-scope files', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
@@ -259,13 +294,15 @@ describe('prdt track review', () => {
 
 describe('prdt track land', () => {
   let remote: string
-  beforeEach(() => {
-    makeProject()
-    remote = tmp('prdt-t775-remote-')
+  const landSetup = (root: string) => {
+    remote = path.join(root, 'remote')
+    fs.mkdirSync(remote)
     git(remote, 'init', '-q', '--bare')
     git(code, 'remote', 'add', 'origin', remote)
     cli('track', 'open', 'T-1')
-  })
+  }
+  const landed = projectTemplate('land', landSetup)
+  beforeEach(() => { landed(); remote = path.join(sandbox!, 'remote') })
 
   const remoteRefs = () => spawnSync('git', ['for-each-ref'], { cwd: remote, encoding: 'utf8' }).stdout
 
@@ -434,10 +471,16 @@ describe('prdt track land', () => {
       expect(r.out).not.toContain('merged ')
     }
 
-    beforeEach(() => {
+    // its own template (land setup + the main-based T-2); the parent's clone is discarded
+    const fromMain = projectTemplate('land-main', (root) => {
+      landSetup(root)
       const o = cli('track', 'open', 'T-2', '--base', 'main')
       expect(o.status, o.err).toBe(0)
       commit(wt('T-2'), 'm.txt', 'main only\n', 'feat: m')
+    })
+    beforeEach(() => {
+      fs.rmSync(sandbox!, { recursive: true, force: true })
+      fromMain(); remote = path.join(sandbox!, 'remote')
     })
 
     test('open --base main writes the record outside the code repo and its git config; open without it records dev', () => {
@@ -647,6 +690,24 @@ describe('prdt track land', () => {
     expect(fs.existsSync(wt())).toBe(true)
   })
 
+  // T-1577: an explicit --test command is never retried, even when its output reads as timeout-only
+  test('an explicit --test whose output reads as timeout deaths only still fails, no retry', () => {
+    commit(wt(), 'c.txt', 'new\n', 'feat: c')
+    const before = git(code, 'rev-parse', 'dev')
+    const text = [
+      ' Test Files  1 failed | 1 passed (2)',
+      '      Tests  1 failed | 1 passed (2)',
+      '[timeouts] timeout deaths 1 (subprocess 0 · test 1 · hook 0) · assertion failures 0',
+      '[timeouts]   c.txt > x — test',
+      '[timeouts] exit 1 is timeout deaths only — 1 in 1 file(s); nothing else set the exit code',
+    ].join('\n')
+    const r = cli('track', 'land', 'T-1', '--test', `printf '%s\\n' '${text.replace(/\n/g, "' '")}'; exit 1`)
+    expect(r.status).toBe(1)
+    expect(r.err).toContain('tests failed on the merged tree — dev is unchanged')
+    expect(`${r.out}${r.err}`).not.toMatch(/retry rule|re-running/)
+    expect(git(code, 'rev-parse', 'dev')).toBe(before)
+  })
+
   // T-813: `--test '<cmd> | tail'` used to end with tail's exit code, so a
   // failing test landed as a pass — the command now runs under pipefail.
   test('a failing test piped into tail still fails the land; a passing piped one lands', () => {
@@ -723,10 +784,8 @@ describe('prdt track land', () => {
 // `prdt track merge` is the command; `land` stays as an alias with identical
 // behavior through v1.16 and is removed in v1.17. Help and messages say `merge`.
 describe('T-1264: prdt track merge (land = alias through v1.16)', () => {
-  beforeEach(() => {
-    makeProject()
-    cli('track', 'open', 'T-1')
-  })
+  const opened = projectTemplate('merge', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   for (const spelling of ['merge', 'land']) {
     test(`\`prdt track ${spelling}\`: tests on the merged tree, dev fast-forwards, branch and worktree gone, says merged`, () => {
@@ -816,9 +875,24 @@ describe('T-1268: land runs the relevant test set by default', () => {
       '| **합격선** | **레인 A · `docs/artifacts/g.md` 가 있다** |', '', '#### alpha — item', '', 'a', ''].join('\n'))
   }
   const editA = () => commit(wt(), 'pkg/src/a.ts', 'export const a = 2\n', 'feat: a2 (T-1)')
+  const CLI_BODY = [
+    'def helper():', '    return 1', 'def other():', '    return 2',
+    'def cmd_alpha(args):', '    return helper()', 'def cmd_beta(args):', '    return other()',
+    'def main():', '    sub = object()',
+    '    p = sub.add_parser("alpha")', '    p.set_defaults(fn=cmd_alpha)',
+    '    p = sub.add_parser("beta")', '    p.set_defaults(fn=cmd_beta)', '',
+  ].join('\n')
 
-  beforeEach(() => {
-    makeProject()
+  // T-1584: the commands each wrapper test ran, as a green traced run records them (test-read map "c" + "h")
+  const recordCommands = (rows: Record<string, string[]>, hash = (t: string) => crypto.createHash('sha256').update(fs.readFileSync(path.join(wt(), t))).digest('hex')) => {
+    const gd = fs.realpathSync(path.resolve(code, git(code, 'rev-parse', '--git-common-dir')))
+    const dir = path.join(home, 'run', 'tracks', crypto.createHash('sha256').update(gd).digest('hex').slice(0, 16))
+    fs.mkdirSync(dir, { recursive: true })
+    const tests = Object.fromEntries(Object.entries(rows).map(([t, c]) => [t, { f: [], d: [], t: [], c, h: hash(t) }]))
+    fs.writeFileSync(path.join(dir, 'test-read-map.json'), JSON.stringify({ schema: 1, updated: 'x', tests }))
+  }
+
+  const relevant = projectTemplate('relevant', () => {
     // no `track.test`: the relevant-set default is what runs
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
     commit(code, 'package.json', '{"scripts":{"test":"whole"}}\n', 'chore: package.json')
@@ -830,6 +904,10 @@ describe('T-1268: land runs the relevant test set by default', () => {
     commit(code, 'pkg/test/b.test.ts', "import { b } from '../src/b'\n", 'test: b')
     commit(code, 'pkg/test/n.test.ts', "// names tool.sh\n", 'test: n')
     commit(code, 'pkg/test/scan.test.ts', "// lists src/ by readdir\n", 'test: scan')
+    // T-1584: a two-command CLI body; alpha reaches `helper`, beta does not; two tests run it through the wrapper
+    commit(code, 'packages/core/scripts/prdt_cli.py', CLI_BODY, 'feat: cli body')
+    commit(code, 'pkg/test/cli-alpha.test.ts', "run('scripts/prdt', 'alpha')\n", 'test: alpha')
+    commit(code, 'pkg/test/cli-beta.test.ts', "run('scripts/prdt', 'beta')\n", 'test: beta')
     cli('track', 'open', 'T-1')
     const bin = path.join(wt(), 'pkg', 'node_modules', '.bin')
     fs.mkdirSync(bin, { recursive: true })
@@ -837,6 +915,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     fs.chmodSync(path.join(bin, 'vitest'), 0o755)
     prd()
   })
+  beforeEach(() => relevant())
 
   test('relevant-only default: the importing test and the test naming the changed file run, the unrelated one does not; counts are printed', () => {
     ticket('T-1')
@@ -851,6 +930,47 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(r.out).not.toContain('whole suite')
     expect(r.out).toContain('dev fast-forwarded')
     expect(r.out).toContain('relevant tests (2 file(s)) green')
+  })
+
+  test('T-1584: a CLI-body change reaching one command runs the wrapper test recorded running it, skips the one recorded running only the other, and prints the skip count', () => {
+    ticket('T-1')
+    recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta'] })
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('the change reaches command(s) alpha')
+    expect(r.out).toContain('pkg: test/cli-alpha.test.ts')
+    expect(r.out).not.toContain('cli-beta.test.ts')
+    expect(r.out).toContain('1 test file(s) that run the CLI through its wrapper skipped')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts')
+  })
+
+  test.each([
+    ['no command record (map absent)', null],
+    ['a record older than the test text (hash differs)', 'stale'],
+    ['a record of no command at all', 'empty'],
+    ['a record of an in-process load ("*")', 'star'],
+  ])('T-1584: a wrapper test with %s still runs — fail-safe, never skipped', (_n, kind) => {
+    ticket('T-1')
+    if (kind === 'stale') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta'] }, () => 'f'.repeat(64))
+    if (kind === 'empty') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': [] })
+    if (kind === 'star') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta', '*'] })
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('the change reaches command(s) alpha')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
+    expect(r.out).not.toContain('skipped:')
+  })
+
+  test('T-1584: a CLI-body change not attributable to one command (main() dispatch code) runs both wrapper tests, skips none', () => {
+    ticket('T-1')
+    commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('    sub = object()', '    sub = object(); x = 1'), 'feat: dispatch (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('every command (not attributable to one)')
+    expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
+    expect(r.out).not.toContain('skipped:')
   })
 
   test('a bare stem without extension names the file (basename, extension optional)', () => {
@@ -1087,12 +1207,12 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     return found
   }
 
-  beforeEach(() => {
-    makeProject()
+  const readMap = projectTemplate('readmap', () => {
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
     commit(code, 'pkg/vitest.config.ts', 'export default {}\n', 'chore: pkg')
     commit(code, 'pkg/config/a.json', '{"a": 1}\n', 'feat: config a')
   })
+  beforeEach(() => readMap())
 
   test('a probe added on a track is recorded when its land runs it; a later land that breaks the folder runs it and is refused', () => {
     open('T-1')
@@ -1132,6 +1252,56 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     expect(r2.out).toContain('relevant tests (1 file(s)) green')
   })
 
+  // T-1584 (QA d-v117-t1584-qa1's counterexample shape): the CLI runs through `sh -c 'exec python3 "$0" features …'`
+  // with an explicit env that names no trace variable — the land still records the command, under this test
+  const CMD_PROBE = [
+    "import { test } from 'vitest'",
+    "import { spawnSync } from 'node:child_process'",
+    `const PRDT = ${JSON.stringify(path.join(CORE_ROOT, 'scripts', 'prdt'))}`,
+    "test('runs one prdt command through sh -c', () => {",
+    "  const r = spawnSync('sh', ['-c', 'exec python3 \"$0\" features --help', PRDT], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: 'utf8', timeout: 60000 })",
+    "  if (r.status !== 0) throw new Error(r.stderr)",
+    '})',
+    '',
+  ].join('\n')
+
+  test('T-1584: a land records the prdt command each test ran (through sh -c, explicit env) and the test text hash', () => {
+    open('T-1')
+    commit(wt('T-1'), 'pkg/test/cmd.test.ts', CMD_PROBE, 'test: command probe (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('pkg: test/cmd.test.ts')
+    const [m] = mapFile()
+    const e = JSON.parse(fs.readFileSync(m, 'utf8')).tests['pkg/test/cmd.test.ts']
+    expect(e.c).toEqual(['features'])
+    expect(e.h).toBe(crypto.createHash('sha256').update(CMD_PROBE).digest('hex'))
+  })
+
+  // T-1584 (QA d-v117-t1584-qa2): a child that rebuilds its env (`env -i`) loses the trace variable, so its
+  // CLI run can never record itself. The tracer sees the argv and records "*" — the test is then never skipped.
+  const ENV_I_PROBE = [
+    "import { test } from 'vitest'",
+    "import { spawnSync } from 'node:child_process'",
+    `const PRDT = ${JSON.stringify(path.join(CORE_ROOT, 'scripts', 'prdt'))}`,
+    "test('features through sh, viewer through env -i', () => {",
+    "  const env = { PATH: process.env.PATH, HOME: process.env.HOME }",
+    "  spawnSync('sh', ['-c', 'exec python3 \"$0\" features --help', PRDT], { env, encoding: 'utf8', timeout: 60000 })",
+    "  spawnSync('env', ['-i', 'PATH=' + process.env.PATH, 'python3', PRDT, 'viewer', '--help'], { encoding: 'utf8', timeout: 60000 })",
+    '})',
+    '',
+  ].join('\n')
+
+  test('T-1584: a spawn whose argv rebuilds the env records "*" for the test, so a viewer-only change keeps it', () => {
+    open('T-1')
+    commit(wt('T-1'), 'pkg/test/envi.test.ts', ENV_I_PROBE, 'test: env -i probe (T-1)')
+    const r = cli('track', 'land', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    const [m] = mapFile()
+    const e = JSON.parse(fs.readFileSync(m, 'utf8')).tests['pkg/test/envi.test.ts']
+    expect(e.c).toContain('*')
+    expect(e.c).toContain('features')
+  })
+
   test('an unreadable map falls back to the import / name / list selection and still lands', () => {
     commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
     open('T-1')
@@ -1168,7 +1338,8 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
 })
 
 describe('prdt track drop', () => {
-  beforeEach(() => { makeProject(); cli('track', 'open', 'T-1') })
+  const opened = projectTemplate('drop', () => { cli('track', 'open', 'T-1') })
+  beforeEach(() => opened())
 
   test('a track with no unique commits is dropped without --force', () => {
     const r = cli('track', 'drop', 'T-1')
@@ -1228,7 +1399,8 @@ describe('prdt track drop', () => {
 // vanished from the diff and still landed) and land's merge source. Every git
 // call in open/review/land/drop now names refs/heads/<name>.
 describe('T-915: a tag named like the base or the track branch never stands in for it', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('tag')
+  beforeEach(() => plain())
 
   const has = (rev: string, ref: string) =>
     spawnSync('git', ['merge-base', '--is-ancestor', rev, ref], { cwd: code }).status === 0
@@ -1358,7 +1530,8 @@ function gate(c: Record<string, unknown>, subagentType = 'prdt-developer'): any 
 const denied = (o: any) => o?.permissionDecision === 'deny' ? o.permissionDecisionReason as string : null
 
 describe('dispatch gate: one live developer/qa dispatch per checkout', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('gate')
+  beforeEach(() => plain())
 
   test('a second developer dispatch into the shared code checkout is denied, naming the live one and `prdt track open`', () => {
     marker('ag1', { checkout: 'code' })
@@ -1390,10 +1563,8 @@ describe('dispatch gate: one live developer/qa dispatch per checkout', () => {
 })
 
 describe('T-814: a QA dispatch that writes only meta documents occupies no checkout', () => {
-  beforeEach(() => {
-    makeProject()
-    setConfig({ meta: { allowlist: ['.prdt', 'docs/tickets', 'docs/wiki'] } })
-  })
+  const metaOnly = projectTemplate('meta-only', () => { setConfig({ meta: { allowlist: ['.prdt', 'docs/tickets', 'docs/wiki'] } }) })
+  beforeEach(() => metaOnly())
 
   const files = (f: string[]) => ({ change_meta: { files: f, user_facing: false, risk_flags: [], stage: 'build' } })
   /** A live QA marker whose worker's own first prompt carries `c`. */
@@ -1467,7 +1638,8 @@ describe('T-814: a QA dispatch that writes only meta documents occupies no check
 })
 
 describe('post-dispatch: the marker records its checkout', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('post')
+  beforeEach(() => plain())
 
   function start(c: Record<string, unknown>, aid: string) {
     const tp = path.join(proj, `parent-${aid}.jsonl`)
@@ -1487,7 +1659,8 @@ describe('post-dispatch: the marker records its checkout', () => {
 })
 
 describe('T-780: no gate deny rests on a marker whose pairing is unconfirmed', () => {
-  beforeEach(() => makeProject())
+  const plain = projectTemplate('pairing')
+  beforeEach(() => plain())
 
   /** The worker transcript's FIRST record is the worker's own prompt. */
   function workerPrompt(name: string, c: Record<string, unknown>) {

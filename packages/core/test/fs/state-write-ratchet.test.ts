@@ -158,8 +158,6 @@ const ALLOW: Record<string, number> = {
   // T-1286: the test-read tracer, created O_EXCL ('x') in a fresh mkdtemp dir of its own — outside any project / state dir
   'core/scripts/prdt::_track_trace_env': 1,
   'core/scripts/prdt::main': 1,
-  'core/scripts/prdt::_prior_one': 1, // T-1471 (moved here by T-1556): $PRDT_HOME/run/prior-tickets/<session>.json (tooling-owned home run/, never .prdt/) — ids already shown per ticket
-  'core/scripts/prdt::_prior_moment_text': 1, // T-1556: the same per-session record, key `moment-done:<tid>` — the Done frame shown once per ticket
   'core/scripts/prdt::moment_mark': 2, // T-1556: O_CREAT|O_EXCL|O_NOFOLLOW from a dir_fd under $PRDT_HOME/run/moments/<sid>/ (tooling-owned home run/, never .prdt/) — the atomic first-arrival claim
   // hook / status-line shell: `>` `>>` redirects (temp files, stderr captures, per-session stamps) — not audited for .prdt targets; hooks write project state through prdt_safe_fs.py
   'core/scripts/hooks/prdt-audience-inject.sh': 2,
@@ -170,7 +168,8 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-inbox-inject.sh': 2, // T-1300: +1 = the per-session seen record under $PRDT_HOME/run/inbox-seen/ (home, never .prdt/), tmp + os.replace
   'core/scripts/hooks/prdt-lane-check.sh': 2, // T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace
   'core/scripts/hooks/prdt-message-display-autolink.sh': 2, // T-1143: embedded Python — the per-message fence stamp under $PRDT_HOME/run/message-display/ (home, never .prdt/): one `open(..., "w")` + the `os.unlink`-guarded save
-  'core/scripts/hooks/prdt-overrides-inject.sh': 1,
+  'core/scripts/hooks/prdt-overrides-inject.sh': 4, // T-1559: +3 = the mark program's two `open(..., "w")` + one redirect — all into a `mktemp -d` scratch dir (never .prdt/), removed on exit
+  'core/scripts/hooks/prdt-project-overrides-inject.sh': 3, // T-1559: same three, into a `mktemp -d` scratch dir (never .prdt/), removed on exit
   'core/scripts/hooks/prdt-post-dispatch.sh': 6, // T-1283: -2 = `<…>` in python docstring prose
   'core/scripts/hooks/prdt-question-check.sh': 2, // T-1389: +1 = the once-per-turn report record under $PRDT_HOME/run/question-check/turns/<sid>.json (home, never .prdt/), tmp + os.replace; T-1379: the judge log's one `open(..., "w")` under $PRDT_HOME/run/ (home, never .prdt/); the 4 other hits were Python `>` comparisons, rewritten as `<`
   'core/scripts/hooks/prdt-return-check.sh': 6, // T-1283: -2 = `<…>` in docstring prose;  T-1173: +1 = append_inbox's leaf-O_NOFOLLOW os.open fallback (docs/_shared/wiki/inbox.md, never .prdt/), taken only when prdt_safe_fs.py is not installed — same shape as the existing fallback above it

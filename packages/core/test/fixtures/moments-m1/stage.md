@@ -1,0 +1,18 @@
+---
+moment: stage
+persona: po
+event: UserPromptSubmit · PostToolUse
+hook: prdt-user-prompt.sh
+fires_on: "`[prdt state]`: first prompt of the session · stage differs from the session mark · open tickets 0 · PostToolUse after a `po-state` write"
+menu_rows: {define: [define-entry], build: [build-entry, spare-capacity], ship: [readiness-dispatch], retro: [retro], idle: [patch-cycle], boundary: [curate-wiki, resource-sweep]}
+---
+## Skill
+- The po menu rows for the current stage (rendered below this frame).
+
+## Think
+- Checks attach to ENTERING a stage; each stage entry = its menu row. `build-entry` · `readiness-dispatch` · `retro`: N/A skip allowed = one `wiki/log.md` line.
+- Define entry → `define-entry`; its direction fork comes BEFORE any `prd-clarity` dispatch, a required step. `patch-cycle` likewise: the procedure itself, BEFORE any version roll or tag decision.
+- Signal points, only: turn open · the injected `[prdt state]` line · `prdt doctor`. The current turn's `[prdt state]` line outranks state read earlier.
+
+## Answer
+- Stage exhaustion is YOURS to raise → propose next-stage entry in that SAME reply. `build`: gate met (`build-entry` §Gate met), open 자투리 left to Ship entry's fork (`readiness-dispatch` step 5). Else: deliverables run dry — open tickets at 0; in ship, live-verify also clean.

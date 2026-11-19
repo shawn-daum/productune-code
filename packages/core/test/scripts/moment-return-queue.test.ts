@@ -11,7 +11,7 @@
  * in PRDT_HOME and the project's .prdt/) are identical to the hooks at BASE_REF.
  */
 
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -125,6 +125,25 @@ describe.skipIf(!PY)('T-1554 — SubagentStop writes the return-queue', () => {
     const second = run(RETURN_CHECK, stopEv('a3', 'prose again', true))
     expect(second.stdout).toBe('')
     expect(queue()[0]).toMatchObject({ agent_id: 'a3', verdict: 'flagged', codes: ['not-json-object'] })
+  })
+
+  test('T-1553: a queue lock held elsewhere is retried ~1s without blocking, then the row is skipped', async () => {
+    worker('a6')
+    const d = path.join(home, 'run', 'moments', SID)
+    fs.mkdirSync(d, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(d, 'return-queue'), '', { mode: 0o600 })
+    const holder = spawn('python3', ['-c', 'import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDONLY)\nfcntl.flock(fd,fcntl.LOCK_SH)\nprint("L",flush=True)\ntime.sleep(60)',
+      queuePath()], { stdio: ['ignore', 'pipe', 'ignore'] })
+    try {
+      await new Promise<void>((res, rej) => { holder.stdout!.once('data', () => res()); holder.once('exit', () => rej(new Error('holder died'))) })
+      const t0 = Date.now()
+      const r = run(RETURN_CHECK, stopEv('a6', good))
+      expect(Date.now() - t0).toBeLessThan(10000)   // a blocking flock would sit out the holder's 60 s
+      expect(r.stdout).toBe('')
+      expect(queue()).toEqual([])
+    } finally { holder.kill() }
+    run(RETURN_CHECK, stopEv('a6', good))
+    expect(queue()[0]).toMatchObject({ agent_id: 'a6', verdict: 'clean' })
   })
 
   test('a resumed worker replaces its own entry; other workers keep theirs', () => {

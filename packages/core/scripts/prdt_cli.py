@@ -7,7 +7,7 @@ md + frontmatter is the SoT; .prdt/index.db is a derived, rebuildable index.
 """
 # T-1170: this is the CLI body; the `prdt` launcher beside it runs it from the bytecode cache
 # in the launcher's own namespace (`__file__` / `__name__` are the launcher's). Never run it directly.
-import argparse, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
+import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -84,6 +84,8 @@ from prdt_lanes import (
     _version_id_canon,
     compute_lanes,
     compute_schedule,
+    early_lane_cell,
+    early_slice_lines,
     current_product,
     docs_layout,
     docs_path,
@@ -110,6 +112,25 @@ from prdt_lanes import (
     split_line_id,
 )
 from prdt_safe_fs import note_home_write  # T-1134: self-report machine-home writes to the test tripwire
+
+
+# T-1584: command record for `prdt track land`'s test selection. A land's traced test run hands every
+# process a test spawns PRDT_TRACE_CMD = [[trace dir, test file], …] (one pair per traced run it sits
+# under: a land inside a test inside a land has two); a CLI run appends [test, "c", <top-level command>]
+# to each trace dir, and the land records which commands each test ran. "*" = this body was loaded by an
+# importer (in-process use: any function may run).
+def _trace_cmd(cmd):
+    raw = os.environ.get("PRDT_TRACE_CMD")
+    if not raw:
+        return
+    try:
+        pairs = json.loads(raw)
+        for out, test in pairs:
+            # the trace dir is a private temp dir outside any .prdt/ — state_append still opens it O_NOFOLLOW (T-1584 ratchet)
+            state_append(out, os.path.join(out, f"cli-{os.getpid()}.jsonl"), json.dumps([test, "c", cmd]) + "\n", mode=0o600)
+    except Exception:
+        pass  # a record that cannot be written is a missing record: the land keeps the test
+
 
 STAGES = ("define", "build", "ship", "retro", "idle")
 WIKI_TYPES = ("decision", "fact", "learning", "feature", "retro", "term")
@@ -5694,8 +5715,8 @@ SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # `tickets new`'s frontmatter-key order (contracts §Tickets): id · slug · type ·
 # status · assignee · feature? · prd_item? · deps? · created · closed? — a
 # fresh ticket never carries `closed`.
-TICKET_FRONTMATTER_ORDER = ("id", "slug", "title", "type", "stage", "status", "assignee", "place", "feature",
-                            "prd_item", "deps", "created")
+TICKET_FRONTMATTER_ORDER = ("id", "slug", "title", "type", "stage", "status", "assignee", "place", "target",
+                            "feature", "prd_item", "deps", "created")
 
 
 def prd_item_hint(root, line=None):
@@ -5712,6 +5733,142 @@ def prd_item_hint(root, line=None):
     vid = join_line_id(line, version)
     return (f"hint — no --prd-item given; open section items: "
             f"{' · '.join(f'{vid}#{k}' for k in dict.fromkeys(keys))} (pass one as --prd-item)")
+
+
+def _tickets_new_product_check(root, added, asked_product, line, explicit):
+    """T-1587 (diagnosis v1.17 §3.3 C1+C2) — a project of two or more products only.
+    C1: no product named (neither `--product` nor `--version <product>/…`) → refused,
+    naming each product with its open version and the flag to pass; the first
+    product is no silent default. C2: a bare `--version vX.Y` must be the named
+    product's open version, a later one, or a folder that already exists — never
+    a new folder for a version that belongs to another product."""
+    st = read_json(Path(root) / ".prdt" / "po-state.json")
+    home = _resource_project_slug(root) or product_dir_name(None)
+    prods = [(None, home)] + [(n, n) for n in added]
+    opens = {}
+    for key, _name in prods:
+        vid = line_state(st, key)[1]
+        opens[key] = split_line_id(vid)[1] if vid else None
+
+    def flag(name, v):
+        return (f"--version {name}/{v}" if LINE_NAME_RE.match(name)
+                else f"--product {name} --version {v}")
+
+    pref, bare = split_line_id(explicit) if explicit else (None, None)
+    owners = [n for k, n in prods if bare and bare != "backlog" and opens[k] == bare]
+    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}" for n in owners)
+    if asked_product is None:
+        listed = " · ".join(f"{safe_label(n)} {opens[k] or '(no open version)'}" for k, n in prods)
+        sys.exit(f"prdt tickets new: {len(prods)} products here ({listed}) — pass --product <name> "
+                 f"or --version <product>/vX.Y{hint}; no ticket written")
+    if not explicit or pref is not None or bare == "backlog":
+        return
+    cur = opens.get(line)
+    if cur is None or bare == cur:
+        return
+    ck, kk = _version_key(bare), _version_key(cur)
+    if ck is not None and kk is not None and ck > kk:
+        return
+    tdir = tickets_version_dir(root, join_line_id(line, bare))
+    if tdir.is_dir():
+        return
+    name = home if line is None else line
+    rel = tdir.relative_to(Path(root)) if tdir.is_relative_to(Path(root)) else tdir
+    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}"
+                   for n in owners if n != name)
+    sys.exit(f"prdt tickets new: --version {bare} is not {safe_label(name)}'s open version ({cur}) "
+             f"nor a later one, and no {rel}/ exists{hint}; no ticket written")
+
+
+_DEPLOY_COMMIT_IDS_RE = re.compile(r"\(([^()]*)\)\s*$")
+_DEPLOY_TICKET_ID_RE = re.compile(r"\bT-(?:[A-Z]{1,8}-)?\d{3,}\b")
+
+
+def _deploy_scope_ids(tdir):
+    """Ticket ids a deploy of folder `tdir` carries: every ticket filed there, plus the `deps` of its
+    `type: ops` tickets (a 「먼저」 slice whose tickets still sit in another folder, design §4.1)."""
+    ids = set()
+    for p in sorted(tdir.glob("T-*.md")) if tdir.is_dir() else []:
+        ids.add(p.stem)
+        try:
+            fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if isinstance(fm.get("id"), str):
+            ids.add(fm["id"])
+        deps = fm.get("deps")
+        if fm.get("type") == "ops":
+            for d in deps if isinstance(deps, list) else []:
+                if isinstance(d, str):
+                    ids.add(d.strip())
+    return ids
+
+
+def _deploy_decision_fill(root, line, version):
+    """T-1568 (deploy design §1.1 · §3.2 D · §6 I7): what a new `place: deploy` decision is made to
+    confirm, read from the product's code repo → (target oid, options table). target = the full commit
+    oid of local `dev`; the A row states it with its tree, the commits since the last version tag (n,
+    merges excluded), how many of them name no ticket of this version folder (k) and whether
+    RELEASES.md at that commit has `## <version>`. `dev` unreadable → (None, None) and a stderr hint: the
+    ticket is scaffolded as before, `target:` and row A left to fill by hand."""
+    croot = product_code_root(root, line)
+    rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", "refs/heads/dev^{commit}"], 10)
+    oid = out.strip() if rc == 0 else ""
+    if not TARGET_HASH_RE.fullmatch(oid) or len(oid) != 40:
+        print(f"hint — no `dev` branch to read in {croot}: `target:` and row A of `options` are not filled "
+              f"(deploy checks read `target:`)", file=sys.stderr)
+        return None, None
+    # d-v117-t1568-qa1: a git call that fails or times out leaves its value unfilled (named on stderr),
+    # never a confident 0 · 「직전 tag 없음」 · empty tree — k = 0 reads as 「patch」 to the user.
+    failed = []
+    tree = _target_tree(croot, oid)
+    if not tree:
+        failed.append(f"rev-parse {oid[:8]}^{{tree}}")
+    # T-1581: this product's own tags only — `<product>/v*` for a product sharing its code repo (deploy_tag)
+    bare0 = split_line_id(version)[1]
+    pref = deploy_tag(root, version)[:-len(bare0)] if bare0 else ""
+    rc, out = _target_git(croot, ["tag", "--merged", oid, "--list", f"{pref}v*"], 10)
+    if rc != 0:
+        failed.append("tag --merged")
+        last, subjects = None, None
+    else:
+        tags = [t for t in out.split() if t.startswith(pref) and TAG_RE.match(t[len(pref):])]
+        last = max(tags, key=lambda t: _version_key(t[len(pref):])) if tags else None
+        rc, out = _target_git(croot, ["log", "--no-merges", "--format=%s",
+                                      f"refs/tags/{last}..{oid}" if last else oid], 30)
+        if rc != 0:
+            failed.append("log")
+        subjects = out.splitlines() if rc == 0 else None
+    bare = split_line_id(version)[1]
+    rc, notes = _target_git(croot, ["show", f"{oid}:docs/RELEASES.md"], 10)
+    has_notes = rc == 0 and bare in _releases_tokens(notes)
+    tree_cell = f"tree `{tree[:8]}`" if tree else "tree 읽지 못함"
+    if subjects is None:
+        head = f"{last} 뒤 " if last else ("직전 tag · " if "tag --merged" in failed else "")
+        counts = f"{head}커밋 수 · 이 버전 티켓 밖 커밋 수 읽지 못함"
+    else:
+        scope = _deploy_scope_ids(tickets_version_dir(root, version))
+        outside = 0
+        for s in subjects:
+            m = _DEPLOY_COMMIT_IDS_RE.search(s)
+            if not (m and scope.intersection(_DEPLOY_TICKET_ID_RE.findall(m.group(1)))):
+                outside += 1
+        since = f"{last} 뒤 커밋 {len(subjects)}개" if last else f"직전 tag 없음 · 커밋 {len(subjects)}개"
+        counts = f"{since} · 이 버전 티켓 밖 커밋 {outside}개"
+    notes_cell = (f"RELEASES.md `## {bare}` 포함" if has_notes else f"RELEASES.md 에 `## {bare}` 없음")
+    row_a = f"| A. 이대로 배포 | 대상: dev `{oid}` ({tree_cell}) · {counts} · {notes_cell} | | | |"
+    if failed:
+        print(f"hint — git {' · git '.join(failed)} failed or timed out in {croot}: row A leaves that value "
+              f"unfilled; re-run, then fill it before asking", file=sys.stderr)
+    table = ("| 선택지 | 결과 예 | pros | cons | recommend |\n"
+             "|---|---|---|---|---|\n"
+             f"{row_a}\n"
+             "| B. 번호로 고침 | | | | |\n")
+    if not has_notes:
+        print(f"hint — docs/RELEASES.md at dev {oid[:8]} has no `## {bare}`: commit the notes on dev first, "
+              f"then rewrite row A and `target:` with that commit (deploy checks read the notes there)",
+              file=sys.stderr)
+    return oid, table
 
 
 def cmd_tickets_new(args, root):
@@ -5762,9 +5919,11 @@ def cmd_tickets_new(args, root):
         else:
             sys.exit(f"prdt tickets new: --product {safe_label(line)} is not a product declared in "
                      f".prdt/config.json `products`")
+    added = project_line_names(root)
+    if added:
+        _tickets_new_product_check(root, added, asked_product, line, explicit)
     # T-1298: `--product` in a project of two or more products → that product's own
     # counter `T-<PREFIX>-<n>`; otherwise the one global `T-NNN` counter as before.
-    added = project_line_names(root)
     if asked_product is not None and added:
         home = product_dir_name(_resource_project_slug(root))
         prod = line if line is not None else home
@@ -5792,8 +5951,10 @@ def cmd_tickets_new(args, root):
     # `type: decision` forces `assignee: user` (contracts §Tickets) — never a
     # CLI choice, the same way the frame itself is never a per-ticket choice.
     assignee = "user" if ttype == "decision" else (args.assignee or "po")
+    # T-1568: a deploy decision names what ships — `target:` + row A of `options` (deploy design §6 I7).
+    target, deploy_options = _deploy_decision_fill(root, line, version) if place == "deploy" else (None, None)
     fm = {"id": tid, "slug": args.slug, "title": title, "type": ttype, "stage": stage_now, "status": "open", "assignee": assignee,
-          "place": place, "feature": args.feature, "prd_item": args.prd_item,
+          "place": place, "target": target, "feature": args.feature, "prd_item": args.prd_item,
           "deps": "[" + ", ".join(args.deps) + "]" if args.deps else None,
           # The MACHINE's local date, not UTC (T-685 fix — PO-observed at
           # 2026-09-24 KST: a scaffold landed `created: 2026-09-23` because
@@ -5814,7 +5975,7 @@ def cmd_tickets_new(args, root):
     body_keys = [k for k in TICKET_FRAME_KEYS if k != "options" or with_options]
     def _section(k):
         if k == "options" and with_options:
-            return f"## options\n\n{TICKET_OPTIONS_TABLE_SCAFFOLD}\n"
+            return f"## options\n\n{deploy_options or TICKET_OPTIONS_TABLE_SCAFFOLD}\n"
         if k == "outcome" and ttype == "decision":
             return f"## outcome\n\n{TICKET_DECISION_OUTCOME_SCAFFOLD}"
         return f"## {k}\n\n"
@@ -6011,6 +6172,149 @@ def cmd_tickets_options(args, root):
         sys.exit(1)
 
 
+# T-1547 (T-1467 I5): `prdt tickets carry` — a carry-over to the next version is a record, not a
+# PRD Non-goals row. Design: docs/productune/artifacts/v1.17/prd-hand-structures-to-records.md §2.
+# One command does every write so any session leaves the same shape: the version-folder move
+# (`git mv` when a git tracks the file), one `carried:` entry appended, one `## log` line, and
+# the id dropped from the from-version lane record's `bundles:` (a bundle record moving on).
+CARRY_WHEN = ("intake", "gate-met", "ship-entry")
+CARRY_GROUNDS = ("none", "dependency", "double-move", "observation")
+_CARRY_VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)$")
+
+
+def _fm_set_list(header, key, items, before="created"):
+    """`header` (split_ticket_header_body's verbatim block) with `key` written as one line
+    `key: [a, b]` — a block list's `- ` lines go with the old key line. An absent key is inserted
+    before the `before:` line, else before the closing `---`. Every other line stays byte-equal."""
+    lines = header.split("\n")
+    close = next((i for i in range(1, len(lines)) if lines[i].startswith("---")), len(lines))
+    new = f"{key}: [{', '.join(items)}]"
+    key_re = re.compile(rf"^{re.escape(key)}:(.*)$")
+    for i in range(1, close):
+        m = key_re.match(lines[i])
+        if m:
+            j = i + 1
+            if m.group(1).strip() == "":
+                while j < close and re.match(r"^\s+-\s+", lines[j]):
+                    j += 1
+            return "\n".join(lines[:i] + [new] + lines[j:])
+    at = next((i for i in range(1, close) if re.match(rf"^{re.escape(before)}:", lines[i])), close)
+    return "\n".join(lines[:at] + [new] + lines[at:])
+
+
+def _body_append_log(body, line):
+    """`body` with `line` as the last line of its `## log` section (one added at the end when absent)."""
+    spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    starts = [s for s, _ in spans]
+    at = next((s for s, k in spans if k == "log"), None)
+    if at is None:
+        return body.rstrip("\n") + f"\n\n## log\n\n{line}\n"
+    end = next((s for s in starts if s > at), len(body))
+    seg = body[at:end]
+    core = seg.rstrip("\n")
+    trail = seg[len(core):]
+    return body[:at] + core + "\n" + line + (trail or "\n") + body[end:]
+
+
+def _carry_move(root, src, dst):
+    """Move `src` → `dst` (dst's folder made first). `git mv` through whichever git tracks the
+    file — the meta repo, else the repo the project root sits in — so history follows the
+    content; a file no git tracks is renamed. Returns (how, error_or_None)."""
+    rs, rd = str(src.relative_to(root)), str(dst.relative_to(root))
+    os.makedirs(dst.parent, exist_ok=True)
+    if meta_repo_present(root):
+        prob = meta_git_trust_problem(root)
+        if prob:
+            return "git mv (meta)", meta_git_refusal(prob)
+        if _meta_git(root, ["ls-files", "--error-unmatch", "--", rs]).returncode == 0:
+            r = _meta_git(root, ["mv", "--", rs, rd])
+            return "git mv (meta)", (None if r.returncode == 0 else (r.stderr or r.stdout).strip())
+    try:
+        tracked = _git(["ls-files", "--error-unmatch", "--", rs], root).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        tracked = False
+    if tracked:
+        r = _git(["mv", "--", rs, rd], root)
+        return "git mv", (None if r.returncode == 0 else (r.stderr or r.stdout).strip())
+    os.rename(src, dst)
+    return "mv", None
+
+
+def cmd_tickets_carry(args, root):
+    """`prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> [--ground <…>] [--note <text>]`
+    (T-1547) — design §2. `--ground` names the §Gate met ground kind; `intake` writes none. The
+    ground's own words (user quote · commit) go in `--note`, onto the `## log` line, never the key."""
+    if len(args.ids) != 1:
+        sys.exit("usage: prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> "
+                 "[--ground <none|dependency|double-move|observation>] [--note <text>] [--dry-run]")
+    when = args.when
+    if when not in CARRY_WHEN:
+        sys.exit(f"tickets carry: --when is one of {' | '.join(CARRY_WHEN)}")
+    ground = args.ground or ("none" if when == "intake" else None)
+    if ground is None:
+        sys.exit(f"tickets carry: --when {when} takes --ground <{'|'.join(CARRY_GROUNDS)}>")
+    if when == "intake" and ground != "none":
+        sys.exit("tickets carry: --when intake writes no ground (`none`) — drop --ground")
+    tid = args.ids[0]
+    # Over the scanned rows, not the id-keyed index: an id in two files is one index row.
+    hit = [(r["path"], r["status"]) for r, _p, _x in (scan_tickets(root) or []) if r["id"] == tid]
+    if not hit:
+        sys.exit(f"tickets carry: {tid} (not found)")
+    if len(hit) > 1:
+        sys.exit(f"tickets carry: {tid} is in more than one file ({', '.join(sorted(h[0] for h in hit))})")
+    rel, status = hit[0]
+    if status != "open":
+        sys.exit(f"tickets carry: {tid} is {status} — only an open ticket moves to the next version")
+    src = root / rel
+    m = _CARRY_VERSION_DIR_RE.match(src.parent.name)
+    if not m:
+        sys.exit(f"tickets carry: {tid} is in {src.parent.name}/, not a version folder — "
+                 f"carry moves a version's ticket to the next version")
+    from_v, to_v = src.parent.name, f"v{m.group(1)}.{int(m.group(2)) + 1}"
+    dst = src.parent.parent / to_v / src.name
+    if os.path.lexists(dst):
+        sys.exit(f"tickets carry: {docs_rel(root, dst)} already exists")
+    today = datetime.now().strftime("%Y-%m-%d")
+    entry = f"{from_v} {when} {today} {ground}"
+    text = src.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    if not header:
+        sys.exit(f"tickets carry: {docs_rel(root, src)} has no frontmatter")
+    fm = parse_frontmatter_text(text)[0]
+    prior = fm.get("carried") if isinstance(fm.get("carried"), list) else []
+    log_line = f"- {today} PO: carried {from_v} → {to_v} ({when}, ground: {ground})"
+    if args.note:
+        log_line += f" — {' '.join(args.note.split())}"
+    new_text = _fm_set_list(header, "carried", prior + [entry]) + _body_append_log(body, log_line)
+    # Lane records of the from-version that hold this id in `bundles:` drop it (design §2).
+    holders = []
+    for p in sorted(src.parent.glob("*.md")):
+        if p == src or p.is_symlink() or not p.is_file():
+            continue
+        ptext = p.read_text(encoding="utf-8")
+        pb = parse_frontmatter_text(ptext)[0].get("bundles")
+        if isinstance(pb, list) and tid in pb:
+            ph, pbody = split_ticket_header_body(ptext)
+            holders.append((p, _fm_set_list(ph, "bundles", [b for b in pb if b != tid]) + pbody))
+    if args.dry_run:
+        print(f"{tid}: would move {docs_rel(root, src)} → {docs_rel(root, dst)}")
+        print(f"  carried: + {entry}")
+        print(f"  log: {log_line}")
+        for p, _ in holders:
+            print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+        return
+    how, err = _carry_move(root, src, dst)
+    if err:
+        sys.exit(f"tickets carry: {how} failed — {err}")
+    state_write(root, dst, new_text, create_dirs=False)
+    for p, ptext in holders:
+        state_write(root, p, ptext, create_dirs=False)
+    print(f"{tid}: carried {from_v} → {to_v} ({how}; carried: {entry})")
+    for p, _ in holders:
+        print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+    reindex_tickets(root, open_db(root))
+
+
 def cmd_tickets_fmt(args, root):
     """`prdt tickets fmt <id…>` — normalize H2 headings to the frame (plain),
     report violations without writing (`--check`, non-zero exit on any), or
@@ -6026,6 +6330,16 @@ def cmd_tickets_fmt(args, root):
         "SELECT id, path FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)),
         args.ids).fetchall())
     any_violation = False
+    effect_scope_map = {}
+    if args.check and not args.dry_run:
+        # T-1526 R2: one git log pass for every id the date rule binds (not one per ticket)
+        due = []
+        for tid in args.ids:
+            if tid in hit:
+                fm0, _ = parse_frontmatter(root / hit[tid])
+                if effect_check_due(fm0):
+                    due.append(fm0.get("id") or tid)
+        effect_scope_map = effect_scopes(root, due)
     for tid in args.ids:
         if tid not in hit:
             print(f"{tid} (not found)")
@@ -6063,7 +6377,8 @@ def cmd_tickets_fmt(args, root):
                 check_violations.append(f"request: {fm['request']!r} is not a request id (R-<digits>)")
             check_violations += ticket_place_problems(fm)  # T-1497
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
-            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid)  # T-1440
+            check_violations += ticket_vercel_deployment_problems(fm)  # T-1581
+            effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
                 print(f"{tid}: {v}")
@@ -6091,8 +6406,8 @@ def cmd_tickets_fmt(args, root):
 # `status: done` · a user quote line in `## outcome` (`_dec_user_quote`, the reader
 # `prdt decisions find` uses). The deploy place also needs the ticket body to point at the
 # version's RELEASES.md section (the release-notes confirm is enforced there, T-1495 = B).
-# Callers: `prdt deploy record` (`cmd_deploy`), and prdt-worktree-guard.sh (po-state stage →
-# build, push main · tag push) through `prdt tickets check-place --json`.
+# Callers: prdt-worktree-guard.sh (po-state stage → build, push main · tag push) through
+# `prdt tickets check-place --json`. (`prdt deploy record` matches by tree instead: `place_target_check`, T-1565.)
 PLACE_GATED = ("build-entry", "deploy")
 # progress order of a candidate ticket's first failure (higher = nearer to passing)
 _PLACE_RANK = {"no-ticket": 0, "not-closed": 1, "no-quote": 2, "no-pointer": 3, "no-section": 4}
@@ -6198,15 +6513,41 @@ def ticket_target_problems(fm, options_text):
         return ["target: is for `type: decision` + `place: deploy` only"]
     if not (isinstance(v, str) and TARGET_HASH_RE.fullmatch(v.strip())):
         return [f"target: {v!r} is not a commit hash (7-40 lowercase hex)"]
-    if v.strip() not in (options_text or ""):
+    if not options_have_target(options_text, v.strip()):
         return [f"target: {v.strip()} is not written in `options` (the table the user saw)"]
     return []
 
 
+def options_have_target(options_text, tgt):
+    """True when `tgt` is written in `options` as a whole hex token or the start of one — never a substring
+    inside a longer, different hex (QA d-v117-t1562-qa2)."""
+    return bool(re.search(r"(?<![0-9A-Za-z])" + re.escape(tgt), options_text or ""))
+
+
+VERCEL_DEPLOYMENT_RE = re.compile(r"dpl_[A-Za-z0-9]+", re.ASCII)
+
+
+def ticket_vercel_deployment_problems(fm):
+    """`vercel_deployment:` of one ticket → findings (none when absent). T-1581 (deploy design §2.1): the Vercel
+    deployment id `prdt deploy merge|push|promote` records on a deploy decision — `type: decision` +
+    `place: deploy` only, shape `dpl_<letters/digits>`."""
+    if "vercel_deployment" not in fm:
+        return []
+    v = fm.get("vercel_deployment")
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        return ["vercel_deployment: is for `type: decision` + `place: deploy` only"]
+    if not (isinstance(v, str) and VERCEL_DEPLOYMENT_RE.fullmatch(v.strip())):
+        return [f"vercel_deployment: {v!r} is not a Vercel deployment id (dpl_<letters/digits>)"]
+    return []
+
+
 def _target_git(croot, args, timeout):
-    """(returncode, stdout) of one git run in `croot`; (None, '') when git cannot run or times out."""
+    """(returncode, stdout) of one git run in `croot`; (None, '') when git cannot run or times out.
+    A caller's ALLOW_MAIN_PUSH (the managed pre-push hook's escape) never reaches it (T-1581, QA d-v117-t1581-qa1)."""
+    env = _scrubbed_git_env()
+    env.pop("ALLOW_MAIN_PUSH", None)
     try:
-        r = subprocess.run(["git", "-C", str(croot), *args], env=_scrubbed_git_env(), capture_output=True,
+        r = subprocess.run(["git", "-C", str(croot), *args], env=env, capture_output=True,
                            text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None, ""
@@ -6242,30 +6583,144 @@ def _target_tree(croot, oid):
     return out.strip() if rc == 0 and out.strip() else None
 
 
-def _target_tag_on_remote(croot, tag):
-    """True · False · None (the remote could not be read). No `origin` remote → False (nothing shipped there)."""
-    rc, _ = _target_git(croot, ["remote", "get-url", "origin"], 10)
+# ── T-1581: each product's deploy config · deploy remote · tag name (deploy design §2.1) ──
+# One reader each: `deploy_config` (the product's `deploy` object: the first product's at the config top level,
+# an added product's in its own `products[]` entry, never inherited), `deploy_remote` (the remote every deploy
+# git/gh call uses, default `origin`, a registered remote only) and `deploy_tag` (`<product>/vX` for a product
+# sharing its code repo with another product of the project, else `vX`; the first product is always `vX`).
+DEPLOY_REMOTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
+_DEPLOY_CONFIG_KEYS = frozenset({"remote", "vercel", "run"})
+_DEPLOY_VERCEL_KEYS = frozenset({"project", "scope"})
+
+
+def deploy_config(root, product=None):
+    """The `deploy` object of `product` (None / the first product = the config top level; an added product =
+    its `products[]` entry, pre-v1.14 `lines` too) → {remote, vercel, where, error}. `remote` defaults to
+    `origin`; `vercel` = {project, scope|None} or None (not a Vercel product); `where` names the config place
+    for messages; `error` (a refusal line, without "nothing sent") when the value is not an object with only
+    `remote` (a string) / `vercel` / `run`, or `vercel` lacks `project`. `run` is a known key with no reader
+    (`prdt deploy run` is not built, design §2.1 Q4 A)."""
+    prods = project_products(root)
+    cfg = read_json(Path(root) / ".prdt" / "config.json")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    holder, where = cfg, ".prdt/config.json"
+    if product and prods and product != prods[0]:
+        key = _products_key(cfg)
+        ents = cfg.get(key)
+        holder = next((e for e in (ents if isinstance(ents, list) else [])
+                       if isinstance(e, dict) and e.get("name") == product), {})
+        where = f".prdt/config.json `{key}[{product}]`"
+    out = {"remote": "origin", "explicit": False, "vercel": None, "where": where, "error": None}
+    if "deploy" not in holder:
+        return out
+    d = holder.get("deploy")
+    if not isinstance(d, dict) or set(d) - _DEPLOY_CONFIG_KEYS \
+            or ("remote" in d and not (isinstance(d["remote"], str) and d["remote"])):
+        out["error"] = f"`deploy` in {where} is not an object with `remote` / `vercel` / `run`"
+        return out
+    if "remote" in d:
+        out["remote"], out["explicit"] = d["remote"], True
+    if "vercel" in d:
+        v = d["vercel"]
+        ok = (isinstance(v, dict) and not set(v) - _DEPLOY_VERCEL_KEYS
+              and isinstance(v.get("project"), str) and DEPLOY_REMOTE_RE.fullmatch(v["project"].strip())
+              and (v.get("scope") is None or (isinstance(v["scope"], str)
+                                              and DEPLOY_REMOTE_RE.fullmatch(v["scope"].strip()))))
+        if not ok:
+            out["error"] = (f"`deploy.vercel` in {where} is not an object with `project` (a Vercel project name or "
+                            f"id) and optionally `scope` (a team slug or id)")
+            return out
+        out["vercel"] = {"project": v["project"].strip(), "scope": (v.get("scope") or "").strip() or None}
+    return out
+
+
+def deploy_remote(root, product=None):
+    """(remote name, None) | (None, refusal line without "nothing sent") — the remote of `product`'s code repo
+    that every deploy git · gh call uses: `deploy.remote` or `origin`, name shape `[A-Za-z0-9][A-Za-z0-9._-]*`
+    (a leading `-` would read as a git option), and registered in `git remote`. An unconfigured `origin` that
+    is absent is returned as is, so the callers' own "no origin" lines stay as before. URLs are never read."""
+    dc = deploy_config(root, product)
+    if dc["error"]:
+        return None, dc["error"]
+    name = dc["remote"]
+    if not DEPLOY_REMOTE_RE.fullmatch(name):
+        return None, f"`deploy.remote` {safe_label(name)} in {dc['where']} is not a remote name"
+    code = product_code_root(root, product)
+    rc, out = _target_git(code, ["remote"], 10)
+    names = sorted(set(out.split())) if rc == 0 else []
+    if name not in names and dc["explicit"]:
+        return None, (f"`{name}` is not a remote of {code} (registered: {', '.join(names) or 'none'}); "
+                      f"set `deploy.remote` in {dc['where']} to one of them")
+    return name, None
+
+
+def deploy_decision_product(root, path):
+    """The product of a deploy decision ticket at `path`: its `docs/<product>/` folder in a products project,
+    else None (T-1581; the deploy guard reads it the same way, T-1564)."""
+    if not project_products(root):
+        return None
+    try:
+        return Path(path).relative_to(Path(root) / "docs").parts[0]
+    except (ValueError, IndexError):
+        return None
+
+
+def deploy_tag(root, version):
+    """The version tag name of a deploy decision folder `version` (`v1.2`, or `<product>/v1.2` for an added
+    product): `<product>/vX` when that product's code repo (real path) is also another product's of this
+    project, else `vX`. The first product keeps `vX` (contracts/git.md; design §2.1)."""
+    prod, bare = split_line_id(version)
+    prods = project_products(root)
+    if not prod or not prods or prod == prods[0] or prod not in prods:
+        return bare
+    mine = os.path.realpath(product_code_root(root, prod))
+    if any(os.path.realpath(product_code_root(root, p)) == mine for p in prods if p != prod):
+        return f"{prod}/{bare}"
+    return bare
+
+
+def deploy_config_warnings(root):
+    """`prdt doctor`: one line per product whose `deploy` object `prdt deploy` would refuse (design §2.1)."""
+    prods = project_products(root) or [None]
+    return [f"deploy: {dc['error']} — `prdt deploy` refuses it until fixed"
+            for dc in (deploy_config(root, p) for p in prods) if dc["error"]]
+
+
+def _target_tag_on_remote(root, product, croot, tag):
+    """True · False · None (the remote could not be read) — is `tag` on `product`'s deploy remote? The default
+    `origin` not registered → False (nothing shipped there); a malformed deploy config, or a `deploy.remote`
+    the config names that is not a registered remote (or not a remote name) → None: cannot check, fails closed
+    (QA d-v117-t1581-qa1)."""
+    if deploy_config(root, product)["error"]:
+        return None
+    remote, err = deploy_remote(root, product)
+    if err:
+        return None
+    rc, _ = _target_git(croot, ["remote", "get-url", remote], 10)
     if rc != 0:
         return False
     try:
         net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
     except ValueError:
         net = 20
-    rc, out = _target_git(croot, ["ls-remote", "--tags", "origin", f"refs/tags/{tag}"], net)
+    rc, out = _target_git(croot, ["ls-remote", "--tags", remote, f"refs/tags/{tag}"], net)
     if rc != 0:
         return None
     return bool(out.strip())
 
 
-def place_target_check(root, sha):
+def place_target_check(root, sha, only=None, shipped=False, only_ticket=None):
     """Is there a closed `place: deploy` decision whose `target:` has the tree of `sha`?
+    `only` = one product's tickets and code repo (`prdt deploy record <product>`); `shipped` = the
+    deploy already went out, so the version tag on the remote is expected, not a refusal (T-1565).
     → {ok, place, target, version, missing, ticket, status, dir, fact}. `version` = the decision's folder
     version (`<product>/v…` for an added product). `missing` (when not ok): no-ticket · unknown-commit
     (`sha` not in any code repo) · ambiguous-or-ref (a hex that is not one unique commit object id: a ref
     name, a shared prefix) · tree-differs · not-closed · no-quote · no-options (`target:` hex absent from the
     ticket's `options` text) · no-pointer · no-section (RELEASES.md at the target tree) · used (the version
     tag is on the remote) · remote-unreadable. Several unused passing decisions on one tree → the highest
-    version (numeric order: v1.10 after v1.9) wins."""
+    version (numeric order: v1.10 after v1.9) wins. `only_ticket` (a ticket id, T-1563 `prdt deploy
+    merge|push`) = read that one decision and no other."""
     root = Path(root)
     prods = project_products(root)
     spaces = ([(p, root / "docs" / p / "tickets", p != prods[0]) for p in prods] if prods
@@ -6277,6 +6732,8 @@ def place_target_check(root, sha):
         nonlocal best
         if _TARGET_RANK[cand[0]] >= _TARGET_RANK[best[0]]:
             best = cand
+    if only is not None and prods:
+        spaces = [s for s in spaces if s[0] == only]
     for prod, tbase, added in spaces:
         croot = product_code_root(root, prod)
         if prod not in resolved:
@@ -6307,6 +6764,8 @@ def place_target_check(root, sha):
                         or not TARGET_HASH_RE.fullmatch(tgt.strip()):
                     continue
                 tid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
+                if only_ticket is not None and tid != only_ticket:
+                    continue
                 status = fm.get("status") if isinstance(fm.get("status"), str) else None
                 ctx = (tid, status, version, rel)
                 toid, twhy = _target_oid(croot, tgt.strip())
@@ -6320,7 +6779,7 @@ def place_target_check(root, sha):
                     consider(("not-closed",) + ctx + (None,))
                 elif not _dec_user_quote(_dec_section(body, "outcome")):
                     consider(("no-quote",) + ctx + (None,))
-                elif tgt.strip() not in (_dec_section(body, "options") or _dec_section(body, "대안")):
+                elif not options_have_target(_dec_section(body, "options") or _dec_section(body, "대안"), tgt.strip()):
                     consider(("no-options",) + ctx + (None,))
                 elif not _releases_pointer(body, version):
                     consider(("no-pointer",) + ctx + (None,))
@@ -6329,7 +6788,7 @@ def place_target_check(root, sha):
                     if rc != 0 or bare not in _releases_tokens(notes):
                         consider(("no-section",) + ctx + (None,))
                         continue
-                    used = _target_tag_on_remote(croot, bare)
+                    used = False if shipped else _target_tag_on_remote(root, prod, croot, deploy_tag(root, version))
                     if used is None:
                         consider(("remote-unreadable",) + ctx + (None,))
                     elif used:
@@ -6344,6 +6803,7 @@ def place_target_check(root, sha):
     if not any_known:   # the commit is in no code repo: that is the first fact, whatever tickets exist
         miss = "ambiguous-or-ref" if ambiguous else "unknown-commit"
     bare = split_line_id(version)[1] if version else ""
+    tag = deploy_tag(root, version) if version else ""
     fact = {
         "no-ticket": "no `place: deploy` decision with a `target:` there",
         "unknown-commit": f"commit {sha} is not in the code repository",
@@ -6354,8 +6814,8 @@ def place_target_check(root, sha):
         "no-quote": f"{tid} `outcome` holds no user quote",
         "no-pointer": f"{tid} body cites no `RELEASES.md` `## {bare}`",
         "no-section": f"{tid} cites `RELEASES.md` `## {bare}`, but docs/RELEASES.md at {sha} has no `## {bare}`",
-        "remote-unreadable": f"{tid}: the remote could not be read to check whether tag {bare} is already there",
-        "used": f"{tid} already shipped as tag {bare} on the remote; open a new deploy decision",
+        "remote-unreadable": f"{tid}: the remote could not be read to check whether tag {tag} is already there",
+        "used": f"{tid} already shipped as tag {tag} on the remote; open a new deploy decision",
     }[miss]
     return {"ok": False, "place": "deploy", "target": sha, "version": version, "missing": miss, "ticket": tid,
             "status": status, "dir": rel, "fact": fact}
@@ -6518,24 +6978,37 @@ def _effect_order(cls):
 
 
 def effect_scope(root, tid):
-    """(classes, ref, errors) of ticket `tid`: the classes of scope text its own COMMITS changed (code repo:
-    every ref, merges excluded; meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash,
-    `errors` = one line per repo git could not read. An uncommitted change is never scope (whoever's it is):
-    it is the E1 notice (`effect_uncommitted_classes`)."""
-    idre = re.compile(r"(?<![\w-])" + re.escape(tid) + r"(?![\w-])")   # `(T-001a)` is not T-001
-    cls, ref, errors = set(), None, []
+    """(classes, ref, errors) of ticket `tid` — `effect_scopes` for one id."""
+    return effect_scopes(root, [tid])[tid]
+
+
+def effect_scopes(root, tids):
+    """T-1526 R2: {tid: (classes, ref, errors)} for every id in `tids`, from ONE git log per repo.
+    Per ticket: the classes of scope text its own COMMITS changed (code repo: every ref, merges excluded;
+    meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash, `errors` = one line per repo
+    git could not read. An uncommitted change is never scope (whoever's it is): it is the E1 notice
+    (`effect_uncommitted_classes`). A git failure is every id's error, as the per-id run reported it."""
+    tids = list(dict.fromkeys(tids))
+    if not tids:
+        return {}
+    idres = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])") for t in tids}   # `(T-001a)` is not T-001
+    grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
+    cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
     croot = code_root(root)
     if (croot / ".git").exists():
         try:
-            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", "--grep", tid,
+            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", *grep,
                                "--format=%x1e%h%x1f%s", "--name-only"], croot)
             for rec in out.split("\x1e")[1:]:
                 head, _, files = rec.partition("\n")
                 h, _, subj = head.partition("\x1f")
                 trail = _EFFECT_TRAIL_RE.search(subj)
-                if not trail or not idre.search(trail.group(1)):
+                if not trail:
                     continue
                 if subj.split(":")[0].split("(")[0].strip() not in _EFFECT_COMMIT_TYPES:
+                    continue
+                named = [t for t in tids if idres[t].search(trail.group(1))]
+                if not named:
                     continue
                 fl = [f for f in files.splitlines() if f]
                 got = set().union(*(_effect_path_classes(f) for f in fl)) if fl else set()
@@ -6544,10 +7017,12 @@ def effect_scope(root, tid):
                         _effect_show_or_empty(croot, f"{h}:{EFFECT_CLI_PATH}")):
                     got.add("hook text")
                 if got:
-                    cls |= got
-                    ref = ref or h
+                    for t in named:
+                        cls[t] |= got
+                        ref[t] = ref[t] or h
         except _EffectGitError as e:
-            errors.append(f"code repo: {e}")
+            for t in tids:
+                errors[t].append(f"code repo: {e}")
     gd = meta_git_dir(root)
     if gd.is_dir():
         try:
@@ -6555,20 +7030,24 @@ def effect_scope(root, tid):
         except Exception as e:   # its own `git config --file` read can hang or fail like any git run
             prob = f"trust check failed: {e.__class__.__name__}"
         if prob:
-            errors.append(f"meta repo: {prob}")
+            for t in tids:
+                errors[t].append(f"meta repo: {prob}")
         else:
             try:
-                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", "--grep", tid,
+                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", *grep,
                                    "--format=%x1e%h%x1f%s", "--name-only", "--", ".prdt/overrides"], root)
                 for rec in out.split("\x1e")[1:]:
                     head, _, files = rec.partition("\n")
                     h, _, subj = head.partition("\x1f")
-                    if idre.search(subj) and any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
-                        cls.add("override")
-                        ref = ref or h
+                    if any(f.startswith(".prdt/overrides/") for f in files.splitlines()):
+                        for t in tids:
+                            if idres[t].search(subj):
+                                cls[t].add("override")
+                                ref[t] = ref[t] or h
             except _EffectGitError as e:
-                errors.append(f"meta repo: {e}")
-    return _effect_order(cls), ref, errors
+                for t in tids:
+                    errors[t].append(f"meta repo: {e}")
+    return {t: (_effect_order(cls[t]), ref[t], errors[t]) for t in tids}
 
 
 def effect_uncommitted_overrides(root):
@@ -6645,10 +7124,10 @@ def effect_line_findings(body):
     return out
 
 
-def effect_check_problems(root, fm, body, tid):
+def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
-    out of scope."""
-    cls, ref, errors = effect_scope(root, tid)
+    out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
+    cls, ref, errors = scope if scope is not None else effect_scope(root, tid)
     return {"classes": cls, "ref": ref, "findings": effect_line_findings(body) if cls else [], "errors": errors}
 
 
@@ -6720,12 +7199,13 @@ def effect_gate_due(fm):
     return effect_today() >= EFFECT_CHECK_LANDING_DATE or effect_check_due(fm)
 
 
-def effect_report(root, fm, body, tid):
+def effect_report(root, fm, body, tid, scopes=None):
     """(problems, notes) for `fmt --check` · doctor: one `effect check — …` line per finding, and a
-    `not run` note when no scope could be read (never counted as a violation)."""
+    `not run` note when no scope could be read (never counted as a violation). `scopes` = an
+    `effect_scopes()` result covering the due tickets (T-1526 R2: one git pass for all of them)."""
     if not effect_check_due(fm):
         return [], []
-    res = effect_check_problems(root, fm, body, tid)
+    res = effect_check_problems(root, fm, body, tid, (scopes or {}).get(tid))
     probs = [f"effect check — {effect_finding_text(f, res)}" for f in res["findings"]]
     notes = [f"effect check not run — {e}" for e in res["errors"]] if not res["classes"] else []
     return probs, notes
@@ -6809,11 +7289,8 @@ def _effect_notice_lines(root, ev, tid, text, fm):
         already = set(seen.get(key) or [])
         new = [ln for ln in lines if ln not in already]
         if new and seen_p is not None:
-            try:
-                seen[key] = sorted(already | set(new))
-                state_write(prdt_home(), seen_p, json.dumps(seen))   # link-refusing; creates run/prior-tickets
-            except (OSError, StateLinkError):
-                pass
+            seen[key] = sorted(already | set(new))
+            _prior_seen_save(seen_p, seen)
         return new
     except Exception:
         return []
@@ -7113,6 +7590,10 @@ def state_append(root, path, text, mode=0o666, create_dirs=True):
     finally:
         os.close(dfd)
     return Path(path)
+
+
+if __name__ != "__main__":
+    _trace_cmd("*")  # T-1584: here, not at the top — state_append must exist
 
 
 def viewer_scratch_safe(root):
@@ -7695,6 +8176,9 @@ def cmd_tickets(args):
     if getattr(args, "action", None) == "check-place":
         cmd_tickets_check_place(args, root)
         return
+    if getattr(args, "action", None) == "carry":
+        cmd_tickets_carry(args, root)
+        return
     # Refresh THIS command's slice, in place. Not a rebuild: the wiki slice shares
     # the file and nothing here re-fills it (T-480).
     con = open_db(root)
@@ -7738,6 +8222,9 @@ def cmd_tickets(args):
         conds.append("feature = ?"); params.append(args.feature)
     if args.status:
         conds.append("status = ?"); params.append(args.status)
+    if getattr(args, "carried", False):
+        # T-1547: the tickets that came over from an earlier version (a `carried:` entry, design §2).
+        conds.append("id IN (SELECT id FROM ticket_records WHERE carried IS NOT NULL)")
     if args.assignee:
         # `--assignee user` = the person's own-hands queue (T-464): who is being
         # waited on, answerable from the index instead of from a chat scrollback.
@@ -7760,7 +8247,10 @@ def cmd_tickets(args):
         if also:
             dep_s += f" also={','.join(also)}"
         # T-1276: a ticket's name is its `title` when it has one, else its slug.
-        name = (parse_frontmatter(root / r[8])[0].get("title") if r[8] else None) or r[1] or ""
+        fm = parse_frontmatter(root / r[8])[0] if r[8] else {}
+        name = fm.get("title") or r[1] or ""
+        if getattr(args, "carried", False) and isinstance(fm.get("carried"), list):
+            dep_s += f" carried={'; '.join(fm['carried'])}"
         print(f"{r[0]} [{r[3]:>7}] {r[2]:<6} {r[5]:<8} {name} → {r[4] or '-'}{dep_s}")
     if not rows:
         print("(no tickets)")
@@ -8423,6 +8913,15 @@ def _prior_seen_path(session):
     return prdt_home() / "run" / "prior-tickets" / f"{s}.json" if s.strip("._") else None
 
 
+def _prior_seen_save(seen_p, seen):
+    """T-1526 R1: the ONE write of run/prior-tickets/<session>.json — link-refusing `state_write`, creates
+    run/prior-tickets. A write that cannot happen is skipped (the next call shows the lines again)."""
+    try:
+        state_write(prdt_home(), seen_p, json.dumps(seen))
+    except (OSError, StateLinkError):
+        pass
+
+
 def _prior_one(ev, f, root, with_notes):
     """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
     `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
@@ -8455,12 +8954,8 @@ def _prior_one(ev, f, root, with_notes):
             return notes, tid, closing
         shown = rows[:_PRIOR_HOOK_MAX_ROWS]
         if seen_p is not None:
-            try:
-                seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            seen[tid] = sorted(already | {r[0] for r in rows})   # the overflow too: `prdt tickets prior` lists it
+            _prior_seen_save(seen_p, seen)
     except Exception:
         return notes, tid, closing
     items = [_prior_row(r)[2:] for r in shown]
@@ -8586,11 +9081,7 @@ def _prior_moment_text(ev, tid, closing):
             parts = []   # a parallel call claimed the first arrival
         if done and seen_p is not None:
             seen[done_key] = 1
-            try:
-                seen_p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(seen_p, json.dumps(seen))
-            except OSError:
-                pass
+            _prior_seen_save(seen_p, seen)
         parts += done
         return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
     except Exception:
@@ -13810,7 +14301,7 @@ def ticket_frame_warnings(root, tickets):
 def effect_check_warnings(root, tickets):
     """T-1440: advisory — a closed discipline/hook/override ticket with no valid replay line
     (`effect_report`, the lines `tickets fmt --check` prints)."""
-    warns = []
+    warns, due = [], []
     for r in sorted(tickets, key=lambda r: r["id"]):
         path = root / r["path"]
         try:
@@ -13820,8 +14311,12 @@ def effect_check_warnings(root, tickets):
         fm, _ = parse_frontmatter_text(text)
         if fm.get("status") != "done":
             continue
+        due.append((r, fm, text))
+    # T-1526 R2: one git log pass for every ticket the date rule binds
+    scopes = effect_scopes(root, [r["id"] for r, fm, _t in due if effect_check_due(fm)])
+    for r, fm, text in due:
         _header, body = split_ticket_header_body(text)
-        probs, notes = effect_report(root, fm, body, r["id"])
+        probs, notes = effect_report(root, fm, body, r["id"], scopes)
         for v in probs + notes:
             warns.append(f"effect check: {r['id']} ({r['path']}): {v}")
     return Advisory(warns)
@@ -14799,8 +15294,17 @@ def _build_entry_date(root, line, version):
     return entry
 
 
+def _gate_day(lanes):
+    """T-1544 (T-1467 I2, design §1): the gate-met day over bundle-record lanes — the latest
+    `gate_closed`; `?` when any of them has none (a done bundle record without `closed:`)."""
+    days = [ln.get("gate_closed") for ln in lanes]
+    return "?" if not days or not all(days) else max(days)
+
+
 def _build_gate_met(root, line, ver_tickets, version):
-    """T-1205: (met, note) — the build gate as `build-entry` §Gate met reads it.
+    """T-1205: (met, note, date) — the build gate as `build-entry` §Gate met reads it.
+    T-1544: `date` = the version's gate-met day when met and the gate lanes are bundle records
+    (`_gate_day`); None otherwise — table lanes or no gate line give no date (design §5).
     Gate line present → every 합격선 lane finished (the one lane computation, `lanes_for`).
     No gate line → the build-entry slice all done/dropped: the version's tickets created
     on or before the stage write to build (`_build_entry_date`); tickets created later
@@ -14814,14 +15318,16 @@ def _build_gate_met(root, line, ver_tickets, version):
             gate = [ln for ln in lanes_for(root, line) if not ln.get("besteffort")]
         except Exception as e:
             return False, (f"stage: {version} lane read failed ({type(e).__name__}: "
-                           f"{safe_label(str(e))}) — build gate unknown, Ship-entry signal not judged")
+                           f"{safe_label(str(e))}) — build gate unknown, Ship-entry signal not judged"), None
     if gate:
         # T-1214 (C2): a 합격선 lane with no gate ticket can never finish — name it.
         # A lane record (T-1359) is its own gate ticket, so only table lanes reach this.
         unlinked = [safe_label(str(ln["name"])) for ln in gate if not ln.get("linked")]
         note = (f"stage: {version} 합격선 lane {', '.join(unlinked)} not linked (no gate path, or no "
                 f"{version} ticket names it) — Ship-entry signal not raised until it links") if unlinked else None
-        return all(ln["finished"] for ln in gate), note
+        met = all(ln["finished"] for ln in gate)
+        date = _gate_day(gate) if met and all("gate_closed" in ln for ln in gate) else None
+        return met, note, date
     entry = _build_entry_date(root, line, version)
     if entry:
         # T-1210: a `created` that is not YYYY-MM-DD cannot be compared as a day — it
@@ -14832,13 +15338,13 @@ def _build_gate_met(root, line, ver_tickets, version):
         note = (f"stage: {version} build-entry slice counts {', '.join(safe_label(i) for i in unreadable)} "
                 f"inside (created not YYYY-MM-DD) — fix created to judge the slice") if unreadable else None
         if slice_:
-            return not any(t["status"] == "open" for t in slice_), note
+            return not any(t["status"] == "open" for t in slice_), note, None
         why = f"no {version} ticket created by the build write ({entry})"
     else:
         why = "no meta-git record of the stage write to build"
     met = not any(t["status"] == "open" for t in ver_tickets)
     return met, (None if met else f"stage: {version} build-entry slice unreadable ({why}) — "
-                 f"Ship-entry signal reads every {version} ticket")
+                 f"Ship-entry signal reads every {version} ticket"), None
 
 
 def _stage_signal_one(stage, version, tickets, root=None, line=None):
@@ -14850,9 +15356,9 @@ def _stage_signal_one(stage, version, tickets, root=None, line=None):
                        and not is_lane_record(t)]
         if stage == "build":
             if ver_tickets:
-                met, note = _build_gate_met(root, line, ver_tickets, version)
+                met, note, date = _build_gate_met(root, line, ver_tickets, version)
                 if met:
-                    warns.append(f"stage: {version} gate met at stage=build — "
+                    warns.append(f"stage: {version} gate met{' ' + safe_label(date) if date else ''} at stage=build — "
                                  f"consider {next_stage} entry")
                 if note:
                     warns.append(note)
@@ -15006,7 +15512,8 @@ def wiki_version_edge_warnings(root, st):
 # `parent_ticket` 20 · `related_tickets` 2 · `blocks` 1 · `revises` 1 ·
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
-_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target"}
+_TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target",
+                                                        "vercel_deployment"}
 
 
 def _relation_shaped(value):
@@ -16100,6 +16607,52 @@ def moment_fire_notes(droot):
     return out
 
 
+# T-1559 (T-1207 M9): an override line `- @<moment>: <text>` is carried at that moment. The hooks
+# (prdt-overrides-inject.sh / prdt-project-overrides-inject.sh) honor a mark only when a registered,
+# error-free moment names the file's persona; any other mark renders at session start as written and is
+# named here. The mark grammar below is the twin of PRDT_MARK_PY in both hooks (a test pins them).
+OVERRIDE_MARK_RE = re.compile(r"^[ \t]*[-*][ \t]+@([a-z0-9][a-z0-9-]{0,63}):(?:[ \t]+.*)?$")
+
+
+def _moment_personas(v):
+    t = v if isinstance(v, list) else re.split(r"[^a-z*]+", str(v or "").lower())
+    t = {str(x).strip().lower() for x in t if str(x).strip()}
+    return set(PERSONAS) if t & {"all", "any", "*"} else t
+
+
+def override_mark_warnings(root, droot):
+    """Violations-as-warnings: an override line marked for a moment no registered moment of that file's
+    persona answers to (a typo, a moment of another persona, a worker file's mark). The hook still renders
+    the line at session start — this row names it. Skipped without a readable registry; silent with none."""
+    moments = moment_registry(droot)
+    if moments is None:
+        return Skipped("moment registry unavailable — override marks cannot be checked")
+    if not moments:
+        return []
+    warns = []
+    for label, d in (("machine", prdt_home() / "overrides"), ("project", root / ".prdt" / "overrides")):
+        for persona in PERSONAS:
+            f = d / f"{persona}.md"
+            if not f.is_file():
+                continue
+            try:
+                lines = f.read_bytes().decode("utf-8").split("\n")   # LF-only (no universal newlines), as the hooks split
+            except (OSError, UnicodeDecodeError):
+                continue
+            known = {m.get("moment") for m in moments if isinstance(m, dict) and not m.get("errors")
+                     and persona in _moment_personas(m.get("persona"))}
+            for n, raw in enumerate(lines, 1):
+                m = OVERRIDE_MARK_RE.match(raw)
+                if m and m.group(1) not in known:
+                    warns.append(f"override: {label} {persona}.md L{n} is marked @{m.group(1)}, which no moment of "
+                                 f"{persona} answers to — the line is rendered at session start as written "
+                                 f"(typo? a moment of another persona? worker files carry no moments)")
+    return warns
+
+
+MOMENT_LOST_EXIT = 3   # `prdt moment mark --claim`: the mark already existed (prdt-user-prompt.sh reads it)
+
+
 class MomentMarkError(Exception):
     """A mark that could not be recorded; `cmd_moment` turns it into the CLI's exit message."""
 
@@ -16168,11 +16721,16 @@ def cmd_moment(args):
     """`prdt moment mark <moment> --session <sid>` — a hook's call when it renders
     a moment: records the first arrival in $PRDT_HOME/run/moments/<sid>/<moment>
     (symlink-safe, state_write). An existing mark is kept (first arrival wins);
-    exit 0 either way, so a hook never fails on it."""
+    exit 0 either way, so a hook never fails on it. `--claim` (T-1553) creates the
+    mark O_EXCL (moment_mark claim=True): exit 0 only for the one call that created
+    it, MOMENT_LOST_EXIT when it already existed — a lost claim, told apart from a
+    refusal (exit 1, the message on stderr)."""
     try:
-        moment_mark(args.name or "", args.session or "")
+        made = moment_mark(args.name or "", args.session or "", claim=bool(getattr(args, "claim", False)))
     except MomentMarkError as e:
         sys.exit(str(e))
+    if getattr(args, "claim", False) and not made:
+        sys.exit(MOMENT_LOST_EXIT)
 
 
 def discipline_line_caps(droot):
@@ -16368,6 +16926,112 @@ def _track_run(cmd, cwd, label, env=None):
     argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
     r = subprocess.run(argv, cwd=str(cwd), stdout=sys.stderr, stderr=sys.stderr, env=env)
     return r.returncode
+
+
+def _track_run_tee(cmd, cwd, label, env=None):
+    """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
+    Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end."""
+    print(f"{label}: {cmd}", flush=True)
+    bash = shutil.which("bash")
+    argv = [bash, "-o", "pipefail", "-c", cmd] if bash else ["/bin/sh", "-c", f"set -o pipefail; {cmd}"]
+    tail = collections.deque(maxlen=5000)
+    p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                         text=True, errors="replace")
+    for line in p.stdout:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        tail.append(line)
+    return p.wait(), "".join(tail)
+
+
+# T-1577 — THE RULE (printed once in the merge output, TRACK_RETRY_RULE): a merge's test run that fails ONLY
+# by timeout deaths is a busy machine, not a regression (nine merges lost 40-55 min each, every file green
+# alone). Only the relevant-tests path's own `vitest run <files>` step is eligible (never --test, track.test,
+# a whole-suite command — the whole-package fallback's bare `vitest run` included — or a package's extra
+# steps): the caller passes the files the step named (`selected`), and every failed file must be one of them. The positive signal is the run's LAST line,
+# `[timeouts] exit 1 is timeout deaths only — …` (scripts/vitest-timeout-tally.ts), which the reporter prints
+# only after every globalSetup verdict (T-450 / T-703 / T-846) has run and nothing but vitest's timeout
+# failures set the exit code. With it, exit 1, exactly one tally / totals block, and vitest's
+# "Test Files N failed" / "Tests M failed" equal to the tally's, the merge re-runs just those test files,
+# one at a time, before deciding: all green → proceed (retried files are named); anything else → the
+# merge fails as before. A real failure is never retried away; unknown shape → no retry.
+TRACK_RETRY_RULE = ("timeout-only failures are re-run alone: when a relevant-tests run's exit comes from timeout "
+                    "deaths and nothing else (`[timeouts] exit 1 is timeout deaths only`), only those files are "
+                    "re-run, one at a time — all green merges, any other failure fails the merge")
+_RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+_RE_TALLY = re.compile(r"\[timeouts\] timeout deaths (\d+) \([^)]*\) · assertion failures (\d+)")
+_RE_TIMEOUT_EXIT = re.compile(r"^\[timeouts\] exit 1 is timeout deaths only — (\d+) in (\d+) file\(s\); "
+                              r"nothing else set the exit code$")
+
+
+def _track_timeout_only_files(text, rc):
+    """Failed test files when the run's non-zero exit is timeout deaths and nothing else, else None.
+    `text` = ONE `vitest run`'s output, `rc` = its exit code."""
+    text = _RE_ANSI.sub("", text or "")
+    if rc != 1:
+        return None
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    # the positive signal: the reporter's exit line, once, as the very last line — nothing ran after it
+    ex = _RE_TIMEOUT_EXIT.match(lines[-1]) if lines else None
+    if not ex or sum(1 for ln in lines if ln.startswith("[timeouts] exit ")) != 1:
+        return None
+    tallies = list(_RE_TALLY.finditer(text))
+    tf = re.findall(r"^\s*Test Files\s+(\d+) failed", text, re.M)
+    tt = re.findall(r"^\s*Tests\s+(\d+) failed", text, re.M)
+    # one vitest invocation only: several tallies or totals blocks = several runs (or a run plus more)
+    if len(tallies) != 1 or len(tf) != 1 or len(tt) != 1 \
+            or len(re.findall(r"^\s*Test Files\s", text, re.M)) != 1:
+        return None
+    m = tallies[0]
+    if int(m.group(2)) != 0 or int(m.group(1)) == 0 or int(ex.group(1)) != int(m.group(1)):
+        return None
+    deaths = int(m.group(1))
+    rows = re.findall(r"^\[timeouts\]   (\S+) > .* — (?:subprocess|test|hook)$", text[m.end():], re.M)
+    files = list(dict.fromkeys(rows))
+    if len(rows) != deaths or not files or int(ex.group(2)) != len(files):
+        return None
+    # vitest's own totals must match the tally: a file that failed to load, or a failure outside a test
+    # case, is in no tally row — such a run is not timeout-only
+    if int(tf[0]) != len(files) or int(tt[0]) != deaths:
+        return None
+    if re.search(r"^\s*(?:Errors|Suites)\s+\d+ (?:error|failed)", text, re.M) or "Unhandled" in text:
+        return None
+    return files
+
+
+_TRACK_RETRY_RULE_SHOWN = []
+
+
+def _track_run_retrying(cmd, cwd, label, env=None, vitests=(), runner=_track_run_tee, say=print, selected=()):
+    """`_track_run` + the T-1577 rule above. `vitests` = [(pkg, vbin)] the failed files resolve against;
+    `selected` = the test files `cmd` names, relative to its package — empty (a bare `vitest run`, the
+    whole package) → never retried. Returns the exit code the merge decides on."""
+    rc, text = runner(cmd, cwd, label, env)
+    if rc == 0:
+        return 0
+    files = _track_timeout_only_files(text, rc)
+    named = {Path(f).as_posix() for f in selected}
+    if not files or not named or any(Path(f).as_posix() not in named for f in files):
+        return rc
+    todo = []
+    for f in files:
+        hit = next(((p, v) for p, v in vitests if (Path(p) / f).is_file()), None)
+        if hit is None:
+            return rc
+        todo.append((f, hit[0], hit[1]))
+    if not _TRACK_RETRY_RULE_SHOWN:
+        _TRACK_RETRY_RULE_SHOWN.append(1)
+        say(f"retry rule: {TRACK_RETRY_RULE}")
+    say(f"timeout deaths only — re-running {len(todo)} file(s) alone: {', '.join(f for f, _p, _v in todo)}")
+    for f, pkg, vbin in todo:
+        r, _t = runner(" ".join([shlex.quote(vbin), "run", shlex.quote(f)]), pkg, f"retry alone ({f})", env)
+        if r != 0:
+            say(f"retry of {f} failed (exit {r}) — the merge fails")
+            return r
+    say(f"retried alone, all green: {', '.join(f for f, _p, _v in todo)}")
+    return 0
 
 
 def _track_base(code, branch):
@@ -16810,7 +17474,10 @@ def _track_vitest_list(vbin, pkg, extra):
 #   tests  — test files (path suffix) that always join the set
 TRACK_RELEVANT_ALIASES = (
     # the CLI runs through the `scripts/prdt` wrapper: 100+ tests exec it, none names prdt_cli.py
-    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": ()},
+    # T-1584 "cli": a test reached only through the wrapper runs when it runs a command the change reaches
+    # (see _track_cli_reach); "reads": names that make a test read the body's whole text — it always runs
+    {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": (),
+     "cli": True, "reads": ("prdtSource",)},
     # session-start p<N>.sh parts: read by readdir + /^prdt-session-start-p\d+\.sh$/
     {"glob": "packages/core/scripts/hooks/prdt-session-start-p*.sh", "names": (), "tests": ("test/scripts/session-start-parts.test.ts",)},
     # contract annexes: readdir over discipline/contracts
@@ -16847,14 +17514,223 @@ def _track_names_of(path):
 
 def _track_stem_re(path):
     """The bare stem (basename without extension) as a whole word: `prdt_cli` in `prdt_cli.py`,
-    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop."""
+    `definition-of-done` in a test's 'definition-of-done'. None for a stem with no extension to drop,
+    and for a short or one-word stem (`cli`, `return`, `config`)."""
     base = path.split("/")[-1]
     if "." not in base.lstrip("."):
         return None
     stem = base.rsplit(".", 1)[0]
-    if len(stem) < 5:     # `a` · `cli` · `app` read as ordinary words — those still match by basename + extension
+    # T-1584: only a compound stem reads as a name. A one-word stem is an ordinary word in test text
+    # (`return.md` matched every JS `return`, 297 tests); it still matches by basename + extension
+    # and by the quoted path pieces (`'moments-m1', 'return'`).
+    if len(stem) < 5 or not re.search(r"[A-Za-z0-9][_-][A-Za-z0-9]|[a-z][A-Z]", stem):
         return None
     return re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+
+
+# Command-scoped selection (T-1584). Most tests exec the CLI through `scripts/prdt`, so naming the
+# wrapper selected ~140 test files for ANY change to the CLI body. For an alias entry with "cli": the
+# diff's changed lines are mapped to the top-level functions and constants that hold them, every function
+# that references one of those (transitively) is reached, and so is each command whose `main()` parser
+# block references a reached name. A test that runs the CLI only through the wrapper (its text names
+# the wrapper, or it was seen to copy/read the body) then runs only when a command it was RECORDED running
+# (test-read map "c", T-1584 QA d-v117-t1584-qa1: a text guess missed `exec python3 "$0" features …`) is
+# reached; with no usable record (none, older than the test's text, nothing or "*" recorded) it runs.
+# Its text only adds: a reached command it names, a reached function it calls in-process.
+# Every command is reached — the old file-level selection — when the change is not attributable:
+# module-level statements, an import-time call, main()'s shared dispatch code, or a body that does not
+# parse. A test whose text names the body itself (`prdt_cli`, `prdtSource`) reads its text: it always runs.
+def _track_diff_lines(wt, base_sha, path):
+    """(old line numbers, new line numbers) the diff base..HEAD changes in `path`, or None when git
+    cannot say. A pure insertion marks no old line, a pure deletion no new line."""
+    r = _tgit(["diff", "-U0", "--no-color", "--no-ext-diff", base_sha, "HEAD", "--", path], wt)
+    if r.returncode != 0:
+        return None
+    old, new = set(), set()
+    for m in re.finditer(r"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", r.stdout):
+        a, b, c, d = int(m[1]), int(m[2] or 1), int(m[3]), int(m[4] or 1)
+        old.update(range(a, a + b))
+        new.update(range(c, c + d))
+    return old, new
+
+
+def _track_py_names(node):
+    import ast
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _track_cli_reach(old_src, new_src, old_lines, new_lines):
+    """(commands, names) a change to the CLI body reaches. `commands` = the top-level command names
+    whose code the change reaches, or None = every command (not attributable); `names` = the top-level
+    functions and constants reached, for tests that call them in-process."""
+    import ast
+    try:
+        trees = [(ast.parse(old_src), old_lines), (ast.parse(new_src), new_lines)]
+    except (SyntaxError, ValueError, TypeError):
+        return None, set(), set()
+
+    def is_main(n):
+        return isinstance(n, ast.FunctionDef) and n.name == "main"
+
+    def blocks_of(main):
+        """[(command or None, stmt)] — a parser block is `p = sub.add_parser("<cmd>", …)` and the
+        `p.<call>(…)` statements after it; every other statement (None) is shared dispatch code."""
+        out, cur, var = [], None, None
+        for s in main.body:
+            v = s.value if isinstance(s, (ast.Assign, ast.Expr)) else None
+            if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                    and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "add_parser"
+                    and v.args and isinstance(v.args[0], ast.Constant) and isinstance(v.args[0].value, str)):
+                cur, var = v.args[0].value, s.targets[0].id
+            elif not (cur and isinstance(s, ast.Expr) and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute)
+                      and isinstance(v.func.value, ast.Name) and v.func.value.id == var):
+                cur = None
+            out.append((cur, s))
+        return out
+
+    def first(n):
+        return min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])])
+
+    def import_time_names(n):
+        """Names a call evaluated at import time can reach: assignment values, decorators, defaults, class bodies."""
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            parts = n.decorator_list + n.args.defaults + [d for d in n.args.kw_defaults if d is not None]
+        elif isinstance(n, ast.ClassDef):
+            parts = n.decorator_list + n.bases + [k.value for k in n.keywords]
+            parts += [p for s in n.body for p in import_time_parts_cls(s)]
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            parts = [n.value] if n.value is not None else []
+        else:
+            parts = []
+        return {x for p in parts if any(isinstance(c, ast.Call) for c in ast.walk(p)) for x in _track_py_names(p)}
+
+    def import_time_parts_cls(s):
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return s.decorator_list + s.args.defaults
+        return [s]
+
+    def targets(n):
+        ts = n.targets if isinstance(n, ast.Assign) else [n.target]
+        return {x.id for t in ts for x in ast.walk(t) if isinstance(x, ast.Name)}
+
+    changed, cmds_changed, every = set(), set(), False
+    for tree, lines in trees:
+        if not lines:
+            continue
+        for i, n in enumerate(tree.body):
+            lo, hi = first(n), n.end_lineno
+            if not any(lo <= ln <= hi for ln in lines):
+                continue
+            if is_main(n):
+                hit = set()
+                for cmd, s in blocks_of(n):
+                    if any(first(s) <= ln <= s.end_lineno for ln in lines):
+                        hit.add(id(s))
+                        if cmd is None:
+                            every = True
+                        else:
+                            cmds_changed.add(cmd)
+                body_lo = first(n.body[0])
+                if any(lo <= ln < body_lo for ln in lines):    # the def line, decorators, docstring
+                    every = True
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                changed.add(n.name)
+            elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+                changed |= targets(n)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                al = [a for a in n.names if any(a.lineno <= ln <= a.end_lineno for ln in lines)] or n.names
+                changed |= {(a.asname or a.name).split(".")[0] for a in al}
+            elif i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+                changed.add("__doc__")
+            else:
+                every = True
+    tree = trees[1][0]
+    refs, import_time, main = {}, set(), None
+    for n in tree.body:
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            continue
+        if is_main(n):
+            main = n
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            refs.setdefault(n.name, set()).update(_track_py_names(n))
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and targets(n):
+            for t in targets(n):
+                refs.setdefault(t, set()).update(_track_py_names(n))
+        else:
+            import_time.update(_track_py_names(n))      # any other module-level statement runs at import
+        import_time.update(import_time_names(n))
+    users = {}
+    for name, rs in refs.items():
+        for r in rs:
+            if r != name:
+                users.setdefault(r, set()).add(name)
+    reached, todo = set(changed), list(changed)
+    while todo:
+        for u in users.get(todo.pop(), ()):
+            if u not in reached:
+                reached.add(u)
+                todo.append(u)
+    if import_time & reached:
+        every = True
+    commands = set(cmds_changed)
+    if main is not None:
+        for cmd, s in blocks_of(main):
+            hit = _track_py_names(s) & reached
+            if hit and cmd is None:
+                every = True
+            elif hit:
+                commands.add(cmd)
+    elif reached or cmds_changed:
+        every = True
+    every_cmd = {c for c, _s in blocks_of(main) if c} if main is not None else set()
+    return (None if every else commands), reached, every_cmd
+
+
+def _track_cli_scope(wt, base_sha, path):
+    """(commands or None, reached names, every command name) for a changed CLI body; (None, set(), set())
+    — every command — when either side cannot be read."""
+    old = _tgit(["show", f"{base_sha}:{path}"], wt)
+    lines = _track_diff_lines(wt, base_sha, path)
+    try:
+        new = (Path(wt) / path).read_text(encoding="utf-8")
+    except OSError:
+        return None, set(), set()
+    if old.returncode != 0 or lines is None:
+        return None, set(), set()
+    return _track_cli_reach(old.stdout, new, *lines)
+
+
+def _track_cli_direct(c, al, ns, stem, text):
+    """The test names the body itself (not only its wrapper), or reads its whole text."""
+    own = ns - set(al["names"])
+    return (any(n in text for n in own) or (stem is not None and stem.search(text) is not None)
+            or any(r in text for r in al.get("reads", ())))
+
+
+def _track_cli_ran(entry, h):
+    """The commands a test was recorded running (its last green traced run), or None when there is no
+    usable record: no entry, a map written before commands were recorded, a record of other test text than
+    `h` (the file changed since), no command recorded at all, or the body loaded in-process ("*")."""
+    if not entry or entry.get("c") is None or not h or entry.get("h") != h:
+        return None
+    c = entry["c"]
+    return None if not c or "*" in c else c
+
+
+def _track_cli_keeps(text, scope, ran):
+    """Does a test that runs the CLI only through its wrapper run code the change reaches? The commands it
+    ran come from the record (`ran`, _track_cli_ran); without a usable record it always runs. With one, it
+    runs when every command is reached or a command it ran is reached. Its text can only ADD: a reached
+    command it names, or a reached function it calls in-process — never the reason it is skipped."""
+    commands, reached, every_cmd = scope
+    if commands is None or ran is None:
+        return True
+    named = {c for c in every_cmd
+             if re.search(r"""['"`]""" + re.escape(c) + r"""(?=['"`\s])""", text)
+             or re.search(r"\bprdt\s+" + re.escape(c) + r"(?![\w-])", text)}
+    if (set(ran) | named) & commands:
+        return True
+    return bool(set(re.findall(r"[A-Za-z_]\w*", text)) & (reached - {"main"}))
 
 
 # Directory scanners (T-1268): a test that lists a SOURCE directory (readdir / walk / glob) is reached by no
@@ -16891,7 +17767,9 @@ def _track_scanner_list(wt):
 # land adds every test whose recorded reads its diff touches. The map only ADDS to the import / name /
 # list selection: a missing, unreadable or stale map selects exactly what that selection does.
 # Not seen: reads made by a child process a test spawns (the prdt CLI, a hook script) — those stay
-# with the name / alias / list routes.
+# with the name / alias / list routes. Seen for children (T-1584): the prdt command each spawned CLI ran
+# (kind "c", written by the CLI itself — _trace_cmd), and per entry the test file's content hash ("h"),
+# so a record older than the test's current text is never used to skip it.
 TRACK_TEST_MAP = "test-read-map.json"
 TRACK_FS_TRACER = r"""'use strict'
 // prdt test-read trace (T-1286) — written by `prdt track land`, loaded by `--require` via NODE_OPTIONS.
@@ -16963,6 +17841,59 @@ TRACK_FS_TRACER = r"""'use strict'
   for (const n of ['readFile', 'stat', 'lstat', 'access', 'open', 'copyFile', 'realpath']) wrap(pr, n, file)
   for (const n of ['readdir', 'opendir']) wrap(pr, n, listing)
   wrap(pr, 'cp', copy)
+  // T-1584: every process a test spawns carries PRDT_TRACE_CMD = [[trace dir, test file], …], so a prdt CLI
+  // run anywhere below it (`sh -c 'exec python3 "$0" features …'`, a hook, an explicit env) records its
+  // command. A test that itself runs under another traced test (a nested vitest or land) adds its pair to
+  // the inherited ones: the command is credited to both.
+  const cp = require('child_process')
+  const cmdEnv = () => {
+    let pairs = []
+    try { const v = JSON.parse(process.env.PRDT_TRACE_CMD || '[]'); if (Array.isArray(v)) pairs = v } catch {}
+    const st = globalThis.__vitest_worker__, tf = st && st.filepath, t = tf ? rel(tf) : null
+    if (t != null && !pairs.some((p) => Array.isArray(p) && p[0] === OUT && p[1] === t)) pairs = [...pairs, [OUT, t]]
+    return pairs.length ? { PRDT_TRACE_CMD: JSON.stringify(pairs) } : null
+  }
+  // A spawn whose argv rebuilds the child's environment (`env -i`, `env -u X`, `env -`, `exec -c`) drops
+  // PRDT_TRACE_CMD below it, so the CLI there can never record itself. Fail safe: credit "*" (any command
+  // may have run) to every traced test this process sits under. An explicit env OBJECT is not that case:
+  // the wrapper below injects the variable into it.
+  const REBUILDS_ENV = /(?:^|[^\w.-])env\s+-|\bexec\s+-[a-zA-Z]*c/
+  const markAll = (a, n) => {
+    try {
+      const argv = TAKES_ARGS.has(n) && Array.isArray(a[1]) ? a[1] : []
+      if (!REBUILDS_ENV.test([typeof a[0] === 'string' ? a[0] : '', ...argv.filter((x) => typeof x === 'string')].join(' '))) return
+      const add = cmdEnv()
+      if (!add) return
+      const line = (test) => JSON.stringify([test, 'c', '*']) + '\n'
+      for (const pr of JSON.parse(add.PRDT_TRACE_CMD)) {
+        if (!Array.isArray(pr) || typeof pr[0] !== 'string') continue
+        const f = o.openSync(path.join(pr[0], 'env-' + process.pid + '-' + wt.threadId + '.jsonl'), 'a')
+        try { o.writeSync(f, line(pr[1])) } finally { fs.closeSync(f) }
+      }
+    } catch {}
+  }
+  const TAKES_ARGS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork'])
+  for (const n of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+    const f = cp[n]
+    if (typeof f !== 'function') continue
+    const w = function (...a) {
+      markAll(a, n)
+      try {
+        const add = cmdEnv()
+        if (add) {
+          const i = TAKES_ARGS.has(n) && (Array.isArray(a[1]) || (a[1] == null && a.length > 2)) ? 2 : 1
+          const o = a[i], isOpts = !!o && typeof o === 'object' && !Array.isArray(o)
+          const opts = Object.assign({}, isOpts ? o : {})
+          opts.env = Object.assign({}, opts.env || process.env, add)
+          if (isOpts || (o == null && i < a.length)) a[i] = opts
+          else a.splice(i, 0, opts)                       // absent, or a callback where the options go
+        }
+      } catch {}
+      return f.apply(this, a)
+    }
+    Object.defineProperties(w, Object.getOwnPropertyDescriptors(f))
+    cp[n] = w
+  }
   try { require('module').syncBuiltinESMExports() } catch {}   // `import { readFileSync } from 'node:fs'` too
 })()
 """
@@ -17001,7 +17932,19 @@ def _track_test_map_read(code):
             if not all(isinstance(v, list) for v in vals):
                 return {}, "unreadable — tests are chosen by import, name and the declared lists"
             out[t] = {k: {x for x in v if isinstance(x, str)} for k, v in zip(("f", "d", "t"), vals)}
+            # T-1584: the commands the test ran and its text's hash — absent or malformed = no record
+            c, h = e.get("c"), e.get("h")
+            out[t]["c"] = {x for x in c if isinstance(x, str)} if isinstance(c, list) else None
+            out[t]["h"] = h if isinstance(h, str) else None
     return out, f"{len(out)} test file(s), updated {d.get('updated', '?')}"
+
+
+def _track_test_hash(p):
+    """sha256 of a test file's bytes, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _track_trace_hit(entry, c):
@@ -17025,21 +17968,30 @@ def _track_test_map_update(code, wt, trace_dir, ran):
                     t, k, p = json.loads(line)
                 except ValueError:
                     continue      # a worker killed mid-write leaves a torn last line
-                if k in ("f", "d", "t") and isinstance(t, str) and isinstance(p, str):
-                    seen.setdefault(t, {"f": set(), "d": set(), "t": set()})[k].add(p)
+                if k in ("f", "d", "t", "c") and isinstance(t, str) and isinstance(p, str):
+                    seen.setdefault(t, {"f": set(), "d": set(), "t": set(), "c": set()})[k].add(p)
         if not seen:
             print("test-read map: no file reads recorded on this run — map unchanged")
             return
         tests, _ = _track_test_map_read(code)
         for t in ran:
-            tests[t] = {"f": set(), "d": set(), "t": set()}
+            tests[t] = {"f": set(), "d": set(), "t": set(), "c": set()}
         tests.update(seen)
         tests = {t: e for t, e in tests.items() if (Path(wt) / t).is_file()}
+        for t in set(ran) | set(seen):        # T-1584: what this run saw belongs to the test text it ran
+            if t in tests:
+                tests[t]["h"] = _track_test_hash(Path(wt) / t)
+
+        def row(e):
+            r = {k: sorted(e[k]) for k in ("f", "d", "t")}
+            if e.get("c") is not None and e.get("h"):
+                r["c"], r["h"] = sorted(e["c"]), e["h"]
+            return r
         home = prdt_home()
         home.mkdir(parents=True, exist_ok=True)
         state_write(home, _track_run_dir(code) / TRACK_TEST_MAP, json.dumps({
             "schema": 1, "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "tests": {t: {k: sorted(e[k]) for k in ("f", "d", "t")} for t, e in sorted(tests.items())},
+            "tests": {t: row(e) for t, e in sorted(tests.items())},
         }, ensure_ascii=False) + "\n")
         print(f"test-read map: {len(seen)} test file(s) recorded this run, {len(tests)} in the map")
     except Exception as e:     # the tests are green; a map that could not be written must not stop the land
@@ -17069,6 +18021,13 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
     plan, named_any, tot, fallback = [], set(), {"changed_tests": 0, "importers": 0, "naming": 0, "scanners": 0, "traced": 0}, {}
     names = {c: _track_names_of(c) for c in changed}
     stems = {c: _track_stem_re(c) for c in changed}
+    # T-1584: a CLI body's wrapper names and recorded reads select by command, not by file
+    cli = {c: (al, _track_cli_scope(wt, base_sha, c)) for c in changed for al in TRACK_RELEVANT_ALIASES
+           if al.get("cli") and fnmatch.fnmatchcase(c, al["glob"])}
+    tot["cli_skipped"] = 0
+    for c, (_al, sc) in cli.items():
+        print(f"{c}: the change reaches " + ("every command (not attributable to one)" if sc[0] is None else
+              f"command(s) {', '.join(sorted(sc[0])) or '(none)'}"), flush=True)
     for pkg in pkgs:
         vbin = _track_vitest_bin(pkg, wt)
         if vbin is None:
@@ -17077,16 +18036,31 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
         changed_abs = {str((Path(wt) / c).resolve()) for c in changed}
         rel_hits = set(_track_vitest_list(vbin, pkg, ["--changed", base_sha]))
         own = {t for t in alltests if str(Path(t).resolve()) in changed_abs}
-        naming, named_here = set(), set()
+        naming, named_here, skipped = set(), set(), set()
+
+        def entry_of(t):
+            try:
+                return tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
+            except ValueError:
+                return None
+
+        def ran_of(t, raw):
+            return _track_cli_ran(entry_of(t), hashlib.sha256(raw).hexdigest()) if cli else None
         for t in alltests:
             try:
-                text = Path(t).read_text(encoding="utf-8", errors="replace")
+                raw = Path(t).read_bytes()
             except OSError:
                 continue
+            text = raw.decode("utf-8", errors="replace")
             for c, ns in names.items():
-                if any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text)):
-                    naming.add(t)
-                    named_here.add(c)
+                if not (any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text))):
+                    continue
+                if c in cli and not _track_cli_direct(c, cli[c][0], ns, stems[c], text) \
+                        and not _track_cli_keeps(text, cli[c][1], ran_of(t, raw)):
+                    skipped.add(t)
+                    continue
+                naming.add(t)
+                named_here.add(c)
         named_any |= named_here
         mapped = set()
         for c in changed:
@@ -17103,11 +18077,19 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
             fallback[pkg] = unknown
         traced = set()
         for t in alltests:
-            try:
-                entry = tmap.get(Path(t).resolve().relative_to(wt_res).as_posix())
-            except ValueError:
-                continue
+            entry = entry_of(t)
             hits = [c for c in changed if entry and _track_trace_hit(entry, c)]
+            if any(c in cli for c in hits) and t not in naming:
+                try:
+                    raw = Path(t).read_bytes()
+                except OSError:
+                    raw = b""
+                text = raw.decode("utf-8", errors="replace")
+                kept = [c for c in hits if c not in cli or _track_cli_direct(c, cli[c][0], names[c], stems[c], text)
+                        or _track_cli_keeps(text, cli[c][1], ran_of(t, raw))]
+                if len(kept) < len(hits):
+                    skipped.add(t)
+                hits = kept
             if hits:
                 traced.add(t)
                 named_any.update(hits)
@@ -17126,6 +18108,7 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
                 always.add(hit[0])
         extras_due = any(under(c, pkg_rel) for c in changed)
         files = sorted(derived | always)
+        tot["cli_skipped"] += len(skipped - set(files))
         tot["changed_tests"] += len(own)
         tot["importers"] += len(importers - naming)
         tot["naming"] += len(naming - own - rel_hits)
@@ -17261,6 +18244,9 @@ def cmd_track_merge(args):
                 else:
                     print(f"relevant tests: none by import or name — {len(chg)} changed file(s) against {base}; "
                           f"the package's extra test steps still run", flush=True)
+                if tot.get("cli_skipped"):
+                    print(f"{tot['cli_skipped']} test file(s) that run the CLI through its wrapper skipped: "
+                          f"they run none of those commands", flush=True)
                 for pkg, _v, files, _e in plan:
                     for f in files:
                         print(f"  {pkg.relative_to(wt) if pkg != wt else '.'}: {Path(f).relative_to(pkg)}")
@@ -17286,8 +18272,13 @@ def cmd_track_merge(args):
                             _track_die(f"the build of {label} failed on the merged tree — {base} is unchanged; "
                                        f"{branch} keeps the merge, fix it there and merge again")
                     ran_rel += [Path(f).resolve().relative_to(Path(wt).resolve()).as_posix() for f in files]
-                    for cmd in steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else []):
-                        rc = _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv)
+                    # the whole-package fallback names no file: never a retry (whole-suite command)
+                    named = [] if pkg in fallback else [Path(f).relative_to(pkg).as_posix() for f in files]
+                    for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
+                        # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
+                        rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
+                                                  selected=named)
+                              if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
                         if rc != 0:
                             break
                     if rc != 0:
@@ -18000,6 +18991,8 @@ def _render_lane(ln, rows, lab, indent=""):
         cells.append("working 0")
     if ln["blockers"]:
         cells.append("blocker " + " ".join(f"{lab(b['id'])} ({b['kind']})" for b in ln["blockers"]))
+    if ln.get("early"):   # T-1567: the lane's slice tickets that ship first (design I6)
+        cells.append(early_lane_cell(ln, lab))
     return " | ".join(cells)
 
 
@@ -18040,14 +19033,17 @@ def _render_lanes_schedule(s, lab, stage=None):
     outside = [r for r in rows if r["id"] not in lane_of]
     if outside:
         print(f"outside the lanes — {len(outside)} open ticket(s): " + " ".join(lab(r["id"]) for r in outside))
-    done = [ln for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
+    # T-1544 (T-1467 I2): a bundle-record lane carries its gate-met day (`_gate_day`); table lanes none
+    done = [dict(ln, day=_gate_day([ln]) if "gate_closed" in ln else None)
+            for ln in lanes if ln["finished"] and ln.get("lane_no") is None]
     # T-1545: a lane record is done when every bundle in it is (`lane N d/t` over its bundles)
     for no in sorted({ln["lane_no"] for ln in lanes if ln.get("lane_no") is not None}):
         mine = [ln for ln in lanes if ln.get("lane_no") == no]
         if all(ln["finished"] for ln in mine):
             done.append({"name": f"lane {no}", "done": sum(ln["done"] for ln in mine),
-                         "total": sum(ln["total"] for ln in mine)})
-    print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}" for ln in done)
+                         "total": sum(ln["total"] for ln in mine), "day": _gate_day(mine)})
+    print("lanes done: " + (" · ".join(f"{lab(ln['name'])} {ln['done']}/{ln['total']}"
+                                       + (f" {lab(ln['day'])}" if ln["day"] else "") for ln in done)
                             if done else "(none)"))
     if stage == "build" and s.get("lanes_from") == "table":
         # T-1365: build-entry step 4 skipped — the lanes still come from the PRD table
@@ -18081,6 +19077,8 @@ def _render_schedule(s, stage=None):
         return True
     rows = s["rows"]
     print(f"schedule {lab(s['version'])} — {len(rows)} open ticket(s) in the graph")
+    for el in early_slice_lines(s, lab):   # T-1567: the 「먼저」 slice line above the lanes (design I6)
+        print(el)
     lanes = s.get("lanes") or []
     if real_lanes(lanes):
         return _render_lanes_schedule(s, lab, stage)
@@ -18586,23 +19584,69 @@ def _deploy_split(raw):
     return hit, close
 
 
-def _deploy_defaults(root, product, version, ref):
-    code = product_code_root(root, product)   # T-1528: the tag / main of THIS product's code repo
-    if ref is None:
-        def g(a):
-            r = _tgit(a, code)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        if g(["rev-parse", "--verify", "--quiet", f"refs/tags/{version}"]):
-            ref = version
-        else:
-            ref = g(["rev-parse", "--short", "refs/heads/main"])
-        if not ref:
-            _deploy_die(f"no tag {version} and no main branch in {code} to take a ref from — pass --ref")
-    return ref
+def _deploy_shipped(root, product, prods):
+    """T-1565 (deploy design §3.1 · I4): what went out = `<remote>/main` of THIS product's code repo, `<remote>`
+    its deploy remote (T-1581, default origin). → (code root, <remote>/main tree, bare version, version tag,
+    decision ticket) of the closed `place: deploy` decision whose `target:` has that tree; the version is that
+    decision's folder, never po-state; the tag is `deploy_tag` of it."""
+    code = product_code_root(root, product if prods else None)
+    remote, err = deploy_remote(root, product if prods else None)
+    if err:
+        _deploy_die(err)
+    try:
+        net = float(os.environ.get("PRDT_REMOTE_AHEAD_TIMEOUT_S") or 0) or 20
+    except ValueError:
+        net = 20
+    # a GitHub PR merge never moves the local tracking ref: fetch first, then hold it to the remote's own main
+    # (QA d-v117-t1565-qa1: a stale origin/main wrote the previous version)
+    rc, _ = _target_git(code, ["fetch", "-q", "--no-tags", remote, f"+refs/heads/main:refs/remotes/{remote}/main"], net)
+    if rc != 0:
+        _deploy_die(f"could not fetch main from {remote} in {code} to see what shipped")
+    rc, out = _target_git(code, ["ls-remote", remote, "refs/heads/main"], net)
+    rmain = out.split()[0] if rc == 0 and out.split() else ""
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/main^{{commit}}"], 10)
+    main = out.strip() if rc == 0 else ""
+    if not main or not rmain or rmain != main:
+        _deploy_die(f"{remote}/main in {code} ({main[:8] or 'none'}) is not the remote's main ({rmain[:8] or 'unreadable'})")
+    tree = _target_tree(code, main)
+    res = place_target_check(root, main, only=product if prods else None, shipped=True)
+    if not res["ok"]:
+        sys.exit(f"prdt deploy record: {remote}/main {main[:8]} of {code} matches no closed `place: deploy` decision "
+                 f"(`target:` with the same tree); {res['fact']} — nothing written. "
+                 f"Next: ship through the deploy decision the user closed (`prdt deploy merge|push <T-NNN>`), re-run.")
+    version = split_line_id(res["version"])[1]
+    tag = deploy_tag(root, res["version"])
+    if _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{tag}"], 10)[0] != 0:
+        # the tag the deploy pushed from another clone: take that one tag (never forced over a local one)
+        _target_git(code, ["fetch", "-q", "--no-tags", remote, f"refs/tags/{tag}:refs/tags/{tag}"], net)
+    return code, tree, version, tag, res["ticket"], remote
+
+
+def _deploy_defaults(code, tree, tag, ref, remote="origin"):
+    """`ref` = the version tag of the product's code repo (T-1565; `deploy_tag`, T-1581), or the tag given as
+    --ref (a tag only: `refs/tags/<name>`, never a branch or HEAD); it must carry the shipped tree."""
+    name = ref if ref is not None else tag
+    rc, out = _target_git(code, ["rev-parse", "--verify", "-q", f"refs/tags/{name}^{{tree}}"], 10)
+    got = out.strip() if rc == 0 else ""
+    if not got:
+        _deploy_die(f"no tag {tag} in {code} (the deploy puts it on main)" if ref is None
+                    else f"--ref {safe_label(ref)} is not a tag in {code}")
+    if got != tree:
+        _deploy_die(f"tag {safe_label(name)} in {code} has a different tree than {remote}/main")
+    return name
 
 
 def cmd_deploy(args):
-    """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`."""
+    """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`;
+    `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563); `promote <T-NNN>` → `cmd_deploy_promote` (T-1581)."""
+    # A caller's ALLOW_MAIN_PUSH (the managed pre-push hook's escape) reaches no child of any deploy action:
+    # `_ship_git(main_push=True)` sets it on this command's own main push and its dry run only (T-1581,
+    # QA d-v117-t1581-qa1). Removed, never read.
+    os.environ.pop("ALLOW_MAIN_PUSH", None)
+    if args.action in ("merge", "push"):
+        return cmd_deploy_ship(args)
+    if args.action == "promote":
+        return cmd_deploy_promote(args)
     root = Path(require_root())
     prods = project_products(root)
     slug = _resource_project_slug(root)
@@ -18614,20 +19658,12 @@ def cmd_deploy(args):
             _deploy_die(f"{safe_label(product)} is not a product of this project ({', '.join(prods)})")
     elif product is not None and product != slug:
         _deploy_die(f"{safe_label(product)} is not a product of this project ({slug})")
-    first = (prods[0] if prods else None) == product or not prods
     path = product_docs_dir(root, product if prods else None) / "DEPLOY.md"
     shown = docs_rel(root, path)
     if not path.is_file():
         _deploy_die(f"{shown} does not exist")
-    version = args.version
-    if version is None:
-        st = read_json(root / ".prdt" / "po-state.json")
-        v = line_state(st, None if first else product)[1]
-        version = split_line_id(v)[1] if v else None
-        if not version:
-            _deploy_die(f".prdt/po-state.json has no version for {safe_label(product or slug)} — pass --version")
-    if not (isinstance(version, str) and VERSION_ID_RE.fullmatch(version)):
-        _deploy_die(f"version {safe_label(str(version))} is not a version id (v<N>[.<m>[.<p>]])")
+    if args.version is not None and not VERSION_ID_RE.fullmatch(args.version):
+        _deploy_die(f"version {safe_label(str(args.version))} is not a version id (v<N>[.<m>[.<p>]])")
     at = args.at
     if at is None:
         at = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
@@ -18639,15 +19675,11 @@ def cmd_deploy(args):
         _deploy_die(f"at {safe_label(str(at))} is not a date (YYYY-MM-DD)")
     if args.ref is not None and not DEPLOY_REF_RE.fullmatch(args.ref):
         _deploy_die(f"ref {safe_label(args.ref)} is not a tag or commit name")
-    # T-1497: a deploy is recorded only when the user's own answer to "deploy this version" is
-    # on file — a closed `place: deploy` decision of that version pointing at its RELEASES.md
-    # section. The first product's tickets sit under its bare version; an added product's under
-    # `<product>/<version>`. Wording: T-1492 4-3.
-    chk = place_decision_check(root, "deploy", version if first else f"{product}/{version}")
-    if not chk["ok"]:
-        sys.exit(f"prdt deploy record: {version} needs, in {chk['dir']}, a `type: decision` ticket with `place: deploy`, `status: done`, "
-                    f"user quote in `outcome`, body citing `RELEASES.md` `## {version}`; {chk['fact']} — nothing written. "
-                    f"Next: put deploy of {version} to the user on that ticket, reply verbatim → `outcome`, close, re-run.")
+    # T-1497 → T-1565: a deploy is recorded only against the user's own closed `place: deploy` decision,
+    # now found by what shipped (origin/main tree = its `target:` tree); the version is its folder.
+    code, tree, version, tag, tid, remote = _deploy_shipped(root, product, prods)
+    if args.version is not None and args.version != version:
+        _deploy_die(f"--version {args.version}, but {remote}/main matches deploy decision {tid} of {version}")
     raw = path.read_bytes()
     spl = _deploy_split(raw)
     if spl is None:
@@ -18655,7 +19687,7 @@ def cmd_deploy(args):
     hit, close = spl
     if hit is not None and hit[2] == "":
         _deploy_die(f"{shown} writes `deployed:` as a block, not the one-line flow")
-    ref = _deploy_defaults(root, product, version, args.ref)
+    ref = _deploy_defaults(code, tree, tag, args.ref, remote)
     line = f"deployed: {{version: {version}, at: {at}, ref: {ref}}}"
     if hit is not None:
         s0, s1, _val = hit
@@ -18672,6 +19704,622 @@ def cmd_deploy(args):
         except (OSError, UnicodeError, StateLinkError) as e:
             _deploy_die(f"could not write {shown} ({e})")
     print(f"deployed: {before} → {version} · {at} · {ref} ({shown})")
+
+
+# ── `prdt deploy merge|push <T-NNN>` (T-1563): ship exactly the commit the deploy decision recorded ──
+# Spec: docs/productune/artifacts/v1.17/deploy-target-and-version-boundary.md §2.1 · §6 I2. <T-NNN> only picks
+# the decision; what goes out is its `target:` read as ONE commit object id (never a ref name), passed by
+# `place_target_check` (closed · user quote · in `options` · RELEASES.md section at the target tree · version tag
+# not yet on the remote = R1). The version is the decision's FOLDER, and ship entry is read for that version
+# (po-state stage ship at it, or an `N/A-skip <version>` log line), never po-state's open version. Remote values
+# are read with `ls-remote` after a fetch, never from local ref files. The refs sent: `main` (push:
+# `<oid>:refs/heads/main`; merge: `gh pr merge --match-head-commit <oid>`) and `refs/tags/<version>` on main's
+# commit — no force, `--no-follow-tags`, the repo's own pre-push policy left in force. This command is the tool
+# the PO runs AFTER the user's deploy consent in the session; it is never that consent.
+def _ship_net_s():
+    """Network step timeout (s): PRDT_DEPLOY_NET_TIMEOUT_S, default 120."""
+    try:
+        return float(os.environ.get("PRDT_DEPLOY_NET_TIMEOUT_S") or 0) or 120
+    except ValueError:
+        return 120
+
+
+def _ship_die(action, msg):
+    sys.exit(f"prdt deploy {action}: {msg}")
+
+
+def _ship_git(croot, args, timeout=30, main_push=False):
+    """One git run for `prdt deploy`. ALLOW_MAIN_PUSH (the managed pre-push hook's escape) is dropped from every
+    run, and set to 1 only on this command's own main push (`main_push`: its dry run and the push itself, after the
+    decision · R1 · ship-entry checks) — T-1581, user answer 2026-11-18 "a"."""
+    env = _scrubbed_git_env()
+    env.pop("ALLOW_MAIN_PUSH", None)
+    if main_push:
+        env["ALLOW_MAIN_PUSH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        return subprocess.run(["git", "-C", str(croot), *args], env=env, capture_output=True, text=True,
+                              errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:   # returncode None = timed out: a send's outcome is unknown
+        return subprocess.CompletedProcess(args, None, "", f"timed out after {timeout:g}s")
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def _ship_unknown(act, tid, what, r, remote="origin"):
+    """A send that timed out: the remote may or may not have taken it. Re-running resumes from what landed."""
+    _ship_die(act, f"{what} {_ship_tail(r)} — outcome unknown, {remote} may have moved; re-run "
+                   f"`prdt deploy {act} {tid}` (it resumes from what landed)")
+
+
+def _ship_after(act, tid, sent, msg, resumes=True, remote="origin"):
+    """A failure after a remote write (`sent`, e.g. the PR merged): never "nothing sent" — it names what is on
+    origin already and whether a re-run resumes (main holds the target tree: the re-run sends the tag only)."""
+    nxt = (f"re-run `prdt deploy {act} {tid}`: it resumes and sends only the tag" if resumes else
+           f"a re-run does not finish this deploy")
+    _ship_die(act, f"{sent} (already on {remote}); {msg} — {nxt}")
+
+
+def _ship_url_repo(url):
+    """`<host>/<owner>/<name>` of a remote URL (any `scheme://` · scp form), host lower-cased, or None."""
+    m = (re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]+@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?/([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url)
+         or re.fullmatch(r"(?:[^@/:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url))
+    return "/".join([m.group(1).lower(), m.group(2), m.group(3)]) if m else None
+
+
+def _ship_origin(croot, act, need_gh, remote="origin"):
+    """Before anything is sent: git must read and send through ONE origin URL, and (merge, `need_gh`) gh's
+    `--repo` is that URL as git resolves it (`ls-remote --get-url`), refused when the configured URL names
+    another repository (url.*.insteadOf). Returns gh's `<host>/<owner>/<name>` (need_gh) or ''. URLs are never
+    printed (they may carry credentials)."""
+    raw = _ship_git(croot, ["config", "--get-all", f"remote.{remote}.url"])
+    urls = [u.strip() for u in raw.stdout.splitlines() if u.strip()] if raw.returncode == 0 else []
+    if not urls:
+        _ship_die(act, f"{croot} has no `{remote}` remote — nothing sent")
+    if len(urls) > 1:
+        _ship_die(act, f"{remote} has {len(urls)} `url` values (git pushes to every one, reads from the first) — "
+                       f"nothing sent")
+    pu = _ship_git(croot, ["config", "--get-all", f"remote.{remote}.pushurl"])
+    if pu.returncode == 0 and pu.stdout.strip():
+        _ship_die(act, f"remote.{remote}.pushurl is set, so git would push somewhere other than the {remote} it reads "
+                       "— nothing sent")
+    mir = _ship_git(croot, ["config", "--type=bool", "--get", f"remote.{remote}.mirror"])
+    if mir.returncode == 0 and mir.stdout.strip() == "true":
+        _ship_die(act, f"remote.{remote}.mirror is true, so a push would mirror every local ref to {remote} — nothing sent")
+    got = _ship_git(croot, ["ls-remote", "--get-url", remote])
+    res = got.stdout.strip() if got.returncode == 0 else ""
+    push = _ship_git(croot, ["remote", "get-url", "--push", remote])
+    if not res or push.returncode != 0 or push.stdout.strip() != res:
+        _ship_die(act, f"{remote}'s push URL differs from the URL it is read from (url.*.pushInsteadOf) — nothing sent")
+    if not need_gh:
+        return ""
+    want = _ship_url_repo(res)
+    if not want:
+        _ship_die(act, f"{remote}'s URL names no <host>/<owner>/<repo> for gh — nothing sent")
+    conf = _ship_url_repo(urls[0])
+    if conf != want:
+        _ship_die(act, f"{remote} is configured as {conf or 'a non-<host>/<owner>/<repo> URL'} but git resolves it to "
+                       f"{want} (url.*.insteadOf), so gh and git would act on different repositories — nothing sent")
+    return want
+
+
+def _ship_dry_run(croot, act, specs, remote="origin"):
+    """`git push --dry-run --no-follow-tags <remote> <spec>` for each (label, refspec): push config or a pre-push
+    policy that would block the real push (push.pushOption the server lacks, a hook) refuses before any send.
+    The main refspec runs as the main push itself does (`main_push`)."""
+    for what, spec in specs:
+        d = _ship_git(croot, ["push", "--dry-run", "--no-follow-tags", remote, spec], _ship_net_s(),
+                      main_push=spec.endswith(":refs/heads/main"))
+        if d.returncode != 0:
+            _ship_die(act, f"{what} push refused in a dry run ({_ship_tail(d)}) — nothing sent")
+
+
+def _ship_remote_tag(croot, act, tag, remote="origin"):
+    """Commit oid `refs/tags/<tag>` points at on `remote` (peeled), or None when absent."""
+    r = _ship_git(croot, ["ls-remote", "--tags", remote], _ship_net_s())
+    if r.returncode != 0:
+        _ship_die(act, f"{remote} could not be read ({_ship_tail(r)}) — nothing sent")
+    refs = dict((p[1], p[0]) for p in (ln.split() for ln in r.stdout.splitlines()) if len(p) == 2)
+    return refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
+
+
+def _ship_tail(r):
+    """Last non-empty output line of a failed run, as a safe label."""
+    lines = [ln for ln in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if ln.strip()]
+    return safe_label(lines[-1].strip(), limit=160, ellipsis=True) if lines else f"exit {r.returncode}"
+
+
+def _ship_decision(root, tid):
+    """[(path, frontmatter)] of every ticket in a version folder whose id is `tid`."""
+    prods = project_products(root)
+    bases = [root / "docs" / p / "tickets" for p in prods] if prods else [root / "docs" / "tickets"]
+    hits = []
+    for base in bases:
+        for vdir in sorted(base.glob("v*")) if base.is_dir() else []:
+            if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)):
+                continue
+            for p in sorted(vdir.glob("T-*.md")):
+                try:
+                    fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+                if (fm.get("id") if isinstance(fm.get("id"), str) else p.stem) == tid:
+                    hits.append((p, fm))
+    return hits
+
+
+def _ship_entered(root, version_id):
+    """(True, '') when `version_id` (the decision's folder version) has entered ship: po-state's stage is
+    `ship` at that very version, or a wiki log line records that version's readiness skip itself —
+    `<version> readiness N/A-skip` (log.md 2026-11-10 `v1.16.2 readiness N/A-skip`), `<version>` being the full
+    version as ONE token (`home2/v1.2` for an added product, bare `v1.2` for the first). A line that only holds
+    the version and some `N/A-skip` (a `security N/A-skip` inside `readiness v1.2:`, `define N/A-skip` of
+    v1.2.1, `(v1.2 처럼)`), or another product's `x/v1.2`, does not count; else (False, log path)."""
+    prods = project_products(root)
+    pref, _bare = split_line_id(version_id)
+    line = pref if (pref and prods and pref != prods[0]) else None
+    stage, vid, _ = line_state(read_json(root / ".prdt" / "po-state.json"), line)
+    if stage == "ship" and vid == version_id:
+        return True, ""
+    log = shared_docs_dir(root) / "wiki" / "log.md"
+    vre = re.compile(r"(?<![\w.(/-])" + re.escape(version_id) + r"\s+readiness\s+N/A-skip(?![\w-])")
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if any(vre.search(ln) for ln in text.splitlines()):
+        return True, ""
+    return False, docs_rel(root, log)
+
+
+def _ship_remote_heads(croot, act, names, after=None, remote="origin"):
+    """{name: oid} of `refs/heads/<name>` on origin (absent ones left out), read by `ls-remote` and fetched so
+    each oid is a local commit object. Dies when origin cannot be read or moved while being read — "nothing
+    sent", or, with `after` = (tid, what was sent), the post-send line of `_ship_after`."""
+    def die(msg):
+        if after:
+            _ship_after(act, after[0], after[1], msg, remote=remote)
+        _ship_die(act, f"{msg} — nothing sent")
+    r = _ship_git(croot, ["ls-remote", "--heads", remote, *[f"refs/heads/{n}" for n in names]], _ship_net_s())
+    if r.returncode != 0:
+        die(f"{remote} could not be read ({_ship_tail(r)})")
+    heads = {}
+    for ln in r.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1] in {f"refs/heads/{n}" for n in names}:
+            heads[parts[1][len("refs/heads/"):]] = parts[0]
+    if heads:
+        f = _ship_git(croot, ["fetch", "--no-tags", "--quiet", remote, *[f"refs/heads/{n}" for n in heads]],
+                      _ship_net_s())
+        if f.returncode != 0:
+            die(f"fetch from {remote} failed ({_ship_tail(f)})")
+    for n, oid in heads.items():
+        if _ship_git(croot, ["cat-file", "-e", f"{oid}^{{commit}}"]).returncode != 0:
+            die(f"{remote}/{n} moved while it was read ({oid[:8]} not fetched)")
+    return heads
+
+
+def _ship_tag(croot, act, tid, tag, commit, sent, remote="origin"):
+    """Create the lightweight tag `tag` on `commit` (an existing local one must already point there) and push
+    `<commit>:refs/tags/<tag>` to origin. `sent` names what already went out, for the failure line."""
+    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+    if have.returncode == 0 and have.stdout.strip() != commit:
+        _ship_after(act, tid, sent, f"local tag {tag} points at {have.stdout.strip()[:8]}, not main {commit[:8]}, "
+                                    f"so no tag was sent (the tag is left as it is)", remote=remote)
+    if have.returncode != 0:
+        t = _ship_git(croot, ["tag", tag, commit])
+        if t.returncode != 0:
+            _ship_after(act, tid, sent, f"tag {tag} could not be created ({_ship_tail(t)}), so no tag was sent", remote=remote)
+    p = _ship_git(croot, ["push", "--no-follow-tags", remote, f"{commit}:refs/tags/{tag}"], _ship_net_s())
+    if p.returncode is None:
+        _ship_unknown(act, tid, f"{sent}; tag {tag} push", p, remote)
+    if p.returncode != 0:
+        _ship_after(act, tid, sent, f"tag {tag} push refused ({_ship_tail(p)})", remote=remote)
+
+
+# ── T-1581 slice 2: a Vercel product's deployment id (deploy design §2.1 「Vercel 배포 id 기록」 · 「`promote`」 ·
+# 「Vercel 인증 확인」). The Vercel CLI reads its own login or VERCEL_TOKEN from the environment it inherits; prdt
+# never passes --token and never reads that variable. Of vercel's output prdt keeps only exit codes and the ids of
+# `vercel list --json` (shape read from Vercel CLI 56.4.1 dist/commands/list/index.js: {contextName, deployments:
+# [{id, url, name, state, target, createdAt, buildingAt, ready, creator, meta}], pagination}); every other byte
+# (user name, mail, team, URLs, errors) is discarded, never printed.
+def _vercel_run(argv, cwd, timeout, want_out=False):
+    """(exit code | None on timeout, stdout when `want_out`) of `vercel <argv>`; stderr always discarded."""
+    exe = shutil.which("vercel")
+    if not exe:
+        return 127, ""
+    try:
+        r = subprocess.run([exe, *argv], cwd=str(cwd), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE if want_out else subprocess.DEVNULL, text=True, errors="replace",
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    except (OSError, subprocess.SubprocessError):
+        return 126, ""
+    return r.returncode, (r.stdout or "") if want_out else ""
+
+
+def _vercel_scope(vc):
+    return ["--scope", vc["scope"]] if vc["scope"] else []
+
+
+def _vercel_auth(act, vc, cwd):
+    """Before anything is sent: the Vercel CLI is on PATH and logged in — `vercel whoami` exit code only
+    (its output names the user, contracts §User identity). Refused with what the user sets, never a value."""
+    who = f"team {vc['scope']} / project {vc['project']}" if vc["scope"] else f"project {vc['project']}"
+    tail = ("Set one of: `vercel login` (once per machine) or the VERCEL_TOKEN environment variable in your own "
+            f"shell,\nfor an account with access to {who} — nothing sent")
+    if not shutil.which("vercel"):
+        _ship_die(act, f"vercel (Vercel CLI) not found on PATH.\n{tail}")
+    rc, _ = _vercel_run(["whoami", "--non-interactive", *_vercel_scope(vc)], cwd, _ship_net_s())
+    if rc != 0:
+        why = f"did not answer in {_ship_net_s():g}s" if rc is None else f"exited {rc}"
+        _ship_die(act, f"Vercel CLI is not logged in on this machine (vercel whoami {why}).\n{tail}")
+
+
+def _vercel_lookup(vc, sha, cwd):
+    """(0, ids newest first) of the production deployments of `vc`'s project built from commit `sha`, or
+    (status, None): an exit code, None (timed out) or "unreadable" (stdout is not the `--json` shape)."""
+    rc, out = _vercel_run(["list", vc["project"], "--environment", "production", "--meta", f"githubCommitSha={sha}",
+                           "--json", "--non-interactive", *_vercel_scope(vc)], cwd, _ship_net_s(), want_out=True)
+    if rc != 0:
+        return rc, None
+    try:
+        rows = json.loads(out).get("deployments")
+    except (ValueError, AttributeError):
+        rows = None
+    if not isinstance(rows, list):
+        return "unreadable", None
+    hits = []
+    for d in rows:
+        if not isinstance(d, dict):
+            continue
+        i, meta, at = d.get("id"), d.get("meta"), d.get("createdAt")
+        if isinstance(i, str) and VERCEL_DEPLOYMENT_RE.fullmatch(i) and d.get("target") == "production" \
+                and isinstance(meta, dict) and meta.get("githubCommitSha") == sha:
+            hits.append((at if isinstance(at, (int, float)) and not isinstance(at, bool) else 0, i))
+    return 0, [i for _, i in sorted(hits, reverse=True)]
+
+
+def _vercel_list_fail(vc, st):
+    scope = f" (scope {vc['scope']})" if vc["scope"] else ""
+    what = ("did not answer in time" if st is None else "printed output that is not `--json`"
+            if st == "unreadable" else f"exited {st}")
+    return f"vercel list for project {vc['project']}{scope} {what}"
+
+
+def _vercel_wait_s():
+    """How long a deploy waits for Vercel to show the production deployment: PRDT_DEPLOY_VERCEL_WAIT_S (s),
+    default 300 (a Git-integration deployment takes a while to appear)."""
+    try:
+        v = float(os.environ.get("PRDT_DEPLOY_VERCEL_WAIT_S") or 300)
+    except ValueError:
+        return 300.0
+    return v if 0 <= v < float("inf") else 300.0
+
+
+def _vercel_find(vc, sha, cwd):
+    """(0, newest production deployment id | None after the wait) or (failure status, None); looks every 10 s."""
+    end = time.monotonic() + _vercel_wait_s()
+    while True:
+        st, ids = _vercel_lookup(vc, sha, cwd)
+        if st != 0:
+            return st, None
+        if ids:
+            return 0, ids[0]
+        left = end - time.monotonic()
+        if left <= 0:
+            return 0, None
+        time.sleep(min(10.0, left))
+
+
+def _vercel_write_id(root, path, dep):
+    """Write `vercel_deployment: <dep>` into the decision's frontmatter (after `target:`; an existing line is
+    replaced) → the previous value or None. Every other byte stays."""
+    text = path.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    lines = header.split("\n")
+    close = next((i for i in range(1, len(lines)) if lines[i].startswith("---")), len(lines))
+    line, old = f"vercel_deployment: {dep}", None
+    for i in range(1, close):
+        if lines[i].startswith("vercel_deployment:"):
+            old = lines[i][len("vercel_deployment:"):].strip()
+            if old == dep:
+                return old
+            lines[i] = line
+            break
+    else:
+        at = next((i + 1 for i in range(1, close) if lines[i].startswith("target:")), close)
+        lines.insert(at, line)
+    state_write(root, path, "\n".join(lines) + body, create_dirs=False)
+    return old
+
+
+def _vercel_record(root, tid, path, vc, cwd, commit):
+    """After the tag (merge|push ⑥): record the production deployment Vercel made for main's `commit`. The deploy
+    is done whatever happens here, so nothing exits non-zero; `promote` looks the id up again when it is missing."""
+    again = f"`prdt deploy promote {tid}` looks it up again"
+    st, dep = _vercel_find(vc, commit, cwd)
+    if st != 0:
+        print(f"{_vercel_list_fail(vc, st)} — `vercel_deployment` not written; {again}")
+        return
+    if not dep:
+        print(f"Vercel production deployment for {commit[:8]} not found in {_vercel_wait_s():g}s — "
+              f"`vercel_deployment` not written; {again}")
+        return
+    try:
+        old = _vercel_write_id(root, path, dep)
+    except (OSError, UnicodeError, StateLinkError) as e:
+        print(f"vercel_deployment {dep} (main {commit[:8]}) could not be written to {docs_rel(root, path)} ({e}); {again}")
+        return
+    print(f"vercel_deployment: {dep} (main {commit[:8]})" + (f", was {old}" if old and old != dep else ""))
+
+
+def cmd_deploy_promote(args):
+    """`prdt deploy promote <T-NNN>` (T-1581, deploy design §2.1 「`promote`」 ①–⑦): promote, on a Vercel product,
+    the production deployment that decision shipped — only while `<remote>/main` still holds its target tree.
+    Run only after the user's consent in the session (it changes production); it is never that consent."""
+    act = "promote"
+    root = Path(require_root())
+    if args.ref is not None or args.version is not None or args.at is not None:
+        _ship_die(act, "takes only <T-NNN>, the deploy decision (--ref/--version/--at belong to `record`) — nothing sent")
+    tid = args.product
+    if not (isinstance(tid, str) and TICKET_ID_RE.fullmatch(tid)):
+        _ship_die(act, f"usage: prdt deploy {act} <T-NNN> (the shipped `place: deploy` decision) — nothing sent")
+    found = _ship_decision(root, tid)
+    if not found:
+        _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
+    if len(found) > 1:
+        _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    path, fm = found[0]
+    dprod = deploy_decision_product(root, path)
+    remote, rerr = deploy_remote(root, dprod)
+    if rerr:
+        _ship_die(act, f"{rerr} — nothing sent")
+    dc = deploy_config(root, dprod)
+    # ① a deploy decision with a target, of a Vercel product
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        _ship_die(act, f"{tid} is not a `type: decision` + `place: deploy` ticket — nothing sent")
+    tgt = fm.get("target")
+    if not (isinstance(tgt, str) and TARGET_HASH_RE.fullmatch(tgt.strip())):
+        _ship_die(act, f"{tid} records no `target:` commit (7-40 hex) — nothing sent")
+    tgt = tgt.strip()
+    vc = dc["vercel"]
+    if not vc:
+        _ship_die(act, f"promote is for a Vercel product: no `deploy.vercel` in {dc['where']} — nothing sent")
+    # ② already shipped: R1 reads its version tag on the deploy remote
+    chk = place_target_check(root, tgt, only_ticket=tid)
+    if chk["ok"]:
+        _ship_die(act, f"{tid} has not shipped (tag {deploy_tag(root, chk['version'])} is not on {remote}); ship it "
+                       f"with `prdt deploy merge|push {tid}` — nothing sent")
+    if chk["missing"] != "used" or chk["ticket"] != tid:
+        _ship_die(act, f"{chk['fact']} — nothing sent")
+    version = chk["version"]
+    prod, bare = split_line_id(version)
+    croot = product_code_root(root, prod)
+    oid, _why = _target_oid(croot, tgt)
+    tree = _target_tree(croot, oid) if oid else None
+    if not tree:
+        _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
+    # ③ production content now: <remote>/main holds the target tree, so promoting its deployment changes nothing
+    # the user confirmed
+    mo = _ship_remote_heads(croot, act, ["main"], remote=remote).get("main")
+    mtree = _target_tree(croot, mo) if mo else None
+    if mtree != tree:
+        _ship_die(act, f"{tid} targets {tree[:8]}, but {remote}/main holds {mtree[:8] if mtree else 'nothing'}; "
+                       f"promoting it would put other content in production — open a new deploy decision (R1) — "
+                       f"nothing sent")
+    # ④ auth, presence only
+    _vercel_auth(act, vc, croot)
+    # ⑤ the id: recorded (checked again against Vercel) or looked up now and recorded
+    rec = fm.get("vercel_deployment")
+    if rec is not None:
+        dep = rec.strip() if isinstance(rec, str) else ""
+        if not VERCEL_DEPLOYMENT_RE.fullmatch(dep):
+            _ship_die(act, f"{tid} `vercel_deployment:` {safe_label(str(rec))} is not a Vercel deployment id — nothing sent")
+        st, ids = _vercel_lookup(vc, mo, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — nothing sent")
+        if dep not in ids:
+            _ship_die(act, f"{tid} records vercel_deployment {dep}, which is not a production deployment of project "
+                           f"{vc['project']} for main {mo[:8]} — nothing sent")
+    else:
+        st, dep = _vercel_find(vc, mo, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — nothing sent")
+        if not dep:
+            _ship_die(act, f"no Vercel production deployment of project {vc['project']} for main {mo[:8]} found in "
+                           f"{_vercel_wait_s():g}s — nothing sent")
+        try:
+            _vercel_write_id(root, path, dep)
+        except (OSError, UnicodeError, StateLinkError) as e:
+            _ship_die(act, f"could not write vercel_deployment {dep} to {docs_rel(root, path)} ({e}) — nothing sent")
+        print(f"vercel_deployment: {dep} (main {mo[:8]})")
+    # ⑥ promote that deployment (no --yes: a preview is never promoted; ⑤ found production ones only)
+    t = max(_ship_net_s(), 240)
+    rc, _ = _vercel_run(["promote", dep, "--non-interactive", *_vercel_scope(vc)], croot, t)
+    if rc != 0:
+        why = f"did not finish in {t:g}s" if rc is None else f"exited {rc}"
+        _ship_die(act, f"vercel promote {why} — re-run `prdt deploy promote {tid}` (it checks again from the start)")
+    # ⑦
+    print(f"promoted {dep} ({tid}, main {mo[:8]})")
+    print(f"Next: live-verify, then `prdt deploy record{'' if not prod else ' ' + prod} --version {bare}`")
+
+
+def cmd_deploy_ship(args):
+    """`prdt deploy merge|push <T-NNN>` — send the commit recorded on that closed `place: deploy` decision."""
+    act = args.action
+    root = Path(require_root())
+    if args.ref is not None or args.version is not None or args.at is not None:
+        _ship_die(act, "takes only <T-NNN>, the deploy decision (--ref/--version/--at belong to `record`) — nothing sent")
+    tid = args.product
+    if not (isinstance(tid, str) and TICKET_ID_RE.fullmatch(tid)):
+        _ship_die(act, f"usage: prdt deploy {act} <T-NNN> (the closed `place: deploy` decision) — nothing sent")
+    found = _ship_decision(root, tid)
+    if not found:
+        _ship_die(act, f"no ticket {tid} in a version folder — nothing sent")
+    if len(found) > 1:
+        _ship_die(act, f"{tid} is carried by {len(found)} files ({', '.join(docs_rel(root, p) for p, _ in found)}) — nothing sent")
+    _path, fm = found[0]
+    # T-1581: the decision's product → its deploy remote, resolved before anything else reads a remote
+    dprod = deploy_decision_product(root, _path)
+    remote, rerr = deploy_remote(root, dprod)
+    if rerr:
+        _ship_die(act, f"{rerr} — nothing sent")
+    vc = deploy_config(root, dprod)["vercel"]   # T-1581: a Vercel product records its deployment id
+    if fm.get("type") != "decision" or fm.get("place") != "deploy":
+        _ship_die(act, f"{tid} is not a `type: decision` + `place: deploy` ticket — nothing sent")
+    tgt = fm.get("target")
+    if not (isinstance(tgt, str) and TARGET_HASH_RE.fullmatch(tgt.strip())):
+        _ship_die(act, f"{tid} records no `target:` commit (7-40 hex) — nothing sent")
+    tgt = tgt.strip()
+    chk = place_target_check(root, tgt, only_ticket=tid)
+    done = not chk["ok"] and chk["missing"] == "used" and chk["ticket"] == tid
+    if not chk["ok"] and not done:
+        _ship_die(act, f"{chk['fact']} — nothing sent")
+    version = chk["version"]
+    prod, bare = split_line_id(version)
+    tag = deploy_tag(root, version)
+    croot = product_code_root(root, prod)
+    oid, _why = _target_oid(croot, tgt)
+    tree = _target_tree(croot, oid) if oid else None
+    rec = f"prdt deploy record{'' if not prod else ' ' + prod} --version {bare}"
+    if done:
+        # The version tag is on origin (R1: a used decision is refused). When the remote tag is on origin/main's
+        # commit and that commit has the target tree, an earlier run's deploy completed (e.g. its tag push timed
+        # out after landing): the refusal then says so and names the deploy-record step. Any other tag keeps
+        # "open a new deploy decision".
+        _ship_origin(croot, act, False, remote)
+        mo = _ship_remote_heads(croot, act, ["main"], remote=remote).get("main")
+        rt = _ship_remote_tag(croot, act, tag, remote)
+        if not (tree and mo and rt == mo and _target_tree(croot, mo) == tree):
+            _ship_die(act, f"{chk['fact']} — nothing sent")
+        _ship_die(act, f"{tid} already shipped as tag {tag} on the remote — this deploy is complete (tag on "
+                       f"{remote}/main {mo[:8]}, tree {tree[:8]}) — nothing sent\n"
+                       f"Next: live-verify, then `{rec}`")
+    entered, log = _ship_entered(root, version)
+    if not entered:
+        _ship_die(act, f"{version} has not entered ship: po-state stage is not `ship` at {version}, and {log} has "
+                       f"no `{version} readiness N/A-skip` line — nothing sent")
+    if not tree:
+        _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
+    repo = _ship_origin(croot, act, act == "merge", remote)
+    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" else ["main", "dev"], remote=remote)
+    mo = heads.get("main")
+    resume = bool(mo) and _target_tree(croot, mo) == tree
+    # The tag step puts <tag> on the commit main ends at, and accepts an existing local <tag> only there. Check
+    # that same key here, before anything is sent, so a stray local tag never stops a run after main moved
+    # (QA: a local tag on the dev commit has the target tree but is not the merge commit). A user's tag is
+    # never moved or deleted by this command.
+    final = mo if resume else (oid if act == "push" else None)
+    have = _ship_git(croot, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+    if have.returncode == 0 and have.stdout.strip() != final:
+        why = (f"this run tags {final[:8]}" if final else
+               "a PR merge makes a new commit, so an existing tag cannot be the one main ends at")
+        _ship_die(act, f"local tag {tag} points at {have.stdout.strip()[:8]}; {why} — nothing sent "
+                       f"(the tag is left as it is)")
+    # Every refspec this run will send, dry-run first (before any gh call or real push). A merge's tag commit is
+    # not made yet; the target stands in for it — the dry run tests config and policy, not the object.
+    if act == "push" and not resume and mo and mo != oid \
+            and _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
+        _ship_die(act, f"{remote}/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the push would not "
+                       f"fast-forward — nothing sent")
+    specs = [("tag " + tag, f"{final or oid}:refs/tags/{tag}")]
+    if act == "push" and not resume:
+        specs.insert(0, ("main", f"{oid}:refs/heads/main"))
+    if vc:
+        # T-1581: without Vercel auth and access no id can be recorded, so nothing is sent (design §2.1)
+        _vercel_auth(act, vc, croot)
+        st, _ids = _vercel_lookup(vc, oid, croot)
+        if st != 0:
+            _ship_die(act, f"{_vercel_list_fail(vc, st)} — check this machine's Vercel account has access to that "
+                           f"team and project — nothing sent")
+    _ship_dry_run(croot, act, specs, remote)
+    if resume:
+        # T-1563 resume: an earlier run landed main (merge or push) and stopped before its tag reached origin
+        # (place_target_check above already refused once the tag is there, R1). main holds the target content,
+        # so the one step left is the tag on main's commit — no main push, no gh call.
+        main_now, how = mo, f"main {mo[:8]} already holds the target tree (resumed: tag only)"
+    elif act == "push":
+        p = _ship_git(croot, ["push", "--no-follow-tags", remote, f"{oid}:refs/heads/main"], _ship_net_s(),
+                      main_push=True)
+        if p.returncode is None:
+            _ship_unknown(act, tid, "main push", p, remote)
+        if p.returncode != 0:
+            _ship_die(act, f"main push refused ({_ship_tail(p)}) — nothing sent")
+        main_now, how = oid, f"pushed {oid[:8]} to main"
+    else:
+        do = heads.get("dev")
+        if do != oid:
+            _ship_die(act, f"{remote}/dev is {do[:8] if do else 'absent'}, not {tid}'s target {oid[:8]} — nothing sent")
+        if not mo:
+            _ship_die(act, f"{remote} has no main to merge into — nothing sent")
+        if _ship_git(croot, ["merge-base", "--is-ancestor", mo, oid]).returncode != 0:
+            _ship_die(act, f"{remote}/main {mo[:8]} is not an ancestor of {tid}'s target {oid[:8]}; the merge tree would "
+                           f"differ from the target tree — nothing sent")
+        gh = shutil.which("gh")
+        if not gh:
+            _ship_die(act, "gh (GitHub CLI) not found — nothing sent")
+        # gh acts on `repo`, the repository git resolves origin to (_ship_origin above), never one named by
+        # GH_REPO or a GIT_* variable
+        gh_env = {k: v for k, v in os.environ.items()
+                  if not k.startswith("GIT_") and k not in ("GH_REPO", "ALLOW_MAIN_PUSH")}
+
+        def run_gh(a):
+            t = _ship_net_s()
+            try:
+                return subprocess.run([gh, *a], cwd=str(croot), env=gh_env, capture_output=True, text=True,
+                                      errors="replace", timeout=t, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return subprocess.CompletedProcess(a, None, "", f"timed out after {t:g}s")
+            except (OSError, subprocess.SubprocessError) as e:
+                return subprocess.CompletedProcess(a, 1, "", str(e))
+        # dev is the residence branch and the PR's head. `gh pr merge` is run without --delete-branch, so gh
+        # itself deletes nothing; but a repo with "automatically delete head branches" on would have GitHub
+        # delete dev at merge. Refuse (fail closed when the setting cannot be read) rather than warn: a
+        # deleted dev is noticed only after the deploy, and no warning can undo it.
+        d = run_gh(["repo", "view", repo, "--json", "deleteBranchOnMerge"])
+        try:
+            autodel = json.loads(d.stdout).get("deleteBranchOnMerge") if d.returncode == 0 else None
+        except (ValueError, AttributeError):
+            autodel = None
+        if autodel is not False:
+            why = ("the repository deletes head branches on merge, so merging the dev→main PR would delete dev; "
+                   "turn off \"Automatically delete head branches\" in the repository settings"
+                   if autodel is True else f"the repository's delete-head-branch setting could not be read "
+                                           f"({_ship_tail(d)})")
+            _ship_die(act, f"{why} — nothing sent")
+        r = run_gh(["pr", "list", "--base", "main", "--head", "dev", "--state", "open",
+                    "--json", "number,headRefOid", "--limit", "100", f"--repo={repo}"])
+        try:
+            rows = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            rows = None
+        if not isinstance(rows, list):
+            _ship_die(act, f"gh pr list failed ({_ship_tail(r)}) — nothing sent")
+        nums = [x.get("number") for x in rows if isinstance(x, dict) and x.get("headRefOid") == oid
+                and isinstance(x.get("number"), int) and not isinstance(x.get("number"), bool)]
+        if len(nums) != 1:
+            _ship_die(act, f"{len(nums)} open dev→main pull requests have head {oid[:8]} (one needed) — nothing sent")
+        n = nums[0]
+        m = run_gh(["pr", "merge", str(n), "--merge", "--match-head-commit", oid, f"--repo={repo}"])
+        if m.returncode is None:
+            _ship_unknown(act, tid, f"gh pr merge #{n}", m, remote)
+        if m.returncode != 0:
+            _ship_die(act, f"gh pr merge #{n} refused ({_ship_tail(m)}) — nothing sent")
+        sent = f"PR #{n} merged into main"
+        main_now = _ship_remote_heads(croot, act, ["main"], after=(tid, sent), remote=remote).get("main")
+        if not main_now or _target_tree(croot, main_now) != tree:
+            got = _target_tree(croot, main_now) if main_now else None
+            _ship_after(act, tid, sent, f"{remote}/main {main_now[:8] if main_now else 'absent'} has tree "
+                                        f"{got[:8] if got else '?'}, not {tid}'s target tree {tree[:8]}, so no tag "
+                                        f"was sent", resumes=False, remote=remote)
+        how = f"merged PR #{n} (main {main_now[:8]})"
+    _ship_tag(croot, act, tid, tag, main_now, f"{how}", remote)
+    print(f"{tid}: {version} shipped — {how}, tree {tree[:8]}; tag {tag} on {main_now[:8]} pushed")
+    if vc:
+        _vercel_record(root, tid, _path, vc, croot, main_now)
+    print(f"Next: live-verify, then `{rec}`")
 
 
 def cmd_schedule_record(_args):
@@ -19258,6 +20906,106 @@ def design_token_name_warnings(root):
     return warns
 
 
+# ── T-1566: shipped version folder (deploy design §3.1 · I5) ─────────────────────────────
+# What shipped = a product's DEPLOY.md `deployed.version` (written only by `prdt deploy record`, which takes
+# it from the closed `place: deploy` decision whose `target:` tree is origin/main's tree, T-1565). The write
+# guard (prdt-worktree-guard.sh) refuses a new ticket file or a `git mv`/`mv` into a version folder at or
+# below it; doctor reports the two drifts below. Spec: docs/productune/artifacts/v1.17/
+# deploy-target-and-version-boundary.md §3.1 · §6 I5.
+def deployed_record_version(path):
+    """`deployed.version` of a DEPLOY.md (the one-line flow `deployed: {version: v1.2, …}` or the block form),
+    or None — no file, a symlink, no frontmatter, no record, an off-shape value. Same reading as the
+    statusline's `_deployed_version` and the guard's."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        head = path.read_text(encoding="utf-8", errors="replace")[:65536].split("\n")
+    except OSError:
+        return None
+    if not head or head[0].strip() != "---":
+        return None
+    block = False
+    for ln in head[1:]:
+        if ln.strip() == "---":
+            return None
+        if block:
+            m = re.match(r"\A\s+version\s*:\s*(.*?)\s*\Z", ln)
+            if m:
+                v = m.group(1).strip("\"'")
+                return v if VERSION_ID_RE.fullmatch(v) else None
+            if ln.strip() and not ln[:1].isspace():
+                return None
+            continue
+        m = re.match(r"\Adeployed\s*:\s*(.*?)\s*\Z", ln)
+        if not m:
+            continue
+        if not m.group(1):
+            block = True
+            continue
+        m2 = re.search(r"[{,]\s*version\s*:\s*([^,}\s]+)", m.group(1))
+        v = m2.group(1).strip("\"'") if m2 else None
+        return v if v and VERSION_ID_RE.fullmatch(v) else None
+    return None
+
+
+def _shipped_decision_untargeted(tdir, shipped):
+    """True when the `shipped` version folder under `tdir` holds a closed `place: deploy` decision and none of
+    them carries `target:` — a decision written before T-1565 added the key (e.g. v1.16.4 T-1532). Closed
+    records are not rewritten, so the origin/main-by-tree check has nothing to compare there (PO, T-1566)."""
+    want = _version_id_canon(shipped)
+    closed = []
+    for vdir in sorted(tdir.glob("v*")) if want and tdir.is_dir() else []:
+        if not (vdir.is_dir() and VERSION_ID_RE.fullmatch(vdir.name)) or _version_id_canon(vdir.name) != want:
+            continue
+        for p in sorted(vdir.glob("T-*.md")):
+            try:
+                fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if fm.get("type") == "decision" and fm.get("place") == "deploy" and fm.get("status") == "done":
+                closed.append(fm)
+    return bool(closed) and not any("target" in fm for fm in closed)
+
+
+def shipped_version_warnings(root, st):
+    """Doctor, per product with a DEPLOY.md (§3.1): (1) origin/main of its code repo (the local tracking ref,
+    no fetch) matches no closed `place: deploy` decision by tree — silent when the shipped version's closed
+    deploy decision predates `target:`; (2) its `deployed.version` is po-state's open
+    version while that stage is not `ship`."""
+    root = Path(root)
+    prods = project_products(root)
+    warns = []
+    for prod in (prods or [None]):
+        dep_md = product_docs_dir(root, prod) / "DEPLOY.md"
+        if not dep_md.is_file():
+            continue
+        label = prod or "the product"
+        shipped = deployed_record_version(dep_md)
+        stage, vid, _ = line_state(st, None if (not prods or prod == prods[0]) else prod)
+        open_v = split_line_id(vid)[1] if vid else None
+        if shipped and open_v and _version_id_canon(shipped) == _version_id_canon(open_v) and stage != "ship":
+            warns.append(f"deploy: {label} shipped {shipped} ({docs_rel(root, dep_md)} `deployed:`), which is po-state's "
+                         f"open version, but its stage is {stage or 'unset'}, not ship")
+        code = product_code_root(root, prod)
+        remote, err = deploy_remote(root, prod)
+        if err:
+            continue   # the deploy config line (deploy_config_warnings) names it
+        rc, out = _target_git(code, ["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/main^{{commit}}"], 10)
+        main = out.strip() if rc == 0 else ""
+        if not main:
+            continue   # nothing on a remote main to compare
+        if shipped and _shipped_decision_untargeted(product_docs_dir(root, prod) / "tickets", shipped):
+            continue   # the shipped decision predates `target:` — nothing to compare by tree
+        res = place_target_check(root, main)
+        # a shipped decision reads `used` (its tag is on the remote); an unreadable remote cannot say
+        if res["ok"] or res.get("missing") in ("used", "remote-unreadable"):
+            continue
+        warns.append(f"deploy: {label} {remote}/main {main[:8]} matches no closed `place: deploy` decision by tree "
+                     f"({res['fact']})")
+    return warns
+
+
 def cmd_doctor(_args):
     root = require_root()
     st = read_json(root / ".prdt" / "po-state.json")
@@ -19301,6 +21049,8 @@ def cmd_doctor(_args):
         # T-1258: advisory — a decision closed after landing without outcome ### why/how/module/what.
         ("decision outcome keys", FAMILY_PROJECT, lambda: decision_outcome_key_warnings(root, trows)),
         ("decision place (T-1497)", FAMILY_PROJECT, lambda: decision_place_warnings(root, trows)),
+        # T-1566: what shipped (DEPLOY.md · origin/main) against the deploy decisions and po-state (design §3.1).
+        ("shipped version", FAMILY_PROJECT, lambda: shipped_version_warnings(root, st)),
         # T-1440: same `effect_report` `tickets fmt --check` prints — advisory (the close refusal is the gate).
         ("effect check", FAMILY_PROJECT, lambda: effect_check_warnings(root, trows)),
         ("ticket deps + staleness", FAMILY_PROJECT, lambda: ticket_graph_warnings(root, tickets)),
@@ -19339,6 +21089,8 @@ def cmd_doctor(_args):
         # question every other FAMILY_DE check asks.
         ("readme vs shipped tag", FAMILY_DE, lambda: readme_stale_at_tag_warnings(root)),
         ("release notes vs cut tags", FAMILY_PROJECT, lambda: release_notes_gap_warnings(root)),
+        # T-1581: a `deploy` object `prdt deploy` would refuse (deploy design §2.1)
+        ("deploy config", FAMILY_PROJECT, lambda: deploy_config_warnings(root)),
         # meta backup lag + drift + fixed-path parity (T-428)
         ("meta backup lag", FAMILY_PROJECT, lambda: meta_backup_lag_warnings(root)),
         ("meta drift", FAMILY_PROJECT, lambda: meta_drift_warnings(root)),
@@ -19467,6 +21219,7 @@ def cmd_doctor(_args):
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
         # T-1552: every registered moment names a hook that is installed + registered
         ("moment registry", FAMILY_DE, lambda: moment_hook_warnings(droot)),
+        ("override moment marks", FAMILY_DE, lambda: override_mark_warnings(root, droot)),
     ]
 
     records = [doctor_record(name, family, fn()) for name, family, fn in roster]
@@ -21948,32 +23701,113 @@ def wordlist_canon_warnings():
 
 
 def _wordlist_hook(root_hint):
-    """PostToolUse payload on stdin → additionalContext naming each hit, or
+    """PostToolUse payload on stdin → additionalContext naming each hit and, on
+    a session's first docs write, the `docs-write` moment frame (T-1557); or
     nothing. Fails open (silent) on anything unexpected."""
     try:
         ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return
+    text = _wordlist_hook_text(ev, root_hint)
+    try:
+        frame = _docs_write_moment(ev, root_hint)
+    except Exception:
+        frame = None   # any moment failure leaves today's output
+    if frame:
+        text = frame if text is None else text + "\n\n" + frame
+    if text is None:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                             "additionalContext": text}}, ensure_ascii=False))
+
+
+_DOCS_WRITE_MOMENT = "docs-write"
+
+
+def _docs_write_moment(ev, root_hint):
+    """T-1557 (T-1207 M7): the `docs-write` moment file's frame, once per session
+    on the first Write/Edit under docs/** (tickets excluded — the ticket moment),
+    claimed with `moment_mark(claim=True)` (O_EXCL: parallel first writes render it
+    once). The file is read by the session-start `--plan` registry only. None when no moment file is installed, the
+    payload is not a first docs write, the writer's persona is not the moment's
+    (the moment's `hot_for` sections already ride the other personas' session
+    start), or the mark could not be written."""
+    if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
+        return None
+    droot = discipline_root()
+    mfile = droot / "moments" / f"{_DOCS_WRITE_MOMENT}.md" if droot else None
+    if not mfile or not mfile.is_file():
+        return None
+    sid = str(ev.get("session_id") or "")
+    if not MOMENT_SID_RE.match(sid):
+        return None
+    fp = (ev.get("tool_input") or {}).get("file_path") or ""
+    if not fp:
+        return None
+    f = Path(fp)
+    if not f.is_absolute():
+        f = Path(ev.get("cwd") or root_hint) / f
+    root = _wordlist_project_root(f.parent)
+    if not root:
+        return None
+    parts = f.resolve().relative_to(root).as_posix().split("/")
+    if parts[0] != "docs" or "tickets" in parts[:-1]:
+        return None
+    agent = str(ev.get("agent_type") or "")
+    who = agent[len("prdt-"):] if agent.startswith("prdt-") else ""
+    if who not in DISCIPLINE_PERSONAS:
+        return None
+    mark = prdt_home() / "run" / "moments" / sid / _DOCS_WRITE_MOMENT
+    try:
+        os.lstat(mark)
+        return None   # first arrival already rendered this session
+    except FileNotFoundError:
+        pass
+    # The ONE reader of the moment file is the session-start hook's `--plan` registry
+    # entry (moment · persona · hot · errors · sections); nothing here parses the file.
+    plan = discipline_delivery_plan(droot, who)
+    ent = next((m for m in (plan or {}).get("moments") or [] if m.get("moment") == _DOCS_WRITE_MOMENT), None)
+    if not ent or ent.get("errors") or ent.get("persona") != who or not isinstance(ent.get("sections"), list):
+        return None
+    hot = {str(h).lower() for h in ent.get("hot") or []}   # sections already hot for this persona
+    body = "\n\n".join("\n".join(sec).rstrip() for sec in ent["sections"]
+                        if sec and sec[0][3:].strip().lower() not in hot)
+    if not body.strip():
+        return None
+    try:
+        if not moment_mark(_DOCS_WRITE_MOMENT, sid, claim=True):
+            return None   # a parallel first write claimed the arrival (O_EXCL): it renders, this one stays silent
+    except MomentMarkError:
+        return None   # unmarked would refire on every write: fall back to today's output
+    return f"[prdt moment {_DOCS_WRITE_MOMENT}]\n{body}"
+
+
+def _wordlist_hook_text(ev, root_hint):
+    """The word-list half of the hook: additionalContext text naming each hit,
+    or None. Fails open on anything unexpected."""
+    try:
         if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
-            return
+            return None
         fp = (ev.get("tool_input") or {}).get("file_path") or ""
         if not fp:
-            return
+            return None
         f = Path(fp)
         if not f.is_absolute():
             f = Path(ev.get("cwd") or root_hint) / f
         root = _wordlist_project_root(f.parent)
         if not root or not f.is_file():
-            return
+            return None
         rel = f.resolve().relative_to(root).as_posix()
         as_is = docs_as_is_rel(root, rel)   # T-1104: To-Be docs/<p>/X · docs/_shared/X match the As-Is surfaces
         surface = wordlist_surface_of(as_is)
         if not surface:
-            return
+            return None
         warns = []
         lang, hits = wordlist_check_text(f.read_text(encoding="utf-8"), rel, None, root, warns, surface, lenient_canon=True)
     except Exception:
-        return
+        return None
     if not hits and not warns:
-        return
+        return None
     rel = one_line(rel)
     lines = [f"[prdt wordlist] {rel}: {len(hits)} hit(s) from the {lang} word list (contracts §Language). "
              f"Edit {rel} this turn: replace each word below with one of the replacements after its →."]
@@ -21982,8 +23816,7 @@ def _wordlist_hook(root_hint):
         lines.append(f"- line {h['line']} \"{_wordlist_label(h)}\" → {_wordlist_repl(h['replace'])}")
     if len(hits) > _WORDLIST_HOOK_MAX_LINES:
         lines.append(f"- {len(hits) - _WORDLIST_HOOK_MAX_LINES} more: prdt wordlist check {rel}")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                             "additionalContext": "\n".join(lines)}}, ensure_ascii=False))
+    return "\n".join(lines)
 
 
 def cmd_wordlist(args):
@@ -23566,6 +25399,8 @@ def cmd_test(args):
 
 
 def main():
+    # T-1584: before parsing — a usage error or `-h` still ran this command's parser block
+    _trace_cmd(next((a for a in sys.argv[1:] if not a.startswith("-")), ""))
     ap = argparse.ArgumentParser(prog="prdt", description=__doc__)
     ap.add_argument("--version", dest="show_version", action="store_true",
                     help="print the installed prdt version and exit")
@@ -23623,6 +25458,9 @@ def main():
     p.add_argument("action", choices=["mark"])
     p.add_argument("name")
     p.add_argument("--session", required=True)
+    p.add_argument("--claim", action="store_true",
+                   help="create the mark O_EXCL: exit 0 only when THIS call made it, "
+                        "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
@@ -23663,10 +25501,13 @@ def main():
                                        "feature that ticket names (T-1471) "
                                        "· check-place --place <place> --version <v> [--json]: does that version hold a closed "
                                        "`type: decision` ticket for the fixed place (T-1497; the build-entry and deploy gates read it) "
-                                       "· effect-check --gate: the close refusal's judge (T-1440; hook entry)")
-    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check"),
+                                       "· effect-check --gate: the close refusal's judge (T-1440; hook entry) "
+                                       "· carry T-NNN --when <intake|gate-met|ship-entry> [--ground <kind>] [--note <text>]: "
+                                       "move an open ticket to the next version folder + `carried:` entry + `## log` line, "
+                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones")
+    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry"),
                    help="omit for the plain listing")
-    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior: one ticket id")
+    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id")
     p.add_argument("--hook", action="store_true",
                    help="prior: read a PostToolUse payload on stdin — the entry prdt-prior-tickets.sh calls")
     p.add_argument("--gate", action="store_true",
@@ -23709,8 +25550,15 @@ def main():
                    help="fmt: report violations and exit non-zero instead of writing")
     p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")
     p.add_argument("--json", action="store_true", help="check-place: the result as one JSON object (T-1497)")
+    p.add_argument("--when", choices=CARRY_WHEN,
+                   help="carry: the moment — intake (Build fork A) · gate-met · ship-entry (T-1547)")
+    p.add_argument("--ground", choices=CARRY_GROUNDS,
+                   help="carry: the ground kind (gate-met · ship-entry take it; intake is `none`)")
+    p.add_argument("--note", help="carry: the ground's own words (user quote · commit), onto the `## log` line")
+    p.add_argument("--carried", action="store_true",
+                   help="list: tickets with a `carried:` entry (carried over from an earlier version; T-1547)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "
-                                                       "frontmatter, write nothing (T-1084)")
+                                                       "frontmatter, write nothing (T-1084) · carry: print the planned writes, write nothing")
     p.set_defaults(fn=cmd_tickets)
     p = sub.add_parser("decisions", help="find <words…> [--feature F] [--module [KIND]] (T-1257): the recorded decisions "
                                          "(decision tickets · wiki decision pages · user-quoted log.md lines) that match, "
@@ -23916,12 +25764,22 @@ def main():
     p = sub.add_parser("deploy", help="deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD] (T-1250): "
                                       "the only writer of a product's deployed-version record — rewrites the "
                                       "`deployed:` line of docs/<product>/DEPLOY.md frontmatter, nothing else; "
-                                      "version = po-state, at = today (Asia/Seoul), ref = tag named like the "
-                                      "version else main's short hash")
-    p.add_argument("action", choices=("record",))
-    p.add_argument("product", nargs="?", help="product name (default: the first product)")
-    p.add_argument("--ref", help="tag or commit name to record (default: tag <version>, else main's short hash)")
-    p.add_argument("--version", help="version id to record (default: the product's po-state version)")
+                                      "version = the folder of the closed `place: deploy` decision whose `target:` "
+                                      "tree is origin/main's tree in the product's code repo (T-1565), at = today "
+                                      "(Asia/Seoul), ref = that version's tag in the same repo. "
+                                      "deploy merge|push <T-NNN> (T-1563): send the `target:` commit of that closed "
+                                      "`place: deploy` decision to main (merge = its dev→main PR via "
+                                      "`gh pr merge --match-head-commit`; push = `<commit>:refs/heads/main`) and tag "
+                                      "main's commit with the decision folder's version; a Vercel product (`deploy.vercel`) "
+                                      "records the production deployment id as `vercel_deployment:` on the decision. "
+                                      "deploy promote <T-NNN> (T-1581): promote that shipped decision's recorded Vercel "
+                                      "deployment, only while <remote>/main holds its target tree — run only after the "
+                                      "user's deploy consent in the session")
+    p.add_argument("action", choices=("record", "merge", "push", "promote"))
+    p.add_argument("product", nargs="?", metavar="product|T-NNN",
+                   help="record: product name (default: the first product) · merge/push/promote: the deploy decision ticket")
+    p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
+    p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "

@@ -232,6 +232,24 @@ describe('real-home tripwire: reported external writes are a notice, everything 
       expect(v.report).toContain(p(n))
   })
 
+  test('T-1582: a test appending to the real ~/.gitconfig fails the run', async () => {
+    fs.writeFileSync(path.join(decoy, '.gitconfig'), '[user]\n\tname = decoy\n')
+    const v = await fixtureRun([
+      {
+        cmd: 'git',
+        args: ['config', '--file', path.join(decoy, '.gitconfig'), '--add', 'url./tmp/x.insteadOf', 'https://meta-backup.invalid/1-1-x'],
+      },
+    ])
+    expect(v.ok).toBe(false)
+    expect(v.report).toContain(path.join(decoy, '.gitconfig'))
+  })
+
+  test('T-1582: a run that leaves ~/.gitconfig alone passes', async () => {
+    fs.writeFileSync(path.join(decoy, '.gitconfig'), '[user]\n\tname = decoy\n')
+    const v = await fixtureRun([])
+    expect(v.ok).toBe(true)
+  })
+
   test('a test child naming the home root in argv does not turn a reported external write into a failure', async () => {
     const v = await fixtureRun([{ cmd: 'ls', args: ['-la', decoy, path.join(decoy, '.prdt')] }], () =>
       outside(feedbackRecord()),

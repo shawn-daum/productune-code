@@ -799,13 +799,15 @@ def deny_reason_envelope(reason):
 # keeps today's side effects. Any failure is swallowed (T-1552 lesson): the queue
 # is never worth the gate.
 RETURN_QUEUE_CAP = 32
+RETURN_QUEUE_LOCK_WAIT_S = 1.0   # T-1553: the M3 reader shares this lock; never wait past ~1 s
+RETURN_QUEUE_LOCK_STEP_S = 0.05
 _QUEUE_SID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 _QUEUE_AID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
 
 
 def queue_return(verdict, agent_id, codes=None):
     try:
-        import fcntl
+        import fcntl, time
         home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
         disc = os.environ.get("PRDT_DISCIPLINE")
         disc = disc if disc and os.path.isdir(disc) else os.path.join(home, "discipline")
@@ -831,7 +833,17 @@ def queue_return(verdict, agent_id, codes=None):
         try:
             lfd = prdt_safe_fs.open_lock(dfd, "return-queue", 0o600)
             try:
-                fcntl.flock(lfd, fcntl.LOCK_EX)
+                # T-1553: bounded non-blocking retry; a lock held past
+                # RETURN_QUEUE_LOCK_WAIT_S skips this row rather than stall SubagentStop
+                stop = time.monotonic() + RETURN_QUEUE_LOCK_WAIT_S
+                while True:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if stop - time.monotonic() < RETURN_QUEUE_LOCK_STEP_S:
+                            return
+                        time.sleep(RETURN_QUEUE_LOCK_STEP_S)
                 with os.fdopen(os.dup(lfd), "r", encoding="utf-8", errors="replace") as f:
                     old = f.read(1 << 20)
                 kept = []
