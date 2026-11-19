@@ -19009,6 +19009,79 @@ def cmd_dispatch_wait(args):
         axes = measure() or axes
 
 
+DISPATCH_ID_PERSONA = {"designer": "des", "developer": "dev", "qa": "qa", "po": "po"}
+
+
+def cmd_dispatch_ctx(args):
+    """`prdt dispatch ctx <T-NNN> [--persona P]` (T-1599) — the `[ctx]` line for
+    one EXISTING ticket, so the PO never types slug or prd_path: `ticket`,
+    `slug` (the ticket's `slug:`), `prd_path` (the ticket's product + that
+    product's open version), a fresh `dispatch_id` (`d-<ver>-t<id>-<persona><n>`,
+    n = 1 + the highest already in schedule.jsonl), `user_lang` (~/.prdt/user-lang),
+    `change_meta.stage` and `acceptance` (the ticket's `## acceptance` bullets).
+    `goal`, `change_meta.files` / `user_facing` / `risk_flags` and `wiki_refs`
+    are left for the PO. Read-only; an id with no ticket file exits 1."""
+    import prdt_lanes as pl
+    tid = (getattr(args, "ticket", None) or "").strip()
+    if not SCHEDULE_ID_RE.match(tid):
+        sys.exit("prdt dispatch ctx: give a ticket id — `prdt dispatch ctx T-NNN`")
+    root = find_project_root()
+    if not root:
+        sys.exit("prdt dispatch ctx: no prdt project here (no .prdt/po-state.json up the tree)")
+    hits = [(r, pth) for r, pth, _pr in pl.scan_tickets(root) if pth.stem == tid]
+    if not hits:
+        sys.exit(f"prdt dispatch ctx: no ticket file {tid}.md in this project — `prdt schedule` lists the open ones")
+    if len(hits) > 1:
+        sys.exit(f"prdt dispatch ctx: {tid} has {len(hits)} ticket files: " + ", ".join(r["path"] for r, _ in hits))
+    row, tpath = hits[0]
+    parts = Path(row["path"]).parts
+    product = parts[1] if len(parts) > 2 and parts[0] == "docs" and parts[2] == "tickets" else None
+    prods = pl.project_products(root)
+    line = None
+    if product is not None:
+        line = product if prods and product != prods[0] else None
+    else:
+        line, _v = pl.split_line_id(row.get("version"))
+    st = pl.read_json(Path(root) / ".prdt" / "po-state.json") or {}
+    _stage, vid, _checks = pl.line_state(st, line)
+    ver = pl.split_line_id(vid)[1] if vid else None
+    if not ver:
+        fv = pl.split_line_id(row.get("version"))[1] or ""
+        fv = fv.split("/")[-1]
+        ver = fv if re.match(r"\Av[0-9]+\.[0-9]+\Z", fv) else None
+    if not ver:
+        sys.exit(f"prdt dispatch ctx: no open version for {tid}'s product in .prdt/po-state.json")
+    prd_path = (f"docs/{product}/prd/PRD.md#{ver}" if product
+                else f"docs/prd/PRD.md#{(line + '/') if line else ''}{ver}")
+    persona = getattr(args, "persona", None) or (row.get("assignee") if row.get("assignee") in ("designer", "developer", "qa") else "developer")
+    stem = "d-" + ver.replace(".", "") + "-" + tid.lower().replace("-", "") + "-" + DISPATCH_ID_PERSONA.get(persona, "dev")
+    used = 0
+    rows, _bad = read_schedule_log(root)
+    for r in rows:
+        m = re.match(re.escape(stem) + r"([0-9]+)\Z", str(r.get("dispatch_id") or ""))
+        if m:
+            used = max(used, int(m.group(1)))
+    try:
+        text = tpath.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    acc, inside = [], False
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            inside = ln[3:].strip().lower().startswith("acceptance")
+            continue
+        if inside and re.match(r"\A- \S", ln):
+            acc.append(ln[2:].strip())
+    fm, _body = pl.parse_frontmatter(tpath)
+    stage = fm.get("stage") if isinstance(fm.get("stage"), str) and fm.get("stage") else (_stage or "")
+    ctx = {"ticket": tid, "slug": row.get("slug") or "", "goal": "",
+           "change_meta": {"files": [], "user_facing": False, "risk_flags": [], "stage": stage},
+           "acceptance": acc, "wiki_refs": [], "user_lang": stored_user_lang() or "en",
+           "prd_path": prd_path, "dispatch_id": f"{stem}{used + 1}"}
+    print("[ctx] " + json.dumps(ctx, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def cmd_dispatch(args):
     """`prdt dispatch ls [--json] [--all]` — markers under
     `<PRDT_HOME>/run/dispatches/` across every project, each with the state the
@@ -19017,9 +19090,12 @@ def cmd_dispatch(args):
         return cmd_dispatch_caps(args)
     if args.action == "wait":
         return cmd_dispatch_wait(args)
+    if args.action == "ctx":
+        return cmd_dispatch_ctx(args)
     if args.action != "ls":
         sys.exit("usage: prdt dispatch ls [--json] [--all] | prdt dispatch caps | "
-                 "prdt dispatch wait [--persona P] [--timeout S] [--interval S]")
+                 "prdt dispatch wait [--persona P] [--timeout S] [--interval S] | "
+                 "prdt dispatch ctx <T-NNN> [--persona P]")
     d = prdt_home() / "run" / "dispatches"
     now = datetime.now(timezone.utc)
     rows, unreadable = [], []
@@ -19330,12 +19406,20 @@ def _ctx_from_prompt(prompt):
 
 
 def schedule_ticket_for_ctx(ctx, tickets):
-    """(ticket_id, source) for a dispatch's `[ctx]`: the ticket whose md `slug`
+    """(ticket_id, source) for a dispatch's `[ctx]`: `[ctx].ticket` (T-1599) →
+    the ticket whose md `slug`
     equals `[ctx].slug` (an open one first, then the highest id) → else a
     `T-NNN` token in dispatch_id · goal · slug (the marker's old heuristic) →
     else (None, None). Twin of prdt-post-dispatch.sh's ticket_from_ctx()."""
     if not isinstance(ctx, dict):
         return None, None
+    # T-1599: `[ctx].ticket` names the ticket (the gate denied an id with no
+    # ticket file before spawn) — it wins, as in ticket_from_ctx().
+    tk = ctx.get("ticket")
+    if isinstance(tk, str) and SCHEDULE_ID_RE.match(tk):
+        return tk, "ticket"
+    if tk == "none":
+        return "none", "ticket"   # explicit ticketless stage ritual — recorded, not guessed
     slug = ctx.get("slug")
     if isinstance(slug, str) and slug.strip():
         hits = [(r["status"] == "open", _ticket_num_key(t), t) for t, (r, _p) in tickets.items()
@@ -19505,7 +19589,8 @@ def _lane_gate_warning(lanes, ticket):
         return None
     parts = "; ".join(f"lane {safe_label(str(ln['name']))} next "
                       + " ".join(_safe_ids(ln["next"])) for ln in idle)
-    return (f"[prdt dispatch gate] outside the lanes: this dispatch sends {_safe_ids([ticket])[0]}, "
+    sent = "ticket none" if ticket == "none" else f"sends {_safe_ids([ticket])[0]}"
+    return (f"[prdt dispatch gate] outside the lanes: this dispatch {sent}, "
             f"which is in no lane, while a lane has work to do and nothing running ({parts}). "
             f"Warning only, this dispatch proceeds (T-765).")
 
@@ -26282,8 +26367,10 @@ def main():
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
                                         "gives it (live · phantom · stale · stopped); caps — every gate axis "
                                         "with value · cap · source · remedy (T-893); wait — block until "
-                                        "every cap over now clears, exit 0 naming them (T-1272); read-only")
-    p.add_argument("action", choices=("ls", "caps", "wait"))
+                                        "every cap over now clears, exit 0 naming them (T-1272); ctx <T-NNN> — the "
+                                        "filled `[ctx]` line for that ticket (T-1599); read-only")
+    p.add_argument("action", choices=("ls", "caps", "wait", "ctx"))
+    p.add_argument("ticket", nargs="?", help="ctx (T-1599): the ticket id whose filled `[ctx]` line to print")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--all", action="store_true", help="include stopped markers")
     p.add_argument("--timeout", type=float, default=None,
