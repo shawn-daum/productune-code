@@ -267,3 +267,119 @@ describe('T-1589 qa1: bad input never fails open', () => {
     expect(gate(ctx('T-8', { dispatch_id: 'd-2' }))).not.toBeNull()
   })
 })
+
+// ── QA d-v117-t1589-qa2: every checkout key comes from ONE key function (symlinks, CLI gaps) ──
+
+function gateAt(script: string, c: Record<string, unknown>, subagentType = 'prdt-developer'): string | null {
+  const ev = {
+    session_id: 'sess-1', transcript_path: path.join(proj, 'parent.jsonl'), cwd: proj, hook_event_name: 'PreToolUse',
+    tool_name: 'Agent', tool_input: { description: 'x', prompt: `[ctx] ${JSON.stringify(c)}\n\nGo.`, subagent_type: subagentType }, tool_use_id: 'tu-9',
+  }
+  const r = spawnSync('bash', [script], { input: JSON.stringify(ev), encoding: 'utf8', env: env(), timeout: subprocessTimeout('hook') })
+  expect(r.stderr).toBe('')
+  expect(r.status).toBe(0)
+  const o = r.stdout.trim() === '' ? null : JSON.parse(r.stdout).hookSpecificOutput
+  return o?.permissionDecision === 'deny' ? o.permissionDecisionReason as string : null
+}
+/** `<proj>/<link>` becomes a symlink to `<proj>/<target>` (moving a real `<link>` dir to `<target>` first). */
+function symlinkDir(link: string, target: string, move = false) {
+  const l = path.join(proj, link)
+  if (move) fs.renameSync(l, path.join(proj, target))
+  else fs.rmSync(l, { recursive: true, force: true })
+  fs.mkdirSync(path.dirname(l), { recursive: true })
+  fs.symlinkSync(path.join(proj, target), l)
+}
+const BUSY = 'already has a live developer dispatch'
+const INPUTS = 'the checkout check could not read its inputs'
+
+describe('T-1589 qa2: a symlinked checkout is one checkout on every side', () => {
+  test('s2: code → real-code; a bee `[ctx].worktree` <proj>/code meets a live no-worktree home dispatch', () => {
+    symlinkDir('code', 'real-code', true)
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-7', { worktree: path.join(proj, 'code') }))).toContain(`${BUSY} (T-8)`)
+  })
+
+  test('s5: code → real-code; a live marker holding <proj>/code meets an incoming no-worktree home dispatch', () => {
+    symlinkDir('code', 'real-code', true)
+    marker('ag1', { ticket_id: 'T-7', checkout: path.join(proj, 'code') }, ctx('T-7', { worktree: path.join(proj, 'code') }))
+    expect(gate(ctx('T-8'))).toContain(`${BUSY} (T-7)`)
+  })
+
+  test('s6b: arc-code → code; `[ctx].worktree` <proj>/arc-code meets a live no-worktree home dispatch', () => {
+    symlinkDir('arc-code', 'code')
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-9', { worktree: path.join(proj, 'arc-code') }))).not.toBeNull()
+  })
+
+  test('s7: tracks/T-7 → code is the shared checkout, from the incoming side and from the marker side', () => {
+    symlinkDir('tracks/T-7', 'code')
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-7', { worktree: path.join(proj, 'tracks', 'T-7') }))).toContain(`${BUSY} (T-8)`)
+    fs.rmSync(path.join(home, 'run', 'dispatches', 'ag1.json'))
+    marker('ag2', { ticket_id: 'T-7', checkout: path.join(proj, 'tracks', 'T-7') }, ctx('T-7', { worktree: path.join(proj, 'tracks', 'T-7') }))
+    expect(gate(ctx('T-8'))).toContain(`${BUSY} (T-7)`)
+  })
+
+  test('a real track worktree stays its own checkout', () => {
+    expect(cli('track', 'open', 'T-7').status).toBe(0)
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-7', { worktree: wt('T-7') }))).toBeNull()
+  })
+})
+
+describe('T-1589 qa2: an empty, failing or partial product-repo result denies a developer/qa dispatch', () => {
+  /** A copy of the gate in `<sandbox>/inst/hooks/`, with `<sandbox>/inst/prdt` + `prdt_cli.py` when `cliPy` is given. */
+  function gateCopy(cliPy?: string): string {
+    const inst = path.join(sandbox!, 'inst')
+    fs.mkdirSync(path.join(inst, 'hooks'), { recursive: true })
+    const g = path.join(inst, 'hooks', 'prdt-dispatch-gate.sh')
+    fs.copyFileSync(GATE, g)
+    if (cliPy !== undefined) {
+      fs.writeFileSync(path.join(inst, 'prdt'), '#!/bin/sh\nexit 0\n')
+      fs.writeFileSync(path.join(inst, 'prdt_cli.py'), cliPy)
+    }
+    return g
+  }
+
+  test('m3: no CLI beside the gate', () => {
+    expect(gateAt(gateCopy(), ctx('T-8'))).toContain(INPUTS)
+    expect(gateAt(gateCopy(), ctx('T-9'), 'prdt-qa')).toContain(INPUTS)
+  })
+
+  test('m5: the CLI raises, or returns nothing', () => {
+    expect(gateAt(gateCopy('def product_code_repos(root):\n    raise RuntimeError("x")\n'), ctx('T-8'))).toContain(INPUTS)
+    expect(gateAt(gateCopy('def product_code_repos(root):\n    return []\n\ndef project_products(root):\n    return ["home", "arc", "bee"]\n'), ctx('T-8'))).toContain(INPUTS)
+  })
+
+  test('m6: a product the CLI leaves out (absolute `code.dir`)', () => {
+    setConfig((c) => { c.products[0].code.dir = path.join(proj, 'arc-code') })
+    expect(gate(ctx('T-8'))).toContain(INPUTS)
+    expect(gate(ctx('T-9'))).toContain(INPUTS)
+  })
+
+  test('a designer dispatch is not held by the checkout inputs', () => {
+    expect(gateAt(gateCopy(), ctx('T-8'), 'prdt-designer')).toBeNull()
+  })
+})
+
+describe('T-1589 qa2: the product-repo result is cached by config', () => {
+  test('a config edit after a cached run is seen by the next dispatch', () => {
+    marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
+    expect(gate(ctx('T-7'))).toBeNull()                 // bee shares code/: free
+    setConfig((c) => { c.products[1].code = { dir: 'arc-code' } })
+    expect(gate(ctx('T-7'))).toContain(`${BUSY} (T-9)`)  // bee now shares arc-code
+  })
+})
+
+describe('T-1589 qa2: one key function, every side', () => {
+  const src = fs.readFileSync(GATE, 'utf8')
+  test('the gate defines one checkout key function and the resource program only looks keys up', () => {
+    expect(src.match(/^co_key\(\) \{/gm)?.length).toBe(1)
+    expect(src).not.toMatch(/def canon\(/)
+    expect(src).not.toMatch(/os\.path\.realpath\(str\(c\)\)/)
+    // incoming worktree · live marker checkout · config-named code dirs · CLI product repos: each raw path goes through co_key
+    for (const side of ['"$WANT_CO"', '"$CODE_ABS"', '"$PR_RAW"', '"$MK_CO"']) expect(src).toContain(`co_key ${side}`)
+    // and the resource program reads every key through one lookup
+    expect(src.match(/\$keymap\[/g)?.length).toBe(1)
+  })
+})
