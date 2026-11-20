@@ -107,7 +107,11 @@ describe('T-1529: an added product\'s code.dir must be the toplevel of its own g
     expect(git(p, p.base, '--git-dir', o, 'rev-parse', 'main')).toBe(main0)
     expect(git(p, p.base, '--git-dir', o, 'tag')).toBe('v1.0')
     const doc = cli(p, ['doctor'])
-    expect((doc.out + doc.err).split(`installed at ${path.join(code, '.git/hooks/pre-push')}`).length - 1).toBeLessThanOrEqual(1)
+    // the `⚠` finding lines only: doctor repeats each finding under its verdict, cut at 160 chars, so a raw count
+    // reads 2 when the temp dir is short (TMPDIR=/tmp) and 1 when it is long
+    const installed = (doc.out + doc.err).split('\n')
+      .filter((l) => l.startsWith('⚠ ') && l.includes(`installed at ${path.join(code, '.git/hooks/pre-push')}`))
+    expect(installed.length).toBeLessThanOrEqual(1)
     expect(doc.out + doc.err).not.toContain('(web)')
   }, T)
 

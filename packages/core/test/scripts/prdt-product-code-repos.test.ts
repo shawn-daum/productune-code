@@ -57,6 +57,11 @@ function repo(dir: string) {
   return d
 }
 const hookPath = (dir: string) => path.join(root, dir, '.git', 'hooks', 'pre-push')
+// doctor prints a finding twice by design: its `⚠` line, and again (tag stripped, cut at 160 chars) as a
+// `doctor:    mismatch ·` line under the verdict. Whether that second copy still holds the whole hook path
+// depends on the temp dir's length (TMPDIR=/tmp keeps it, macOS /var/folders/… cuts it), so "installed once"
+// counts the finding lines only.
+const findings = (out: string, needle: string) => out.split('\n').filter((l) => l.startsWith('⚠ ') && l.includes(needle)).length
 
 beforeAll(() => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1529-')))
@@ -100,8 +105,8 @@ describe('T-1529: push · tag · promotion checks per product code repo', () => 
     const out = r.out + r.err
     expect(fs.readFileSync(hookPath('code'), 'utf8')).toContain('productune managed pre-push hook')
     expect(fs.readFileSync(hookPath('arc-code'), 'utf8')).toContain('productune managed pre-push hook')
-    expect(out.split(`installed at ${hookPath('arc-code')}`).length - 1).toBe(1)
-    expect(out.split(`installed at ${hookPath('code')}`).length - 1).toBe(1)
+    expect(findings(out, `installed at ${hookPath('arc-code')}`)).toBe(1)
+    expect(findings(out, `installed at ${hookPath('code')}`)).toBe(1)
     expect(out).toMatch(/promotion to main here goes through a PR[^\n]*Merge pull request #3/)
     expect(out).toContain('release-notes: tag(s) v1.0 cut with no matching `## <version>` section in arc-code/docs/RELEASES.md')
     expect(out).toMatch(/readme: arc-code\/README.md names path `[^`]*missing-file.md`/)
