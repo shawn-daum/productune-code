@@ -14994,7 +14994,8 @@ def _resource_line(root):
     """The product a resource marker is held for: the folder of po-state's
     current ticket, else `current_task.product` (pre-v1.14 `line`), else the
     first product (the slug). None in a single-product project — its marker
-    keeps today's shape."""
+    keeps today's shape. T-1610: a current ticket id under two products exits
+    with `ticket_product`'s refusal (both files named) — no marker."""
     prods = project_products(root) if root else []
     names = project_line_names(root) if root else []
     if not names and len(prods) < 2:
@@ -15007,6 +15008,9 @@ def _resource_line(root):
         tid = ct.get("ticket_id")
         if isinstance(tid, str) and re.match(r"^T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+$", tid):
             if prods:
+                _tp, tperr = ticket_product(root, tid)   # T-1610: an id under two products is refused, never guessed
+                if tperr:
+                    sys.exit(f"prdt resource: {tperr} — no marker written")
                 for prod, tdir in product_docs_dirs(root, "tickets"):
                     if prod is not None and (any(tdir.glob(f"*/{tid}.md")) or (tdir / f"{tid}.md").exists()):
                         return slug if prod == prods[0] else prod
@@ -24841,12 +24845,17 @@ def _rd_find_root(start):
 
 
 def _rd_ticket_file(root, tid):
+    """(ticket file, None) | (None, None) when not found | (None, refusal) when `tid` sits under two
+    products (T-1610: `ticket_product`'s refusal naming every file — never the first product's copy)."""
+    _tp, err = ticket_product(root, tid)
+    if err:
+        return None, err
     for _prod, tdir in product_docs_dirs(root, "tickets"):
         if tdir.is_dir():
             for p in tdir.rglob(f"{tid}.md"):
                 if p.is_file() and not p.is_symlink():
-                    return p
-    return None
+                    return p, None
+    return None, None
 
 
 def _rd_worker_ctx(ev):
@@ -24960,7 +24969,9 @@ def rule_draft_block(ev, root_hint):
     if mirror or _RD_RULE_PATH_RE.search(fpath):
         root = (None if mirror else _rd_find_root(f.parent)) or _rd_find_root(ev.get("cwd") or root_hint)
         tid = _rd_ticket_id(ev, fpath, root)
-        tfile = _rd_ticket_file(root, tid) if (tid and root) else None
+        tfile, tferr = _rd_ticket_file(root, tid) if (tid and root) else (None, None)
+        if tferr:
+            return f"[prdt rule-draft] {one_line(tferr)}" if _rd_claim(ev, f"{who}|{tid}|A") else None
         if not tfile:
             return None
         missing = rule_draft_missing_a(tfile.read_text(encoding="utf-8"))
