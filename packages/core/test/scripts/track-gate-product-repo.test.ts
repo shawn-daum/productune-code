@@ -198,9 +198,72 @@ describe('T-1589: the gate names a no-worktree dispatch\'s checkout by its ticke
     expect(gate(ctx('T-9'))).toContain('the shared code checkout already has a live developer dispatch (ticket unresolved)')
   })
 
-  test('a marker with no ticket stays on code/ (the first product\'s checkout)', () => {
+  test('a marker with no ticket conflicts with every product checkout (its product is unknown)', () => {
     marker('ag1', { ticket_id: '' })
     expect(gate(ctx('T-8'))).toContain('the shared code checkout already has a live developer dispatch (ticket unresolved)')
-    expect(gate(ctx('T-9'))).toBeNull()
+    expect(gate(ctx('T-9'))).toContain('already has a live developer dispatch (ticket unresolved)')
+  })
+})
+
+// ── QA d-v117-t1589-qa1: checkouts compared by repo identity; markers resolved like the incoming dispatch ──
+
+function setConfig(patch: (c: Record<string, any>) => void) {
+  const p = path.join(proj, '.prdt', 'config.json')
+  const c = JSON.parse(fs.readFileSync(p, 'utf8'))
+  patch(c)
+  fs.writeFileSync(p, JSON.stringify(c) + '\n')
+}
+
+describe('T-1589 qa1: one repo spelled two ways is one checkout', () => {
+  test('arc `code.dir` "./code" (the first product\'s folder): a live home dispatch denies a no-worktree arc one', () => {
+    setConfig((c) => { c.products[0].code.dir = './code' })
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-9'))).toContain('the shared code checkout already has a live developer dispatch (T-8)')
+  })
+
+  test('arc "arc-code" and bee "./arc-code" share one repo: a live arc dispatch denies a bee one', () => {
+    setConfig((c) => { c.products[1].code = { dir: './arc-code' } })
+    marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
+    expect(gate(ctx('T-7'))).toContain('already has a live developer dispatch (T-9)')
+    expect(gate(ctx('T-8'))).toBeNull()
+  })
+
+  test('`[ctx].worktree` spelled "./code" or "code//" is the shared code checkout', () => {
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-7', { worktree: './code' }))).toContain('already has a live developer dispatch (T-8)')
+    expect(gate(ctx('T-7', { worktree: 'code//' }))).toContain('already has a live developer dispatch (T-8)')
+    expect(gate(ctx('T-7', { worktree: 'code/./' }))).toContain('already has a live developer dispatch (T-8)')
+  })
+})
+
+describe('T-1589 qa1: a live marker\'s product is resolved like the incoming dispatch', () => {
+  test('T-9 under docs/arc and docs/home: the live marker (prd_path arc) holds arc-code, not code/', () => {
+    ticket('home', 'T-9'); ticket('arc', 'T-6'); PRD['T-6'] = 'arc'
+    marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
+    expect(gate(ctx('T-6'))).toContain('already has a live developer dispatch (T-9)')
+    expect(gate(ctx('T-8'))).toBeNull()
+  })
+
+  test('a slug-only worker `[ctx]` is placed by its slug, like an incoming slug-only dispatch', () => {
+    const { ticket: _t, ...slugOnly } = ctx('T-9', { dispatch_id: 'd-own' })
+    marker('ag1', { pairing: 'unconfirmed', dispatch_id: 'd-sibling', ticket_id: 'T-8' }, slugOnly)
+    expect(gate(ctx('T-9'))).toContain('already has a live developer dispatch')
+    expect(gate(ctx('T-8'))).toBeNull()
+  })
+
+  test('a marker whose product cannot be resolved conflicts with every product checkout, never a track worktree', () => {
+    ticket('home', 'T-9')
+    marker('ag1', { ticket_id: 'T-9' })   // dup id, no worker [ctx] to narrow it
+    expect(gate(ctx('T-8'))).toContain('already has a live developer dispatch (T-9)')
+    expect(gate(ctx('T-7'))).toContain('already has a live developer dispatch (T-9)')
+    expect(gate(ctx('T-8', { worktree: path.join(proj, 'tracks', 'T-8') }))).toBeNull()
+  })
+})
+
+describe('T-1589 qa1: bad input never fails open', () => {
+  test('a first-product `code.dir` holding newlines still denies a second dispatch on the shared checkout', () => {
+    setConfig((c) => { c.code.dir = 'code\n[]\n{' })
+    marker('ag1', { ticket_id: 'T-8' }, ctx('T-8'))
+    expect(gate(ctx('T-8', { dispatch_id: 'd-2' }))).not.toBeNull()
   })
 })
