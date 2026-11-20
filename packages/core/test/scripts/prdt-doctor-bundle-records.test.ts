@@ -171,8 +171,10 @@ describe.skipIf(!CAN_RUN)('doctor checks', () => {
     ticket('v1.17', 'T-20', 'bundles: [T-10]\n')
     ticket('v1.17', 'T-21', 'bundles: [T-10]\n')
     const l = doctorLines()
-    expect(l).toHaveLength(1)
+    expect(l).toHaveLength(2)
     expect(l[0]).toContain('T-10 is in 2 lane records (T-20, T-21)')
+    // T-1580: the later record keeps nothing, so it draws no lane — named too
+    expect(l[1]).toContain('T-21 holds no bundle record of v1.17')
   })
 
   test('a bundle record in no bundles: while lane records exist', () => {
