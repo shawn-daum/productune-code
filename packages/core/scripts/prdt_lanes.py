@@ -2420,3 +2420,188 @@ def ticket_stage(fm_stage, created, ttype, history):
             by_type = stage_of_type(ttype)
             return max(hit, by_type, key=COUNTED_STAGES.index)
     return stage_of_type(ttype)
+
+
+# ── T-1596 (design T-1595 §2): per-file holds and the measured tidy-first verdict ──
+# `.prdt/schedule.jsonl` `hold` rows (`prdt schedule hold`): a ticket held on a code file
+# behind an open track; a hold ends at the held ticket's first `dispatch` row after it.
+# `merge` rows (`prdt track merge`) carry the merged change's function names per file
+# (`git diff -U0` hunk headers — git's own function guess, an approximation). A file is
+# worth a refactor ticket just before its next change when s > D:
+#   s = hours held on the file where a held pair (held, behind), both merged, changed only
+#       different functions of it ÷ tickets of this version whose merged change touched it
+#   D = median first dispatch → merge hours of those tickets.
+
+_HUNK_RE = re.compile(r"^@@ [^@]* @@ ?(.*)$")
+_HUNK_NAME_RE = re.compile(r"\b(?:def|class|function\*?|func|fn|const|let|var)\s+([A-Za-z_$][\w$]*)")
+
+
+def _hunk_name(header):
+    h = header.strip()
+    m = _HUNK_NAME_RE.search(h)
+    return m.group(1) if m else h[:80]
+
+
+def hunk_funcs(diff_text):
+    """{path: sorted function names} of a `git diff -U0` text — one name per hunk
+    header (the identifier after def/class/function/const…, else the header text;
+    '' for a hunk git gave no header). Path = the new side, the old one for a deletion."""
+    out, cur, old, head = {}, None, None, False
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            cur, old, head = None, None, True   # file header until its first hunk: a `--- x` later is content
+        elif head and line.startswith("--- "):
+            old = line[6:] if line.startswith("--- a/") else None
+        elif head and line.startswith("+++ "):
+            cur, head = (line[6:] if line.startswith("+++ b/") else old), False
+        elif cur is not None:
+            m = _HUNK_RE.match(line)
+            if m:
+                out.setdefault(cur, set()).add(_hunk_name(m.group(1)))
+    return {f: sorted(v) for f, v in out.items()}
+
+
+def merge_change_funcs(code, old, new):
+    """hunk_funcs of `git diff -U0 old new` in the code repo `code` ({} when git fails)."""
+    r = subprocess.run(["git", "-C", str(code), "diff", "-U0", "--no-color", "--no-ext-diff", old, new],
+                       capture_output=True, text=True)
+    return hunk_funcs(r.stdout) if r.returncode == 0 else {}
+
+
+def _row_tickets(r):
+    out = [r["ticket"]] if isinstance(r.get("ticket"), str) else []
+    return out + [t for t in (r.get("bundle") or []) if isinstance(t, str)]
+
+
+def _tf_index(rows):
+    """(holds, dispatch times per ticket, first merge row per ticket)."""
+    holds, disp, merges = [], {}, {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ts = _ts(r["ts"]) if isinstance(r.get("ts"), str) else None
+        if ts is None:
+            continue
+        k = r.get("kind")
+        if k == "hold" and all(isinstance(r.get(x), str) for x in ("ticket", "file", "behind")):
+            holds.append((ts, r["ticket"], r["file"], r["behind"]))
+        elif k == "dispatch":
+            for t in _row_tickets(r):
+                disp.setdefault(t, []).append(ts)
+        elif k == "merge" and isinstance(r.get("ticket"), str) and isinstance(r.get("funcs"), dict):
+            if r["ticket"] not in merges or ts < merges[r["ticket"]][0]:
+                merges[r["ticket"]] = (ts, r["funcs"])
+    for v in disp.values():
+        v.sort()
+    return holds, disp, merges
+
+
+def _first_after(times, ts):
+    return next((x for x in times or () if x >= ts), None)
+
+
+def _fmt_h(v):
+    return f"{v:.1f}"
+
+
+def _tidy_first_eval(index, tickets, version, file):
+    holds, disp, merges = index
+    want = _version_id_canon(version) if isinstance(version, str) else None
+
+    def in_version(t):
+        row = (tickets.get(t) or (None,))[0]
+        v = row.get("version") if isinstance(row, dict) else None
+        return want is not None and isinstance(v, str) and _version_id_canon(v) == want
+
+    def funcs(t):
+        f = merges[t][1].get(file)
+        return set(f) if isinstance(f, list) else None
+
+    measured, shared, spans = False, set(), {}
+    for ts, held, f, behind in holds:
+        if f != file or held not in merges or behind not in merges:
+            continue
+        measured = True
+        a, b = funcs(held), funcs(behind)
+        if a is None or b is None:
+            continue   # one side's merged change never touched the file: no hold to free
+        if a & b:
+            shared |= a & b
+            continue
+        end = _first_after(disp.get(held), ts) or merges[held][0]
+        if end > ts:
+            spans.setdefault(held, []).append((ts, end))
+    held_s = 0.0
+    for iv in spans.values():   # one held ticket's hours count once (union of its pairs' spans)
+        iv.sort()
+        cur_a, cur_b = iv[0]
+        for a, b in iv[1:]:
+            if a > cur_b:
+                held_s += cur_b - cur_a
+                cur_a, cur_b = a, b
+            else:
+                cur_b = max(cur_b, b)
+        held_s += cur_b - cur_a
+    held_h = held_s / 3600
+    changed = sorted((t for t in merges if file in merges[t][1] and in_version(t)), key=_ticket_num_key)
+    cycles = []
+    for t in changed:
+        d0 = disp.get(t)
+        if d0 and merges[t][0] >= d0[0]:
+            cycles.append((merges[t][0] - d0[0]) / 3600)
+    cycles.sort()
+    n = len(cycles)
+    d = None if not n else (cycles[n // 2] if n % 2 else (cycles[n // 2 - 1] + cycles[n // 2]) / 2)
+    s = held_h / len(changed) if changed else 0.0
+    out = {"file": file, "held_hours": held_h, "changes": len(changed), "s": s, "d": d,
+           "shared": sorted(shared)}
+    if not measured:
+        out["verdict"] = "unmeasured"
+        out["line"] = f"tidy-first {file}: unmeasured — no held pair on this file merged yet"
+        return out
+    if d is None:
+        out["verdict"] = "unmeasured"
+        out["line"] = f"tidy-first {file}: unmeasured — no first dispatch → merge time for its changes"
+        return out
+    out["verdict"] = "open" if s > d else "no"
+    why = (f"s = {_fmt_h(held_h)} h held on different functions ÷ {len(changed)} changes; "
+           f"D = median first dispatch → merge of those {n}")
+    if shared:
+        why += "; shared " + " ".join(sorted(shared))
+    out["line"] = (f"tidy-first {file}: {out['verdict']} — s {_fmt_h(s)} h {'>' if s > d else '≤'} "
+                   f"D {_fmt_h(d)} h ({why})")
+    return out
+
+
+def tidy_first_file(rows, tickets, version, file):
+    """The tidy-first verdict of one file: {file, verdict (open|no|unmeasured), s, d,
+    held_hours, changes, shared, line}. `tickets` = `_schedule_tickets` shape
+    ({id: (frontmatter row, path)}) — its `version` decides 「this version」."""
+    return _tidy_first_eval(_tf_index(rows), tickets, version, file)
+
+
+def tidy_first(rows, tickets, version, now=None):
+    """Every file with an unended hold (no dispatch of the held ticket since the hold
+    by `now`): {"held": [{file, behind, tickets}], "files": [tidy_first_file …]}."""
+    index = _tf_index(rows)
+    holds, disp, _m = index
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    open_ = {}
+    for ts, held, f, behind in holds:
+        end = _first_after(disp.get(held), ts)
+        if ts <= now and (end is None or end > now):
+            open_.setdefault(f, {}).setdefault(behind, set()).add(held)
+    held = [{"file": f, "behind": b, "tickets": sorted(ts_, key=_ticket_num_key)}
+            for f in sorted(open_) for b in sorted(open_[f], key=_ticket_num_key) for ts_ in [open_[f][b]]]
+    return {"held": held, "files": [_tidy_first_eval(index, tickets, version, f) for f in sorted(open_)]}
+
+
+def tidy_first_lines(res):
+    """Text lines: per file its `held on <file> behind <T>: <T>…` lines, then its tidy-first line."""
+    lines = []
+    for fe in res.get("files") or []:
+        for h in res.get("held") or []:
+            if h["file"] == fe["file"]:
+                lines.append(f"held on {h['file']} behind {h['behind']}: " + " ".join(h["tickets"]))
+        lines.append(fe["line"])
+    return lines

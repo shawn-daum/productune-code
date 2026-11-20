@@ -319,6 +319,11 @@ describe('prdt track land', () => {
     expect(fs.existsSync(wt())).toBe(false)
     expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/track/T-1'], { cwd: code }).status).not.toBe(0)
     expect(remoteRefs()).toBe('')
+    // T-1596: the merge row — the merged change's function names per file, read by `prdt schedule`'s tidy-first
+    const rows = fs.readFileSync(path.join(proj, '.prdt', 'schedule.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const m = rows.filter((x: any) => x.kind === 'merge')
+    expect(m.map((x: any) => [x.ticket, x.base, x.new === git(code, 'rev-parse', 'dev'), x.funcs])).toEqual([
+      ['T-1', 'dev', true, { 'c.txt': [''] }]])
   })
 
   test('green with dev not checked out anywhere: the ref is fast-forwarded in place', () => {

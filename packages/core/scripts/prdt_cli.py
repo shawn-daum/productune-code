@@ -112,6 +112,11 @@ from prdt_lanes import (
     scan_tickets,
     shared_docs_dir,
     split_line_id,
+    merge_change_funcs,
+    tidy_first,
+    tidy_first_file,
+    tidy_first_lines,
+    hunk_funcs,
 )
 from prdt_safe_fs import note_home_write  # T-1134: self-report machine-home writes to the test tripwire
 
@@ -18907,6 +18912,11 @@ def cmd_track_merge(args):
             _track_die(f"fast-forwarding {base} failed: " + (r.stderr.strip() or r.stdout.strip())
                        + f" — {base} is unchanged")
         print(f"{base} fast-forwarded {old[:12]} → {new[:12]}")
+        try:   # T-1596: the merged change's function names per file — `prdt schedule`'s tidy-first measure
+            append_schedule_row(root, {"kind": "merge", "ts": now_iso(), "ticket": tid, "base": base,
+                                       "old": old, "new": new, "funcs": merge_change_funcs(code, old, new)})
+        except Exception as e:
+            print(f"note: the merge row was not written to .prdt/schedule.jsonl ({type(e).__name__})")
     finally:
         try:
             lock.unlink()
@@ -19586,6 +19596,10 @@ def cmd_schedule(args):
         return cmd_schedule_record(args)
     if getattr(args, "action", None) == "report":
         return cmd_schedule_report(args)
+    if getattr(args, "action", None) == "hold":
+        return cmd_schedule_hold(args)
+    if getattr(args, "tickets", None):
+        sys.exit("prdt schedule: ticket ids are taken only by `prdt schedule hold`")
     root = require_root()
     names = project_line_names(root)
     sel = getattr(args, "line", None)
@@ -19597,25 +19611,91 @@ def cmd_schedule(args):
                      f".prdt/config.json `products`")
     if args.json or sel is not None or not names:
         s = compute_schedule(root, line=sel)
+        tf = _schedule_tidy_first(root, s["version"])
         if args.json:
+            s["tidy_first"] = dict(tf, lines=tidy_first_lines(tf))   # T-1596
             print(json.dumps(s, ensure_ascii=False))
             if s["cycle"] is not None:
                 sys.exit(1)
             return
         bad = _render_schedule(s, _schedule_stage(root, sel))
         _print_paused(root)
+        for ln in tidy_first_lines(tf):
+            print(one_line(ln))
         if bad:
             sys.exit(1)
         return
     # Several lines and no --line: every line's schedule, home line first.
     bad = False
+    home_version = None
     for i, ln in enumerate([None] + names):
         if i:
             print()
-        bad = _render_schedule(compute_schedule(root, line=ln), _schedule_stage(root, ln)) or bad
+        s = compute_schedule(root, line=ln)
+        home_version = s["version"] if i == 0 else home_version
+        bad = _render_schedule(s, _schedule_stage(root, ln)) or bad
     _print_paused(root)
+    for ln in tidy_first_lines(_schedule_tidy_first(root, home_version)):   # T-1596: holds are per file, once
+        print(one_line(ln))
     if bad:
         sys.exit(1)
+
+
+def _schedule_tidy_first(root, version, file=None):
+    """T-1596: the tidy-first measure over `.prdt/schedule.jsonl` — every file with an
+    unended hold, or (`file`) that one file's verdict."""
+    rows, _bad = read_schedule_log(root)
+    tickets = _schedule_tickets(root)
+    if file is not None:
+        return tidy_first_file(rows, tickets, version, file)
+    return tidy_first(rows, tickets, version)
+
+
+def _hold_file_path(root, raw, behind):
+    """`--on` as a path relative to the code repo root (the paths `git diff` names):
+    an absolute path or one through the meta root's checkout dir under the code repo
+    is made relative to it; otherwise `./` is stripped and the rest kept."""
+    p = raw.strip()
+    try:
+        code, err = ticket_code_root(root, behind)
+    except Exception:
+        code, err = None, "?"
+    if not err and code is not None:
+        cand = Path(p) if p.startswith("/") else Path(root) / p
+        try:
+            return cand.resolve().relative_to(Path(code).resolve()).as_posix()
+        except (ValueError, OSError):
+            pass
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def cmd_schedule_hold(args):
+    """`prdt schedule hold <T-NNN>… --on <file> --behind <T-track>` (T-1596): one `hold`
+    row per held ticket in `.prdt/schedule.jsonl`; prints the file's tidy-first line."""
+    ids = list(getattr(args, "tickets", None) or [])
+    on, behind = getattr(args, "on", None), getattr(args, "behind", None)
+    if not ids:
+        sys.exit("prdt schedule hold: name the held ticket(s) — prdt schedule hold <T-NNN>… --on <file> --behind <T-track>")
+    if not (isinstance(on, str) and on.strip()) or not (isinstance(behind, str) and behind.strip()):
+        sys.exit("prdt schedule hold: --on <file> and --behind <T-track> are both required")
+    bad = [t for t in ids + [behind] if not SCHEDULE_ID_RE.match(t)]
+    if bad:
+        sys.exit(f"prdt schedule hold: not a ticket id: {', '.join(safe_label(b) for b in bad)}")
+    root = require_root()
+    f = _hold_file_path(root, on, behind)
+    if not f or f.startswith("/") or ".." in Path(f).parts:
+        sys.exit(f"prdt schedule hold: --on {safe_label(on)} — a path inside the code repo")
+    ts = now_iso()
+    held = []
+    for t in ids:
+        if t not in held:
+            held.append(t)
+    for t in held:
+        append_schedule_row(root, {"kind": "hold", "ts": ts, "ticket": t, "file": f, "behind": behind})
+    print(f"hold recorded: {' '.join(held)} on {one_line(f)} behind {behind}")
+    print(one_line(_schedule_tidy_first(root, compute_schedule(root)["version"], f)["line"]))
 
 
 def _schedule_stage(root, line):
@@ -26889,10 +26969,14 @@ def main():
                                         "blocked-count, PRD H4 order, id — edges from `deps` only, every "
                                         "ticket weighs 1; reads md, writes nothing; a dependency cycle is "
                                         "named and exits 1")
-    p.add_argument("action", nargs="?", choices=("report", "record"),
+    p.add_argument("action", nargs="?", choices=("report", "record", "hold"),
                    help="report (T-773): rewrite docs/artifacts/<version>/schedule-observation.md's generated "
                         "section from .prdt/schedule.jsonl · record: internal, the dispatch gate's call "
-                        "(PreToolUse event on stdin)")
+                        "(PreToolUse event on stdin) · hold (T-1596): <T-NNN>… --on <file> --behind <T-track> "
+                        "records tickets held on a code file behind an open track; prints its tidy-first line")
+    p.add_argument("tickets", nargs="*", metavar="T-NNN", help="hold: the held ticket(s)")
+    p.add_argument("--on", metavar="FILE", help="hold: the code file (path in the code repo) the tickets wait on")
+    p.add_argument("--behind", metavar="T-NNN", help="hold: the open track's ticket the hold waits for")
     p.add_argument("--version", help="report: the version bucket (default: po-state.json version)")
     p.add_argument("--json", action="store_true", help="the same rows, machine-readable")
     p.add_argument("--product", "--line", dest="line", metavar="PRODUCT",
