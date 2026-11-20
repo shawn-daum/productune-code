@@ -461,3 +461,125 @@ describe.skipIf(!hasPy)('T-1614 · a non-object update-state.json is read as emp
     })
   }
 })
+
+describe.skipIf(!hasPy || process.getuid?.() === 0)('T-1614 · an unusable lock path never silently stops the check (qa2 row 1)', () => {
+  // run/ read-only (no lock file can be created), the lock file read-only, run/ a regular file.
+  const breakers: Record<string, (home: string) => void> = {
+    'run/ mode 555': (home) => { fs.mkdirSync(path.dirname(lockOf(home))); fs.chmodSync(path.dirname(lockOf(home)), 0o555) },
+    'run/update-check.lock mode 444': (home) => { fs.mkdirSync(path.dirname(lockOf(home))); fs.writeFileSync(lockOf(home), ''); fs.chmodSync(lockOf(home), 0o444) },
+    'run/ a regular file': (home) => { fs.writeFileSync(path.dirname(lockOf(home)), '') },
+  }
+  afterEach(() => { // let the tmp cleanup remove a read-only run/
+    for (const d of fs.readdirSync(tmpRoot)) {
+      const run = path.join(tmpRoot, d, '.prdt', 'run')
+      try { if (fs.statSync(run).isDirectory()) fs.chmodSync(run, 0o755) } catch { /* absent */ }
+    }
+  })
+  for (const [name, breakLock] of Object.entries(breakers)) {
+    test(`${name}: a due tty start still spawns the check, and the check writes its verdict`, () => {
+      const { origin, clone } = makeRemoteAndClone()
+      pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.6', 'v1.5']))
+      const home = fakeHome(clone)
+      breakLock(home)
+      const r = start(home, { tty: true })
+      expect(r.stderr).toBe('')
+      expect(r.spawned).toHaveLength(1)
+      const c = check(home)
+      expect(c.stderr).toBe('')
+      expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok', known_update: { new: 'v1.6' } })
+    })
+
+    test(`${name}: a direct \`prdt _update-check\` prints no traceback and writes the verdict`, () => {
+      const { clone } = makeRemoteAndClone()
+      const home = fakeHome(clone)
+      breakLock(home)
+      const r = spawnSync(PRDT_CLI, ['_update-check'], {
+        encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
+        env: { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), CI: '' },
+      })
+      expect(r.stderr).not.toMatch(/Traceback|Error/)
+      expect(r.status).toBe(0)
+      expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok' })
+    })
+  }
+
+  test('run/update-check.lock mode 444: the read-only lock still gives single flight', () => {
+    const { clone } = makeRemoteAndClone()
+    const home = fakeHome(clone)
+    breakers['run/update-check.lock mode 444'](home)
+    const held = py(home, `
+import fcntl
+fh = open(m.prdt_home() / "run" / "update-check.lock", "r")
+fcntl.flock(fh, fcntl.LOCK_EX)
+spawned = []
+class FakePopen:
+    def __init__(self, argv, **kw): spawned.append(kw)
+m.subprocess.Popen = FakePopen
+${TTY}
+m.maybe_start_update_check("menus")
+sys.__stdout__.write(str(len(spawned)))
+`)
+    expect(held.stdout.trim()).toBe('0')
+  })
+})
+
+describe.skipIf(!hasPy)('T-1614 · merge-base exit codes other than 0/1 record failed (qa2 row 2)', () => {
+  test('merge-base --is-ancestor exits 128 → failed, known_update kept, day not spent', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.7', 'v1.6', 'v1.5']))
+    const prev = { last_check: '2026-11-01', last_check_basis: 'local', last_result: 'ok', last_ok_at: '2026-11-01T09:00:00+09:00', known_update: { new: 'v1.6' } }
+    const home = fakeHome(clone, prev)
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'shim-mb-'))
+    const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim()
+    fs.writeFileSync(path.join(dir, 'git'), `#!/bin/bash
+if [ "$1" = "-C" ] && [ "$3" = merge-base ]; then echo "fatal: shim" >&2; exit 128; fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 })
+    expect(py(home, 'm.run_update_check()', { PATH: `${dir}:${process.env.PATH}` }).status).toBe(0)
+    expect(readState(home)).toEqual({ ...prev, last_result: 'failed' })
+  })
+
+  test('remote_ahead: 0 → True, 1 → False, any other exit → None', () => {
+    const r = py(fs.mkdtempSync(path.join(tmpRoot, 'home-')), `
+class R:
+    def __init__(self, rc, out=""): self.returncode, self.stdout = rc, out
+out = []
+for mb in (0, 1, 128, 129):
+    def run(argv, **kw):
+        sub = argv[3]
+        if sub == "rev-parse": return R(0, "dev\\n" if "--abbrev-ref" in argv else "aaa\\n")
+        if sub == "ls-remote": return R(0, "bbb\\trefs/heads/dev\\n")
+        if sub == "fetch": return R(0)
+        return R(mb)
+    m.subprocess.run = run
+    out.append(m.remote_ahead("/x"))
+print(json.dumps(out))
+`)
+    expect(JSON.parse(r.stdout.trim())).toEqual([true, false, null, null])
+  })
+})
+
+describe.skipIf(!hasPy)('T-1614 · the lock and the state share one home base (qa2 row 3)', () => {
+  test('two PRDT_HOMEs under one HOME: a check held under one blocks a start under the other', () => {
+    const { clone } = makeRemoteAndClone()
+    const home = fakeHome(clone)
+    const a = path.join(tmpRoot, 'prdt-home-a'); const b = path.join(tmpRoot, 'prdt-home-b')
+    const held = py(home, `
+import fcntl
+os.environ["PRDT_HOME"] = ${JSON.stringify(a)}
+fh = m._update_check_lock_try()
+assert fh is not None and fh is not m._UPDATE_CHECK_UNLOCKED
+os.environ["PRDT_HOME"] = ${JSON.stringify(b)}
+spawned = []
+class FakePopen:
+    def __init__(self, argv, **kw): spawned.append(kw)
+m.subprocess.Popen = FakePopen
+${TTY}
+m.maybe_start_update_check("menus")
+sys.__stdout__.write(str(len(spawned)))
+`)
+    expect(held.stderr).toBe('')
+    expect(held.stdout.trim()).toBe('0')
+    expect(fs.existsSync(lockOf(home))).toBe(true) // under HOME/.prdt, beside update-state.json
+  })
+})

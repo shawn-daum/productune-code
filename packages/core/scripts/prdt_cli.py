@@ -9875,22 +9875,42 @@ def _read_update_state():
 # to the child (pass_fds + _UPDATE_CHECK_LOCK_ENV) so the lock is never free
 # between spawn and check. flock dies with its holder, so a crashed or killed
 # check leaves no stale lock — the file left behind is harmless.
+# T-1614 QA qa2: the lock sits beside the state it guards (HOME/.prdt, never
+# PRDT_HOME), so two PRDT_HOMEs under one HOME share one lock. A lock file that
+# exists but is not writable is opened read-only (flock needs no write access).
+# A lock path that cannot be opened at all (run/ read-only with no lock file,
+# run/ a regular file) never stops the check: it runs unlocked
+# (_UPDATE_CHECK_UNLOCKED) — single flight is lost on that machine, the check is not.
 _UPDATE_CHECK_LOCK_ENV = "PRDT_UPDATE_CHECK_LOCK_FD"
+_UPDATE_CHECK_UNLOCKED = object()
 
 
 def _update_check_lock_path():
-    return prdt_home() / "run" / "update-check.lock"
+    return _update_state_path().parent / "run" / "update-check.lock"
+
+
+def _update_check_lock_open():
+    """The lock file opened for flock — append (creates it), else read-only — or
+    None when it cannot be opened at all."""
+    p = _update_check_lock_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    for mode in ("a", "r"):
+        try:
+            return open(p, mode)
+        except OSError:
+            continue
+    return None
 
 
 def _update_check_lock_try():
-    """The lock file, open and flock'ed (non-blocking), or None when a check
-    holds it or the file cannot be opened."""
-    try:
-        p = _update_check_lock_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(p, "a")
-    except OSError:
-        return None
+    """The lock file, open and flock'ed (non-blocking); None when a check holds
+    it; _UPDATE_CHECK_UNLOCKED when the lock path is unusable."""
+    fh = _update_check_lock_open()
+    if fh is None:
+        return _UPDATE_CHECK_UNLOCKED
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fh
@@ -9909,7 +9929,7 @@ def _update_check_lock_inherited():
         if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
             return None
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # already ours: same open file description
-        return os.fdopen(fd, "a")
+        return os.fdopen(fd, "rb")                       # a holder only; the start may have opened it read-only
     except (TypeError, ValueError, OSError):
         return None
 
@@ -9918,14 +9938,17 @@ def _update_check_lock_inherited():
 def _update_check_lock():
     """Hold the check lock for the block: the inherited one, else wait for it
     (a direct `prdt _update-check` queued behind a running check — the caller
-    re-reads the cache under the lock and finds the check no longer due)."""
+    re-reads the cache under the lock and finds the check no longer due). An
+    unusable lock path runs the block unlocked; never raises."""
     fh = _update_check_lock_inherited()
     try:
         if fh is None:
-            p = _update_check_lock_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(p, "a")
-            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh = _update_check_lock_open()
+            if fh is not None:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                except OSError:
+                    pass
         yield
     finally:
         if fh is not None:
@@ -10424,7 +10447,8 @@ def remote_ahead(code_root, timeout=None):
         # the object is unreachable (shallow clone) — both mean "no offer".
         if g("fetch", "origin", branch).returncode != 0:
             return None
-        return g("merge-base", "--is-ancestor", local, remote).returncode == 0
+        rc = g("merge-base", "--is-ancestor", local, remote).returncode
+        return {0: True, 1: False}.get(rc)   # 1 = not an ancestor; any other exit (128 …) = the check failed (T-1614 QA qa2)
     except (subprocess.TimeoutExpired, OSError):
         return None
 
@@ -10759,18 +10783,21 @@ def maybe_start_update_check(cmd):
     lock = _update_check_lock_try()          # a check is running → start none (single flight)
     if lock is None:
         return
+    held = lock is not _UPDATE_CHECK_UNLOCKED   # unusable lock path → the check still runs, unlocked
     try:
         # T-1352: stdin=DEVNULL — a detached child holding the user's tty can reset its
         # termios under the Claude Code session `prdt` is about to start.
         subprocess.Popen([sys.executable, os.path.realpath(__file__), "_update-check"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True,
-                         pass_fds=(lock.fileno(),),
-                         env={**os.environ, _UPDATE_CHECK_LOCK_ENV: str(lock.fileno())})
+                         pass_fds=(lock.fileno(),) if held else (),
+                         env={**os.environ, _UPDATE_CHECK_LOCK_ENV: str(lock.fileno())} if held else
+                             {k: v for k, v in os.environ.items() if k != _UPDATE_CHECK_LOCK_ENV})
     except Exception:
         return
     finally:
-        lock.close()                         # the child's copy keeps the lock held
+        if held:
+            lock.close()                     # the child's copy keeps the lock held
 
 
 def _update_check_due_now():
