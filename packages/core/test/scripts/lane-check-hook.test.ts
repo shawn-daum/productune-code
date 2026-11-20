@@ -298,23 +298,110 @@ describe('prdt-lane-check.sh', () => {
   })
 })
 
-// T-1514: 기본 and the `lane: 자투리` record lane are never gates — the hook's output is unchanged by them.
-describe('prdt-lane-check.sh with a 자투리 record and the 기본 rest (T-1514)', () => {
+// T-1514: 기본 and the `lane: 자투리` record lane are never gates. T-1607: the 자투리 lane is still
+// named when it has a ready row and nothing of it runs (the PO kept leaving it idle); 기본 / 레인 미배정 never.
+describe('prdt-lane-check.sh with a 자투리 record and the 기본 rest (T-1514, T-1607)', () => {
   const JAT: T[] = [
     { id: 'T-020', type: 'ops', assignee: 'po', deps: ['T-021'], lane: '자투리' },
     { id: 'T-021' }, // 자투리, ready
-    { id: 'T-030' }, // 기본, ready
+    { id: 'T-030' }, // 레인 미배정, ready
   ]
-  test('idle gate lanes block with the same reason as without them; 자투리 / 기본 tickets never named', () => {
-    const plain = JSON.parse(runHook(makeProject(BASE)))
+  test('idle gate lanes and the idle 자투리 lane are named in one reason; a 레인 미배정 ticket never', () => {
     const j = JSON.parse(runHook(makeProject([...BASE, ...JAT])))
     expect(j.decision).toBe('block')
-    expect(j.reason).toBe(plain.reason)
-    expect(j.reason).not.toMatch(/자투리|기본|T-021|T-030/)
+    expect(j.reason).toContain('레인1: T-002 · 레인2: T-010 · 자투리: T-021')
+    expect(j.reason).not.toMatch(/기본|T-030/)
   })
-  test('every gate lane finished: ready 자투리 and 기본 tickets never block', () => {
+  test('every gate lane finished: a ready 자투리 row with nothing of 자투리 running blocks, naming 자투리', () => {
     const p = makeProject([{ id: 'T-001', status: 'done', body: `\`${GATE}\`` }, { id: 'T-010', status: 'done', body: `\`${GATE2}\`` }, ...JAT])
+    const j = JSON.parse(runHook(p))
+    expect(j.decision).toBe('block')
+    expect(j.reason).toBe('[prdt lane check] idle lane: 자투리: T-021. Dispatch its next row now, in the background (`spare-capacity` '
+      + '§Fill); then one reply line names what went out, a row skipped for file overlap, or a lane the user stopped.')
+  })
+  test('a 자투리 ticket with a live dispatch silences the 자투리 lane, as for a gate lane', () => {
+    const p = makeProject([{ id: 'T-001', status: 'done', body: `\`${GATE}\`` }, { id: 'T-010', status: 'done', body: `\`${GATE2}\`` },
+      { ...JAT[0], deps: ['T-021', 'T-022'] }, JAT[1], { id: 'T-022' }])
+    expect(JSON.parse(runHook(p)).reason).toContain('자투리: T-021, T-022')
+    liveDispatch(p, 'a', 'T-022')
     expect(runHook(p)).toBe('')
+  })
+  test('prdt lanes pause 자투리 passes the 자투리 lane only', () => {
+    const p = makeProject([...BASE, ...JAT])
+    expect(cli(p, ['lanes', 'pause', '자투리']).status).toBe(0)
+    const j = JSON.parse(runHook(p))
+    expect(j.reason).toContain('레인2: T-010')
+    expect(j.reason).not.toContain('자투리')
+  })
+})
+
+/** A live dispatch marker of `ticket` for this project. */
+function liveDispatch(p: { proj: string; home: string }, name: string, ticket: string) {
+  const d = path.join(p.home, 'run', 'dispatches')
+  fs.mkdirSync(d, { recursive: true })
+  fs.writeFileSync(path.join(d, `${name}.json`), JSON.stringify({ project_root: p.proj, ticket_id: ticket, persona: 'developer',
+    since: new Date().toISOString().replace(/\.\d+Z$/, 'Z') }))
+}
+
+/** A `prdt schedule hold` row: `ticket` held on `file` behind `behind`, at `ts`. */
+function holdRow(p: { proj: string }, ticket: string, behind: string, ts = new Date(Date.now() - 60000).toISOString()) {
+  fs.appendFileSync(path.join(p.proj, '.prdt', 'schedule.jsonl'),
+    JSON.stringify({ kind: 'hold', ts, ticket, file: 'packages/core/scripts/x.py', behind }) + '\n')
+}
+
+// T-1607: a ready row the PO skipped for a file overlap with a live dispatch (`prdt schedule hold`) is named as such,
+// never as a row to dispatch; a lane whose every ready row is held does not, alone, make the hook speak.
+describe('T-1607 — a row held for a file overlap with a live dispatch', () => {
+  const ROWS: T[] = [
+    { id: 'T-001', deps: ['T-002'], body: `\`${GATE}\`` },
+    { id: 'T-002' },
+    { id: 'T-010', status: 'done', body: `\`${GATE2}\`` },
+    { id: 'T-020', type: 'ops', assignee: 'po', deps: ['T-021', 'T-022'], lane: '자투리' },
+    { id: 'T-021' },
+    { id: 'T-022' },
+    { id: 'T-040' }, // the track the hold is behind (outside every lane)
+  ]
+  test('a held row is named with its file overlap; the lane\'s other ready row is named plain', () => {
+    const p = makeProject(ROWS)
+    liveDispatch(p, 'a', 'T-040')
+    holdRow(p, 'T-021', 'T-040')
+    const reason = JSON.parse(runHook(p)).reason as string
+    expect(reason).toContain('자투리: T-021 (file overlap with T-040), T-022')
+    expect(reason).toContain('레인1: T-002')
+  })
+  test('every ready row of every idle lane held → silent', () => {
+    const p = makeProject(ROWS)
+    liveDispatch(p, 'a', 'T-040')
+    for (const t of ['T-002', 'T-021', 'T-022']) holdRow(p, t, 'T-040')
+    expect(runHook(p)).toBe('')
+  })
+  test('a lane whose only ready rows are held is named beside an actionable lane, and the reply need not name it', () => {
+    const p = makeProject(ROWS)
+    liveDispatch(p, 'a', 'T-040')
+    for (const t of ['T-021', 'T-022']) holdRow(p, t, 'T-040')
+    const ev = (name: string, extra: Record<string, unknown>) => spawnSync('bash', [HOOK], {
+      input: JSON.stringify({ session_id: 's1', prompt_id: 'p1', hook_event_name: name, agent_type: 'prdt-po', cwd: p.proj,
+        transcript_path: transcript(p.root, 'x'), ...extra }), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin) } }).stdout
+    const ctx = JSON.parse(ev('PostToolUse', { tool_name: 'Read', tool_input: {} })).hookSpecificOutput.additionalContext
+    expect(ctx).toContain('레인1: T-002 · 자투리: T-021 (file overlap with T-040), T-022 (file overlap with T-040)')
+    expect(ev('Stop', { stop_hook_active: false, last_assistant_message: 'T-002 발주했어요.' })).toBe('')
+  })
+  test('a hold whose track no longer runs, or one ended by a later dispatch of the held row, is no hold', () => {
+    const p = makeProject(ROWS)
+    holdRow(p, 'T-021', 'T-040') // T-040: no live dispatch, no open track
+    expect(JSON.parse(runHook(p)).reason).toContain('자투리: T-021, T-022')
+    liveDispatch(p, 'a', 'T-040')
+    fs.appendFileSync(path.join(p.proj, '.prdt', 'schedule.jsonl'),
+      JSON.stringify({ kind: 'dispatch', ts: new Date(Date.now() - 30000).toISOString(), ticket: 'T-021' }) + '\n')
+    expect(JSON.parse(runHook(p)).reason).toContain('자투리: T-021, T-022')
+  })
+  test('an open track worktree of the hold\'s ticket counts as running', () => {
+    const p = makeProject(ROWS)
+    holdRow(p, 'T-021', 'T-040')
+    fs.mkdirSync(path.join(p.proj, 'tracks', 'T-040'), { recursive: true })
+    fs.writeFileSync(path.join(p.proj, 'tracks', 'T-040', '.git'), 'gitdir: x\n')
+    expect(JSON.parse(runHook(p)).reason).toContain('자투리: T-021 (file overlap with T-040), T-022')
   })
 })
 
