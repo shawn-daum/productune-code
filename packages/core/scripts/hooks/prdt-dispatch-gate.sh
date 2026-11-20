@@ -1501,24 +1501,13 @@ co_key() {
 if [ -n "$MULTI" ]; then
   WANT_PROD="$(t_product "$T_HITS")"
   # The CLI body beside the resolved `prdt` (mirror `~/.prdt/bin/prdt`, repo `scripts/prdt`) — loaded
-  # the way the worktree guard loads it (T-1609). Its result is cached per project, keyed by the stat of
-  # `.prdt/config.json` and of the CLI body (QA d-v117-t1589-qa2: importing the CLI cost +1.1 s per
-  # dispatch); a miss runs it and rewrites the cache.
+  # the way the worktree guard loads it (T-1609), run fresh on every dispatch: no cache (T-1589 qa3 — a
+  # cache keyed by stat of config + CLI body kept a stale or tampered result; ~1 s per dispatch accepted).
   PROD_BAD=1
   GH="${BASH_SOURCE[0]%/*}"; [ "$GH" = "${BASH_SOURCE[0]}" ] && GH="."
   GCLI="$GH/../bin/prdt"; [ -f "$GCLI" ] || GCLI="$GH/../prdt"
   if [ -f "$GCLI" ] && [ -f "${GCLI%/*}/prdt_cli.py" ]; then
-    if [ -n "$GATE_DARWIN" ]; then
-      PC_STAMP="$(stat -L -f '%Fm %z %i' -- "$DIR/.prdt/config.json" "${GCLI%/*}/prdt_cli.py" 2>/dev/null)"
-    else
-      PC_STAMP="$(stat -L -c '%.9Y %s %i' -- "$DIR/.prdt/config.json" "${GCLI%/*}/prdt_cli.py" 2>/dev/null)"
-    fi
-    PC_DIR="$PRDT_ROOT/run/dispatch-gate/prod-repo"; PC_F="$PC_DIR/${PROJ_ROOT//\//%}"; PC_ALL=""
-    case "$PC_STAMP" in *$'\n'*) [ -f "$PC_F" ] && IFS= read -r -d '' PC_ALL < "$PC_F" ;; *) PC_STAMP="" ;; esac
-    if [ -n "$PC_ALL" ] && [ "${PC_ALL%%$'\n--\n'*}" = "$PC_STAMP" ]; then
-      PROD_T="${PC_ALL#*$'\n--\n'}"; PROD_BAD=""
-    else
-      PROD_T="$(PRDT_META_BACKUP=0 python3 -I - "$GCLI" "$PROJ_ROOT" 2>/dev/null <<'PY'
+    PROD_T="$(PRDT_META_BACKUP=0 python3 -I - "$GCLI" "$PROJ_ROOT" 2>/dev/null <<'PY'
 import importlib.util, os, sys
 from pathlib import Path
 here = os.path.dirname(os.path.realpath(sys.argv[1]))
@@ -1538,12 +1527,6 @@ if not out or listed != set(mod.project_products(root)) or any(ch in v for r in 
 sys.stdout.write("".join(f"{p}\x1f{c}\x1e" for p, c in out))
 PY
 )" && [ -n "$PROD_T" ] && PROD_BAD=""
-      if [ -z "$PROD_BAD" ] && [ -n "$PC_STAMP" ]; then
-        mkdir -p -- "$PC_DIR" 2>/dev/null && printf '%s\n--\n%s' "$PC_STAMP" "$PROD_T" > "$PC_F.$$" 2>/dev/null \
-          && mv -f -- "$PC_F.$$" "$PC_F" 2>/dev/null
-        rm -f -- "$PC_F.$$" 2>/dev/null
-      fi
-    fi
   fi
   [ -n "$PROD_BAD" ] && PROD_T=""
 fi

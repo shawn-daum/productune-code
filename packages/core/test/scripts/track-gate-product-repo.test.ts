@@ -362,12 +362,49 @@ describe('T-1589 qa2: an empty, failing or partial product-repo result denies a 
   })
 })
 
-describe('T-1589 qa2: the product-repo result is cached by config', () => {
-  test('a config edit after a cached run is seen by the next dispatch', () => {
+describe('T-1589 qa3: the product-repo result is read fresh on every dispatch (no cache)', () => {
+  const cacheDir = () => path.join(home, 'run', 'dispatch-gate')
+  const poison = (body: string) => {
+    // what the removed cache would have read: any file under run/dispatch-gate/prod-repo
+    const d = path.join(cacheDir(), 'prod-repo')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, proj.replace(/\//g, '%')), body)
+  }
+
+  test('a config edit between dispatches is seen by the next one', () => {
     marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
     expect(gate(ctx('T-7'))).toBeNull()                 // bee shares code/: free
     setConfig((c) => { c.products[1].code = { dir: 'arc-code' } })
     expect(gate(ctx('T-7'))).toContain(`${BUSY} (T-9)`)  // bee now shares arc-code
+  })
+
+  test('re-pointed arc-code: the new repo is held, not a remembered one', () => {
+    marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
+    expect(gate(ctx('T-8'))).toBeNull()                 // home (code/) is free beside live arc
+    setConfig((c) => { c.code.dir = 'arc-code' })
+    expect(gate(ctx('T-8'))).toContain(`${BUSY} (T-9)`) // home now shares arc-code
+  })
+
+  test('a deleted code dir denies, never a remembered path', () => {
+    expect(gate(ctx('T-9'))).toBeNull()
+    fs.rmSync(path.join(proj, 'arc-code'), { recursive: true, force: true })
+    expect(gate(ctx('T-9'))).toContain(INPUTS)
+  })
+
+  test.each(['garbage', '', '--\n--\n', 'x\n--\nbogus\x1fpath\x1e'])('a planted cache body %j is ignored', (body) => {
+    marker('ag1', { ticket_id: 'T-9' }, ctx('T-9'))
+    poison(body)
+    expect(gate(ctx('T-8'))).toBeNull()
+    expect(gate(ctx('T-9'))).toContain(`${BUSY} (T-9)`)
+    setConfig((c) => { c.products[1].code = { dir: 'arc-code' } })
+    expect(gate(ctx('T-7'))).toContain(`${BUSY} (T-9)`)
+  })
+
+  test('no cache file is created, and an unwritable run dir prints nothing on stderr', () => {
+    expect(gate(ctx('T-8'))).toBeNull()
+    expect(gate(ctx('T-9'), 'prdt-developer')).toBeNull()
+    expect(fs.existsSync(path.join(cacheDir(), 'prod-repo'))).toBe(false)
+    expect(fs.readdirSync(home, { recursive: true }).map(String).some((f) => f.includes('prod-repo'))).toBe(false)
   })
 })
 
