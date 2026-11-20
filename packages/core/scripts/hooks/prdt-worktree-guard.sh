@@ -38,6 +38,10 @@
 #   code root == meta root) → the root itself, minus `docs/`, `.prdt/` and
 #   `tracks/` — the meta files a worker legitimately writes and the tracks
 #   that sit outside the checkout in the split layout.
+#   T-1609: plus each added product's own code repository (`products[].code.dir`,
+#   one per repo as the CLI's `product_code_repos` judges it, T-1529) — the
+#   worker's own worktree excepted, so a worktree that IS one product's checkout
+#   still cannot write another's.
 #
 # BASH (best effort — "the writes the hook can recognise"): a command is split
 #   into simple commands on `;` `&&` `||` `|` `&` and newlines (heredoc bodies
@@ -410,8 +414,8 @@ def resolve_checkout():
     except Exception:
         pass
     code_abs = os.path.realpath(os.path.join(root, code_dir)) if code_dir else root
-    if wt_abs == code_abs:
-        return None  # its "worktree" IS the shared checkout: nothing to guard
+    # its "worktree" IS the first product's checkout: that one is not guarded (`checkouts()`), an added
+    # product's own repository still is (T-1609)
     return wt_abs, code_abs, root, code_abs == root
 
 
@@ -471,6 +475,55 @@ def has_unresolved_ref(path):
     return path.startswith("$") or path.startswith("`")
 
 
+_COS = []
+
+
+def checkouts():
+    """T-1609: every guarded shared checkout, deepest first — the first product's `code_abs`, plus each added
+    product's own code repository when `.prdt/config.json` gives one a `code.dir`, read by the CLI's
+    `product_code_repos` (T-1529: one entry per repo — checkout · git common dir · deploy destination; a
+    `code.dir` the CLI refuses is left out). The worker's own worktree is never one of them. No added
+    `code.dir`, or no usable CLI → the first product's only (the CLI is not loaded then)."""
+    if _COS:
+        return _COS[0]
+    cos = [code_abs]
+    try:
+        with open(os.path.join(root, ".prdt", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f) or {}
+        ents = cfg.get("products" if "products" in cfg or "lines" not in cfg else "lines")
+        added = any(isinstance(e, dict) and isinstance(e.get("code"), dict) and e["code"].get("dir")
+                    for e in (ents if isinstance(ents, list) else []))
+    except Exception:
+        added = False
+    mod = _cli_module() if added else None
+    if mod is not None and callable(getattr(mod, "product_code_repos", None)):
+        try:
+            from pathlib import Path
+            for _p, c in mod.product_code_repos(Path(root)):
+                cos.append(os.path.realpath(str(c)))
+        except Exception:
+            pass
+    out = []
+    for c in sorted(dict.fromkeys(cos), key=len, reverse=True):
+        if not any(fold(c) == fold(x) for x in out) and fold(c) != fold(wt_abs):
+            out.append(c)
+    _COS.append(out)
+    return out
+
+
+def shared_co(rp):
+    """The guarded shared checkout real path `rp` sits in, else None (`rp` inside the worktree, or one of the
+    legacy layout's meta folders `docs/` `.prdt/` `tracks/`)."""
+    if under_ci(rp, wt_abs):
+        return None
+    for c in checkouts():
+        if under_ci(rp, c):
+            if c == root and any(under_ci(rp, os.path.join(root, x)) for x in ("docs", ".prdt", "tracks")):
+                return None
+            return c
+    return None
+
+
 def shared(path, base):
     """The realpath of `path` if it is a guarded shared-checkout path, else None."""
     if not guard_co or not isinstance(path, str) or not path:
@@ -483,11 +536,7 @@ def shared(path, base):
             return None
         path = os.path.join(base, path)
     rp = os.path.realpath(path)
-    if not under_ci(rp, code_abs) or under_ci(rp, wt_abs):
-        return None
-    if legacy and any(under_ci(rp, os.path.join(root, x)) for x in ("docs", ".prdt", "tracks")):
-        return None
-    return rp
+    return rp if shared_co(rp) else None
 
 
 # ── T-834: the track records ─────────────────────────────────────────────────
@@ -782,9 +831,10 @@ def deny_wiki(rp, how):
 
 
 def deny(rp, how):
-    rel = os.path.relpath(rp, code_abs)
+    co = shared_co(rp) or code_abs
+    rel = os.path.relpath(rp, co)
     msg = (f"prdt worktree guard (T-779): this worker was dispatched with [ctx].worktree {wt_abs}, "
-           f"so it cannot write the shared code checkout {code_abs} — denied {how}: {rp}. "
+           f"so it cannot write the shared code checkout {co} — denied {how}: {rp}. "
            f"Edit and test only inside your worktree; the same file there is {os.path.join(wt_abs, rel)}.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
@@ -2721,8 +2771,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     shipped_move_gate(mops[:-1], mops[-1], repo, "Bash git mv")
             if sub in GIT_MUT and repo and guard_co:
                 rp = os.path.realpath(repo)
-                if under_ci(rp, code_abs) and not under_ci(rp, wt_abs) and not (legacy and any(
-                        under_ci(rp, os.path.join(root, x)) for x in ("docs", ".prdt", "tracks"))):
+                if shared_co(rp):
                     deny(rp, f"Bash git {sub} in the shared checkout")
 
 

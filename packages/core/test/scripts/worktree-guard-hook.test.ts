@@ -327,6 +327,58 @@ describe.skipIf(!PY)('T-779 — legacy layout (code root == meta root)', () => {
  * [ctx].worktree — is denied a write there; the PO (main session, no
  * agent_type) and a sandbox PRDT_HOME are not.
  */
+describe.skipIf(!PY)('T-1609 — every product\'s code repository is a shared checkout', () => {
+  const CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
+  let codeB: string, wtB: string
+  const env = () => ({ ...process.env, PRDT_HOME: prdtHome, PRDT_BIN: CLI })
+  const git = (d: string) => spawnSync('git', ['init', '-q', d], { encoding: 'utf8' })
+
+  beforeEach(() => {
+    mk()
+    codeB = path.join(root, 'code-b')
+    wtB = path.join(root, 'tracks', 'T-9b')
+    for (const d of [path.join(root, 'docs', '_shared'), path.join(codeB, 'src'), wtB]) fs.mkdirSync(d, { recursive: true })
+    git(code)
+    git(codeB)
+    fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({
+      slug: 'p', code: { dir: 'code' }, products: [{ name: 'b', code: { dir: 'code-b' } }],
+    }))
+  })
+
+  test('an added product with its own repository: its checkout is denied, like the first product\'s', () => {
+    workerTranscript('agent-w', { slug: 's', dispatch_id: 'd-1', worktree: wt })
+    const why = denied(run({ tool: 'Write', input: { file_path: path.join(codeB, 'src', 'a.ts'), content: 'x' }, env: env() }))
+    expect(why).toContain(`shared code checkout ${codeB} `)
+    expect(why).toContain(path.join(wt, 'src', 'a.ts'))
+    expect(denied(run({ tool: 'Bash', input: { command: 'touch code-b/src/b.ts' }, env: env() }))).toContain(codeB)
+    expect(denied(run({ tool: 'Bash', input: { command: 'git -C code-b commit -m wip' }, env: env() }))).toContain(codeB)
+    expect(denied(run({ tool: 'Write', input: { file_path: path.join(code, 'src', 'a.ts'), content: 'x' }, env: env() })))
+      .toContain(`shared code checkout ${code} `)
+    expect(run({ tool: 'Write', input: { file_path: path.join(wt, 'src', 'a.ts'), content: 'x' }, env: env() })).toBe('')
+    expect(run({ tool: 'Bash', input: { command: 'cat code-b/src/a.ts' }, env: env() })).toBe('')
+  })
+
+  test('a worker whose worktree is the added product\'s own track: that checkout and the first product\'s are both guarded', () => {
+    workerTranscript('agent-w', { slug: 's', dispatch_id: 'd-1', worktree: wtB })
+    expect(denied(run({ tool: 'Edit', input: { file_path: path.join(codeB, 'src', 'a.ts') }, env: env() }))).toContain(wtB)
+    expect(denied(run({ tool: 'Edit', input: { file_path: path.join(code, 'src', 'a.ts') }, env: env() }))).toContain(wtB)
+    expect(run({ tool: 'Edit', input: { file_path: path.join(wtB, 'src', 'a.ts') }, env: env() })).toBe('')
+  })
+
+  test('a worker whose worktree IS the first product\'s checkout still cannot write the added product\'s', () => {
+    workerTranscript('agent-w', { slug: 's', dispatch_id: 'd-1', worktree: code })
+    expect(run({ tool: 'Edit', input: { file_path: path.join(code, 'src', 'a.ts') }, env: env() })).toBe('')
+    expect(denied(run({ tool: 'Edit', input: { file_path: path.join(codeB, 'src', 'a.ts') }, env: env() }))).toContain(codeB)
+  })
+
+  test('an added product without its own code.dir shares the first repository: nothing more is guarded', () => {
+    fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'p', code: { dir: 'code' }, products: [{ name: 'b' }] }))
+    workerTranscript('agent-w', { slug: 's', dispatch_id: 'd-1', worktree: wt })
+    expect(run({ tool: 'Write', input: { file_path: path.join(codeB, 'src', 'a.ts'), content: 'x' }, env: env() })).toBe('')
+    denied(run({ tool: 'Write', input: { file_path: path.join(code, 'src', 'a.ts'), content: 'x' }, env: env() }))
+  })
+})
+
 describe.skipIf(!PY)('T-834 — no worker writes the track records', () => {
   let tracks: string, rec: string
   beforeEach(() => {
