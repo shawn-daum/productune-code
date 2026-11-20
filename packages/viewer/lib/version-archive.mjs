@@ -20,12 +20,17 @@ export function prdRoundTitle(body) {
   return null
 }
 
-/** A release section's one-line summary: its first text line (a heading or list marker skipped, `**…**` unwrapped); null when none. */
+/** A line that only labels a section (`1. 요약` · `요약` · `**2) Fixed**`): an optional number, then one word. */
+const SECTION_LABEL = /^(?:\d+[.)]\s*)?[^\s]{1,12}$/
+
+/** A release section's one-line summary: its first content line (headings and section-label lines skipped, list marker dropped, `**…**` unwrapped); null when none. */
 export function releaseSummaryLine(body) {
   for (const raw of String(body ?? '').split('\n')) {
     const line = raw.trim()
     if (!line || /^#/.test(line)) continue
-    return line.replace(/^[-*]\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1').trim() || null
+    const text = line.replace(/^[-*]\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1').trim()
+    if (!text || SECTION_LABEL.test(text)) continue
+    return text
   }
   return null
 }

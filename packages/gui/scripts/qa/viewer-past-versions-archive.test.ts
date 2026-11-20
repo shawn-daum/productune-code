@@ -74,6 +74,12 @@ describe('T-1612 archive facts (pure)', () => {
     expect(releaseSummaryLine('\n**Bold line.**\n\n### Fixed\n')).toBe('Bold line.')
     expect(releaseSummaryLine('Plain line.\n')).toBe('Plain line.')
     expect(releaseSummaryLine('### Fixed\n')).toBe(null)
+  })
+  it('skips a section-label line (productune RELEASES shape) and takes the next content line', () => {
+    const productune = '1. 요약\n\n- 1-1 재생 근거 검사: 규율 문구를 고친 티켓은 재생 근거 없이 닫을 수 없어요\n- 1-2 기본 레인: …\n\n2. 재생 근거 검사\n'
+    expect(releaseSummaryLine(productune)).toBe('1-1 재생 근거 검사: 규율 문구를 고친 티켓은 재생 근거 없이 닫을 수 없어요')
+    expect(releaseSummaryLine('요약\n\n**Real line.**\n')).toBe('Real line.')
+    expect(releaseSummaryLine('1. 요약\n\n2) Fixed\n')).toBe(null)
     expect(releaseDateOf({ title: '2026-11-19', date: '' })).toBe('2026-11-19')
   })
   it('ship date = RELEASES date, else tag date, else null', () => {
@@ -84,9 +90,9 @@ describe('T-1612 archive facts (pure)', () => {
   })
   it('summary = PRD title, else RELEASES line', () => {
     const closed = [{ name: 'v1.md', body: '## v1 — T\n' }, { name: 'v2.md', body: 'no PRD section\n' }]
-    const meta = { releases: [{ version: 'v2', title: '', date: '', body: '**R2**' }], tags: {} }
+    const meta = { releases: [{ version: 'v2', title: '', date: '', body: '**Release two.**' }], tags: {} }
     expect(versionSummary('v1', { closed, meta })).toEqual({ text: 'T', prdSection: true })
-    expect(versionSummary('v2', { closed, meta })).toEqual({ text: 'R2', prdSection: false })
+    expect(versionSummary('v2', { closed, meta })).toEqual({ text: 'Release two.', prdSection: false })
     expect(versionSummary('v9', { closed, meta })).toEqual({ text: null, prdSection: false })
   })
 })
