@@ -1409,12 +1409,47 @@ PROJ_ROOT="$(cd -P -- "$DIR" 2>/dev/null && pwd)"
 CODE_ABS="$PROJ_ROOT"
 CODE_REL=""          # T-814: code.dir relative to the project ("" = the code checkout IS the project root)
 META_ALLOW="[]"      # T-814: config.json `meta.allowlist` — what counts as a meta document
+# T-1589 (diagnosis v1.17 multi-product-po §3.4 D1): a dispatch with no `[ctx].worktree` works in the
+# code checkout of its TICKET's product, not always the first product's. PROD_CO = {added product: its
+# own code checkout} for each `products[]` entry (pre-v1.14 `lines`) whose `code.dir` is a usable
+# relative folder other than the first product's — an added product without one shares `code`
+# (T-1528). TICKET_CO = {ticket id: that checkout} for every ticket file under such a product's
+# `docs/<product>/tickets/` (the product read from the ticket folder; an id found under two products
+# is left out — the CLI refuses it, T-1529). WANT_PROD = the product folder of THIS dispatch's ticket
+# file (the T-1599 lookup above, already narrowed by `[ctx].prd_path`). All three empty in a
+# one-product project, so the rule below is the pre-T-1589 one there; no ticket file is read then.
+PROD_CO="{}"; TICKET_CO="{}"; WANT_PROD=""
 if [ -n "$WANT_PERSONA" ]; then
-  CFG2="$(jq -r '((.code.dir // "") | strings), ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson)' "$DIR/.prdt/config.json" 2>/dev/null)"
+  CFG2="$(jq -r --arg root "$PROJ_ROOT" '((.code.dir // "") | if type == "string" then . else "" end),
+    ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson),
+    (((.code.dir // "") | if type == "string" then gsub("^\\s+|\\s+$"; "") | sub("/+$"; "") else "" end) as $c0
+     | ((if has("products") or (has("lines") | not) then .products else .lines end) // []) as $e
+     | [($e | if type == "array" then .[] else empty end)
+        | select(type == "object" and ((.name // null) | type) == "string" and (.name | test("^[a-z0-9]+(-[a-z0-9]+)*$"))
+                 and ((.code // null) | type) == "object" and ((.code.dir // null) | type) == "string")
+        | {n: .name, d: (.code.dir | gsub("^\\s+|\\s+$"; "") | sub("/+$"; ""))}
+        | select(.d != "" and .d != $c0 and (.d | startswith("/") | not) and (.d | contains("..") | not))
+        | {(.n): ($root + "/" + .d)}] | add // {} | tojson)' "$DIR/.prdt/config.json" 2>/dev/null)"
   CODE_DIR="${CFG2%%$'\n'*}"
-  [ "$CODE_DIR" = "$CFG2" ] || META_ALLOW="${CFG2#*$'\n'}"
+  CFG2_REST="${CFG2#*$'\n'}"; [ "$CFG2_REST" = "$CFG2" ] && CFG2_REST=""
+  [ -n "$CFG2_REST" ] && META_ALLOW="${CFG2_REST%%$'\n'*}"
+  case "$CFG2_REST" in *$'\n'*) PROD_CO="${CFG2_REST#*$'\n'}" ;; esac
   case "$META_ALLOW" in '['*']') ;; *) META_ALLOW="[]" ;; esac
+  case "$PROD_CO" in '{'*'}') ;; *) PROD_CO="{}" ;; esac
   case "$CODE_DIR" in ""|/*|*..*) ;; *) CODE_REL="${CODE_DIR%/}"; CODE_ABS="$PROJ_ROOT/$CODE_REL" ;; esac
+  if [ "$PROD_CO" != "{}" ] && [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ]; then
+    TICKET_CO="$(find "$DIR"/docs/*/tickets -type f -name 'T-*.md' 2>/dev/null \
+      | jq -R -s -c --arg docs "$DIR/docs/" --argjson pc "$PROD_CO" '
+          [split("\n")[] | select(startswith($docs)) | .[($docs | length):] | split("/") as $s
+           | select(($s | length) >= 3 and ($s[0] | test("^[a-z0-9]+(-[a-z0-9]+)*$")))
+           | ($s[-1] | try capture("^(?<id>T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+)(?:-[^/]*)?\\.md$").id catch null) as $id
+           | select($id != null) | {id: $id, p: $s[0]}]
+          | group_by(.id) | map(select((map(.p) | unique | length) == 1) | {(.[0].id): .[0].p}) | add // {}
+          | with_entries(select($pc[.value] != null) | .value = $pc[.value])' 2>/dev/null)"
+    case "$TICKET_CO" in '{'*'}') ;; *) TICKET_CO="{}" ;; esac
+    case "${T_HITS:-}" in ''|*$'\n'*) ;; "$DIR/docs/"*/tickets/*)
+      WANT_PROD="${T_HITS#"$DIR/docs/"}"; WANT_PROD="${WANT_PROD%%/*}" ;; esac
+  fi
 fi
 
 CAPSF="$PRDT_ROOT/dispatch-caps.json"
@@ -1502,6 +1537,9 @@ def norm_co($root; $code_abs):
   if . == "" then "" elif . == "code" then "code"
   else ((if startswith("/") then . else $root + "/" + . end) | sub("/+$"; "")) as $a
     | if $a == $code_abs then "code" else $a end end;
+# T-1589: a dispatch with no `[ctx].worktree` (raw checkout `code`) sits in the code checkout of its
+# ticket's product — `$ticket_co[<ticket>]` (an added product with its own `code.dir`), else `code`.
+def co_of($t): if . == "code" then ($ticket_co[$t] // "code") else . end;
 def num: try (tonumber | select(. >= 0)) catch null;
 # T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
 # names only meta documents occupies no code checkout (v1.11: a meta-only QA
@@ -1568,17 +1606,18 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
        # an unconfirmed marker be re-keyed onto the model of the dispatch its
        # OWN worker (never its stale marker) claims, below.
        | ($base | map(select(.did != "")) | map({(.did): .model}) | add // {}) as $did_model
-       | ($base | map(if .pc then . + {tier_model: .model} else
+       | ($base | map(if .pc then . + {tier_model: .model, cot: .ticket} else
              ((try ($first[.t] // "" | fromjson | .message.content
                     | (if type == "array" then (map(select(type == "object" and .type == "text") | .text) | first) else . end)
                     | strings | split("\n") | map(select(startswith("[ctx] {"))) | first
                     | .[6:] | fromjson | select(type == "object")) catch null) // null) as $wc
-             | if $wc == null then . + {co: "", ticket: "", tier_model: null}
+             | if $wc == null then . + {co: "", ticket: "", tier_model: null, cot: ""}
                else (($wc.dispatch_id // "") | tostring) as $wd
                  | ($wd != "" and $wd == .did) as $ok
                  | . + {pc: $ok,
                         co: (($wc.worktree // "") | if type == "string" and (gsub("^\\s+|\\s+$"; "") != "") then gsub("^\\s+|\\s+$"; "") else "code" end),
                         ticket: (if $ok then .ticket else "" end),
+                        cot: (($wc.ticket // "") | if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end),
                         tier_model: (if $ok then .model elif $wd != "" then ($did_model[$wd] // null) else null end)} end end))
        # T-814: a live `qa` marker whose OWN worker prompt names only meta
        # documents holds no checkout; no readable prompt yet = counted as before.
@@ -1676,9 +1715,9 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | ([$prio_wait[] as $w | ($prio_names | index($w)) as $i | select($i != null) | {k: $i, t: "\($w) (priority \($i + 1))"}] | sort_by(.k) | map(.t)) as $prio_next
 | ($want_persona == "qa" and (($want_files | try fromjson catch null) | meta_only($proj_root; $code_rel; $allow))) as $self_meta
 | (if $want_persona == "" or $self_meta or $live_cands == null then [] else
-     (if $want_co == "" then "code" else ($want_co | norm_co($proj_root; $code_abs)) end) as $mine
+     (if $want_co == "" then ($prod_co[$want_prod] // "code") else $want_co end | norm_co($proj_root; $code_abs)) as $mine
      | $live_cands | map(select(.live and (.persona == "developer" or .persona == "qa")
-         and .root == $proj_root and .co != "" and (.co | norm_co($proj_root; $code_abs)) == $mine))
+         and .root == $proj_root and .co != "" and ((.cot // "") as $t | .co | co_of($t) | norm_co($proj_root; $code_abs)) == $mine))
    end) as $co_hits
 | (if ($co_hits | length) == 0 then "" else
      ($co_hits | first) as $h
@@ -1718,6 +1757,7 @@ RES="$(jq -rn \
   --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
   --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --argjson allow "$META_ALLOW" \
+  --argjson prod_co "$PROD_CO" --argjson ticket_co "$TICKET_CO" --arg want_prod "$WANT_PROD" \
   --argjson prio_names "$PRIO_NAMES" --argjson prio_run "$PRIO_RUN" --argjson prio_wait "$PRIO_WAIT" \
   --arg prio_me "$PRIO_ME" --arg prio_me_name "${PRIO_ME:-$(prio_label "${PROJ_ROOT##*/}")}" \
   --arg txt_held "$PRIO_TXT_HELD" --arg txt_claimed "$PRIO_TXT_CLAIMED" --arg txt_after "$PRIO_TXT_AFTER" \
