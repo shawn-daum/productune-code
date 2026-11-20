@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prdt — idle lane check (T-1272; the 자투리 lane too, T-1607).
+# prdt — idle lane check (T-1272; the 자투리 lane too, T-1607; per product, T-1590).
 # Registered on PostToolUse and Stop, both matcher-less. Acts for the PO only
 # (`agent_type` == `prdt-po`); every other event — a worker, a plain session —
 # exits silently.
@@ -22,7 +22,9 @@
 # WHAT IT DOES. It reads the lanes `prdt schedule` computes (`prdt_lanes.
 # compute_schedule`, imported — never re-derived) for every product in stage
 # `build`, and blocks the stop ONCE when a GATE lane (a 합격선 row) or the 자투리
-# lane (T-1607 — never the 기본 bucket, never 레인 미배정 tickets) is IDLE:
+# lane (T-1607 — never 레인 미배정 tickets) is IDLE; T-1590: in a project of two or more
+# products, a product's 기본 lane too (no 합격선 row — `prdt_lanes.lane_check_name`, named
+# `<product> <version> 기본`; a single-product project's 기본 lane never counts):
 #   - linked, not finished, nothing in flight (`working` empty), a `ready` row
 #     owned by a worker (designer · developer · qa — T-1381: a `po` row has no
 #     worker to dispatch);
@@ -100,8 +102,8 @@ LANE_CHECK_REASON = (
 # T-1607: a ready row held for a file overlap: (row id, the running ticket it is held behind).
 OVERLAP_NOTE = "%s (file overlap with %s)"
 LIST_CAP = 5
-# T-1607: the cached idle lanes' shape — a cache written by an older hook is recomputed.
-CACHE_VER = 2
+# T-1607: the cached idle lanes' shape — a cache written by an older hook is recomputed (T-1590: 기본 lanes too).
+CACHE_VER = 3
 RUN_BUDGET_S = 5
 WAIT_RE = re.compile(r"(?:^|[\s/])prdt\s+dispatch(?:\s+--?[\w-]+(?:[= ]\S+)?)*\s+wait(?:\s|$)")
 
@@ -249,16 +251,18 @@ def compute_idle_lanes(pl, root):
     st = pl.read_json(os.path.join(root, ".prdt", "po-state.json")) or {}
     tickets = pl._schedule_tickets(root)
     out = []
-    for line in pl.gate_lines(root):
+    lines = pl.gate_lines(root)
+    for line in lines:
         if pl.line_state(st, line)[0] != "build":
             continue
         s = pl.compute_schedule(root, tickets=tickets, line=line)
         order = [r["id"] for r in s.get("rows") or []]
         state = {r["id"]: r["state"] for r in s.get("rows") or []}
         for ln in s.get("lanes") or []:
-            # T-1607: the 자투리 lane counts like a gate lane; the 기본 bucket (besteffort + default) never
-            if (ln.get("besteffort") and ln.get("name") != pl.LANE_BESTEFFORT_NAME) or ln.get("default") \
-                    or not ln.get("linked") or ln.get("finished"):
+            # T-1607: the 자투리 lane counts like a gate lane. T-1590: the 기본 lane (a product with no
+            # 합격선 row) counts in a project of two or more products, as `<product> <version> 기본`.
+            name = pl.lane_check_name(s, ln, len(lines) > 1)
+            if not name or not ln.get("linked") or ln.get("finished"):
                 continue
             if ln.get("working"):
                 continue
@@ -273,7 +277,7 @@ def compute_idle_lanes(pl, root):
             if head is not None and state.get(head) == "waiting-user":
                 continue
             # members with their status: open_track_tickets counts only open ones (T-1373)
-            out.append((ln["name"], ready, {t: tickets[t][0]["status"] for t in members if t in tickets}))
+            out.append((name, ready, {t: tickets[t][0]["status"] for t in members if t in tickets}))
     return out
 
 
