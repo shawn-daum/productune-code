@@ -14589,6 +14589,13 @@ def bundle_record_warnings(trows):
             if b not in holders:
                 warns.append(f"bundles: bundle record {safe_label(b)} is in no lane record's `bundles:` — "
                              f"it is drawn as its own lane after the last one")
+        # T-1580: a lane record that keeps no bundle record (`bundles: []`, only skipped ids, or only
+        # bundles an earlier lane record keeps) draws no lane — named, so the gap in lane order is never silent
+        for lr in lane_recs:
+            if not any(b in bundles and holders[b][0] == lr["id"] for b in lr["bundles"]):
+                warns.append(f"bundles: {safe_label(lr['id'])} holds no bundle record of {safe_label(str(v))} — "
+                             f"it draws no lane, and the lanes after it are numbered without it; "
+                             f"list its bundles or drop it")
     return warns
 
 
