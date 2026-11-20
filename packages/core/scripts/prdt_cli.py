@@ -9595,9 +9595,9 @@ def _resolve_prdt_repo():
 
 
 def _run_pull_install(repo, *, pull=True, target_sha=None):
-    """Re-run `<repo>/scripts/install.sh` — the actual mechanics both
-    `cmd_update`'s own prompt AND the run-time nudge (`maybe_prompt_update`)
-    need once THEIR OWN choice is "update". T-749b: pulled out of `cmd_update`
+    """Re-run `<repo>/scripts/install.sh` — the mechanics `cmd_update` needs once
+    its choice is "update" (the run-time nudge that also called this is gone,
+    T-1614). T-749b: pulled out of `cmd_update`
     so the nudge never calls `cmd_update(None)` again after already asking —
     that re-entry re-ran the whole version check and rendered the box +
     question a SECOND time (QA grill finding #1). Exits the process on any
@@ -9791,7 +9791,7 @@ def cmd_update(_args):
     choice = _prompt_update_choice(m, installed or "?", new_version, sections)
     if choice == "skip":
         # T-1231: "skip — don't ask again today" must hold: stamp the same daily
-        # slot the run-time nudge spends, so today's next prdt run stays quiet.
+        # slot the background check spends (T-1614), so today's start starts none.
         st = read_json(_update_state_path()) or {}
         st["last_check"] = _local_day()
         st["last_check_basis"] = "local"
@@ -9806,34 +9806,40 @@ def cmd_update(_args):
     print(msg(m, "update.done", old=installed or "?", new=_strip_control_chars(new_version)))
 
 
-# ── update-on-run (T-393 · 1일 1회 interactive update nudge) ──────────────────
-# Fires BEFORE any subcommand (main): once-a-day it compares the installed code
-# clone's local HEAD to `origin/<branch>` and, when the remote is STRICTLY ahead
-# (T-456: fast-forwardable — a clone that is ahead or diverged is NOT an update)
-# AND the remote advertises a version above the installed one, shows the same
-# version+notes box `cmd_update` shows and asks the same plain `1`/`2` number
-# prompt (`_prompt_update_choice`, T-749). CI degrades to silence before any
-# network call; a non-tty run (hook / pipe) returns before any state read or
-# network call (T-1100) — it never prompts, installs, or consumes the day's
-# slot, which a failed/offline check leaves unspent too. Non-blocking by
-# construction (doctrine #5). Design SoT:
-# docs/tickets/v1.4/T-393.md (original UX flow) · docs/tickets/v1.11/T-749.md
-# (version+notes box, plain-number choice).
-#   · state: ~/.prdt/update-state.json = {last_check(local date, last_check_basis="local")}.
-#   · pending version + RN box come from <codeRoot>/docs/RELEASES.md (T-394 parse
-#     contract: section = ^## , version = first token after '## ' = git tag verbatim).
-#   · update now → cmd_update (pull --ff-only + install.sh) → os.execv re-runs the
-#     ORIGINAL invocation on the freshly-copied code (the PATH `prdt` is a COPY that
-#     install.sh refreshes, so re-exec is what loads the new code — this process is stale).
+# ── update check (T-393 → T-1614: once a day, detached, cache only) ──────────
+# T-1614 (T-1447 option C, user-confirmed 2026-11-20): `prdt` start no longer
+# ASKS. The start-time prompt sat right before Claude Code took the screen
+# (T-957), so whatever it printed was covered at once and a skipped check said
+# nothing at all (T-1447 reproduced four silent skip paths). Now:
+#   · start (`maybe_start_update_check`, from main()): a tty run whose daily check
+#     is due starts ONE detached `prdt _update-check` and goes on — no network, no
+#     git, no output, no state write in the foreground. CI / non-tty (hook, pipe)
+#     runs start nothing (T-1100 boundary kept).
+#   · the detached check (`run_update_check`) writes the cache below. A good
+#     verdict spends the day; `norepo` / `failed` leave it unspent so the next tty
+#     start retries (design table ④ "다음 시작에 다시 시도").
+#   · install only through `prdt update` (design ②-a); readers of the cache are
+#     the statusline (T-1615) and the session-end line (T-1616) via `update_notice`.
 #
-# T-749 dropped the gum/fzf arrow-select this used to call for the choice.
-# Reproduced (2026-09-28, ticket `outcome`): gum/fzf choose starts with the
-# FIRST option pre-highlighted, and pressing a single bare Enter — no arrow
-# keys, no navigation — confirms whatever sits there. The old 3-way list put
-# "update now" first, so a reflexive Enter (typed for the ORIGINAL command this
-# nudge interrupted) silently installed: a menu technically rendered, but
-# nothing about it required the user to have read or chosen anything. A typed
-# digit (`1`/`2`) has no default to fall into — a bare Enter re-prompts.
+# UPDATE_STATE_SHAPE — `~/.prdt/update-state.json` (tooling-owned,
+# contracts/runtime-writes), the contract T-1615 · T-1616 read:
+#   last_check        "YYYY-MM-DD"  local day of the last check that reached a
+#                                   verdict (= last good check; `cmd_update`'s skip
+#                                   stamps it too). Throttle key.
+#   last_check_basis  "local"       (absent = legacy UTC date, judged by mtime, T-927)
+#   last_result       "ok" | "norepo" | "failed"   outcome of the LAST attempt
+#                                   (absent = written before T-1614)
+#   last_ok_at        local ISO 8601 time of the last good check, e.g.
+#                                   "2026-11-20T17:05:12+09:00" (absent = none yet)
+#   known_update      {"new": "<version>"}  present only while the last good check
+#                                   saw a newer release; kept through norepo / failed.
+#                                   Control bytes already stripped.
+# What a surface shows from it: `update_notice` (table ④ mapping, tested in
+# test/scripts/prdt-update-check-background.test.ts).
+#   · pending version comes from REMOTE <codeRoot>/docs/RELEASES.md (T-393/T-749,
+#     section = ^## , version = first token after '## ').
+
+UPDATE_CHECK_STALE_DAYS = 3   # design ④: a failed check is shown once the last good one is older (proposed value)
 
 def prdt_repo_dir():
     """PRDT_REPO (=<clone>/packages/core) from ~/.prdt/prdt.env, or None."""
@@ -10388,7 +10394,7 @@ def _strip_control_chars(s):
 
 
 def _render_update_notes(m, installed, new_version, sections, numbered=True):
-    """The version+notes box both `cmd_update` and the run-time nudge show
+    """The version+notes box `cmd_update` shows (the run-time nudge is gone, T-1614)
     (T-749). Rules-only frame (no right border) — sidesteps CJK double-width
     misalignment that a boxed layout would get wrong; each section's own body
     prints under its own `## <version> — <title>` header, verbatim, newest
@@ -10652,32 +10658,22 @@ def _nudge_known_update_to_stderr():
         return
 
 
-def maybe_prompt_update(cmd):
-    """T-393 entry — called from main() before dispatch. CI degrades to silence
-    before any network call. A non-tty run (hook / piped / no controlling
-    terminal) returns before any state read or network call (T-1100): it never
-    prompts, never installs, and never consumes the day's slot. See the T-749
-    design-comment block above this section for the reproduced defect the
-    plain-number prompt (`_prompt_update_choice`) replaces."""
-    if cmd in ("update", "preflight"):                  # never self-check the updater;
-        return                                          # `preflight` emits machine-read JSON on stdout
+def maybe_start_update_check(cmd):
+    """T-1614 start step — called from main() before dispatch. Never prompts, never
+    prints, never touches the network or git and never writes state: when today's
+    check is due it spawns one detached `prdt _update-check` (run_update_check) and
+    returns. CI and non-tty runs (hook / pipe) spawn nothing (T-1100); a run piped
+    inside the user's terminal still gets the cached one-line notice on stderr."""
+    if cmd in ("update", "preflight", "_update-check"):   # the updater checks itself; preflight's stdout is JSON
+        return
     if os.environ.get("CI"):
         return
-    # T-1100: only a run that could actually prompt (stdin AND stdout a tty) checks
-    # at all. A hook / pipe / no-tty run used to consume the day's slot (and print a
-    # line nobody read) before the user ever saw a prompt; now it returns before any
-    # state read or network call, so it can neither consume the slot nor cost a
-    # hook the 2s ls-remote.
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        # T-1100 (PO): a run piped inside the user's terminal (`prdt … | less`:
-        # stdout not a tty, stderr one) keeps the T-749 signal — but only from the
-        # cached state: no network call, no state write, slot not spent. A hook
-        # (stderr not a tty) stays silent.
+        # T-1100 (PO): `prdt … | less` (stdout a pipe, stderr a tty) keeps the cached
+        # signal — no network call, no state write. A hook (stderr not a tty) stays silent.
         if not sys.stdout.isatty() and sys.stderr.isatty():
             _nudge_known_update_to_stderr()
         return
-    # throttle — at most one check per local calendar day (T-927)
-    today = _local_day()
     state = read_json(_update_state_path()) or {}
     try:
         mtime = _update_state_path().stat().st_mtime
@@ -10685,67 +10681,92 @@ def maybe_prompt_update(cmd):
         mtime = None
     if not _update_check_due(state, mtime):
         return
-    repo = prdt_repo_dir()
-    if repo is None:
-        return
-    code_root = git_toplevel(repo)                      # <clone>/packages/core → <clone> (T-394 anchor)
-    if code_root is None:
+    try:
+        # T-1352: stdin=DEVNULL — a detached child holding the user's tty can reset its
+        # termios under the Claude Code session `prdt` is about to start.
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "_update-check"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
         return
 
-    def consume_slot(known=None):
-        # T-1100: the slot is spent only once the check reached a verdict (or the
-        # prompt is about to be shown) — never up front, so a failed / offline /
-        # timed-out check lets a later tty run the same day retry. Still written
-        # before the install re-exec so that re-exec cannot loop.
-        state["last_check"] = today
+
+def run_update_check():
+    """T-1614: the once-a-day check itself (`prdt _update-check`, detached). Writes
+    UPDATE_STATE_SHAPE; prints nothing, installs nothing. T-1447's four skip reasons
+    map as design table ④: already checked today → not started at all (the cache
+    keeps saying what it knew); repo path missing → `norepo`; no newer release →
+    `ok` without `known_update`; check failed (offline / timeout) → `failed`."""
+    repo = prdt_repo_dir()
+    code_root = git_toplevel(repo) if repo else None    # <clone>/packages/core → <clone> (T-394 anchor)
+    if code_root is None:
+        return _record_update_check("norepo")
+    ahead = remote_ahead(code_root)                     # ls-remote + ancestry gate (T-456)
+    if ahead is None:
+        return _record_update_check("failed")
+    new = None
+    if ahead:
+        installed, _ = releases_local(code_root)
+        new_version, _ = releases_pending_between(code_root, installed)   # REMOTE RELEASES (T-393)
+        if new_version and _newer_version(new_version, installed):        # T-456: never an equal-or-lower
+            new = _strip_control_chars(new_version)
+    return _record_update_check("ok", new)
+
+
+def _record_update_check(result, new=None):
+    """Merge one check outcome into the cache, re-read at write time so a concurrent
+    `prdt update` write is not undone. Only `ok` spends the day and touches
+    `last_ok_at` / `known_update`."""
+    state = read_json(_update_state_path()) or {}
+    state["last_result"] = result
+    if result == "ok":
+        state["last_check"] = _local_day()
         state["last_check_basis"] = "local"
-        if known:
-            state["known_update"] = {"new": known}      # read back by piped-in-terminal runs
+        state["last_ok_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        if new:
+            state["known_update"] = {"new": new}
         else:
             state.pop("known_update", None)
-        _write_update_state(state)
+    _write_update_state(state)
 
-    ahead = remote_ahead(code_root)                     # ls-remote + ancestry gate (network, 2s)
-    if ahead is None:                                   # offline / timeout / no remote → slot stays, a later run retries
-        return
-    if not ahead:                                       # equal / local ahead / diverged → a real verdict, slot spent
-        consume_slot()
-        return
-    installed, _ = releases_local(code_root)
-    new_version, sections = releases_pending_between(code_root, installed)  # REMOTE RELEASES via fetch+show (T-393)
-    if not new_version:                                 # no qualifying section / fetch failed → silent degrade, slot stays
-        return
-    if not _newer_version(new_version, installed):
-        consume_slot()
-        return                                          # T-456: never advertise an equal-or-lower version
-    # T-749c: captured NOW, before the prompt — the same `origin/<branch>` sha
-    # the version/notes above came from. A capture failure degrades silently,
-    # same as every other network gate here.
-    target_sha = _remote_target_sha(code_root)
-    if not target_sha:
-        return
-    m = load_messages()
-    consume_slot(new_version)                           # the prompt is shown from here on
-    choice = _prompt_update_choice(m, installed or "?", new_version, sections)
-    if choice == "update":
-        # T-749b: NEVER re-enter `cmd_update(None)` here — that re-ran the whole
-        # version check and rendered this same box + question a SECOND time
-        # (QA grill finding #1). The choice was already made above; only the
-        # pull+install mechanics are still needed.
-        _run_pull_install(repo, target_sha=target_sha)   # may sys.exit on failure; never `@{upstream}`
-        # T-785 F4: same REMOTE-derived `new_version` this box already showed
-        # stripped — the final confirmation line printed it a second time,
-        # unstripped, until this grep sweep caught it.
-        print(msg(m, "update.done", old=installed or "?", new=_strip_control_chars(new_version)))
-        try:                                              # re-exec original invocation on the freshly-copied code
-            os.execv(sys.executable, [sys.executable, *sys.argv])
-        except OSError:
-            return                                        # exec failed → fall through on stale code
-    elif choice == "skip":
-        print(msg(m, "update.skip.runtime"))
-    # choice == "cancel" (Ctrl-C): `_prompt_update_choice` already printed the
-    # one catalog line for it — nothing more to print, nothing installed.
-    # fall through to the original command
+
+def cmd_update_check(_args):
+    run_update_check()
+
+
+def update_notice(state, today=None, installed=None):
+    """T-1614: what the statusline / session-end line show from UPDATE_STATE_SHAPE
+    (design table ④), or None for nothing:
+      {"kind": "norepo"}                     repo path missing (can neither check nor install)
+      {"kind": "new", "new": "<version>"}    a newer release is known (and, when `installed`
+                                             is given, still above it)
+      {"kind": "failed", "last_ok": "YYYY-MM-DD" | None}
+                                             the last check failed and the last good one is
+                                             more than UPDATE_CHECK_STALE_DAYS days old (or none)
+    `today`: "YYYY-MM-DD" (default: local today)."""
+    if not isinstance(state, dict):
+        return None
+    result = state.get("last_result")
+    if result == "norepo":
+        return {"kind": "norepo"}
+    known = state.get("known_update")
+    new = known.get("new") if isinstance(known, dict) else None
+    if isinstance(new, str) and new and (not installed or _newer_version(new, installed)):
+        return {"kind": "new", "new": _strip_control_chars(new)}
+    if result != "failed":
+        return None
+    ok_at = state.get("last_ok_at")
+    last_ok = ok_at[:10] if isinstance(ok_at, str) and ok_at else None
+    if last_ok is None and isinstance(state.get("last_check"), str):
+        last_ok = state["last_check"]                   # pre-T-1614 state: last_check = last good day
+    try:
+        age = (datetime.strptime(today or _local_day(), "%Y-%m-%d")
+               - datetime.strptime(last_ok, "%Y-%m-%d")).days if last_ok else None
+    except ValueError:
+        age, last_ok = None, None
+    if age is not None and age <= UPDATE_CHECK_STALE_DAYS:
+        return None
+    return {"kind": "failed", "last_ok": last_ok}
 
 
 # ── meta backup tick (T-504 · stage boundary + once daily, detached) ─────────
@@ -25953,7 +25974,7 @@ def installed_prdt_version():
         for line in (prdt_home() / "prdt.env").read_text(encoding="utf-8").splitlines():
             if line.startswith("PRDT_REPO="):
                 # install.sh writes `<clone>/packages/core` — resolve to the clone
-                # root (as maybe_prompt_update does); a clone-root value passes through.
+                # root (as run_update_check does); a clone-root value passes through.
                 repo = line.split("=", 1)[1].strip()
                 roots.append(Path(git_toplevel(repo) or repo))
     except OSError:
@@ -26756,6 +26777,9 @@ def main():
                         help=argparse.SUPPRESS)  # install.sh's own seam (T-601), not a user command
     p.add_argument("label", choices=sorted(SHARED_DERIVED_STATE_WRITERS))
     p.set_defaults(fn=cmd_shared_state_guard)
+    p = sub.add_parser("_update-check",
+                        help=argparse.SUPPRESS)  # T-1614: the detached once-a-day update check, not a user command
+    p.set_defaults(fn=cmd_update_check)
     p = sub.add_parser("viewer", help="regenerate this project's static viewer and print a link per TARGET "
                                       "(ticket id or document path) that opens it at that item — an .html/image "
                                       "the viewer only summarizes links to the file itself; never opens anything "
@@ -27133,6 +27157,8 @@ def main():
     hook_call = hook_call or args.cmd == "wordlist"
     # T-1552: `moment mark` is a hook's own call on a moment's first arrival.
     hook_call = hook_call or args.cmd == "moment"
+    # T-1614: the detached update check is tooling's own background call.
+    hook_call = hook_call or args.cmd == "_update-check"
     # T-785 F3 / code review #1: the update nudge must be a full no-op — no
     # daily-slot write, no network check, same as `hook_call` above — from any
     # call a hook shells out to (the auto-open hook's own `prdt viewer
@@ -27154,7 +27180,7 @@ def main():
         or (args.cmd == "env" and getattr(args, "action", None) in ("set", "run"))
     )
     if not skip_update_nudge:
-        maybe_prompt_update(args.cmd)  # T-393: 1일 1회 interactive update nudge (silent on every degrade path)
+        maybe_start_update_check(args.cmd)  # T-1614: due → one detached check; never prompts, never waits
     # T-983: `viewer --ensure` also skips the backup tick — the PO SessionStart
     # hook that spawns it already ran that tick in the same start.
     if not hook_call and not (args.cmd == "viewer" and getattr(args, "ensure", False)):

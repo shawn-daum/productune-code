@@ -283,7 +283,10 @@ describe.skipIf(!PYTHON3)('T-749 · releases_pending_between — notes for every
   })
 })
 
-describe.skipIf(!PYTHON3)('T-456/T-749 · maybe_prompt_update end to end (fake HOME, no gum needed)', () => {
+// T-1614: the start-time prompt is gone (prdt-update-check-background.test.ts covers the
+// detached check and its cache). The prompt itself lives on in `prdt update`: its number-path
+// edge cases (T-749 / T-749b) are driven through `cmd_update` here.
+describe.skipIf(!PYTHON3)('T-749 · the update prompt (cmd_update, number path: tty shim without a real tty)', () => {
   const fakeHome = (clone: string): string => {
     const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
     fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
@@ -291,332 +294,7 @@ describe.skipIf(!PYTHON3)('T-456/T-749 · maybe_prompt_update end to end (fake H
     return home
   }
   const stateOf = (home: string) => path.join(home, '.prdt', 'update-state.json')
-  /** One maybe_prompt_update call against `home`; `tty` shims isatty() on both streams, else plain pipes. */
-  function driveNudge(home: string, o: { tty: boolean; answer?: string; errTty?: boolean }): { stdout: string; stderr: string } {
-    const shim = o.tty ? `
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO(${JSON.stringify(o.answer ?? '')}))
-sys.stdout = Tty(sys.stdout)
-` : o.errTty ? `
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stderr = Tty(sys.stderr)
-` : ''
-    const script = `
-import importlib.util, importlib.machinery, sys, io
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-${shim}
-m.maybe_prompt_update("status")
-`
-    const r = spawnSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '' },
-    })
-    return { stdout: r.stdout, stderr: r.stderr }
-  }
-
-  /**
-   * Drive the real entry point against a fixture clone with HOME repointed at a
-   * temp dir. stdin/stdout are shimmed to report isatty() so the non-tty
-   * fast-degrade does not short-circuit the interactive case. `input()` is fed
-   * the digit that answers the T-749 plain-number prompt — no gum/fzf on PATH
-   * anywhere in this suite, proving the prompt no longer depends on either.
-   */
-  function runNudge(clone: string, stdinAnswer = ''): string {
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-
-    const script = `
-import importlib.util, importlib.machinery, sys, io
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-
-class Tty:                       # real stream, but isatty() -> True
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO(${JSON.stringify(stdinAnswer)}))
-sys.stdout = Tty(sys.stdout)
-m.maybe_prompt_update("status")
-`
-    return execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8',
-      cwd: tmpRoot,
-      timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '' },
-    })
-  }
-
-  test('a clone strictly behind, answering "2" (skip) → box + both notes render, nothing installs', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5']) // origin: v1.6 section (new), v1.5 already local
-    const out = runNudge(clone, '2\n')
-    expect(out).toContain('설치됨 v1.5 → 새 버전 v1.6')
-    expect(out).toContain('v1.6 line')
-    expect(out).toContain('1. update')
-    expect(out).toContain('2. skip')
-    expect(out).toContain('건너뜁니다 — 오늘은 다시 묻지 않아요.')
-    // the local clone's HEAD did not move — nothing was pulled/installed
-    expect(git(clone, 'rev-parse', 'HEAD').trim()).not.toBe(git(origin, 'rev-parse', 'HEAD').trim())
-  })
-
-  test('a bare Enter (no digit) never confirms anything — it re-prompts, then skip on "2"', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const out = runNudge(clone, '\n2\n')
-    expect(out).toContain('1 또는 2 를 입력하세요.')
-    expect(out).toContain('건너뜁니다')
-  })
-
-  test('a clone AHEAD of origin → nothing printed (the T-456 defect)', () => {
-    const { clone } = makeRemoteAndClone()
-    writeReleases(clone, ['v1.6', 'v1.5'])
-    commit(clone, 'local moves')
-    expect(runNudge(clone)).toBe('')
-  })
-
-  test('remote ahead in git but advertising v1.5 to a v1.6 clone → nothing printed', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    writeReleases(clone, ['v1.6', 'v1.5'])
-    commit(clone, 'local is on v1.6')
-    git(clone, 'push', '-q', 'origin', 'dev')
-    advanceOrigin(origin, ['v1.5'])
-    expect(runNudge(clone)).toBe('')
-  })
-
-  test('CI degrades before any git call, and never consumes the once-a-day slot', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const script = `
-import importlib.util, importlib.machinery
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-m.maybe_prompt_update("status")
-`
-    const out = execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '1' },
-    })
-    expect(out).toBe('')
-    expect(fs.existsSync(path.join(home, '.prdt', 'update-state.json'))).toBe(false)
-  })
-
-  test('non-tty (piped, no CI) → silent on both streams, no state written (T-1100; the T-785 F3 stderr line is gone)', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fakeHome(clone)
-    const r = driveNudge(home, { tty: false })
-    expect(r.stdout).toBe('')
-    expect(r.stderr).toBe('')
-    expect(fs.existsSync(stateOf(home))).toBe(false)
-  })
-
-  // T-1100 regression (1)(2)(3): the day's slot is spent only by a run that could
-  // prompt AND reached a verdict — never by a hook / pipe run, never by a failed check.
-  test('T-1100 (1): a non-tty run, then a tty run the same day → the tty run prompts', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fakeHome(clone) // one HOME across both runs, hook-first-then-terminal order
-    const hook = driveNudge(home, { tty: false })
-    expect(hook.stdout + hook.stderr).toBe('')
-    expect(fs.existsSync(stateOf(home))).toBe(false)
-    const term = driveNudge(home, { tty: true, answer: '2\n' })
-    expect(term.stdout).toContain('설치됨 v1.5 → 새 버전 v1.6')
-    expect(term.stdout).toContain('건너뜁니다')
-    expect(JSON.parse(fs.readFileSync(stateOf(home), 'utf-8')).last_check_basis).toBe('local')
-  })
-
-  test('T-1100 (2): a tty run that prompted → no second prompt that day (not even after a non-tty run)', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fakeHome(clone)
-    expect(driveNudge(home, { tty: true, answer: '2\n' }).stdout).toContain('새 버전 v1.6')
-    expect(driveNudge(home, { tty: true, answer: '2\n' }).stdout).toBe('')
-    expect(driveNudge(home, { tty: false }).stdout).toBe('')
-  })
-
-  test('T-1100 (3): offline then online the same day → the online run prompts', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fakeHome(clone)
-    git(clone, 'remote', 'set-url', 'origin', path.join(tmpRoot, 'gone.git')) // offline-equivalent
-    const off = driveNudge(home, { tty: true, answer: '2\n' })
-    expect(off.stdout).toBe('')
-    expect(fs.existsSync(stateOf(home))).toBe(false) // failed check leaves the slot unspent
-    git(clone, 'remote', 'set-url', 'origin', origin) // back online
-    const on = driveNudge(home, { tty: true, answer: '2\n' })
-    expect(on.stdout).toContain('설치됨 v1.5 → 새 버전 v1.6')
-    expect(fs.existsSync(stateOf(home))).toBe(true)
-  })
-
-  test('T-1100: piped inside a terminal (stdout pipe, stderr tty) with a known update → one stderr line, state untouched; hook-shaped run silent', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fakeHome(clone)
-    // before any tty run no update is known: nothing printed, nothing written
-    const cold = driveNudge(home, { tty: false, errTty: true })
-    expect(cold.stdout + cold.stderr).toBe('')
-    expect(fs.existsSync(stateOf(home))).toBe(false)
-    driveNudge(home, { tty: true, answer: '2\n' }) // a tty run records the known update
-    const before = fs.readFileSync(stateOf(home), 'utf-8')
-    expect(JSON.parse(before).known_update).toEqual({ new: 'v1.6' })
-    const piped = driveNudge(home, { tty: false, errTty: true })
-    expect(piped.stdout).toBe('')
-    expect(piped.stderr).toContain('v1.5')
-    expect(piped.stderr).toContain('v1.6')
-    expect(fs.readFileSync(stateOf(home), 'utf-8')).toBe(before)
-    const hook = driveNudge(home, { tty: false })
-    expect(hook.stdout + hook.stderr).toBe('')
-    expect(fs.readFileSync(stateOf(home), 'utf-8')).toBe(before)
-  })
-
-  test('T-1100: a tty run whose check reached "nothing to offer" spends the slot', () => {
-    const { clone } = makeRemoteAndClone() // up to date
-    const home = fakeHome(clone)
-    expect(driveNudge(home, { tty: true }).stdout).toBe('')
-    expect(fs.existsSync(stateOf(home))).toBe(true)
-  })
-
-  test('no gum/fzf on PATH at all → the prompt still renders (T-749 dropped the dependency)', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const emptyBin = fs.mkdtempSync(path.join(tmpRoot, 'nobin-'))
-    const script = `
-import importlib.util, importlib.machinery, sys, io
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO("2\\n"))
-sys.stdout = Tty(sys.stdout)
-m.maybe_prompt_update("status")
-`
-    // emptyBin (holding neither gum nor fzf) is FIRST on PATH — git/python3 still
-    // resolve from the real PATH behind it, so this tests the tool check, not
-    // whether a subprocess can find an interpreter.
-    const out = execFileSync(PYTHON3 as string, ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, PATH: `${emptyBin}:${process.env.PATH}`, CI: '' },
-    })
-    expect(out).toContain('1. update')
-    expect(out).toContain('건너뜁니다')
-  })
-
-  test('`prdt update` itself is never nudged', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const script = `
-import importlib.util, importlib.machinery, sys
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin, sys.stdout = Tty(sys.stdin), Tty(sys.stdout)
-m.maybe_prompt_update("update")
-`
-    expect(execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '' },
-    })).toBe('')
-  })
-
-  // T-749b (QA grill finding #1): `maybe_prompt_update`'s "update" branch used to
-  // call `cmd_update(None)`, which re-ran the WHOLE version check and rendered the
-  // same box + question a second time. `os.execv` is stubbed so the process isn't
-  // actually replaced (it would leave nothing to assert on) — the stub prints a
-  // marker instead, proving the real call would have re-run the original command.
-  test('run-time check, "1" → installs once, box+question shown only once, then re-execs', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const script = `
-import importlib.util, importlib.machinery, sys, io
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO("1\\n"))
-sys.stdout = Tty(sys.stdout)
-def fake_execv(path, argv):
-    print("EXECV_CALLED")
-m.os.execv = fake_execv
-m.maybe_prompt_update("status")
-`
-    const out = execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '' },
-    })
-    // the box + question render exactly once — no second `cmd_update(None)` re-entry
-    expect((out.match(/설치됨 v1\.5 → 새 버전 v1\.6/g) || []).length).toBe(1)
-    expect((out.match(/1\. update/g) || []).length).toBe(1)
-    expect(out).toContain('업데이트 완료: v1.5 → v1.6')
-    expect(out).toContain('EXECV_CALLED')
-    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(true)
-    expect(git(clone, 'rev-parse', 'HEAD').trim()).toBe(git(origin, 'rev-parse', 'HEAD').trim())
-  })
-
-  // T-749b (QA grill finding #4): EOF used to leave the cursor sitting right after
-  // the prompt text with no newline, so the skip line ran on directly after it
-  // ("번호를 고르세요 [1/2]: 건너뜁니다 …") instead of starting its own line.
-  test('EOF (Ctrl-D) at the run-time prompt → the skip line prints on its own fresh line', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const out = runNudge(clone, '') // empty stdin → EOFError on the first input()
-    const promptLine = '번호를 고르세요 [1/2]: '
-    expect(out).toContain(promptLine + '\n')
-    expect(out).not.toContain(promptLine + '건너뜁니다')
-    expect(out).toContain('건너뜁니다 — 오늘은 다시 묻지 않아요.')
-    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
-  })
-
-  // T-749b (QA grill finding #3): Ctrl-C used to propagate as an uncaught
-  // KeyboardInterrupt out of `main()` — a traceback, AND it took the ORIGINAL
-  // command (the one this nudge interrupted) down with it, since the process
-  // died before ever falling through to dispatch it.
-  test('Ctrl-C at the run-time prompt → one catalog line, no traceback, nothing installs, original command still runs', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const before = git(clone, 'rev-parse', 'HEAD').trim()
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const script = `
+  const LOAD = `
 import importlib.util, importlib.machinery, sys, io, builtins
 loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
 spec = importlib.util.spec_from_loader("prdt_mod", loader)
@@ -626,25 +304,85 @@ class Tty:
     def __init__(self, s): self._s = s
     def isatty(self): return True
     def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO(""))
+`
+  /** `prdt update` with isatty() shimmed on stdin+stdout (no real tty → number prompt) and `answer` on stdin. */
+  function runUpdate(clone: string, answer: string, extra = '', env: Record<string, string> = {}): string {
+    const script = `${LOAD}
+sys.stdin = Tty(io.StringIO(${JSON.stringify(answer)}))
 sys.stdout = Tty(sys.stdout)
+${extra}
+m.cmd_update(None)
+print("AFTER_UPDATE")
+`
+    return execFileSync(PYTHON3 as string, ['-c', script], {
+      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
+      env: { ...process.env, HOME: fakeHome(clone), PRDT_HOME: pinnedPrdtHome(), CI: '', ...env },
+    })
+  }
+
+  test('a bare Enter (no digit) never confirms anything — it re-prompts, then skip on "2"', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin)
+    const out = runUpdate(clone, '\n2\n')
+    expect(out).toContain('설치됨 v1.5 → 새 버전 v1.6')
+    expect(out).toContain('1 또는 2 를 입력하세요.')
+    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
+  })
+
+  test('EOF (Ctrl-D) at the prompt → a fresh line, read as skip, nothing installs', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const out = runUpdate(clone, '')
+    expect(out).toContain('번호를 고르세요 [1/2]: \n')
+    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
+  })
+
+  test('Ctrl-C at the prompt → one catalog line, no traceback, nothing installs, the call returns', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin)
+    const before = git(clone, 'rev-parse', 'HEAD').trim()
+    const out = runUpdate(clone, '', `
 def raise_kbi(prompt=""):
     sys.stdout.write(prompt)
     raise KeyboardInterrupt()
 builtins.input = raise_kbi
-m.maybe_prompt_update("status")
-print("ORIGINAL_COMMAND_RAN")   # stands in for main()'s dispatch, which resumes after the nudge
-`
-    const out = execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, CI: '' },
-    })
+`)
     expect(out).not.toContain('Traceback')
     expect((out.match(/취소했어요/g) || []).length).toBe(1)
-    expect(out).not.toContain('건너뜁니다') // no second, contradictory "skip" line
-    expect(out).toContain('ORIGINAL_COMMAND_RAN')
+    expect(out).toContain('AFTER_UPDATE')
     expect(git(clone, 'rev-parse', 'HEAD').trim()).toBe(before)
     expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
+  })
+
+  test('no gum/fzf on PATH at all → the prompt still renders (T-749 dropped the dependency)', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin)
+    const emptyBin = fs.mkdtempSync(path.join(tmpRoot, 'nobin-'))
+    const out = runUpdate(clone, '2\n', '', { PATH: `${emptyBin}:${process.env.PATH}` })
+    expect(out).toContain('1. update')
+    expect(out).toContain('2. skip')
+  })
+
+  test('T-1100: piped inside a terminal (stdout pipe, stderr tty) with a known update → one stderr line, state untouched; hook-shaped run silent', () => {
+    const { clone } = makeRemoteAndClone()
+    const home = fakeHome(clone)
+    const run = (errTty: boolean) => spawnSync(PYTHON3 as string, ['-c', `${LOAD}
+${errTty ? 'sys.stderr = Tty(sys.stderr)' : ''}
+m.maybe_start_update_check("status")
+`], { encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'), env: { ...process.env, HOME: home, CI: '' } })
+    const cold = run(true)
+    expect(cold.stdout + cold.stderr).toBe('')
+    expect(fs.existsSync(stateOf(home))).toBe(false)
+    fs.writeFileSync(stateOf(home), JSON.stringify({ last_check: '2000-01-01', last_check_basis: 'local', last_result: 'ok', known_update: { new: 'v1.6' } }))
+    const before = fs.readFileSync(stateOf(home), 'utf-8')
+    const piped = run(true)
+    expect(piped.stdout).toBe('')
+    expect(piped.stderr).toContain('v1.5')
+    expect(piped.stderr).toContain('v1.6')
+    expect(fs.readFileSync(stateOf(home), 'utf-8')).toBe(before)
+    const hook = run(false)
+    expect(hook.stdout + hook.stderr).toBe('')
+    expect(fs.readFileSync(stateOf(home), 'utf-8')).toBe(before)
   })
 })
 
@@ -721,36 +459,7 @@ m.cmd_update(None)   # stdin/stdout are real pipes here -> not a tty, hits cmd_u
     expect(r.stdout).toContain('v1.6[31m')
   })
 
-  test('the final "update.done" confirmation line strips the remote version too (both callers)', () => {
-    // maybe_prompt_update's run-time "install now" path.
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, [POISON_VERSION, 'v1.5'])
-    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
-    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
-    const script = `
-import importlib.util, importlib.machinery, sys, io
-loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
-spec = importlib.util.spec_from_loader("prdt_mod", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-class Tty:
-    def __init__(self, s): self._s = s
-    def isatty(self): return True
-    def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO("1\\n"))
-sys.stdout = Tty(sys.stdout)
-m.os.execv = lambda *a: print("EXECV_CALLED")
-m.maybe_prompt_update("status")
-`
-    const out = execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
-      env: { ...process.env, HOME: home, PRDT_HOME: pinnedPrdtHome(), CI: '' },
-    })
-    expect(out).toContain('EXECV_CALLED')
-    expect(HAS_RAW_CONTROL.test(out)).toBe(false)
-    expect(out).toContain('v1.6[31m')
-
+  test('the final "update.done" confirmation line strips the remote version too (cmd_update; the run-time caller is gone, T-1614)', () => {
     // cmd_update's own "install now" path — separate call site, separate fixture.
     const { origin: origin2, clone: clone2 } = makeRemoteAndClone()
     advanceOrigin(origin2, [POISON_VERSION, 'v1.5'])
@@ -786,7 +495,7 @@ m.cmd_update(None)
 // call a hook shells out to (`prdt viewer --no-open`, install.sh's own
 // `_shared-state-guard` seam) or any `--json`-flagged command a tool parses
 // (`prdt schedule --json`). Drives the REAL CLI entry point (`main()`), not
-// `maybe_prompt_update` directly, since the skip decision lives in `main()`
+// `maybe_start_update_check` directly, since the skip decision lives in `main()`
 // itself — a direct call would bypass the very branch under test.
 describe.skipIf(!PYTHON3)('T-785 F3 / code review #1 · skip_update_nudge (main(), real subprocess)', () => {
   function homeWithRepo(clone: string): string {
@@ -804,7 +513,7 @@ describe.skipIf(!PYTHON3)('T-785 F3 / code review #1 · skip_update_nudge (main(
    * (hooks lookups, meta-backup latches) leaks in or out. Exit status is
    * ignored — `require_root()` legitimately fails downstream in this
    * project-less fixture, but `main()` decides skip_update_nudge and (when
-   * applicable) calls `maybe_prompt_update` BEFORE that dispatch, so the
+   * applicable) calls `maybe_start_update_check` BEFORE that dispatch, so the
    * assertion under test is already settled by then. */
   // T-1231: the tty prompt is an arrow menu that flushes type-ahead (a reflexive Enter must not
   // install), so the answer is sent only once the menu is drawn: Down + Enter = skip. Exits when
@@ -875,7 +584,10 @@ except ChildProcessError:
     // (no --json, not viewer --no-open, not _shared-state-guard) — the daily
     // slot IS consumed, proving the three calls above were skipped on their
     // own merits and not because the nudge can never fire against this fixture.
+    // T-1614: the check runs detached after `prdt` returns — wait for its write.
     runCli(['schedule'], home)
+    const deadline = Date.now() + subprocessTimeout('cli') / 2
+    while (!fs.existsSync(stateFile(home)) && Date.now() < deadline) execFileSync('sleep', ['0.1'])
     expect(fs.existsSync(stateFile(home))).toBe(true)
   })
 })
@@ -934,7 +646,7 @@ print(json.dumps(${expr}))
     expect(pyTz('Asia/Seoul', `m._update_check_due(${legacy}, None, ${EARLY_UTC})`)).toBe(false)
   })
 
-  test('maybe_prompt_update end to end: legacy state written today (mtime) throttles; stale legacy state checks and stamps the local basis', () => {
+  test('start + check end to end: legacy state written today (mtime) throttles; stale legacy state checks and stamps the local basis', () => {
     const { origin, clone } = makeRemoteAndClone()
     advanceOrigin(origin, ['v1.6', 'v1.5'])
     const run = (stateBody: string, ageDays: number) => {
@@ -955,9 +667,16 @@ class Tty:                       # T-1100: only a tty run checks
     def __init__(self, s): self._s = s
     def isatty(self): return True
     def __getattr__(self, n): return getattr(self._s, n)
-sys.stdin = Tty(io.StringIO("2\\n"))
+sys.stdin = Tty(io.StringIO(""))
 sys.stdout = Tty(sys.stdout)
-m.maybe_prompt_update("status")
+real_popen = m.subprocess.Popen
+def popen(argv, **kw):           # T-1614: run the detached check inline so its write can be read
+    print("SPAWNED")
+    assert argv[-1] == "_update-check"
+    m.subprocess.Popen = real_popen
+    m.run_update_check()
+m.subprocess.Popen = popen
+m.maybe_start_update_check("status")
 `
       const r = spawnSync('python3', ['-c', script], {
         encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
@@ -969,7 +688,8 @@ m.maybe_prompt_update("status")
     expect(fresh.err).toBe('')
     expect(fresh.state.last_check_basis).toBeUndefined()
     const stale = run(`{"last_check": "2000-01-01"}`, 2) // mtime two days old → due
-    expect(stale.err).toContain('새 버전 v1.6')
+    expect(stale.err).toBe('SPAWNED')
     expect(stale.state.last_check_basis).toBe('local')
+    expect(stale.state.known_update).toEqual({ new: 'v1.6' })
   })
 })
