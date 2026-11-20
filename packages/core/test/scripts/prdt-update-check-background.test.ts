@@ -288,3 +288,176 @@ describe.skipIf(!hasPy)('T-1614 · update_notice: what the statusline / session-
     expect(notice(f('2026-11-01T10:00:00+09:00', { known_update: { new: 'v1.18' } }), '2026-11-20')).toEqual({ kind: 'new', new: 'v1.18' })
   })
 })
+
+// ── T-1614 QA qa1 fail rows: single flight, every failed step → failed, serialized write ──
+
+/** A `git` on PATH that logs each network/remote step (`ls-remote` · `fetch` · `show`) and
+ *  fails the one named by SHIM_FAIL (`<step>` = every call, `<step>:<n>` = the n-th call
+ *  of that step in this home's log). SHIM_SLEEP holds `ls-remote` open that many seconds. */
+function gitShim(): { dir: string; log: string } {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'shim-'))
+  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim()
+  const log = path.join(dir, 'calls.log')
+  fs.writeFileSync(path.join(dir, 'git'), `#!/bin/bash
+if [ "$1" = "-C" ]; then sub="$3"; else sub="$1"; fi
+case "$sub" in
+  ls-remote|fetch|show)
+    echo "$sub" >> "$SHIM_LOG"
+    n=$(grep -cx "$sub" "$SHIM_LOG")
+    if [ "$sub" = ls-remote ] && [ -n "$SHIM_SLEEP" ]; then sleep "$SHIM_SLEEP"; fi
+    if [ "$SHIM_FAIL" = "$sub" ] || [ "$SHIM_FAIL" = "$sub:$n" ]; then echo "shim: $sub failed" >&2; exit 128; fi
+    ;;
+esac
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 })
+  return { dir, log }
+}
+const shimEnv = (s: { dir: string; log: string }, extra: Record<string, string> = {}) =>
+  ({ PATH: `${s.dir}:${process.env.PATH}`, SHIM_LOG: s.log, SHIM_FAIL: '', SHIM_SLEEP: '', ...extra })
+const calls = (s: { log: string }) =>
+  (fs.existsSync(s.log) ? fs.readFileSync(s.log, 'utf-8').split('\n').filter(Boolean) : [])
+const lockOf = (home: string) => path.join(home, '.prdt', 'run', 'update-check.lock')
+
+/** Run `body` in N python processes at once (each loads prdt_cli), wait for all. */
+function parallel(home: string, n: number, body: string, envFor: (i: number) => Record<string, string>): string[] {
+  const driver = `
+import json, os, subprocess, sys
+jobs = json.loads(os.environ["JOBS"])
+ps = [subprocess.Popen([sys.executable, "-c", j["code"]], env={**os.environ, **j["env"]},
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for j in jobs]
+print(json.dumps([p.communicate()[0] for p in ps]))
+`
+  const jobs = Array.from({ length: n }, (_, i) => ({ code: LOAD + body, env: envFor(i) }))
+  const r = spawnSync('python3', ['-c', driver], {
+    encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
+    env: { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), CI: '', JOBS: JSON.stringify(jobs) },
+  })
+  expect(r.status).toBe(0)
+  return JSON.parse(r.stdout) as string[]
+}
+/** Block until no process holds the check lock (the detached checks are done). */
+function waitLockFree(home: string): void {
+  const r = py(home, `
+import fcntl, time
+p = m.prdt_home() / "run" / "update-check.lock"
+deadline = time.monotonic() + float(os.environ["WAIT_S"])
+while time.monotonic() < deadline:
+    if p.exists():
+        with open(p, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except OSError:
+                pass
+    time.sleep(0.05)
+`, { WAIT_S: String(subprocessTimeout('cli') / 2000) })
+  expect(r.status).toBe(0)
+}
+
+describe.skipIf(!hasPy)('T-1614 · a failing network/git step records failed (qa1 row 2)', () => {
+  // origin ahead with a newer section → the check runs ls-remote, fetch (remote_ahead),
+  // fetch + show (releases_pending_between).
+  for (const step of ['ls-remote', 'fetch:1', 'fetch:2', 'show']) {
+    test(`${step} fails → failed, known_update kept, day not spent`, () => {
+      const { origin, clone } = makeRemoteAndClone()
+      pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.7', 'v1.6', 'v1.5']))
+      const prev = { last_check: '2026-11-01', last_check_basis: 'local', last_result: 'ok', last_ok_at: '2026-11-01T09:00:00+09:00', known_update: { new: 'v1.6' } }
+      const home = fakeHome(clone, prev)
+      const s = gitShim()
+      const r = py(home, 'm.run_update_check()', shimEnv(s, { SHIM_FAIL: step }))
+      expect(r.status).toBe(0)
+      expect(calls(s)).toContain(step.split(':')[0])
+      expect(readState(home)).toEqual({ ...prev, last_result: 'failed' })
+    })
+  }
+
+  test('control: no step fails → ok with the newer version, all four steps seen', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.7', 'v1.6', 'v1.5']))
+    const home = fakeHome(clone, { last_check: '2026-11-01', last_check_basis: 'local', known_update: { new: 'v1.6' } })
+    const s = gitShim()
+    expect(py(home, 'm.run_update_check()', shimEnv(s)).status).toBe(0)
+    expect(calls(s)).toEqual(['ls-remote', 'fetch', 'fetch', 'show'])
+    expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok', known_update: { new: 'v1.7' } })
+  })
+})
+
+describe.skipIf(!hasPy)('T-1614 · single flight (qa1 row 1) and serialized state write (qa1 row 3)', () => {
+  test('a start while a check holds the lock spawns nothing; a free lock spawns one that inherits it', () => {
+    const { clone } = makeRemoteAndClone()
+    const home = fakeHome(clone)
+    fs.mkdirSync(path.dirname(lockOf(home)), { recursive: true })
+    const held = py(home, `
+import fcntl
+fh = open(m.prdt_home() / "run" / "update-check.lock", "a")
+fcntl.flock(fh, fcntl.LOCK_EX)
+sys.stdout = sys.__stdout__
+spawned = []
+class FakePopen:
+    def __init__(self, argv, **kw): spawned.append(kw)
+m.subprocess.Popen = FakePopen
+${TTY}
+m.maybe_start_update_check("menus")
+sys.__stdout__.write(str(len(spawned)))
+`)
+    expect(held.stdout.trim()).toBe('0')
+    const free = start(home, { tty: true })
+    expect(free.spawned).toHaveLength(1)
+    expect(free.spawned[0].kw.pass_fds).toMatch(/^\(\d+,\)$/)
+  })
+
+  test('20 parallel due tty starts → one detached check: one ls-remote, two fetches, state ok', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.6', 'v1.5']))
+    const home = fakeHome(clone)
+    const s = gitShim()
+    const outs = parallel(home, 20, `
+spawned = []
+real = m.subprocess.Popen
+def rec(argv, **kw):
+    spawned.append(1); return real(argv, **kw)
+m.subprocess.Popen = rec
+${TTY}
+m.maybe_start_update_check("menus")
+sys.__stdout__.write("@@%d" % len(spawned))
+`, () => shimEnv(s, { SHIM_SLEEP: '1' }))
+    const spawned = outs.reduce((a, o) => a + Number(o.slice(o.lastIndexOf('@@') + 2)), 0)
+    expect(spawned).toBe(1)
+    waitLockFree(home)
+    expect(calls(s).filter((c) => c === 'ls-remote')).toHaveLength(1)
+    expect(calls(s).filter((c) => c === 'fetch')).toHaveLength(2)
+    expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok', known_update: { new: 'v1.6' } })
+  })
+
+  test('1 ok writer vs 19 slower failed writers started together, 3 rounds → ok every round, known_update kept', () => {
+    // A failed writer that finishes after the ok one used to overwrite last_result (QA: 27/30
+    // rounds ended failed). Serialized under the check lock, a writer that gets its turn after
+    // today's ok verdict finds the check no longer due and writes nothing.
+    for (let round = 0; round < 3; round++) {
+      const { origin, clone } = makeRemoteAndClone()
+      pushFromScratch(origin, (wc) => writeReleases(wc, ['v1.6', 'v1.5']))
+      const home = fakeHome(clone, { last_check: '2026-11-01', last_check_basis: 'local' })
+      const s = gitShim()
+      const okAt = [0, 10, 19][round]
+      parallel(home, 20, 'm.run_update_check()', (i) => shimEnv(s, i === okAt ? {} : { SHIM_FAIL: 'ls-remote', SHIM_SLEEP: '0.2' }))
+      expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok', known_update: { new: 'v1.6' } })
+    }
+  })
+})
+
+describe.skipIf(!hasPy)('T-1614 · a non-object update-state.json is read as empty (qa1 row 4)', () => {
+  for (const body of ['[]', '"x"', '3', 'null']) {
+    test(`state ${body}: tty start spawns the check, the check writes an object, the pipe nudge stays quiet`, () => {
+      const { clone } = makeRemoteAndClone()
+      const home = fakeHome(clone)
+      fs.writeFileSync(stateOf(home), body)
+      const r = start(home, { tty: true })
+      expect(r.stderr).toBe('')
+      expect(r.spawned).toHaveLength(1)
+      const piped = py(home, 'm._nudge_known_update_to_stderr()')
+      expect(piped.status).toBe(0)
+      expect(piped.stderr).toBe('')
+      check(home)
+      expect(readState(home)).toMatchObject({ last_check: today(), last_result: 'ok' })
+    })
+  }
+})

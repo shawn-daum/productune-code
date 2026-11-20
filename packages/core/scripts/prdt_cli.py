@@ -9792,7 +9792,7 @@ def cmd_update(_args):
     if choice == "skip":
         # T-1231: "skip — don't ask again today" must hold: stamp the same daily
         # slot the background check spends (T-1614), so today's start starts none.
-        st = read_json(_update_state_path()) or {}
+        st = _read_update_state()
         st["last_check"] = _local_day()
         st["last_check_basis"] = "local"
         st["known_update"] = {"new": _strip_control_chars(new_version)}
@@ -9858,6 +9858,78 @@ def prdt_repo_dir():
 
 def _update_state_path():
     return Path.home() / ".prdt" / "update-state.json"
+
+
+def _read_update_state():
+    """The cache as a dict — missing, unreadable or a non-object JSON value
+    (`[]`, `"x"`, `3`) all read as empty (T-1614 QA: a non-object crashed every
+    tty start)."""
+    st = read_json(_update_state_path())
+    return st if isinstance(st, dict) else {}
+
+
+# T-1614 QA qa1: single flight. One flock on ~/.prdt/run/update-check.lock
+# (tooling-owned `run/`, contracts/runtime-writes) covers the whole check —
+# network steps AND the state read-modify-write. A start that cannot take it
+# (a check is running) spawns nothing; one that can hands its locked open file
+# to the child (pass_fds + _UPDATE_CHECK_LOCK_ENV) so the lock is never free
+# between spawn and check. flock dies with its holder, so a crashed or killed
+# check leaves no stale lock — the file left behind is harmless.
+_UPDATE_CHECK_LOCK_ENV = "PRDT_UPDATE_CHECK_LOCK_FD"
+
+
+def _update_check_lock_path():
+    return prdt_home() / "run" / "update-check.lock"
+
+
+def _update_check_lock_try():
+    """The lock file, open and flock'ed (non-blocking), or None when a check
+    holds it or the file cannot be opened."""
+    try:
+        p = _update_check_lock_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(p, "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def _update_check_lock_inherited():
+    """The fd a start handed this check, when it really is the lock file (same
+    inode); None otherwise. The env var is removed so nothing below inherits it."""
+    raw = os.environ.pop(_UPDATE_CHECK_LOCK_ENV, None)
+    try:
+        fd = int(raw)
+        a, b = os.fstat(fd), os.stat(_update_check_lock_path())
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+            return None
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # already ours: same open file description
+        return os.fdopen(fd, "a")
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+@contextlib.contextmanager
+def _update_check_lock():
+    """Hold the check lock for the block: the inherited one, else wait for it
+    (a direct `prdt _update-check` queued behind a running check — the caller
+    re-reads the cache under the lock and finds the check no longer due)."""
+    fh = _update_check_lock_inherited()
+    try:
+        if fh is None:
+            p = _update_check_lock_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(p, "a")
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def _local_day(ts=None):
@@ -10278,6 +10350,14 @@ def releases_pending_between(code_root, installed_version, timeout=None):
     pre-update local one). `installed_version` unparseable/None → every
     parseable remote section qualifies (mirrors `_newer_version`'s "unreadable
     local leaves nothing to compare against" posture)."""
+    return _releases_pending(code_root, installed_version, timeout) or (None, [])
+
+
+def _releases_pending(code_root, installed_version, timeout=None):
+    """`releases_pending_between`, but None when a step FAILED (detached HEAD,
+    fetch, show, timeout) instead of folding that into "nothing newer" — the
+    detached check records a failed step as `failed`, never as an `ok` that
+    spends the day and drops `known_update` (T-1614 QA qa1)."""
     timeout = _remote_git_timeout(timeout)
     def g(*a, t=timeout):
         return subprocess.run(["git", "-C", str(code_root), *a],
@@ -10285,14 +10365,14 @@ def releases_pending_between(code_root, installed_version, timeout=None):
     try:
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if not branch or branch == "HEAD":
-            return None, []
+            return None
         if g("fetch", "origin", branch).returncode != 0:
-            return None, []
+            return None
         s = g("show", f"origin/{branch}:docs/RELEASES.md")
         if s.returncode != 0:
-            return None, []
+            return None
     except (subprocess.TimeoutExpired, OSError):
-        return None, []
+        return None
     ik = _version_key(installed_version)
     out = []
     for v, text in _parse_all_releases(s.stdout):
@@ -10641,7 +10721,7 @@ def _nudge_known_update_to_stderr():
     run already recorded a pending update (state["known_update"]) that is still
     newer than the installed version. Read-only: state and local RELEASES.md only."""
     try:
-        known = (read_json(_update_state_path()) or {}).get("known_update")
+        known = _read_update_state().get("known_update")
         new = known.get("new") if isinstance(known, dict) else None
         if not new or not isinstance(new, str):
             return
@@ -10674,21 +10754,31 @@ def maybe_start_update_check(cmd):
         if not sys.stdout.isatty() and sys.stderr.isatty():
             _nudge_known_update_to_stderr()
         return
-    state = read_json(_update_state_path()) or {}
-    try:
-        mtime = _update_state_path().stat().st_mtime
-    except OSError:
-        mtime = None
-    if not _update_check_due(state, mtime):
+    if not _update_check_due_now():
+        return
+    lock = _update_check_lock_try()          # a check is running → start none (single flight)
+    if lock is None:
         return
     try:
         # T-1352: stdin=DEVNULL — a detached child holding the user's tty can reset its
         # termios under the Claude Code session `prdt` is about to start.
         subprocess.Popen([sys.executable, os.path.realpath(__file__), "_update-check"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+                         stderr=subprocess.DEVNULL, start_new_session=True,
+                         pass_fds=(lock.fileno(),),
+                         env={**os.environ, _UPDATE_CHECK_LOCK_ENV: str(lock.fileno())})
     except Exception:
         return
+    finally:
+        lock.close()                         # the child's copy keeps the lock held
+
+
+def _update_check_due_now():
+    try:
+        mtime = _update_state_path().stat().st_mtime
+    except OSError:
+        mtime = None
+    return _update_check_due(_read_update_state(), mtime)
 
 
 def run_update_check():
@@ -10696,7 +10786,15 @@ def run_update_check():
     UPDATE_STATE_SHAPE; prints nothing, installs nothing. T-1447's four skip reasons
     map as design table ④: already checked today → not started at all (the cache
     keeps saying what it knew); repo path missing → `norepo`; no newer release →
-    `ok` without `known_update`; check failed (offline / timeout) → `failed`."""
+    `ok` without `known_update`; check failed (offline / timeout / any failed
+    ls-remote · fetch · show) → `failed`. Runs under the check lock, and only
+    while the check is still due when the lock is taken (T-1614 QA qa1)."""
+    with _update_check_lock():
+        if _update_check_due_now():
+            _run_update_check_locked()
+
+
+def _run_update_check_locked():
     repo = prdt_repo_dir()
     code_root = git_toplevel(repo) if repo else None    # <clone>/packages/core → <clone> (T-394 anchor)
     if code_root is None:
@@ -10707,7 +10805,10 @@ def run_update_check():
     new = None
     if ahead:
         installed, _ = releases_local(code_root)
-        new_version, _ = releases_pending_between(code_root, installed)   # REMOTE RELEASES (T-393)
+        pending = _releases_pending(code_root, installed)                 # REMOTE RELEASES (T-393)
+        if pending is None:
+            return _record_update_check("failed")
+        new_version, _ = pending
         if new_version and _newer_version(new_version, installed):        # T-456: never an equal-or-lower
             new = _strip_control_chars(new_version)
     return _record_update_check("ok", new)
@@ -10716,8 +10817,8 @@ def run_update_check():
 def _record_update_check(result, new=None):
     """Merge one check outcome into the cache, re-read at write time so a concurrent
     `prdt update` write is not undone. Only `ok` spends the day and touches
-    `last_ok_at` / `known_update`."""
-    state = read_json(_update_state_path()) or {}
+    `last_ok_at` / `known_update`. Called under the check lock."""
+    state = _read_update_state()
     state["last_result"] = result
     if result == "ok":
         state["last_check"] = _local_day()

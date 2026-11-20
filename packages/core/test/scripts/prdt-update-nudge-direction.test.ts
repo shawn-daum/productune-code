@@ -674,6 +674,8 @@ def popen(argv, **kw):           # T-1614: run the detached check inline so its 
     print("SPAWNED")
     assert argv[-1] == "_update-check"
     m.subprocess.Popen = real_popen
+    # the child inherits the start's locked file (pass_fds); a dup stands in for it here
+    m.os.environ[m._UPDATE_CHECK_LOCK_ENV] = str(m.os.dup(int(kw["env"][m._UPDATE_CHECK_LOCK_ENV])))
     m.run_update_check()
 m.subprocess.Popen = popen
 m.maybe_start_update_check("status")
