@@ -37,6 +37,7 @@ from prdt_lanes import (
     DOCS_SHARED,
     DocsLayoutError,
     LANE_BESTEFFORT_NAME,
+    lane_check_name,
     LANE_GATE_PATH_RE,
     work_ticket_waits_on_options,
     waits_on_user_now,
@@ -19312,12 +19313,15 @@ def _read_paused(root):
 
 def _project_gate_lane_names(root):
     names = []
-    for line in gate_lines(root):
-        for ln in compute_schedule(root, line=line).get("lanes") or []:
-            # T-1607: the 자투리 lane can be paused by name too (the lane check names it); never 기본
-            if ((not ln.get("besteffort") or ln["name"] == LANE_BESTEFFORT_NAME) and not ln.get("default")
-                    and ln["name"] not in names):
-                names.append(ln["name"])
+    lines = gate_lines(root)
+    for line in lines:
+        s = compute_schedule(root, line=line)
+        for ln in s.get("lanes") or []:
+            # T-1607: the 자투리 lane can be paused by name too; T-1590: a product's 기본 lane in a
+            # multi-product project (`<product> <version> 기본`) — the names the lane check gives
+            n = lane_check_name(s, ln, len(lines) > 1)
+            if n and n not in names:
+                names.append(n)
     return names
 
 

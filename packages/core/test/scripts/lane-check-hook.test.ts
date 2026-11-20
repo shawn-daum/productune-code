@@ -776,3 +776,114 @@ echo "       applies to: developer, qa dispatches (test-running work)"
     expect(fs.existsSync(left) ? fs.readdirSync(left) : []).toEqual([])
   })
 })
+
+// T-1590 (B1 of docs/productune/artifacts/v1.17/multi-product-po-diagnosis.md §3.2): in a project of two or more
+// products, a product whose only lane is 기본 (no 합격선 row) is checked too — named by product and version, and
+// every exception (pause · dispatch wait · decision-wait head · a live dispatch) applies to that product alone.
+// A single-product project keeps the T-1607 behaviour: its 기본 lane is never named.
+describe('T-1590 — a product with only the 기본 lane, in a two-product project', () => {
+  type P = { stage?: string; version: string; tickets: T[] }
+  function makeProducts(home: P, arch?: P) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1590-')))
+    roots.push(root)
+    const proj = path.join(root, 'proj')
+    const homeDir = path.join(root, 'home')
+    const bin = path.join(root, 'bin')
+    for (const d of [path.join(proj, '.prdt'), path.join(proj, 'docs', '_shared', 'wiki'), homeDir, bin]) fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'),
+      JSON.stringify({ slug: 'ntf-pm', ...(arch ? { products: [{ name: 'ntf-archive' }] } : {}) }))
+    const st: any = { stage: home.stage ?? 'build', version: home.version }
+    if (arch) st.products = { 'ntf-archive': { stage: arch.stage ?? 'build', version: arch.version } }
+    fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify(st))
+    for (const [name, pr] of [['ntf-pm', home], ...(arch ? [['ntf-archive', arch]] : [])] as [string, P][]) {
+      const d = path.join(proj, 'docs', name)
+      fs.mkdirSync(path.join(d, 'prd'), { recursive: true })
+      fs.mkdirSync(path.join(d, 'tickets', pr.version), { recursive: true })
+      fs.writeFileSync(path.join(d, 'prd', 'PRD.md'), `# PRD\n\n## ${pr.version} — r\n\nno 합격선 here.\n`)
+      for (const t of pr.tickets) {
+        fs.writeFileSync(path.join(d, 'tickets', pr.version, `${t.id}.md`), ['---', `id: ${t.id}`, `slug: s-${t.id.toLowerCase()}`,
+          `type: ${t.type ?? 'impl'}`, `status: ${t.status ?? 'open'}`, `assignee: ${t.assignee ?? 'developer'}`,
+          ...(t.deps?.length ? [`deps: [${t.deps.join(', ')}]`] : []), 'created: 2026-11-20', '---', '', t.body ?? 'x', ''].join('\n'))
+      }
+    }
+    stubPs(bin, '')
+    return { root, proj, home: homeDir, bin }
+  }
+  const HOME: P = { version: 'v2.7', tickets: [{ id: 'T-001' }] }
+  const ARCH: P = { version: 'v1.7', tickets: [{ id: 'T-083' }] }
+
+  test('both products idle: each is named by product, version and 기본 in the one idle-lane list', () => {
+    const j = JSON.parse(runHook(makeProducts(HOME, ARCH)))
+    expect(j.decision).toBe('block')
+    expect(j.reason).toBe('[prdt lane check] idle lane: ntf-pm v2.7 기본: T-001 · ntf-archive v1.7 기본: T-083. Dispatch its next row '
+      + 'now, in the background (`spare-capacity` §Fill); then one reply line names what went out, a row skipped for file overlap, '
+      + 'or a lane the user stopped.')
+  })
+
+  test('one product working (a live dispatch) → only the other product is named', () => {
+    const p = makeProducts(HOME, ARCH)
+    liveDispatch(p, 'a', 'T-001')
+    const reason = JSON.parse(runHook(p)).reason as string
+    expect(reason).toContain('idle lane: ntf-archive v1.7 기본: T-083.')
+    expect(reason).not.toContain('ntf-pm')
+    liveDispatch(p, 'b', 'T-083')
+    expect(runHook(p)).toBe('')
+  })
+
+  test('a product whose 기본 head is an open decision is not named; the other still is', () => {
+    const p = makeProducts(HOME, { version: 'v1.7', tickets: [{ id: 'T-081', type: 'decision', assignee: 'po' }, { id: 'T-083' }] })
+    const reason = JSON.parse(runHook(p)).reason as string
+    expect(reason).toContain('ntf-pm v2.7 기본: T-001')
+    expect(reason).not.toContain('ntf-archive')
+  })
+
+  test('a po-owned ready row is no row to dispatch', () => {
+    const p = makeProducts({ version: 'v2.7', tickets: [{ id: 'T-001', type: 'ops', assignee: 'po' }] }, ARCH)
+    const reason = JSON.parse(runHook(p)).reason as string
+    expect(reason).toContain('idle lane: ntf-archive v1.7 기본: T-083.')
+    expect(reason).not.toContain('T-001')
+  })
+
+  test('a product outside build is not checked', () => {
+    const reason = JSON.parse(runHook(makeProducts(HOME, { ...ARCH, stage: 'define' }))).reason as string
+    expect(reason).toContain('idle lane: ntf-pm v2.7 기본: T-001.')
+    expect(reason).not.toContain('ntf-archive')
+  })
+
+  test('prdt lanes pause <product> stops that product only; resume re-enables it; pause with no lane stops both', () => {
+    const p = makeProducts(HOME, ARCH)
+    const r = cli(p, ['lanes', 'pause', 'ntf-archive'])
+    expect(r.status, r.stderr).toBe(0)
+    expect(r.stdout).toContain('paused ntf-archive v1.7 기본')
+    const reason = JSON.parse(runHook(p)).reason as string
+    expect(reason).toContain('ntf-pm v2.7 기본: T-001')
+    expect(reason).not.toContain('ntf-archive')
+    expect(cli(p, ['lanes', 'resume', 'ntf-archive']).status).toBe(0)
+    expect(JSON.parse(runHook(p)).reason).toContain('ntf-archive v1.7 기본: T-083')
+    expect(cli(p, ['lanes', 'pause']).status).toBe(0)
+    expect(runHook(p)).toBe('')
+  })
+
+  test('a running prdt dispatch wait of this project silences the check', () => {
+    const p = makeProducts(HOME, ARCH)
+    stubPs(p.bin, '/usr/bin/python3 /Users/x/.prdt/bin/prdt dispatch wait --interval 30\n')
+    waitMarker(p.home, p.proj, process.pid)
+    expect(runHook(p)).toBe('')
+  })
+
+  test('the Stop after a PostToolUse report passes when the reply names the product\'s ready row', () => {
+    const p = makeProducts(HOME, ARCH)
+    const ev = (name: string, extra: Record<string, unknown>) => spawnSync('bash', [HOOK], {
+      input: JSON.stringify({ session_id: 's1', prompt_id: 'p1', hook_event_name: name, agent_type: 'prdt-po', cwd: p.proj,
+        transcript_path: transcript(p.root, 'x'), ...extra }), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...process.env, PRDT_HOME: p.home, ...procEnv(p.bin) } }).stdout
+    expect(JSON.parse(ev('PostToolUse', { tool_name: 'Read', tool_input: {} })).hookSpecificOutput.additionalContext)
+      .toContain('ntf-archive v1.7 기본: T-083')
+    expect(JSON.parse(ev('Stop', { stop_hook_active: false, last_assistant_message: 'T-001 발주했어요.' })).decision).toBe('block')
+    expect(ev('Stop', { stop_hook_active: false, last_assistant_message: 'T-001 · T-083 발주했어요.' })).toBe('')
+  })
+
+  test('single-product project: the 기본 lane is never named (T-1607 behaviour)', () => {
+    expect(runHook(makeProducts(HOME))).toBe('')
+  })
+})
