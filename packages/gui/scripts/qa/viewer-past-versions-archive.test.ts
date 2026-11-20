@@ -75,6 +75,17 @@ describe('T-1612 archive facts (pure)', () => {
     expect(releaseSummaryLine('Plain line.\n')).toBe('Plain line.')
     expect(releaseSummaryLine('### Fixed\n')).toBe(null)
   })
+  it('strips inline markdown from the chosen line (shapes QA saw)', () => {
+    expect(releaseSummaryLine('**Fixed the sync** and kept the rest.\n')).toBe('Fixed the sync and kept the rest.')
+    expect(releaseSummaryLine('- Shipped **v1.3** today, *really*.\n')).toBe('Shipped v1.3 today, really.')
+    expect(releaseSummaryLine('> 패치 릴리스입니다. 기능 변경은 없어요.\n')).toBe('패치 릴리스입니다. 기능 변경은 없어요.')
+    expect(releaseSummaryLine('>패치 릴리스입니다.\n')).toBe('패치 릴리스입니다.')
+    expect(releaseSummaryLine('- `↳` 표시가 이어져요\n')).toBe('↳ 표시가 이어져요')
+    expect(releaseSummaryLine('See [the guide](https://x.test/a_b) and `code`.\n')).toBe('See the guide and code.')
+    expect(releaseSummaryLine('snake_case_name and 2 * 3 * 4 stay\n')).toBe('snake_case_name and 2 * 3 * 4 stay')
+    expect(releaseSummaryLine('>\n\n**Real line.**\n')).toBe('Real line.')
+    expect(releaseSummaryLine('> **2) Fixed**\n\nA line.\n')).toBe('A line.')
+  })
   it('skips a section-label line (productune RELEASES shape) and takes the next content line', () => {
     const productune = '1. 요약\n\n- 1-1 재생 근거 검사: 규율 문구를 고친 티켓은 재생 근거 없이 닫을 수 없어요\n- 1-2 기본 레인: …\n\n2. 재생 근거 검사\n'
     expect(releaseSummaryLine(productune)).toBe('1-1 재생 근거 검사: 규율 문구를 고친 티켓은 재생 근거 없이 닫을 수 없어요')

@@ -23,12 +23,22 @@ export function prdRoundTitle(body) {
 /** A line that only labels a section (`1. 요약` · `요약` · `**2) Fixed**`): an optional number, then one word. */
 const SECTION_LABEL = /^(?:\d+[.)]\s*)?[^\s]{1,12}$/
 
-/** A release section's one-line summary: its first content line (headings and section-label lines skipped, list marker dropped, `**…**` unwrapped); null when none. */
+/** Inline markdown → plain text: `[t](u)` → t, `**b**` · `__b__` · `*e*` unwrapped, backtick spans keep their inner text. */
+function stripInlineMarkdown(s) {
+  return s
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/(^|[^\w*])\*(?!\s)([^*]+?)(?<!\s)\*(?![\w*])/g, '$1$2')
+    .trim()
+}
+
+/** A release section's one-line summary: its first content line (headings and section-label lines skipped; quote marker, list marker and inline markdown dropped); null when none. */
 export function releaseSummaryLine(body) {
   for (const raw of String(body ?? '').split('\n')) {
     const line = raw.trim()
     if (!line || /^#/.test(line)) continue
-    const text = line.replace(/^[-*]\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1').trim()
+    const text = stripInlineMarkdown(line.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''))
     if (!text || SECTION_LABEL.test(text)) continue
     return text
   }
