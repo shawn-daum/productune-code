@@ -1094,7 +1094,15 @@ def lane_text(lane, cap):
         cand = cells(lim, persona, blk)
         if dw(cand) <= cap:
             return cand
-    if (group and dw(head) >= cap) or dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
+    if group:
+        # T-1580: a lane-record row is never cut — a cut at a mid width hid `다음` that a narrower
+        # (wrapped) row showed. Past the cell folds the head drops every bundle but the current one;
+        # each step shows a subset of the one before, so a wider row never shows less. Too wide still → wraps.
+        if lane.get("_head_short"):
+            head = lane["_head_short"]
+            cand = cells(*steps[-1])
+        return cand
+    if dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
         return cand
     return head + cut_cols(cand[len(head):], max(cap - dw(head), 1))
 
@@ -1145,6 +1153,8 @@ def group_lane_records(lanes):
                 parts.append(f"{short_bundle(nm)} {cnt}")
         g["lane_name"] = next((b.get("lane_name") for b in bs if isinstance(b.get("lane_name"), str) and b.get("lane_name")), None)
         g["_head"] = lane_name(g) + " : " + " → ".join(parts)
+        cur_part = next((p for b, p in zip(bs, parts) if b is cur), None)
+        g["_head_short"] = lane_name(g) + " : " + cur_part if cur_part and len(parts) > 1 else None   # T-1580
     return out
 
 

@@ -36,6 +36,8 @@ from prdt_lanes import (
     DISPATCH_STALE_HOURS,
     DOCS_SHARED,
     DocsLayoutError,
+    LANE_BESTEFFORT_NAME,
+    lane_check_name,
     LANE_GATE_PATH_RE,
     work_ticket_waits_on_options,
     waits_on_user_now,
@@ -9361,7 +9363,7 @@ def _prior_one(ev, f, root, with_notes):
 _PRIOR_BASH_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*/)?prdt\s+tickets\s+(new|fmt)(?=\s|$)([^;&|\n]*)")
 _PRIOR_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
 _PRIOR_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
-_PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+_PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+$")   # T-1588: + T-<PREFIX>-<n> (T-1298)
 _PRIOR_BASH_MAX_IDS = 3
 
 
@@ -9383,7 +9385,7 @@ def _prior_bash_files(ev, root):
     out = resp.get("stdout") if isinstance(resp, dict) else resp
     out = out if isinstance(out, str) else ""
     if m.group(1) == "new":
-        ids = re.findall(r"\[([A-Z][A-Z0-9]*-\d+)\]\(", out)[:1]
+        ids = re.findall(r"\[([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+)\]\(", out)[:1]
     else:
         ids = [t for t in rest.split() if _PRIOR_TID_RE.match(t)][:_PRIOR_BASH_MAX_IDS]
     files = []
@@ -14589,6 +14591,13 @@ def bundle_record_warnings(trows):
             if b not in holders:
                 warns.append(f"bundles: bundle record {safe_label(b)} is in no lane record's `bundles:` — "
                              f"it is drawn as its own lane after the last one")
+        # T-1580: a lane record that keeps no bundle record (`bundles: []`, only skipped ids, or only
+        # bundles an earlier lane record keeps) draws no lane — named, so the gap in lane order is never silent
+        for lr in lane_recs:
+            if not any(b in bundles and holders[b][0] == lr["id"] for b in lr["bundles"]):
+                warns.append(f"bundles: {safe_label(lr['id'])} holds no bundle record of {safe_label(str(v))} — "
+                             f"it draws no lane, and the lanes after it are numbered without it; "
+                             f"list its bundles or drop it")
     return warns
 
 
@@ -14639,6 +14648,49 @@ def lane_unassigned_doctor_warnings(root):
         for t in s.get("unassigned") or []:
             out.append(f"lane: 레인 미배정 {safe_label(t)} ({safe_label(str(s.get('version')))}) — in no lane record "
                        f"and not in the 자투리 record; put it in one")
+    return out
+
+
+def cross_product_ticket_warnings(root, rows):
+    """T-1588 (diagnosis v1.17 §3.3 C4) — a project of two or more products only: a ticket
+    in another product's folder, named by id. (1) A per-product id `T-<PREFIX>-<n>` (T-1298)
+    whose prefix `.prdt/config.json ticket_prefixes` records for a product other than the
+    folder's. (2) An OPEN ticket whose `also:` names another product — a shared ticket
+    lives in the shipping product's folder (T-1104), so it is listed for the PO to judge,
+    with the folder a ticket of that product alone moves to. The shared backlog
+    (`docs/_shared/tickets/`) has no product and is skipped. Over the scan_tickets rows."""
+    added = list(project_line_names(root))
+    if not added:
+        return []
+    home = product_dir_name(_resource_project_slug(root))
+    cfg = read_json(Path(root) / ".prdt" / "config.json")
+    tp = cfg.get("ticket_prefixes") if isinstance(cfg, dict) else None
+    owner = {v: k for k, v in (tp.items() if isinstance(tp, dict) else ())
+             if isinstance(v, str) and TICKET_PREFIX_RE.match(v) and k in [home] + added}
+    shared = (shared_docs_dir(root) / "tickets").relative_to(root).as_posix() + "/"
+    out = []
+    for r in sorted(rows, key=lambda r: (r.get("path") or "", r.get("id") or "")):
+        rel, tid = r.get("path") or "", r.get("id") or ""
+        if docs_layout(root) == "product" and rel.startswith(shared):
+            continue
+        folder = split_line_id(r.get("version"))[0] or home
+        where = rel.rsplit("/", 1)[0] + "/"
+        m = re.match(r"\AT-([A-Z]+)-[0-9]+\Z", tid)
+        named = owner.get(m.group(1)) if m else None
+        if named and named != folder:
+            out.append(f"ticket {safe_label(tid)} sits in {safe_label(where)} — its id names {safe_label(named)}")
+            continue
+        others = [a for a in (r.get("also") or []) if a != folder]
+        if r.get("status") == "open" and others:
+            o = others[0]
+            dest = tickets_version_dir(root, join_line_id(None if o == home else o, "backlog")).parent
+            try:
+                dest_s = dest.relative_to(root).as_posix() + "/"
+            except ValueError:
+                dest_s = str(dest)
+            out.append(f"ticket {safe_label(tid)} sits in {safe_label(where)} — also: "
+                       f"[{', '.join(safe_label(a) for a in others)}]; {safe_label(o)}'s work alone → "
+                       f"move it to {safe_label(dest_s)}")
     return out
 
 
@@ -19311,10 +19363,15 @@ def _read_paused(root):
 
 def _project_gate_lane_names(root):
     names = []
-    for line in gate_lines(root):
-        for ln in compute_schedule(root, line=line).get("lanes") or []:
-            if not ln.get("besteffort") and ln["name"] not in names:
-                names.append(ln["name"])
+    lines = gate_lines(root)
+    for line in lines:
+        s = compute_schedule(root, line=line)
+        for ln in s.get("lanes") or []:
+            # T-1607: the 자투리 lane can be paused by name too; T-1590: a product's 기본 lane in a
+            # multi-product project (`<product> <version> 기본`) — the names the lane check gives
+            n = lane_check_name(s, ln, len(lines) > 1)
+            if n and n not in names:
+                names.append(n)
     return names
 
 
@@ -19325,7 +19382,7 @@ def _resolve_lane_args(root, wanted):
     for w in wanted:
         hit = [n for n in known if n == w or (n.split() or [n])[0] == w]
         if not hit:
-            sys.exit(f"prdt lanes: no gate lane named {safe_label(w)} — known: "
+            sys.exit(f"prdt lanes: no lane named {safe_label(w)} — known: "
                      + (", ".join(safe_label(n) for n in known) or "none"))
         out += [n for n in hit if n not in out]
     return out, known
@@ -21836,6 +21893,8 @@ def cmd_doctor(_args):
         # for the same reason: the id-keyed map is *defined* by collapsing an id,
         # so it is the one input in which this violation cannot be seen.
         ("duplicate ticket id", FAMILY_PROJECT, lambda: duplicate_ticket_id_warnings(trows)),
+        # T-1588 (diagnosis v1.17 C4): a ticket in another product's folder — id prefix · open `also:`.
+        ("cross-product ticket", FAMILY_PROJECT, lambda: cross_product_ticket_warnings(root, trows)),
         # T-1514: one 자투리 lane record per version — two hide which list the user chose.
         ("jatturi lane record", FAMILY_PROJECT, lambda: jatturi_record_warnings(trows) + jatturi_lookalike_doctor_warnings(trows)),
         # T-1608: open tickets in no lane (레인 미배정) while a lane record exists.

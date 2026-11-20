@@ -1605,6 +1605,21 @@ def unassigned_tickets(tickets, version, lanes):
                    and not is_jatturi_record(r) and not is_lane_record(r)), key=_ticket_num_key)
 
 
+def lane_check_name(sched, lane, multi):
+    """The name the idle-lane check (`hooks/prdt-lane-check.sh`) and `prdt lanes pause` give a lane
+    of `sched` (one product's `compute_schedule` result); None for a lane never checked. A gate lane
+    and the 자투리 lane (T-1607) keep their own name. T-1590: the 기본 lane — a product with no
+    합격선 row — is checked only in a project of two or more products (`multi`), named
+    `<product> <version> 기본`, so a pause names that product's version and `prdt lanes pause
+    <product>` reaches it by first word; never in a single-product project."""
+    if lane.get("default"):
+        product, version = sched.get("product"), split_line_id(sched.get("version"))[1]
+        return f"{product} {version} {LANE_DEFAULT_NAME}" if multi and product and version else None
+    if lane.get("besteffort") and lane.get("name") != LANE_BESTEFFORT_NAME:
+        return None
+    return lane.get("name")
+
+
 def real_lanes(lanes):
     """Lane mode needs at least one gate lane (T-1514). [] when every lane is besteffort — the
     default 기본 and/or the 자투리 lane (a version with no gate record and no 합격선 row keeps
@@ -2594,6 +2609,46 @@ def tidy_first(rows, tickets, version, now=None):
     held = [{"file": f, "behind": b, "tickets": sorted(ts_, key=_ticket_num_key)}
             for f in sorted(open_) for b in sorted(open_[f], key=_ticket_num_key) for ts_ in [open_[f][b]]]
     return {"held": held, "files": [_tidy_first_eval(index, tickets, version, f) for f in sorted(open_)]}
+
+
+def overlap_held(root, ids, now=None):
+    """T-1607: {id: behind} among `ids` — a row the PO skipped for a file overlap with a running
+    ticket: an unended `hold` row of `.prdt/schedule.jsonl` (`prdt schedule hold`; ended by the
+    held ticket's next `dispatch` row, as in `tidy_first`) whose `behind` still runs — a live
+    dispatch marker (`_schedule_in_flight`) or an open track worktree `tracks/<behind>`. Only
+    lines naming `"hold"` or a held id are parsed (the log is large). {} when none."""
+    ids = {t for t in (ids or ()) if isinstance(t, str)}
+    if not ids:
+        return {}
+    try:
+        with open(Path(root) / ".prdt" / "schedule.jsonl", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+    def rows(keep):
+        for jl in lines:
+            if keep(jl):
+                try:
+                    yield json.loads(jl)
+                except ValueError:
+                    continue
+    holds = [h for h in _tf_index(rows(lambda jl: '"hold"' in jl))[0] if h[1] in ids]
+    if not holds:
+        return {}
+    held_ids = {h[1] for h in holds}
+    disp = _tf_index(rows(lambda jl: '"dispatch"' in jl and any(t in jl for t in held_ids)))[1]
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    live, out = None, {}
+    for ts, held, _f, behind in sorted(holds):
+        end = _first_after(disp.get(held), ts)
+        if ts > now or (end is not None and end <= now) or not TICKET_ARG_RE.fullmatch(behind):
+            continue
+        if live is None:
+            live = set(_schedule_in_flight(root))
+        if behind in live or (Path(root) / "tracks" / behind / ".git").is_file():
+            out[held] = behind
+    return out
 
 
 def tidy_first_lines(res):

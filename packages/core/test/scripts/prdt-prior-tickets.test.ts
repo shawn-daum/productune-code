@@ -211,6 +211,19 @@ describe('T-1556 Bash `prdt tickets new|fmt`', () => {
     expect(context(r.out)).toContain('T-2 · foo check 처음 · done')
   })
 
+  // T-1588: a product-prefixed id `T-<PREFIX>-<n>` (T-1298) is read like `T-NNN` (QA d-v117-t1587-qa1: silent before).
+  test('product-prefixed ids: fmt argument and new link both read', () => {
+    ticket('T-RCH-020', { slug: 'pref-fmt', type: 'impl', status: 'open', assignee: 'developer' },
+      '## problem\n\n`foo_subject` 가 id 위치로 주제를 정한다.')
+    const viaFmt = run(bashPayload('prdt tickets fmt T-RCH-020', 'T-RCH-020: already formatted\n', { session_id: 'sess-b5' }))
+    expect(context(viaFmt.out)).toContain('T-3 · foo-scope · done')
+    const f = ticket('T-RCH-021', { slug: 'pref-new', type: 'impl', status: 'open', assignee: 'developer' },
+      '## problem\n\n`foo_subject` 가 문제다.')
+    const viaNew = run(bashPayload('prdt tickets new --product arc --type impl --slug pref-new',
+      `[T-RCH-021](file://${f})\n`, { session_id: 'sess-b6' }))
+    expect(context(viaNew.out)).toContain('T-3 · foo-scope · done')
+  })
+
   test('no output for a worker, a dry run, --check, other prdt commands, or an unknown id', () => {
     ticket('T-22', { slug: 'quiet', type: 'impl', status: 'open', assignee: 'developer' }, '## problem\n\n`foo_subject`.')
     const q = (cmd: string, extra: Record<string, unknown> = {}) =>
