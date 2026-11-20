@@ -144,6 +144,29 @@ CAPS_REPORT=""
 [ "${PRDT_GATE_CAPS_REPORT:-}" = "1" ] && CAPS_REPORT=1
 [ -n "$EV" ] || [ -n "$CAPS_REPORT" ] || exit 0
 
+# (Defined before the report-mode skip: the resource program reads `ctx_co` in both modes.)
+# T-1599 / T-1589: a `[ctx]` object's ticket fields as "<ticket> <slug> <prd_path>" — each a validated token
+# or a fixed stand-in, never raw payload: ticket = `T-NNN` / `T-<PREFIX>-<n>`, `none`, `?` (present, not an
+# id) or `-` (absent); slug = kebab-case, `~` (present, not kebab-case) or `-`; prd_path = the well-formed
+# shape or `-`. ONE def for the incoming dispatch (`want_ticket`) and every live marker's own worker
+# `[ctx]` (the checkout rule, T-1589), so both resolve to a ticket file by the same lookup.
+IFS= read -r -d '' TFIELDS_JQ <<'JQ'
+def ctx_tfields($c):
+  (if ($c.ticket // null) == null then "-"
+   elif $c.ticket == "none" then "none"
+   elif ($c.ticket | type) == "string" and ($c.ticket | test("^T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$")) then $c.ticket
+   else "?" end) as $t
+  | (if ($c.slug // null) == null then "-"
+     elif ($c.slug | type) == "string" and ($c.slug | test("^[a-z0-9]+(-[a-z0-9]+)*$")) then $c.slug
+     else "~" end) as $sl
+  | (if (($c.prd_path // null) | type) == "string" and ($c.prd_path | test("^docs/([a-z0-9-]+/)?prd/PRD\\.md#v[0-9]+\\.[0-9]+$"))
+     then $c.prd_path else "-" end) as $pp
+  | "\($t) \($sl) \($pp)";
+# T-1589: a worker `[ctx]`'s checkout as its marker records it — `worktree` trimmed, else "code". ONE def for
+# the resource program's live markers and the raw paths the checkout key function is run on.
+def ctx_co($c): ($c.worktree // "") | if type == "string" and (gsub("^\\s+|\\s+$"; "") != "") then gsub("^\\s+|\\s+$"; "") else "code" end;
+JQ
+
 if [ -z "$CAPS_REPORT" ]; then   # T-893: event-reading part — skipped in report mode (closing `fi` before the resource cap section)
 # ── prdt-project gate: silence everywhere else ────────────────────────────────
 # The ONLY pre-jq check, and it is here so that outside a prdt project this hook
@@ -536,17 +559,7 @@ def want_ticket:
   ((.tool_input.subagent_type // "")) as $s
   | want_ctx as $c
   | if ($s | type) == "string" and ($s | test("^prdt-(designer|developer|qa)$")) and $c != null
-    then
-      (if ($c.ticket // null) == null then "-"
-       elif $c.ticket == "none" then "none"
-       elif ($c.ticket | type) == "string" and ($c.ticket | test("^T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$")) then $c.ticket
-       else "?" end) as $t
-      | (if ($c.slug // null) == null then "-"
-         elif ($c.slug | type) == "string" and ($c.slug | test("^[a-z0-9]+(-[a-z0-9]+)*$")) then $c.slug
-         else "~" end) as $sl
-      | (if (($c.prd_path // null) | type) == "string" and ($c.prd_path | test("^docs/([a-z0-9-]+/)?prd/PRD\\.md#v[0-9]+\\.[0-9]+$"))
-         then $c.prd_path else "-" end) as $pp
-      | "\($s | sub("^prdt-"; "")) \($t) \($sl) \($pp) \([.tool_input.prompt | scan("T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+")] | unique | .[:8] | join(" "))"
+    then "\($s | sub("^prdt-"; "")) \(ctx_tfields($c)) \([.tool_input.prompt | scan("T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+")] | unique | .[:8] | join(" "))"
     else "" end;
 
 # T-695: two lines — does the resource cap apply to this call (any Agent
@@ -623,7 +636,7 @@ RAW="$(printf '%s' "$EV" | jq -r \
   --arg clause_dispatch_id "$CLAUSE_DISPATCH_ID" \
   --arg tier "$NONPRDT_TIER" \
   --argjson required '["slug","goal","change_meta","acceptance","wiki_refs","user_lang","prd_path"]' \
-  "$PROG" 2>/dev/null)"
+  "$TFIELDS_JQ$PROG" 2>/dev/null)"
 
 # Any jq failure yields empty output and therefore silence: this hook can only
 # ever fail OPEN. A gate that breaks a dispatch because its own parser tripped
@@ -679,76 +692,92 @@ esac
 # ticket, as before. FAIL OPEN only when the project has no readable tickets
 # dir (and, for the slug path, `[ctx].prd_path`'s product has none). Nothing
 # from the payload is echoed: ids and slugs in the text come from ticket files.
-T_HITS=""; T_DIR=""; T_PERS=""; T_WHY=""; T_NOTE=""
-if [ -n "$WANT_TICKET" ]; then
-  read -r T_PERS T_TID T_SLUG T_PRD T_IDS <<< "$WANT_TICKET"
+# T-1589: the lookup is ONE function — this dispatch's ticket and every live marker's (its own worker's
+# `[ctx]`, the checkout rule below) resolve by it. In: ticket · slug · prd_path (`ctx_tfields` tokens) and
+# the ids the prompt names (fast path only); T_ALL = the readable tickets dirs. Out: T_HITS (the one
+# ticket file, else "") · T_WHY (badid · noid · dupid · noslug · twoslug, "" = found or not judged) ·
+# T_TWO (twoslug's ids) · T_DIR (prd_path's product tickets dir).
+t1599_lookup() {
+  local T_TID="$1" T_SLUG="$2" T_PRD="$3" T_IDS="$4" T_D T_F T_I T_S T_UNR T_ONE T_P
+  local -a T_CAND
+  T_HITS=""; T_WHY=""; T_TWO=""; T_DIR=""
   case "$T_PRD" in
     docs/prd/PRD.md\#*) T_DIR="$DIR/docs/tickets" ;;
     docs/*/prd/PRD.md\#*) T_P="${T_PRD#docs/}"; T_P="${T_P%%/*}"; T_DIR="$DIR/docs/$T_P/tickets" ;;
   esac
-  T_ALL=()
-  for T_D in "$DIR/docs/tickets" "$DIR"/docs/*/tickets; do
-    [ -d "$T_D" ] && [ -r "$T_D" ] && [ -x "$T_D" ] && T_ALL+=("$T_D")
-  done
+  [ "${#T_ALL[@]}" -gt 0 ] || return 0
+  case "$T_TID" in
+    none) ;;   # T-1599 PO decision: a ticketless stage ritual says so out loud — passes, recorded `none` on marker and schedule row
+    '?') T_WHY="badid" ;;
+    -)
+      if [ -n "$T_DIR" ] && [ -d "$T_DIR" ] && [ -r "$T_DIR" ]; then
+        case "$T_SLUG" in
+          -|'~') T_WHY="noslug" ;;
+          *)
+            # Fast path: the ticket files the prompt names (a glob per id — no
+            # content scan of the whole tree, which cost ~90 ms on 1.3k
+            # tickets); the full scan only when none of them carries the slug.
+            if [ -n "$T_IDS" ]; then
+              T_CAND=()
+              for T_I in $T_IDS; do
+                for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_CAND+=("$T_F"); done
+              done
+              [ "${#T_CAND[@]}" -gt 0 ] && T_HITS="$(grep -lE "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "${T_CAND[@]}" 2>/dev/null)"
+            fi
+            [ -n "$T_HITS" ] || T_HITS="$(grep -rlE --include='T-*.md' "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "$T_DIR" 2>/dev/null)"
+            case "$T_HITS" in
+              '') T_WHY="noslug" ;;
+              *$'\n'*) T_WHY="twoslug"
+                T_TWO=""
+                while IFS= read -r T_F; do
+                  T_F="${T_F##*/}"; T_F="${T_F%.md}"
+                  [[ "$T_F" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] && T_TWO="${T_TWO:+$T_TWO, }$T_F"
+                done <<< "$T_HITS"
+                T_HITS="" ;;
+            esac ;;
+        esac
+      fi ;;
+    *)
+      for T_D in "${T_ALL[@]}"; do
+        for T_F in "$T_D/$T_TID.md" "$T_D"/*/"$T_TID.md" "$T_D"/*/*/"$T_TID.md"; do
+          [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_HITS="${T_HITS:+$T_HITS$'\n'}$T_F"
+        done
+      done
+      case "$T_HITS" in
+        '')
+          # An unreadable tickets dir (top or version subdir) may hold the id:
+          # unknown cannot be told from unreadable → fail open, as for a
+          # fully unreadable tree (T-1599 QA F1).
+          T_UNR=""
+          for T_D in "${T_ALL[@]}"; do
+            for T_S in "$T_D"/*/ "$T_D"/*/*/; do
+              [ -d "$T_S" ] && { [ ! -r "$T_S" ] || [ ! -x "$T_S" ]; } && T_UNR=1
+            done
+          done
+          [ -n "$T_UNR" ] || T_WHY="noid" ;;
+        *$'\n'*)
+          T_ONE=""
+          if [ -n "$T_DIR" ]; then
+            while IFS= read -r T_F; do
+              case "$T_F" in "$T_DIR"/*) T_ONE="${T_ONE:+$T_ONE$'\n'}$T_F" ;; esac
+            done <<< "$T_HITS"
+          fi
+          case "$T_ONE" in ''|*$'\n'*) T_WHY="dupid"; T_HITS="" ;; *) T_HITS="$T_ONE" ;; esac ;;
+      esac ;;
+  esac
+}
+T_HITS=""; T_DIR=""; T_PERS=""; T_WHY=""; T_NOTE=""; T_TWO=""
+T_ALL=()
+for T_D in "$DIR/docs/tickets" "$DIR"/docs/*/tickets; do
+  [ -d "$T_D" ] && [ -r "$T_D" ] && [ -x "$T_D" ] && T_ALL+=("$T_D")
+done
+if [ -n "$WANT_TICKET" ]; then
+  read -r T_PERS T_TID T_SLUG T_PRD T_IDS <<< "$WANT_TICKET"
+  t1599_lookup "$T_TID" "$T_SLUG" "$T_PRD" "$T_IDS"
   if [ "${#T_ALL[@]}" -gt 0 ]; then
     case "$T_TID" in
-      none) ;;   # T-1599 PO decision: a ticketless stage ritual says so out loud — passes, recorded `none` on marker and schedule row
-      '?') T_WHY="badid" ;;
-      -)
-        if [ -n "$T_DIR" ] && [ -d "$T_DIR" ] && [ -r "$T_DIR" ]; then
-          case "$T_SLUG" in
-            -|'~') T_WHY="noslug" ;;
-            *)
-              # Fast path: the ticket files the prompt names (a glob per id — no
-              # content scan of the whole tree, which cost ~90 ms on 1.3k
-              # tickets); the full scan only when none of them carries the slug.
-              if [ -n "$T_IDS" ]; then
-                T_CAND=()
-                for T_I in $T_IDS; do
-                  for T_F in "$T_DIR/$T_I.md" "$T_DIR"/*/"$T_I.md"; do [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_CAND+=("$T_F"); done
-                done
-                [ "${#T_CAND[@]}" -gt 0 ] && T_HITS="$(grep -lE "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "${T_CAND[@]}" 2>/dev/null)"
-              fi
-              [ -n "$T_HITS" ] || T_HITS="$(grep -rlE --include='T-*.md' "^slug:[[:space:]]*${T_SLUG}[[:space:]]*\$" "$T_DIR" 2>/dev/null)"
-              case "$T_HITS" in
-                '') T_WHY="noslug" ;;
-                *$'\n'*) T_WHY="twoslug"
-                  T_TWO=""
-                  while IFS= read -r T_F; do
-                    T_F="${T_F##*/}"; T_F="${T_F%.md}"
-                    [[ "$T_F" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] && T_TWO="${T_TWO:+$T_TWO, }$T_F"
-                  done <<< "$T_HITS"
-                  T_HITS="" ;;
-              esac ;;
-          esac
-        fi ;;
+      none|'?'|-) ;;
       *)
-        for T_D in "${T_ALL[@]}"; do
-          for T_F in "$T_D/$T_TID.md" "$T_D"/*/"$T_TID.md" "$T_D"/*/*/"$T_TID.md"; do
-            [ -f "$T_F" ] && [ ! -L "$T_F" ] && T_HITS="${T_HITS:+$T_HITS$'\n'}$T_F"
-          done
-        done
-        case "$T_HITS" in
-          '')
-            # An unreadable tickets dir (top or version subdir) may hold the id:
-            # unknown cannot be told from unreadable → fail open, as for a
-            # fully unreadable tree (T-1599 QA F1).
-            T_UNR=""
-            for T_D in "${T_ALL[@]}"; do
-              for T_S in "$T_D"/*/ "$T_D"/*/*/; do
-                [ -d "$T_S" ] && { [ ! -r "$T_S" ] || [ ! -x "$T_S" ]; } && T_UNR=1
-              done
-            done
-            [ -n "$T_UNR" ] || T_WHY="noid" ;;
-          *$'\n'*)
-            T_ONE=""
-            if [ -n "$T_DIR" ]; then
-              while IFS= read -r T_F; do
-                case "$T_F" in "$T_DIR"/*) T_ONE="${T_ONE:+$T_ONE$'\n'}$T_F" ;; esac
-              done <<< "$T_HITS"
-            fi
-            case "$T_ONE" in ''|*$'\n'*) T_WHY="dupid"; T_HITS="" ;; *) T_HITS="$T_ONE" ;; esac ;;
-        esac
         if [ -z "$T_WHY" ] && [ "$T_SLUG" != "-" ]; then
           T_FSLUG="$(awk 'NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
             /^---[ \t\r]*$/ { exit }
@@ -1409,13 +1438,152 @@ PROJ_ROOT="$(cd -P -- "$DIR" 2>/dev/null && pwd)"
 CODE_ABS="$PROJ_ROOT"
 CODE_REL=""          # T-814: code.dir relative to the project ("" = the code checkout IS the project root)
 META_ALLOW="[]"      # T-814: config.json `meta.allowlist` — what counts as a meta document
+# T-1589 (diagnosis v1.17 multi-product-po §3.4 D1): a dispatch with no `[ctx].worktree` works in the
+# code checkout of its TICKET's product, not always the first product's. EVERY checkout key — the incoming
+# dispatch's (its product's code repo, or its `[ctx].worktree`), each live marker's (its product's code
+# repo, or the worktree it records), the config-named code dirs — is made by ONE function, `co_key` below:
+# the physical path (symlinks and `.` · `..` · `//` resolved), never a side's own spelling (QA
+# d-v117-t1589-qa1: `./code` vs `code`; qa2: a symlinked `code`, `arc-code` or track let two dispatches into
+# one checkout). PROD_T = "<product>US<code repo path>RS" per product from the CLI's own `product_code_repos`
+# (T-1529: one entry per repo — checkout · git common dir · deploy destination; products sharing a repo get
+# the same path). Products: WANT_PROD = the folder of THIS dispatch's ticket file (`t1599_lookup` above);
+# MARK_PROD = {marker agent id: product} for each live developer/qa marker of this project, by the SAME
+# lookup on its own worker's `[ctx]` (ticket · slug · prd_path; no readable worker prompt → the marker's
+# `ticket_id`). A product that cannot be resolved (dup id with no prd_path to narrow it, no ticket, `none`,
+# an unknown folder) is "*" in the resource program: it may sit in ANY product checkout, so it conflicts
+# with every one of them (never with a track worktree). MULTI = "1" only when the config gives an added
+# product a `code` (product layout); otherwise no CLI runs and every no-worktree dispatch is the first
+# product's checkout, as before T-1589. Bad input denies a developer/qa dispatch (`$inputs_bad`), never an
+# empty result that allows: a value that does not parse, a path `co_key` cannot key, or a CLI result that
+# is missing, failing, empty or leaves out a product of the config (`PROD_BAD`).
+MULTI=""; PROD_T=""; PROD_BAD=""; MARK_PROD="{}"; WANT_PROD=""; KEYS_T=""
 if [ -n "$WANT_PERSONA" ]; then
-  CFG2="$(jq -r '((.code.dir // "") | strings), ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson)' "$DIR/.prdt/config.json" 2>/dev/null)"
+  CFG2="$(jq -r '((.code.dir // "") | if type == "string" and (test("[\u0000-\u001f\u007f]") | not) then . else "" end),
+    ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson),
+    ((if has("products") or (has("lines") | not) then .products else .lines end) // []
+     | if type == "array" and any(.[]; type == "object" and has("code")) then "1" else "-" end)' "$DIR/.prdt/config.json" 2>/dev/null)"
   CODE_DIR="${CFG2%%$'\n'*}"
-  [ "$CODE_DIR" = "$CFG2" ] || META_ALLOW="${CFG2#*$'\n'}"
-  case "$META_ALLOW" in '['*']') ;; *) META_ALLOW="[]" ;; esac
+  CFG2_REST="${CFG2#*$'\n'}"; [ "$CFG2_REST" = "$CFG2" ] && CFG2_REST=""
+  [ -n "$CFG2_REST" ] && META_ALLOW="${CFG2_REST%%$'\n'*}"
+  case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
   case "$CODE_DIR" in ""|/*|*..*) ;; *) CODE_REL="${CODE_DIR%/}"; CODE_ABS="$PROJ_ROOT/$CODE_REL" ;; esac
 fi
+# A ticket file → its product folder (`docs/<product>/tickets/…`), else "*".
+t_product() {
+  case "$1" in
+    ''|*$'\n'*) printf '*' ;;
+    "$DIR/docs/"*/tickets/*) local p="${1#"$DIR/docs/"}"; printf '%s' "${p%%/*}" ;;
+    *) printf '*' ;;
+  esac
+}
+GATE_DARWIN=""; [ "$(uname -s 2>/dev/null)" = "Darwin" ] && GATE_DARWIN=1
+GUS=$'\x1f'
+# T-1589: THE checkout key — the one function every side's checkout path goes through (see above). In: a
+# raw path (relative = from the project root). Out: a "<raw>US<key>RS" record appended to KEYS_T; the key is
+# the physical path of the longest existing prefix (`cd -P`, no fork) + the rest resolved by spelling. A
+# path holding US/RS, or whose prefix cannot be entered, gets no record — the resource program
+# then denies a developer/qa dispatch that needs it. The resource program folds the key's case on macOS
+# (APFS is case-insensitive, as the worktree guard folds, T-783) and looks every key up in KEYS_T alone.
+co_key() {
+  local p="$1" head rest="" seg k here="$PWD"
+  case "$p" in ''|*[$'\x1e\x1f']*) return 0 ;; esac
+  case "$p" in /*) ;; *) p="$PROJ_ROOT/$p" ;; esac
+  head="$p"
+  while [ -n "$head" ] && [ ! -d "$head" ]; do rest="${head##*/}${rest:+/$rest}"; head="${head%/*}"; done
+  cd -P -- "${head:-/}" 2>/dev/null || return 0
+  k="$PWD"; cd -- "$here" 2>/dev/null
+  while [ -n "$rest" ]; do
+    seg="${rest%%/*}"; if [ "$seg" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$seg" in ''|.) ;; ..) k="${k%/*}"; [ -n "$k" ] || k=/ ;; *) k="${k%/}/$seg" ;; esac
+  done
+  KEYS_T="$KEYS_T$1$GUS$k"$'\x1e'
+}
+if [ -n "$MULTI" ]; then
+  WANT_PROD="$(t_product "$T_HITS")"
+  # The CLI body beside the resolved `prdt` (mirror `~/.prdt/bin/prdt`, repo `scripts/prdt`) — loaded
+  # the way the worktree guard loads it (T-1609), run fresh on every dispatch: no cache (T-1589 qa3 — a
+  # cache keyed by stat of config + CLI body kept a stale or tampered result; ~1 s per dispatch accepted).
+  PROD_BAD=1
+  GH="${BASH_SOURCE[0]%/*}"; [ "$GH" = "${BASH_SOURCE[0]}" ] && GH="."
+  GCLI="$GH/../bin/prdt"; [ -f "$GCLI" ] || GCLI="$GH/../prdt"
+  if [ -f "$GCLI" ] && [ -f "${GCLI%/*}/prdt_cli.py" ]; then
+    PROD_T="$(PRDT_META_BACKUP=0 python3 -I - "$GCLI" "$PROJ_ROOT" 2>/dev/null <<'PY'
+import importlib.util, os, sys
+from pathlib import Path
+here = os.path.dirname(os.path.realpath(sys.argv[1]))
+sys.path.insert(0, here)
+spec = importlib.util.spec_from_file_location("prdt_cli", os.path.join(here, "prdt_cli.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+root = Path(sys.argv[2])
+out, listed = [], set()
+for prods, c in mod.product_code_repos(root):
+    for p in prods:
+        listed.add(p)
+        out.append((p, str(c)))
+# Every product of the config, no US/RS inside a value — else nothing (PROD_BAD in the gate).
+if not out or listed != set(mod.project_products(root)) or any(ch in v for r in out for v in r for ch in "\x1e\x1f"):
+    sys.exit(1)
+sys.stdout.write("".join(f"{p}\x1f{c}\x1e" for p, c in out))
+PY
+)" && [ -n "$PROD_T" ] && PROD_BAD=""
+  fi
+  [ -n "$PROD_BAD" ] && PROD_T=""
+fi
+if [ -n "$WANT_PERSONA" ]; then
+  # Each live-candidate developer/qa marker of this project: its own worker's ticket fields and checkout.
+  MK_T=()
+  while IFS=$'\x1f' read -r id t age model persona root co ticket rest; do
+    [ -n "$id" ] && [ "$root" = "$PROJ_ROOT" ] || continue
+    case "$persona" in developer|qa) ;; *) continue ;; esac
+    case "$t" in /*) [ -f "$t" ] && MK_T+=("$t") ;; esac
+  done <<< "$MARK_CANDS"
+  MK_F=""
+  if [ ${#MK_T[@]} -gt 0 ]; then
+    MK_F="$(head -n 1 -- "${MK_T[@]}" /dev/null 2>/dev/null | jq -r -R -s "$TFIELDS_JQ"'
+      (reduce split("\n")[] as $l ({cur: "", first: {}};
+         if ($l | test("^==> .* <==$")) then .cur = ($l | capture("^==> (?<p>.*) <==$").p)
+         elif $l == "" or .cur == "" then . else .first[.cur] = $l end)).first
+      | to_entries[] | (try (.value | fromjson | .message.content
+          | (if type == "array" then (map(select(type == "object" and .type == "text") | .text) | first) else . end)
+                    | strings | split("\n") | map(select(startswith("[ctx] {"))) | first
+                    | .[6:] | fromjson | select(type == "object")) catch null) as $c
+      | select($c != null)
+      | "\(.key | gsub("[\u0000-\u001f]"; ""))\u001f\(ctx_co($c) | if test("[\u0000-\u001f]") then "" else . end)\u001f\(ctx_tfields($c))"' 2>/dev/null)"
+  fi
+  co_key "$CODE_ABS"
+  [ -n "$WANT_CO" ] && co_key "$WANT_CO"
+  while IFS=$'\x1f' read -r -d $'\x1e' PR_P PR_RAW; do [ -n "$PR_P" ] && co_key "$PR_RAW"; done <<< "$PROD_T"
+  MK_LINES=""
+  T_SAVE_HITS="$T_HITS"; T_SAVE_WHY="$T_WHY"
+  while IFS=$'\x1f' read -r id t age model persona root co ticket rest; do
+    [ -n "$id" ] && [ "$root" = "$PROJ_ROOT" ] || continue
+    case "$persona" in developer|qa) ;; *) continue ;; esac
+    MF=""; MK_CO="$co"
+    [ -n "$MK_CO" ] && co_key "$MK_CO"
+    if [ -n "$MK_F" ] && [ -n "$t" ]; then
+      while IFS=$'\x1f' read -r mt mco mf; do [ "$mt" = "$t" ] && { MF="$mf"; MK_CO="$mco"; break; }; done <<< "$MK_F"
+      [ -n "$MF" ] && [ -n "$MK_CO" ] && co_key "$MK_CO"
+    fi
+    if [ -n "$MULTI" ]; then
+      [ -n "$MF" ] || MF="${ticket:--} - -"
+      read -r MF_T MF_S MF_P <<< "$MF"
+      t1599_lookup "$MF_T" "$MF_S" "$MF_P" ""
+      MK_LINES="$MK_LINES$id"$'\t'"$(t_product "$T_HITS")"$'\n'
+    fi
+  done <<< "$MARK_CANDS"
+  T_HITS="$T_SAVE_HITS"; T_WHY="$T_SAVE_WHY"
+  if [ -n "$MULTI" ]; then
+    MARK_PROD="$(printf '%s' "$MK_LINES" | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): (.[1] // "*")}) | add // {}' 2>/dev/null)"
+    [ -n "$MARK_PROD" ] || MARK_PROD="!"   # unreadable → `$inputs_bad`, never "no markers"
+  fi
+fi
+
+# T-1589: the deny for a checkout check that could not read its inputs, or did not run at all — a
+# developer/qa dispatch is held then, never let through (QA d-v117-t1589-qa1).
+CO_INPUT_DENY='[prdt dispatch gate] DENIED before the worker spawned: the checkout check could not read its inputs (`.prdt/config.json` `code.dir` · `meta.allowlist` · `products[]`, or a live dispatch marker), so it cannot tell whether this dispatch'\''s checkout is free — one live developer/qa dispatch per checkout (T-775).
+Correct that value in `.prdt/config.json`, then re-dispatch; `prdt dispatch ls` lists the live markers.
+Nothing was spawned and no dispatch tokens were spent.'
 
 CAPSF="$PRDT_ROOT/dispatch-caps.json"
 CAPS='{}'
@@ -1495,13 +1663,6 @@ fi
 
 IFS= read -r -d '' RPROG <<'JQ'
 def r2: (. * 100 | round) / 100;
-# T-775: a checkout's identity — "code" for the shared code checkout (spelled
-# `code`, or its absolute path), else the absolute worktree path, trailing
-# slashes dropped; a relative path is taken from the project root.
-def norm_co($root; $code_abs):
-  if . == "" then "" elif . == "code" then "code"
-  else ((if startswith("/") then . else $root + "/" + . end) | sub("/+$"; "")) as $a
-    | if $a == $code_abs then "code" else $a end end;
 def num: try (tonumber | select(. >= 0)) catch null;
 # T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
 # names only meta documents occupies no code checkout (v1.11: a meta-only QA
@@ -1531,6 +1692,29 @@ def fill($m): reduce ($m | to_entries[]) as $e (.; gsub("\\{\($e.key)\\}"; $e.va
 def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
   permissionDecision: "deny", permissionDecisionReason: $why}};
 
+# T-1589: JSON inputs of the checkout rule arrive as text and are parsed HERE — one that does not parse
+# is `$inputs_bad` (a developer/qa dispatch is denied), never a jq argument error that empties the result;
+# so is a product-repo result the gate could not get (`$prod_bad`, multi-product only).
+($allow_j | try fromjson catch null) as $allow0
+| ($mark_prod_j | try fromjson catch null) as $mark_prod0
+| (($allow0 | type) != "array" or ($mark_prod0 | type) != "object" or ($multi == "1" and $prod_bad == "1")) as $inputs_bad
+| (if ($allow0 | type) == "array" then $allow0 | map(strings) else [] end) as $allow
+| (if $inputs_bad then {} else $mark_prod0 end) as $mark_prod
+# Checkout keys: every raw path → its key from the gate's ONE key function (`co_key`, `$keys_t` lines
+# "<raw>US<key>RS"), case-folded on macOS here; a raw path with no key is null (→ deny below).
+| ([$keys_t | split("\u001e")[] | split("\u001f") | select(length == 2)
+    | {(.[0]): (if $darwin == "1" then .[1] | ascii_downcase else .[1] end)}] | add // {}) as $keymap
+| def key($raw): $keymap[$raw];
+# Product checkouts: the first product's (`code.dir`) and, with added products (`$multi`), each product's
+# code repo as the CLI names it — products of one repo share one key. A no-worktree dispatch (`code`)
+# sits in its product's; an unknown product is "*", which may be any of them.
+  key($code_abs) as $code_key
+| (if $multi == "1" and ($inputs_bad | not)
+   then ([$prod_t | split("\u001e")[] | split("\u001f") | select(length == 2) | {(.[0]): key(.[1])}] | add // {}) else {} end) as $prepo
+| ($code_key == null or any($prepo[]; . == null)) as $keys_bad
+| ([$code_key] + [$prepo[]] | unique) as $prod_keys
+| def co_of($co; $p): if $co == "code" then (if $multi == "1" then ($prepo[$p] // "*") else $code_key end) else key($co) end;
+  def clash($a; $b): $a == $b or (($a == "*" or $b == "*") and all([$a, $b][] | select(. != "*"); . as $k | any($prod_keys[]; . == $k)));
 ({load_ratio: 1.5, mem_free_pct_min: 15, inflight_max: 5, suites_max: 1, vms_max: 2} + $caps) as $cap0
 # A tier key absent from dispatch-caps.json defaults to the EFFECTIVE
 # inflight_max (QA grill of T-774): a literal 5 re-capped a machine that had
@@ -1577,7 +1761,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
                else (($wc.dispatch_id // "") | tostring) as $wd
                  | ($wd != "" and $wd == .did) as $ok
                  | . + {pc: $ok,
-                        co: (($wc.worktree // "") | if type == "string" and (gsub("^\\s+|\\s+$"; "") != "") then gsub("^\\s+|\\s+$"; "") else "code" end),
+                        co: ctx_co($wc),
                         ticket: (if $ok then .ticket else "" end),
                         tier_model: (if $ok then .model elif $wd != "" then ($did_model[$wd] // null) else null end)} end end))
        # T-814: a live `qa` marker whose OWN worker prompt names only meta
@@ -1675,15 +1859,19 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | ($axes | map(select((.over and (($runs_suites or (.suite // false | not)))) or ($yield != null and .k == "suites")))) as $over
 | ([$prio_wait[] as $w | ($prio_names | index($w)) as $i | select($i != null) | {k: $i, t: "\($w) (priority \($i + 1))"}] | sort_by(.k) | map(.t)) as $prio_next
 | ($want_persona == "qa" and (($want_files | try fromjson catch null) | meta_only($proj_root; $code_rel; $allow))) as $self_meta
-| (if $want_persona == "" or $self_meta or $live_cands == null then [] else
-     (if $want_co == "" then "code" else ($want_co | norm_co($proj_root; $code_abs)) end) as $mine
-     | $live_cands | map(select(.live and (.persona == "developer" or .persona == "qa")
-         and .root == $proj_root and .co != "" and (.co | norm_co($proj_root; $code_abs)) == $mine))
+# T-1589: a checkout that has no key (`$keys_bad`, `$mine`, a live marker's) is bad input: null → deny.
+| (if $want_persona == "" or $self_meta or $live_cands == null or $inputs_bad then [] else
+     co_of(if $want_co == "" then "code" else $want_co end; $want_prod) as $mine
+     | ($live_cands | map(select(.live and (.persona == "developer" or .persona == "qa")
+         and .root == $proj_root and .co != "") | . + {k: co_of(.co; $mark_prod[.id] // "*")})) as $lc
+     | if $keys_bad or $mine == null or any($lc[]; .k == null) then null
+       else $lc | map(select(clash(.k; $mine))) end
    end) as $co_hits
-| (if ($co_hits | length) == 0 then "" else
+| (if $want_persona != "" and ($inputs_bad or $co_hits == null) then deny($co_input_deny) | tojson
+   elif ($co_hits | length) == 0 then "" else
      ($co_hits | first) as $h
      | deny("[prdt dispatch gate] DENIED before the worker spawned: "
-          + (if ($want_co == "" or ($want_co | norm_co($proj_root; $code_abs)) == "code") then "the shared code checkout" else "this dispatch's `[ctx].worktree` checkout" end)
+          + (if ($want_co == "" or $want_co == "code" or key($want_co) == $code_key) then "the shared code checkout" else "this dispatch's `[ctx].worktree` checkout" end)
           + " already has a live \($h.persona) dispatch (" + (if $h.ticket == "" then "ticket unresolved" else $h.ticket end)
           + ") — one live developer/qa dispatch per checkout (T-775): two tracks in one checkout share its working tree and its test runs, whether or not their files overlap."
           + "\nOpen a track for this dispatch's ticket — `prdt track open <T-NNN>` — and set `[ctx].worktree` to the path it prints, or wait for that dispatch to return (`prdt dispatch ls`)."
@@ -1717,12 +1905,14 @@ RES="$(jq -rn \
   --argjson stale_h "$STALE_H" --argjson idle_min "$IDLE_MIN" --argjson grace "$GRACE_S" \
   --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
-  --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --argjson allow "$META_ALLOW" \
+  --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --arg allow_j "$META_ALLOW" \
+  --arg multi "$MULTI" --arg prod_t "$PROD_T" --arg prod_bad "$PROD_BAD" --arg keys_t "$KEYS_T" --arg mark_prod_j "$MARK_PROD" --arg want_prod "$WANT_PROD" \
+  --arg darwin "$GATE_DARWIN" --arg co_input_deny "$CO_INPUT_DENY" \
   --argjson prio_names "$PRIO_NAMES" --argjson prio_run "$PRIO_RUN" --argjson prio_wait "$PRIO_WAIT" \
   --arg prio_me "$PRIO_ME" --arg prio_me_name "${PRIO_ME:-$(prio_label "${PROJ_ROOT##*/}")}" \
   --arg txt_held "$PRIO_TXT_HELD" --arg txt_claimed "$PRIO_TXT_CLAIMED" --arg txt_after "$PRIO_TXT_AFTER" \
   --arg txt_after_unlisted "$PRIO_TXT_AFTER_UNLISTED" --arg txt_next "$PRIO_TXT_NEXT" \
-  "$RPROG" 2>/dev/null)"
+  "$TFIELDS_JQ$RPROG" 2>/dev/null)"
 
 if [ -n "$CAPS_REPORT" ]; then
   [ -n "$RES" ] || { echo "prdt dispatch caps: the resource program failed (jq missing or output unparsed)" >&2; exit 1; }
@@ -1779,7 +1969,14 @@ emit() {
 }
 
 if [ -z "$RES" ]; then
-  # The resource program itself failed: fail OPEN, keep the `[ctx]` verdict.
+  # The resource program itself failed. T-1589: a developer/qa dispatch is denied — the checkout rule
+  # did not run, so a second dispatch in a busy checkout cannot be told apart (QA d-v117-t1589-qa1:
+  # an input that broke jq let it through). Any other dispatch fails OPEN, keeping the `[ctx]` verdict:
+  # for those the program only measures resource axes, and an unmeasured axis never blocks (T-893).
+  if [ -n "$WANT_PERSONA" ]; then
+    jq -nc --arg why "$CO_INPUT_DENY" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $why}}'
+    exit 0
+  fi
   emit "$(schedule_record)"
 fi
 UNM="${RES%%$'\n'*}"; REST="${RES#*$'\n'}"

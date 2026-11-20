@@ -1605,6 +1605,21 @@ def unassigned_tickets(tickets, version, lanes):
                    and not is_jatturi_record(r) and not is_lane_record(r)), key=_ticket_num_key)
 
 
+def lane_check_name(sched, lane, multi):
+    """The name the idle-lane check (`hooks/prdt-lane-check.sh`) and `prdt lanes pause` give a lane
+    of `sched` (one product's `compute_schedule` result); None for a lane never checked. A gate lane
+    and the 자투리 lane (T-1607) keep their own name. T-1590: the 기본 lane — a product with no
+    합격선 row — is checked only in a project of two or more products (`multi`), named
+    `<product> <version> 기본`, so a pause names that product's version and `prdt lanes pause
+    <product>` reaches it by first word; never in a single-product project."""
+    if lane.get("default"):
+        product, version = sched.get("product"), split_line_id(sched.get("version"))[1]
+        return f"{product} {version} {LANE_DEFAULT_NAME}" if multi and product and version else None
+    if lane.get("besteffort") and lane.get("name") != LANE_BESTEFFORT_NAME:
+        return None
+    return lane.get("name")
+
+
 def real_lanes(lanes):
     """Lane mode needs at least one gate lane (T-1514). [] when every lane is besteffort — the
     default 기본 and/or the 자투리 lane (a version with no gate record and no 합격선 row keeps

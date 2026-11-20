@@ -4,7 +4,7 @@
  * 1. The worker's first-prompt `[ctx]` line is read in three hooks, each its
  *    own process: prdt-post-dispatch.sh `ctx_from_prompt` (python),
  *    prdt-worktree-guard.sh `ctx_worktree` (python), prdt-dispatch-gate.sh
- *    (one jq program, two copies — the gate's no-fork budget keeps it in jq),
+ *    (jq, three copies — the gate's no-fork budget keeps it in jq),
  *    and scripts/prdt `_ctx_from_prompt` (the schedule record). The same
  *    prompt corpus must select the same line and parse it the same way.
  * 2. post-dispatch `ticket_from_ctx` (+ `ticket_by_slug`) and scripts/prdt
@@ -67,11 +67,11 @@ describe.skipIf(!OK)('[ctx] first-prompt parse — three hooks agree', () => {
     // The gate's own selector, verbatim — pinned as text, then run as jq.
     const SELECT = 'split("\\n") | map(select(startswith("[ctx] {"))) | first'
     const PARSE = '.[6:] | fromjson | select(type == "object")'
-    // Every copy in the gate (the tier-model read and the T-814 qa read), not
-    // just one: a drift in either copy alone must fail here.
+    // Every copy in the gate (the tier-model read, the T-814 qa read and the T-1589
+    // marker-product read), not just one: a drift in any copy alone must fail here.
     const count = (hay: string, needle: string) => hay.split(needle).length - 1
-    expect(count(gateSrc, `strings | ${SELECT}`)).toBe(2)
-    expect(count(gateSrc, `strings | ${SELECT}\n                    | .[6:] | fromjson | `)).toBe(2)
+    expect(count(gateSrc, `strings | ${SELECT}`)).toBe(3)
+    expect(count(gateSrc, `strings | ${SELECT}\n                    | .[6:] | fromjson | `)).toBe(3)
     expect(gateSrc).toContain(`| ${PARSE}) catch null`)
     for (const [name, prompt] of Object.entries(CORPUS)) {
       const jq = execFileSync('jq', ['-c', `(try (strings | ${SELECT} | ${PARSE}) catch null) // null`],
