@@ -1981,6 +1981,7 @@ def _compute_schedule(root, tickets, line):
     open_vkey = _version_id_canon(open_v) if open_v else None
 
     rows = []
+    dep_open = dep_open_in(tickets)
     for t, (r, p) in nodes.items():
         fm, _ = parse_frontmatter(p)
         prd_item = fm.get("prd_item") if isinstance(fm.get("prd_item"), str) else None
@@ -1989,9 +1990,11 @@ def _compute_schedule(root, tickets, line):
         prd_order = (h4.get(m.group(2)) if m and open_vkey is not None and m_line == line
                      and _version_id_canon(m_ver) == open_vkey else None)
         waits = sorted(preds[t], key=_ticket_num_key)
-        if (r["type"] == "decision" or r["assignee"] == "user"
-                or work_ticket_waits_on_options(r["type"], p)):
-            state = "waiting-user"
+        opts = lambda r=r, p=p: work_ticket_waits_on_options(r["type"], p)
+        if r["type"] == "decision" or waits_on_user_now(r["type"], r["assignee"], r["deps"], dep_open, opts):
+            state = "waiting-user"   # T-1583: the `req` rule — a user ticket with an open dep waits on that dep
+        elif r["assignee"] == "user" or opts():
+            state = "blocked"
         elif r["assignee"] not in SCHEDULE_DISPATCHABLE:
             state = "po"
         elif t in in_flight:

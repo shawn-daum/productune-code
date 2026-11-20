@@ -38,6 +38,8 @@ from prdt_lanes import (
     DocsLayoutError,
     LANE_GATE_PATH_RE,
     work_ticket_waits_on_options,
+    waits_on_user_now,
+    dep_open_in,
     LANE_HEADING_RE,
     LANE_NAME_RE,
     LEGACY_ASSIGNEE_RE,
@@ -8618,8 +8620,11 @@ def cmd_tickets(args):
         rows = [r for r in rows if r[3] == "open" and
                 all(d in done or d not in all_ids for d in json.loads(r[6] or "[]"))]
     if getattr(args, "waiting", False):  # T-1491: one list of what waits on the user
+        # T-1583: a non-decision row is listed by `waits_on_user_now` (every dep closed), the req rule
+        _dep_open = dep_open_in(_schedule_tickets(root))
         rows = [r for r in rows if r[3] == "open" and (
-            r[2] == "decision" or r[4] == "user" or (r[8] and work_ticket_waits_on_options(r[2], root / r[8])))]
+            r[2] == "decision" or waits_on_user_now(r[2], r[4], json.loads(r[6] or "[]"), _dep_open,
+                                                    lambda r=r: bool(r[8]) and work_ticket_waits_on_options(r[2], root / r[8])))]
     for r in rows:
         deps = json.loads(r[6] or "[]")
         dep_s = f" deps={','.join(deps)}" if deps else ""

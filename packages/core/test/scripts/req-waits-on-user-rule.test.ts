@@ -5,14 +5,15 @@
  * open · assignee user (or a T-1491 options fork) · not a decision · every dep closed.
  * `prdt_lanes.waits_on_user_now` (python) and `waitsOnUserNow` (viewer JS twin) hold it; the lane
  * `request` blocker, the statusline `request` row, the PO's per-turn `[prdt state] … req=` and the
- * viewer 요청사항 list (`homeWaitLists`) all read it. A ticket is on all four or on none.
+ * viewer 요청사항 list (`homeWaitLists`), the schedule state `waiting-user`, `prdt tickets --waiting` and the
+ * viewer graph `waits` mark all read it. A ticket is on all of them or on none.
  */
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
-import { waitsOnUserNow } from '../../../viewer/lib/home-graph.mjs'
+import { waitsOnUserNow, buildHomeGraph } from '../../../viewer/lib/home-graph.mjs'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -79,11 +80,30 @@ function viewerReq(root: string): string[] {
     `const d = collectAll(${JSON.stringify(root)})\nconsole.log(JSON.stringify(homeWaitLists(d).req.map((f) => f.id)))`
   return JSON.parse(execFileSync('node', ['--input-type=module', '-e', code], { encoding: 'utf8' }).trim()).sort()
 }
+function cli(root: string, args: string[]): string {
+  return execFileSync('python3', [PRDT_CLI, ...args], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: path.join(root, 'home'), PRDT_LANG: 'en' },
+  })
+}
+function scheduleWaiting(root: string): string[] {
+  return JSON.parse(cli(root, ['schedule', '--json'])).rows.filter((x: any) => x.state === 'waiting-user').map((x: any) => x.id).sort()
+}
+function ticketsWaiting(root: string): string[] {
+  return [...cli(root, ['tickets', '--waiting']).matchAll(/^\s*(T-\d+)\b/gm)].map((m) => m[1]).sort()
+}
+function graphWaits(root: string): string[] {
+  const code = `import { collectAll } from ${JSON.stringify(COLLECT)}\n` +
+    `const d = collectAll(${JSON.stringify(root)})\nconsole.log(JSON.stringify(d.tickets.included))`
+  const included = JSON.parse(execFileSync('node', ['--input-type=module', '-e', code], { encoding: 'utf8' }).trim())
+  return buildHomeGraph({ tickets: included.filter((t: any) => t.bucket === VERSION) }).nodes.filter((n: any) => n.waits).map((n: any) => n.id).sort()
+}
 function surfaces(root: string) {
   const s = statusline(root)
-  return { lane: laneRequests(root), statuslineLane: s.lane, statuslineReq: s.req, hookReq: hookReq(root), viewerReq: viewerReq(root) }
+  return { lane: laneRequests(root), statuslineLane: s.lane, statuslineReq: s.req, hookReq: hookReq(root), viewerReq: viewerReq(root),
+    scheduleState: scheduleWaiting(root), ticketsWaiting: ticketsWaiting(root), graphWaits: graphWaits(root) }
 }
-const every = (ids: string[]) => ({ lane: ids, statuslineLane: ids, statuslineReq: ids, hookReq: ids, viewerReq: ids })
+const every = (ids: string[]) => ({ lane: ids, statuslineLane: ids, statuslineReq: ids, hookReq: ids, viewerReq: ids,
+  scheduleState: ids, ticketsWaiting: ids, graphWaits: ids })
 
 describe.skipIf(!PYTHON3)('one waiting-on-the-user rule on every surface (T-1583)', () => {
   test('a user ticket with an open dep is on no surface; once the dep closes it is on all of them', () => {

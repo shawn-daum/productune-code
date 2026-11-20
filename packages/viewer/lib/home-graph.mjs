@@ -242,8 +242,9 @@ export function buildHomeGraph({ tickets, gatePath = '', riderKey = 'riders' }) 
       sp: spine.has(id),
       cp: cp.has(id) && (!cpIsSpine || spine.has(id)),
       rider: key === riderKey && !spine.has(id),
-      // a ticket the user must answer or do: an open decision, open assignee: user, or a work ticket whose options fork is unanswered (T-1491)
-      waits: fm.status === 'open' && (fm.type === 'decision' || fm.assignee === 'user' || workTicketWaitsOnOptions(fm.type, byId.get(id).body)),
+      // a ticket the user must answer or do: an open decision, or `waitsOnUserNow` (assignee: user or an unanswered
+      // options fork, T-1491, with every dep closed — T-1583; deps read among this graph's tickets)
+      waits: fm.status === 'open' && (fm.type === 'decision' || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
     }
   })
   return { connected, nodes, edges, spine, cp, cpIsSpine, empty: open.length === 0 }
