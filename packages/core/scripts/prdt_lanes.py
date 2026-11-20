@@ -2596,6 +2596,46 @@ def tidy_first(rows, tickets, version, now=None):
     return {"held": held, "files": [_tidy_first_eval(index, tickets, version, f) for f in sorted(open_)]}
 
 
+def overlap_held(root, ids, now=None):
+    """T-1607: {id: behind} among `ids` — a row the PO skipped for a file overlap with a running
+    ticket: an unended `hold` row of `.prdt/schedule.jsonl` (`prdt schedule hold`; ended by the
+    held ticket's next `dispatch` row, as in `tidy_first`) whose `behind` still runs — a live
+    dispatch marker (`_schedule_in_flight`) or an open track worktree `tracks/<behind>`. Only
+    lines naming `"hold"` or a held id are parsed (the log is large). {} when none."""
+    ids = {t for t in (ids or ()) if isinstance(t, str)}
+    if not ids:
+        return {}
+    try:
+        with open(Path(root) / ".prdt" / "schedule.jsonl", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+    def rows(keep):
+        for jl in lines:
+            if keep(jl):
+                try:
+                    yield json.loads(jl)
+                except ValueError:
+                    continue
+    holds = [h for h in _tf_index(rows(lambda jl: '"hold"' in jl))[0] if h[1] in ids]
+    if not holds:
+        return {}
+    held_ids = {h[1] for h in holds}
+    disp = _tf_index(rows(lambda jl: '"dispatch"' in jl and any(t in jl for t in held_ids)))[1]
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    live, out = None, {}
+    for ts, held, _f, behind in sorted(holds):
+        end = _first_after(disp.get(held), ts)
+        if ts > now or (end is not None and end <= now) or not TICKET_ARG_RE.fullmatch(behind):
+            continue
+        if live is None:
+            live = set(_schedule_in_flight(root))
+        if behind in live or (Path(root) / "tracks" / behind / ".git").is_file():
+            out[held] = behind
+    return out
+
+
 def tidy_first_lines(res):
     """Text lines: per file its `held on <file> behind <T>: <T>…` lines, then its tidy-first line."""
     lines = []

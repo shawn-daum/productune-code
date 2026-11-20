@@ -36,6 +36,7 @@ from prdt_lanes import (
     DISPATCH_STALE_HOURS,
     DOCS_SHARED,
     DocsLayoutError,
+    LANE_BESTEFFORT_NAME,
     LANE_GATE_PATH_RE,
     work_ticket_waits_on_options,
     waits_on_user_now,
@@ -19320,7 +19321,9 @@ def _project_gate_lane_names(root):
     names = []
     for line in gate_lines(root):
         for ln in compute_schedule(root, line=line).get("lanes") or []:
-            if not ln.get("besteffort") and ln["name"] not in names:
+            # T-1607: the 자투리 lane can be paused by name too (the lane check names it); never 기본
+            if ((not ln.get("besteffort") or ln["name"] == LANE_BESTEFFORT_NAME) and not ln.get("default")
+                    and ln["name"] not in names):
                 names.append(ln["name"])
     return names
 
@@ -19332,7 +19335,7 @@ def _resolve_lane_args(root, wanted):
     for w in wanted:
         hit = [n for n in known if n == w or (n.split() or [n])[0] == w]
         if not hit:
-            sys.exit(f"prdt lanes: no gate lane named {safe_label(w)} — known: "
+            sys.exit(f"prdt lanes: no lane named {safe_label(w)} — known: "
                      + (", ".join(safe_label(n) for n in known) or "none"))
         out += [n for n in hit if n not in out]
     return out, known
