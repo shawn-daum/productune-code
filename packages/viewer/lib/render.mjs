@@ -2736,8 +2736,9 @@ function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
   return `<div class="sc-e sc-lanes"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSubLanes(groups.length, bundleCount)}</span></div><div class="lrs">${groups.map(laneRow).join('')}${jatRow}</div></div>`
 }
 
-/** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call. */
-function homeWaitLists(data) {
+/** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call
+ *  (exported for the T-1583 parity test: the 요청사항 list as the viewer builds it). */
+export function homeWaitLists(data) {
   // T-961: a blocking dep may be an open ticket in another line's folder — blockers are read across every line.
   const all = (data.allLineTickets || allLineTickets(data)).flatMap(allTicketRows)
   return waitLists(allTicketRows(data.tickets), all)

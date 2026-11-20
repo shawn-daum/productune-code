@@ -295,6 +295,19 @@ export function workTicketWaitsOnOptions(type, body) {
   return WORK_TICKET_TYPES.has(type) && typeof body === 'string' && ticketBodyWaitsOnOptions(body)
 }
 
+// ---------- waiting on the user now (T-1583) ----------
+/**
+ * JS twin of prdt_lanes.waits_on_user_now — the ONE rule for the viewer 요청사항 list, the lane
+ * `request` blocker, the statusline `req` and the PO's per-turn `[prdt state] req=` (user-confirmed
+ * 2026-11-20): an OPEN ticket waits on the user now when it is not a decision, is `assignee: user` or
+ * an unanswered options fork (`optionsWait()`, read only when needed, T-1491), and no id in `deps`
+ * is still open (`depOpen(id)`). Parity: packages/core/test/scripts/req-waits-on-user-rule.test.ts.
+ */
+export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait = () => false }) {
+  if (type === 'decision' || deps.some((d) => depOpen(d))) return false
+  return assignee === 'user' || Boolean(optionsWait())
+}
+
 // ---------- wait lists ----------
 /**
  * The decision and user-task wait lists, by the T-849 rule the statusline
@@ -317,7 +330,7 @@ export function waitLists(rows, allRows = rows) {
   return {
     dec: pick((fm) => fm.type === 'decision'),
     req: open
-      .filter((r) => r.fm.type !== 'decision' && (r.fm.assignee === 'user' || workTicketWaitsOnOptions(r.fm.type, r.body)) && !ticketDeps(r.fm).some((d) => openIds.has(d)))
+      .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body) }))
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
   }
 }

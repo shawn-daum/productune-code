@@ -1414,14 +1414,17 @@ def _lane_fill(lane, ids, tickets, in_flight, pos):
     lane["finished"] = lane["total"] > 0 and lane["done"] == lane["total"]
     lane["working"] = [t for t in ids if t in in_flight]
     lane["working_owner"] = {t: in_flight[t] for t in lane["working"]}
+    dep_open = dep_open_in(tickets)
     for t in ids:
         r = tickets[t][0]
         if r["status"] != "open":
             continue
         if r["type"] == "decision":
             lane["blockers"].append({"id": t, "kind": "decision"})
-        elif r["assignee"] == "user" or work_ticket_waits_on_options(r["type"], tickets[t][1]):
-            lane["blockers"].append({"id": t, "kind": "request"})  # T-1491: options fork waits on the user too
+        elif waits_on_user_now(r["type"], r["assignee"], r["deps"], dep_open,
+                               lambda r=r, p=tickets[t][1]: work_ticket_waits_on_options(r["type"], p)):
+            # T-1583: the `req` rule — a user ticket (or T-1491 options fork) whose deps are still open is no blocker yet
+            lane["blockers"].append({"id": t, "kind": "request"})
 
     def satisfied(d):
         return d not in tickets or tickets[d][0]["status"] in ("done", "dropped") or is_jatturi_record(tickets[d][0])
@@ -1760,6 +1763,42 @@ def work_ticket_waits_on_options(ttype, path):
         return ticket_body_waits_on_options(read_ticket_text(path))
     except (OSError, UnicodeDecodeError):
         return False
+
+
+# ── T-1583: THE "waiting on the user now" rule for a non-decision ticket ──────
+# One rule for the lane `request` blocker (`_lane_fill`), the statusline `req`, the PO's per-turn
+# `[prdt state] … req=` (prdt-user-prompt.sh) and — JS twin `waitsOnUserNow` in
+# packages/viewer/lib/home-graph.mjs — the viewer 요청사항 list (`waitLists`). User-confirmed
+# 2026-11-20: open · assignee user (or a T-1491 options fork) · not a decision · every dep closed.
+# Parity: packages/core/test/scripts/req-waits-on-user-rule.test.ts.
+_HEAD_DEP_RE = re.compile(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+")
+
+
+def ticket_head_deps(head):
+    """`deps` ids of a ticket file's text (frontmatter first): inline list, bare id, or `- T-n` block —
+    for the readers that hold raw text (statusline, per-turn hook), not a scan row."""
+    fm = re.match(r"---\n(.*?)\n---", head, re.S)
+    block = fm.group(1) if fm else head
+    m = re.search(r"^deps:[ \t]*(.*(?:\n[ \t]+-[^\n]*)*)", block, re.M)
+    return _HEAD_DEP_RE.findall(m.group(1)) if m else []
+
+
+def dep_open_in(tickets):
+    """`dep_open` over `_schedule_tickets` rows: the id is an open ticket in a version folder of any
+    line (a backlog ticket never blocks — the statusline's and the viewer's reading)."""
+    def dep_open(d):
+        e = tickets.get(d)
+        return e is not None and e[0]["status"] == "open" and e[0]["version"].rpartition("/")[2] != "backlog"
+    return dep_open
+
+
+def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):
+    """True when an OPEN ticket waits on the user now: not a decision (those are `dec`), `assignee: user`
+    or an unanswered `## options` fork (`options_wait()`, read only when needed), and no id in `deps`
+    still open (`dep_open(id)`). A ticket whose deps are still open waits on them, not on the user."""
+    if ttype == "decision" or any(dep_open(d) for d in deps or ()):
+        return False
+    return assignee == "user" or bool(options_wait())
 
 
 # ── T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice ────────────────

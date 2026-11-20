@@ -1609,8 +1609,10 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = open `assignee: user` tickets that
-# are not decisions; every version directory, `backlog` and any non-version-shaped
+# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
+# the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
+# every version directory, `backlog` and any non-version-shaped
 # directory skipped. Ids match TICKET_RE (an off-shape file name is dropped, the
 # same shape check the po-state tokens get), sorted NUMERICALLY, at most 5 then
 # `+N`. Empty → `none`; a failed walk → `?` (so "nothing waiting" and "could not
@@ -1631,7 +1633,7 @@ def waiting_lists(root):
         _pl = _load_lanes()
     except Exception:
         _pl = None
-    dec, req = set(), set()
+    dec, cand, tid_status = set(), {}, {}
     dpaths = []
     for _prod, tickets_root in tickets_homes(root):   # T-1104: docs/tickets or every product's
         try:
@@ -1646,27 +1648,34 @@ def waiting_lists(root):
                 continue
             try:
                 with open(os.path.join(dpath, fn), errors="replace") as f:
-                    head = f.read(600)
+                    head = f.read(2000)
             except OSError:
                 continue
             ms = re.search(r"^status:\s*(\S+)", head, re.M)
+            tid_status.setdefault(tid, ms.group(1) if ms else "")
             if not ms or ms.group(1) != "open":
                 continue
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
                 dec.add(tid)
-            elif ma and ma.group(1) == "user":
-                req.add(tid)
-            elif _pl is not None and re.search(r"^type:\s*(design|impl|qa)\s*$", head, re.M):
-                # T-1491: a work ticket whose `## options` waits on the user — the statusline's
-                # rule (`prdt_lanes`); the module missing or throwing never costs the list.
-                try:
-                    if _pl.work_ticket_waits_on_options(re.search(r"^type:\s*(\S+)", head, re.M).group(1), os.path.join(dpath, fn)):
-                        req.add(tid)
-                except Exception:
-                    pass
+            elif _pl is not None and tid not in cand:
+                mw = re.search(r"^type:\s*(\S+)", head, re.M)
+                cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
+                             _pl.ticket_head_deps(head), os.path.join(dpath, fn))
     key = lambda t: (t.rpartition("-")[0], int(t.rpartition("-")[2]))   # T-1298: T-NNN, then T-<PREFIX>-<n>
+    if _pl is None:
+        return sorted(dec, key=key), None
+
+    def options_wait(ttype, p):
+        def wait():   # T-1491: a work ticket whose `## options` waits on the user; throwing → not counted
+            try:
+                return _pl.work_ticket_waits_on_options(ttype, p)
+            except Exception:
+                return False
+        return wait
+    req = [t for t, (ty, a, deps, p) in cand.items()
+           if _pl.waits_on_user_now(ty, a, deps, lambda d: tid_status.get(d) == "open", options_wait(ty, p))]
     return sorted(dec, key=key), sorted(req, key=key)
 
 

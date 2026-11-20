@@ -163,7 +163,8 @@ function withTicketId(doc) {
 
 function ticketLite(doc) {
   const fm = doc.frontmatter
-  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created } }
+  // T-1583: `deps` rides too — the 요청사항 rule (`waitsOnUserNow`) hides a user ticket of ANY version whose deps are open.
+  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created, deps: fm.deps } }
 }
 
 /**

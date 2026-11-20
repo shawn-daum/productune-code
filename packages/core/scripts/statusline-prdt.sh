@@ -38,9 +38,10 @@
 #   - <vdone>/<vtotal> is ONE version-wide count over every ticket (open+done)
 #     in the line's current version dir, every type included (T-755).
 #   - `dec` = every open `type: decision` ticket, `req` = every open
-#     `assignee: user` ticket that is not a decision, across EVERY version
-#     directory of every line (backlog excluded) — the same rule as the
-#     viewer Home (`waitLists`, packages/viewer/lib/home-graph.mjs, T-881).
+#     `assignee: user` ticket that is not a decision and whose deps are all
+#     closed, across EVERY version directory of every line (backlog excluded) —
+#     `prdt_lanes.waits_on_user_now`, the lane `request` blocker's and the viewer
+#     Home's rule too (`waitLists`, packages/viewer/lib/home-graph.mjs, T-881, T-1583).
 #   - T-965: lane `working` ids carry their persona abbreviated (`T-959(des)`,
 #     `T-700(dev+qa)`); a working id sits under the product whose folder holds
 #     its ticket; `>` successors list ONLY tickets in that line's current
@@ -534,23 +535,15 @@ row_by_line = {r["line"]: r for r in rows}
 # T-849 `dec` / `req`: open `type: decision` tickets, and open `assignee: user`
 # tickets that are not decisions, over EVERY version directory of EVERY line
 # (backlog excluded) — the same rule as the viewer Home (`waitLists`). T-1491: `req` also
-# holds a design|impl|qa ticket whose `## options` waits on the user (prdt_lanes rule).
+# holds a design|impl|qa ticket whose `## options` waits on the user; T-1583: whether a candidate
+# is listed is `prdt_lanes.waits_on_user_now` (every dep closed).
 dec = []
-req = []
-req_deps = {}   # req candidate id -> its `deps` ids
+req_cand = {}   # req candidate id -> (type, assignee, deps, file path); judged by prdt_lanes.waits_on_user_now
 tid_status = {}  # every scanned ticket id -> status (any status)
 tid_line = {}  # ticket id -> the line whose folder holds it (None = home)
 # T-1104: product layout — `ticket_prods[0]` = first product; only the index.db path prefix below uses it
 # (no ticket directory is walked from here: the file set is LISTING).
 ticket_prods = project_products(root)
-
-
-def _fm_deps(head):
-    """`deps` ids of a ticket's frontmatter: inline list, bare id, or `- T-n` block."""
-    fm = re.match(r"---\n(.*?)\n---", head, re.S)
-    block = fm.group(1) if fm else head
-    m = re.search(r"^deps:[ \t]*(.*(?:\n[ \t]+-[^\n]*)*)", block, re.M)
-    return re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", m.group(1)) if m else []
 
 
 def scan(row):
@@ -590,20 +583,8 @@ def scan(row):
         tassignee = ma.group(1) if ma else ""
         if ttype == "decision":
             dec.append(tid)
-        elif tassignee == "user":
-            req.append(tid)
-            req_deps[tid] = _fm_deps(head)
-        elif _pl is not None and ttype in ("design", "impl", "qa"):
-            # T-1491: a work ticket with a filled `## options` row and no user quote in
-            # that section waits on the user — `prdt_lanes`' one rule (the schedule's).
-            # A module that lacks the rule (or throws) never costs the statusline: not counted.
-            try:
-                _wait = _pl.work_ticket_waits_on_options(ttype, os.path.join(dpath, fn))
-            except Exception:
-                _wait = False
-            if _wait:
-                req.append(tid)
-                req_deps[tid] = _fm_deps(head)
+        elif tassignee == "user" or ttype in ("design", "impl", "qa"):
+            req_cand.setdefault(tid, (ttype, tassignee, _pl.ticket_head_deps(head), os.path.join(dpath, fn)))
 
 
 for r in rows:
@@ -618,9 +599,24 @@ def _tid_key(t):
 
 
 dec = sorted(set(dec), key=_tid_key)
-# `req` lists only what the user can do NOW: a ticket whose `deps` still name an
-# open ticket is blocked and hidden (same rule as the viewer Home `waitLists`).
-req = sorted((t for t in set(req) if not any(tid_status.get(d) == "open" for d in req_deps.get(t, []))), key=_tid_key)
+
+
+def _options_wait(ttype, p):
+    """T-1491: a work ticket with a filled `## options` row and no user quote in that section
+    waits on the user — `prdt_lanes`' one rule; throwing never costs the statusline: not counted."""
+    def wait():
+        try:
+            return _pl.work_ticket_waits_on_options(ttype, p)
+        except Exception:
+            return False
+    return wait
+
+
+# T-1583: `req` = `prdt_lanes.waits_on_user_now` — the lane `request` blocker's, the per-turn hook's
+# and the viewer 요청사항 list's one rule: a ticket whose `deps` still name an open ticket is not listed.
+req = sorted((t for t, (ty, a, deps, p) in req_cand.items()
+              if _pl.waits_on_user_now(ty, a, deps, lambda d: tid_status.get(d) == "open", _options_wait(ty, p))),
+             key=_tid_key)
 
 
 def line_of(tid):
