@@ -50,6 +50,7 @@ export let IDENTITY = ko.IDENTITY
 export let THEME_TOGGLE = ko.THEME_TOGGLE
 export let OPTION_CARD = ko.OPTION_CARD
 export let LINKS = ko.LINKS
+export let ARCHIVE = ko.ARCHIVE
 
 /** Select the catalog for `lang` (unknown → ko); returns the catalog key now in force. */
 export function setViewerLang(l) {
@@ -61,7 +62,7 @@ export function setViewerLang(l) {
   ;({
     STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
     GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-    HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+    HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
   } = c)
   return key
 }

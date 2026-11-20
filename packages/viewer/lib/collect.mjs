@@ -1006,6 +1006,9 @@ export function collectDeployed(layout) {
 }
 
 /** Everything the generator needs, gathered once. */
+import { collectVersionMeta } from './version-archive.mjs'
+import { homeEnvDir as homeCodeDir, lineEnvDir as lineCodeDir } from './env-status.mjs'
+
 export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
   const poState = readPoState(repoRoot)
   const currentVersion = poState.version
@@ -1034,6 +1037,8 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
       deployed: collectDeployed(lineLayout),
       // T-958: key names + set/empty only (env-status.mjs).
       env: collectEnv(repoRoot, lineEnvDir(cfg, name)),
+      // T-1612: release notes + tag dates of this product's code folder (the 「지난 버전」 lines).
+      versionMeta: collectVersionMeta(repoRoot, lineCodeDir(cfg, name)),
     }
   })
   const homePrd = collectPrd(repoRoot, currentVersion, { lineNames, layout })
@@ -1060,6 +1065,8 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     featureTaxonomy: collectFeatureTaxonomy(repoRoot),
     artifacts: collectAllArtifacts(repoRoot, layout, lineNames),
     releases: collectReleases(repoRoot),
+    // T-1612: the home product's release notes + tag dates (the 「지난 버전」 lines).
+    versionMeta: collectVersionMeta(repoRoot, homeCodeDir(repoRoot, cfg)),
     toolVersion: collectToolVersion(toolRoot),
     discipline: collectDiscipline(repoRoot, disciplineRoot === undefined ? undefined : { disciplineRoot }),
     // T-1050: the load diagram's facts (plan · annex when · menus · hook roster).

@@ -366,8 +366,20 @@ const LINKS = {
   menuSuffix: ' menu',
 }
 
+const ARCHIVE = {
+  title: 'Past versions',
+  hint: 'version · summary · ship date',
+  noSection: 'no PRD section',
+  noSummary: 'no summary recorded',
+  noDate: 'no ship date recorded',
+  done: 'done',
+  unit: '',
+  fromReleases: 'RELEASES.md date',
+  fromTag: (v) => `date git tag ${v} was made`,
+}
+
 export default {
   STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
   GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
 }

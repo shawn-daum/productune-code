@@ -516,8 +516,20 @@ const LINKS = {
   menuSuffix: ' 메뉴',
 }
 
+const ARCHIVE = {
+  title: '지난 버전',
+  hint: '버전 · 요약 · 배포일',
+  noSection: 'PRD 섹션 없음',
+  noSummary: '요약 기록 없음',
+  noDate: '배포일 기록 없음',
+  done: '완료',
+  unit: '건',
+  fromReleases: 'RELEASES.md 날짜',
+  fromTag: (v) => `git tag ${v} 만든 날`,
+}
+
 export default {
   STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
   GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
 }

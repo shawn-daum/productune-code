@@ -48,7 +48,9 @@ import { IDLE,
   IDENTITY,
   setViewerLang,
   lang as viewerLang,
+  ARCHIVE,
 } from './labels.mjs'
+import { shipDate, versionSummary } from './version-archive.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
 import { HOME_STAGES, stageSegments, waitLists, compareTicketIds } from './home-graph.mjs'
@@ -424,6 +426,8 @@ let pageDocFiles = null
 let pageDocsLayout = null
 // T-1165: the sidebar identity line · tool version · progress card, derived once per renderPage from `data` (see `pageIdentityOf`).
 let pageIdentity = null
+// T-1612: the page data the 「지난 버전」 blocks read (set by renderPage).
+let pageArchiveData = null
 
 /** The anchor-table key a path written in a body names: itself, else (product layout) its To-Be form (③ As-Is paths in closed PRDs · tickets · wiki). */
 function docTargetKey(text) {
@@ -1130,6 +1134,7 @@ function ticketRowsTable(tickets) {
  */
 function ticketStoreInner(tickets, currentVersion) {
   const { groups, defaultKey } = ticketGroups(tickets, currentVersion)
+  appendToGroup(groups, defaultKey, ticketArchive(archiveCtx(null)))
   return groupedStore({
     sidebarSubLabel: TICKET.sidebarLabel,
     crumbLabel: TICKET.sidebarLabel,
@@ -1172,6 +1177,7 @@ function ticketGroups(tickets, currentVersion, idle = false) {
       }
       const o = tickets.omitted.find((b) => b.bucket === bucket)
       return {
+        past: isPastKey(o.bucket, currentVersion, idle),
         key: o.bucket,
         label: o.bucket,
         count: o.tickets.length,
@@ -1286,10 +1292,107 @@ export function pastTicketDataContent(bucket, payload) {
 
 function ticketSection(tickets, currentVersion, views = []) {
   if (views.length > 0) {
-    const groups = lineSectioned(views, (v) => ticketGroups(v.tickets, v.currentVersion, isIdleView(v)))
-    return storeSection('ticket', { innerHtml: groupedStore({ sidebarSubLabel: TICKET.sidebarLabel, crumbLabel: TICKET.sidebarLabel, groups, noGroupUnit: TICKET.countUnit, defaultKey: groups.defaultKey }) })
+    const groups = lineSectioned(views, (v) => {
+      const r = ticketGroups(v.tickets, v.currentVersion, isIdleView(v))
+      appendToGroup(r.groups, r.defaultKey, ticketArchive(archiveCtx(v)))
+      return r
+    })
+    return storeSection('ticket', { innerHtml: groupedStore({ sidebarSubLabel: TICKET.sidebarLabel, crumbLabel: TICKET.sidebarLabel, groups, noGroupUnit: TICKET.countUnit, defaultKey: groups.defaultKey, pastToggle: true }) })
   }
   return storeSection('ticket', { innerHtml: ticketStoreInner(tickets, currentVersion) })
+}
+
+// ---------- 「지난 버전」 archive (T-1612) ----------
+// Hi-fi docs/productune/artifacts/v1.17/viewer-past-versions-archive.html: under the current version's
+// pane, a collapsed block with one row per past version (version · summary · count · ship date). A row's
+// body is NOT in the page twice: `data-arc-src="<store>|<group key>"` names the pane that already holds
+// that version, and the interaction script clones it on first open (decision rows, which no pane holds,
+// ride in an inert <template>). Only versions older than the current one with content on that screen.
+const versionIdOf = (key) => String(key).slice(String(key).lastIndexOf('/') + 1)
+function isPastKey(key, current, idle = false) {
+  const id = versionIdOf(key)
+  if (!isVersionBucket(id) || !current) return false
+  const c = compareVersionIdsDesc(id, current)
+  return idle ? c >= 0 : c > 0
+}
+
+/** One product's archive context: single-product page (`v` null) or one line view. */
+function archiveCtx(v) {
+  const data = pageArchiveData || {}
+  if (!v) return { line: null, prefix: '', name: data.project || '', currentVersion: data.currentVersion, idle: data.poState?.stage === 'idle', prd: data.prd, tickets: data.tickets, meta: data.versionMeta || null }
+  const idle = isIdleView(v)
+  return { line: v.line, prefix: v.prefix, name: v.name, currentVersion: idle ? idleVersion(v) : v.currentVersion, idle, prd: v.prd, tickets: v.tickets, meta: v.versionMeta || null }
+}
+
+function archiveBlock(ctx, rows) {
+  if (rows.length === 0) return ''
+  const A = ARCHIVE
+  const row = (r) => {
+    const v = versionIdOf(r.key)
+    const sum = versionSummary(v, { closed: ctx.prd?.closed || [], meta: ctx.meta })
+    const d = shipDate(v, ctx.meta)
+    const date = d
+      ? `<span class="arc-d mono" title="${escapeHtml(d.source === 'tag' ? A.fromTag(v) : A.fromReleases)}">${escapeHtml(d.date)}</span>`
+      : `<span class="arc-d mono arc-none">${escapeHtml(A.noDate)}</span>`
+    const meta = r.kind === 'prd' ? (sum.prdSection ? '' : `<span class="arc-tag">${escapeHtml(A.noSection)}</span>`) : r.meta
+    const src = r.tpl === undefined ? ` data-arc-src="${escapeHtml(`${r.kind}|${r.key}`)}"` : ''
+    return `<details class="arc-row"${src}><summary><span class="arc-chev" aria-hidden="true"></span><span class="arc-v mono">${escapeHtml(v)}</span><span class="arc-t${sum.text ? '' : ' arc-none'}">${escapeHtml(sum.text || A.noSummary)}</span><span class="arc-m">${meta}</span>${date}</summary><div class="arc-body">${r.tpl === undefined ? '' : `<template>${r.tpl}</template>`}</div></details>`
+  }
+  const sorted = [...rows].sort((a, b) => compareVersionIdsDesc(versionIdOf(a.key), versionIdOf(b.key)))
+  return `<details class="arc"><summary class="arc-h"><span class="arc-chev" aria-hidden="true"></span><span class="arc-title">${escapeHtml(A.title)}</span><span class="arc-n mono">${rows.length}</span>${ctx.name ? `<span class="arc-prod mono">${escapeHtml(ctx.name)}</span>` : ''}<span class="arc-hint">${escapeHtml(A.hint)}</span></summary><div class="arc-list">${sorted.map(row).join('')}</div></details>`
+}
+
+const countMeta = (n, unit) => `<span class="arc-c mono">${n}</span><span>${escapeHtml(unit)}</span>`
+
+function prdArchive(ctx) {
+  const rows = (ctx.prd?.closed || []).map((c) => c.name.replace(/\.md$/, '')).filter((id) => isPastKey(id, ctx.currentVersion, ctx.idle)).map((id) => ({ kind: 'prd', key: `${ctx.prefix}${id}` }))
+  return archiveBlock(ctx, rows)
+}
+
+function ticketArchive(ctx) {
+  const rows = (ctx.tickets?.omitted || []).filter((o) => isPastKey(o.bucket, ctx.currentVersion, ctx.idle)).map((o) => {
+    const done = o.tickets.filter((t) => t.frontmatter.status === 'done').length
+    return { kind: 'ticket', key: `${ctx.prefix}${o.bucket}`, meta: `<span class="arc-c mono">${done}/${o.tickets.length}</span> <span>${escapeHtml(ARCHIVE.done)}</span>` }
+  })
+  return archiveBlock(ctx, rows)
+}
+
+/** `entries` = this product's artifact entries; bucket keys already carry the line (`<line>/<v>`). */
+function artifactArchive(ctx, entries) {
+  const counts = new Map()
+  for (const e of entries) counts.set(e.fields.bucket, (counts.get(e.fields.bucket) || 0) + 1)
+  const rows = [...counts].filter(([b]) => isPastKey(b, ctx.currentVersion, ctx.idle)).map(([b, n]) => ({ kind: 'artifact', key: b, meta: countMeta(n, ARCHIVE.unit) }))
+  return archiveBlock(ctx, rows)
+}
+
+function decisionArchive(ctx) {
+  const pages = (pageArchiveData && pageArchiveData.wiki) || []
+  const rows = []
+  for (const o of ctx.tickets?.omitted || []) {
+    if (!isPastKey(o.bucket, ctx.currentVersion, ctx.idle)) continue
+    const tix = o.tickets.filter((t) => t.frontmatter.type === 'decision').map((t) => ({ ...t, bucket: o.bucket, body: o.bodies && Object.hasOwn(o.bodies, t.rel) ? o.bodies[t.rel] : '' }))
+    const own = lineDecisionPages(pages, { line: ctx.line, currentVersion: o.bucket, stage: '' })
+    if (tix.length + own.length === 0) continue
+    rows.push({ kind: 'decision', key: o.bucket, meta: countMeta(tix.length + own.length, ARCHIVE.unit), tpl: decisionRowsTable(tix, own) })
+  }
+  return archiveBlock(ctx, rows)
+}
+
+/** Appends `html` to the group keyed `key` (no-op when absent or html empty). */
+function appendToGroup(groups, key, html) {
+  if (!html) return groups
+  const g = groups.find((x) => x.key === key)
+  if (g) g.bodyHtml += html
+  return groups
+}
+
+/** Home's 아티팩트 · PRD · 티켓 · 결정 panes each get their block (진행 상황 none — hi-fi). */
+function homeArchives(groups, ctx, artifactEntries) {
+  appendToGroup(groups, 'artifact', artifactArchive(ctx, artifactEntries))
+  appendToGroup(groups, 'prd', prdArchive(ctx))
+  appendToGroup(groups, 'ticket', ticketArchive(ctx))
+  appendToGroup(groups, 'decision', decisionArchive(ctx))
+  return groups
 }
 
 // ---------- release lines (T-961; release-lines.md §6b) ----------
@@ -1305,10 +1408,10 @@ export const LINE_SECTIONED_STORES = ['home', 'prd', 'ticket', 'feature', 'artif
  */
 export function lineViews(data) {
   if (!Array.isArray(data.lines) || data.lines.length === 0) return []
-  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, schedule: data.schedule, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
+  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, schedule: data.schedule, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [], versionMeta: data.versionMeta || null }
   return [
     home,
-    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, schedule: l.schedule, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
+    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, schedule: l.schedule, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [], versionMeta: l.versionMeta || null })),
   ]
 }
 
@@ -1399,7 +1502,7 @@ function allLineTickets(data) {
 // its own, so it cannot guess one.
 // T-958: `alwaysButtons` keeps a one-group sidebar clickable (env: one file is
 // still a file row, never 「그룹 없음」); a group's `dim` greys its row.
-function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', defaultKey, topHtml = '', alwaysButtons = false, noCard = false }) {
+function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', defaultKey, topHtml = '', alwaysButtons = false, noCard = false, pastToggle = false }) {
   const singleGroup = groups.length === 1 && !alwaysButtons
   const defaultIndex = defaultKey === undefined ? 0 : Math.max(0, groups.findIndex((g) => g.key === defaultKey))
   const identity = pageIdentity
@@ -1428,6 +1531,15 @@ function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', d
             : !noCard && g.key === 'progress' && !cardPlaced ? ((cardPlaced = true), sidebarCardHtml(identity?.card, g.key)) : ''
           return `${head}<button type="button" class="nav-item nav-item-clickable${dim}${active}" data-group-select="${escapeHtml(g.key)}"${crumbAttr}><span>${escapeHtml(g.label)}</span>${countHtml}</button>${card}`
         })
+        .reduce((out, html, i) => {
+          // T-1612: with 2+ products, each product's run of past versions folds into one 「지난 버전 N」 toggle.
+          const g = groups[i]
+          if (!pastToggle || !g.past) return out.concat([html])
+          const prev = out[out.length - 1]
+          if (prev && typeof prev === 'object') { prev.items.push(html); if (i === defaultIndex) prev.open = true; return out }
+          return out.concat([{ items: [html], open: i === defaultIndex }])
+        }, [])
+        .map((x) => (typeof x === 'string' ? x : `<details class="nav-past"${x.open ? ' open' : ''}><summary><span class="arc-chev" aria-hidden="true"></span><span>${escapeHtml(ARCHIVE.title)}</span><span class="nav-item-count">${x.items.length}</span></summary>${x.items.join('\n')}</details>`))
         .join('\n')
   // T-1165: a store without a 진행 상황 item (every store but home) puts the card under its title.
   const tool = identity ? toolVersionText(identity) : ''
@@ -2180,7 +2292,7 @@ function prdOpenBody(prd, repoRootHref, { tickets, currentVersion, idPrefix, lin
  * text was never needed as a list column once the row IS the document.
  */
 function prdStoreInner(prd, currentVersion, repoRootHref, tickets) {
-  return groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups: prdGroups(prd, currentVersion, repoRootHref, tickets) })
+  return groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups: appendToGroup(prdGroups(prd, currentVersion, repoRootHref, tickets), 'open', prdArchive(archiveCtx(null))) })
 }
 
 /**
@@ -2210,7 +2322,7 @@ function prdGroups(prd, currentVersion, repoRootHref, tickets, line = null, name
     openGroup,
     ...closedRounds.map((c) => {
       const id = c.name.replace(/\.md$/, '')
-      return { key: id, label: id, bodyHtml: `<div class="v-body">${md(c.body, closedRoundBaseDir(c.rel), repoRootHref, { discipline: true })}</div>` }
+      return { past: isPastKey(id, currentVersion, idle), key: id, label: id, bodyHtml: `<div class="v-body">${md(c.body, closedRoundBaseDir(c.rel), repoRootHref, { discipline: true })}</div>` }
     }),
   ]
   return groups
@@ -2218,8 +2330,8 @@ function prdGroups(prd, currentVersion, repoRootHref, tickets, line = null, name
 
 function prdSection(prd, currentVersion, repoRootHref, tickets, views = []) {
   if (views.length > 0) {
-    const groups = lineSectioned(views, (v) => ({ groups: prdGroups(v.prd, v.currentVersion, repoRootHref, v.tickets, v.line, v.name, isIdleView(v)) }))
-    return storeSection('prd', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups }) })
+    const groups = lineSectioned(views, (v) => ({ groups: appendToGroup(prdGroups(v.prd, v.currentVersion, repoRootHref, v.tickets, v.line, v.name, isIdleView(v)), 'open', prdArchive(archiveCtx(v))) }))
+    return storeSection('prd', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups, pastToggle: true }) })
   }
   return storeSection('prd', { innerHtml: prdStoreInner(prd, currentVersion, repoRootHref, tickets) })
 }
@@ -2267,14 +2379,17 @@ function artifactStoreInner(artifacts, currentVersion) {
     if (!byBucket.has(bucket)) byBucket.set(bucket, [])
     byBucket.get(bucket).push(e)
   }
+  // T-1612: the current version leads (an empty bucket too), then every other bucket newest first.
+  if (currentVersion && !byBucket.has(currentVersion)) byBucket.set(currentVersion, [])
   const keys = [...byBucket.keys()]
   const defaultKey = keys.includes(currentVersion) ? currentVersion : keys[0]
-  const ordered = defaultKey === undefined ? keys : [defaultKey, ...keys.filter((k) => k !== defaultKey)]
+  const ordered = defaultKey === undefined ? keys : [defaultKey, ...keys.filter((k) => k !== defaultKey).sort((a, b) => compareVersionIdsDesc(versionIdOf(a), versionIdOf(b)))]
   const groups = ordered.map((key) => {
     const items = byBucket.get(key)
     const badgeLabel = `${key}${ARTIFACT.bucketSuffix}`
-    return { key, label: key, count: items.length, bodyHtml: countBadge(badgeLabel, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
+    return { past: isPastKey(key, currentVersion), key, label: key, count: items.length, bodyHtml: countBadge(badgeLabel, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
   })
+  appendToGroup(groups, defaultKey, artifactArchive(archiveCtx(null), artifacts.entries))
   return groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit })
 }
 
@@ -2457,12 +2572,16 @@ function artifactLineGroups(artifacts, v, views) {
     if (!byBucket.has(e.fields.bucket)) byBucket.set(e.fields.bucket, [])
     byBucket.get(e.fields.bucket).push(e)
   }
+  // T-1612: the current version leads (an empty bucket too), then every other bucket newest first.
+  if (!isIdleView(v) && !byBucket.has(cur)) byBucket.set(cur, [])
   const keys = [...byBucket.keys()]
   const first = keys.includes(cur) ? cur : keys[0]
-  const groups = [first, ...keys.filter((k) => k !== first)].map((key) => {
+  const ctx = archiveCtx(v)
+  const groups = [first, ...keys.filter((k) => k !== first).sort((a, b) => compareVersionIdsDesc(versionIdOf(a), versionIdOf(b)))].map((key) => {
     const items = byBucket.get(key)
-    return { key, label: key, count: items.length, bodyHtml: countBadge(`${key}${ARTIFACT.bucketSuffix}`, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
+    return { past: isPastKey(key, ctx.currentVersion, ctx.idle), key, label: key, count: items.length, bodyHtml: countBadge(`${key}${ARTIFACT.bucketSuffix}`, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
   })
+  appendToGroup(groups, first, artifactArchive(ctx, entries))
   return { groups }
 }
 
@@ -2471,7 +2590,7 @@ function artifactsSection(artifacts, currentVersion, views = []) {
     // Bucket keys already carry the line (`<line>/<version>`), so the group
     // key stays the bucket — the anchor table's `g: bucket` still resolves.
     const groups = lineSectioned(views, (v) => artifactLineGroups(artifacts, v, views), { prefixKeys: false })
-    return storeSection('artifact', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit }) })
+    return storeSection('artifact', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit, pastToggle: true }) })
   }
   return storeSection('artifact', { innerHtml: artifactStoreInner(artifacts, currentVersion) })
 }
@@ -3025,6 +3144,7 @@ function homeLineGroups(data, v, views, repoRootHref) {
     homeEnvGroup(data, v, true),
     glossaryGroup(data.wiki),
   ]
+  homeArchives(groups, archiveCtx(v), lineArtifactEntries(data.artifacts, v, views))
   return { groups, defaultKey: 'progress' }
 }
 
@@ -3097,6 +3217,7 @@ function homeSection(data, repoRootHref) {
     homeEnvGroup(data, { line: null }, false),
     glossaryGroup(data.wiki),
   ]
+  homeArchives(groups, archiveCtx(null), data.artifacts.entries)
   // T-796: the tab and its heading name the version (「현재 버전 · v1.12」).
   const heading = `${STORE_LABEL.home} · ${data.currentVersion}`
   return storeSection('home', { active: true, innerHtml: groupedStore({ sidebarSubLabel: heading, crumbLabel: heading, groups, topHtml: hashNoticeHtml() }) })
@@ -3706,6 +3827,45 @@ a.dl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; bord
 .store-section[data-store="disc"] .empty-note span { font-size: 11px; }
 .store-section[data-store="disc"] .sidebar .nav-item:not(.nav-item-clickable) { cursor: default; }
 ${PRD_READING_CSS}
+
+/* ---------- 「지난 버전」 archive (T-1612, hi-fi docs/productune/artifacts/v1.17/viewer-past-versions-archive.html) ---------- */
+.arc { margin: var(--space-40) 0 0; border-top: 1px solid var(--border-section); padding-top: var(--space-12); }
+.arc > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: var(--space-8); padding: var(--space-8) var(--space-8); border-radius: var(--radius-8); }
+.arc > summary::-webkit-details-marker, .arc-row > summary::-webkit-details-marker, .nav-past > summary::-webkit-details-marker { display: none; }
+.arc > summary:hover { background: var(--bg-state-hover); }
+.arc > summary:focus-visible, .arc-row > summary:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 1px; }
+.arc-chev { display: inline-block; width: 10px; flex: 0 0 10px; color: var(--text-tertiary); font-size: 10px; transition: transform 120ms; }
+.arc-chev::before { content: "\\25B8"; }
+details[open] > summary > .arc-chev { transform: rotate(90deg); }
+.arc-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+.arc-n { font-size: 11px; color: var(--text-tertiary); background: var(--bg-interaction-neutral); border-radius: var(--radius-100); padding: 0 7px; line-height: 18px; }
+.arc-prod { font-size: 11px; color: var(--text-tertiary); }
+.arc-hint { margin-left: auto; font-size: 11.5px; color: var(--text-quaternary); }
+.arc[open] .arc-hint { display: none; }
+.arc-list { margin: var(--space-4) 0 0; border: 1px solid var(--border-item); border-radius: var(--radius-8); background: var(--bg-surface-base); overflow: hidden; }
+.arc-row + .arc-row { border-top: 1px solid var(--border-item); }
+.arc-row > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: 10px 64px minmax(0, 1fr) auto 112px; align-items: baseline; gap: var(--space-10); padding: var(--space-8) var(--space-12); font-size: 13px; color: var(--text-secondary); }
+.arc-row > summary:hover { background: var(--bg-state-hover); }
+.arc-row[open] > summary { background: var(--bg-surface-on); color: var(--text-primary); }
+.arc-v { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+.arc-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arc-row[open] .arc-t { white-space: normal; }
+.arc-m { font-size: 11.5px; color: var(--text-tertiary); white-space: nowrap; }
+.arc-c { color: var(--text-secondary); margin-right: 2px; }
+.arc-tag { font-size: 10.5px; color: var(--text-tertiary); border: 1px solid var(--border-inline); border-radius: var(--radius-4); padding: 0 5px; }
+.arc-d { font-size: 11.5px; color: var(--text-tertiary); text-align: right; white-space: nowrap; }
+.arc-none { color: var(--text-quaternary); }
+.arc-body { padding: var(--space-16) var(--space-20) var(--space-20) calc(var(--space-12) + 10px + var(--space-10)); border-top: 1px solid var(--border-item); background: var(--bg-surface-base); }
+.arc-body:empty { display: none; }
+.arc-body .v-body > h2.pill:first-child { display: none; }
+.nav-past { margin: 2px 0 0; }
+.nav-past > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: var(--space-6); padding: var(--space-6) var(--space-8); border-radius: var(--radius-8); font-size: 12.5px; color: var(--text-tertiary); }
+.nav-past > summary:hover { background: var(--bg-state-hover); color: var(--text-secondary); }
+.nav-past > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.nav-past > summary .nav-item-count { margin-left: auto; font-family: var(--font-mono); font-size: 10px; color: var(--text-quaternary); }
+.nav-past > summary .arc-chev { font-size: 11px; color: var(--text-tertiary); }
+.nav-past > .nav-item { padding-left: calc(var(--space-8) + 10px + var(--space-6)); }
+@media (max-width: 700px) { .arc-row > summary { grid-template-columns: 10px 56px minmax(0, 1fr) auto; } .arc-d { grid-column: 3 / -1; text-align: left; } }
 ${DISCIPLINE_LOAD_CSS}
 /* phone width: the viewer has no phone layout today — minimum stacking so the three new parts fit (mock ① 폭 · 폰 390) */
 @media (max-width: 700px) {
@@ -3832,6 +3992,34 @@ const interactionScript = () => `
   }
 
 ${PRD_READING_SCRIPT}
+
+  // T-1612: a 「지난 버전」 row fills on its first open — from its inline template, else by cloning the
+  // pane that already holds that version (data-arc-src = store|group key); cloned ids are dropped.
+  if (typeof document.addEventListener === 'function') document.addEventListener('toggle', function (ev) {
+    var row = ev.target;
+    if (!row || !row.matches || !row.matches('details.arc-row') || !row.open) return;
+    var body = row.querySelector(':scope > .arc-body');
+    if (!body || body.getAttribute('data-filled')) return;
+    var frag = null;
+    var tpl = body.querySelector(':scope > template');
+    if (tpl) frag = tpl.content.cloneNode(true);
+    else {
+      var src = String(row.getAttribute('data-arc-src') || '');
+      var cut = src.indexOf('|');
+      var sec = cut > 0 ? document.querySelector('.store-section[data-store="' + src.slice(0, cut) + '"]') : null;
+      var key = src.slice(cut + 1);
+      var from = null;
+      if (sec) sec.querySelectorAll('.view-pane').forEach(function (v) { if (v.getAttribute('data-group') === key) from = v; });
+      if (from) {
+        frag = document.createDocumentFragment();
+        Array.prototype.forEach.call(from.childNodes, function (n) { if (!(n.classList && n.classList.contains('arc'))) frag.appendChild(n.cloneNode(true)); });
+      }
+    }
+    if (!frag) return;
+    frag.querySelectorAll('[id]').forEach(function (n) { n.removeAttribute('id'); });
+    body.setAttribute('data-filled', '1');
+    body.replaceChildren(frag);
+  }, true);
   function closeDetailPanel(section) {
     if (!section) return;
     var panel = section.querySelector('.detail-panel');
@@ -4052,6 +4240,7 @@ ${PRD_READING_SCRIPT}
     section.querySelectorAll('[data-group-select]').forEach(function (b) {
       if (b.getAttribute('data-group-select') === group) groupBtn = b;
     });
+    if (groupBtn) { var pastFold = groupBtn.closest('details.nav-past'); if (pastFold) pastFold.open = true; }
     section.querySelectorAll('.nav-item-clickable').forEach(function (b) { b.classList.toggle('active', b === groupBtn); });
     section.querySelectorAll('.view-pane').forEach(function (v) { v.classList.toggle('active', v.dataset.group === group); });
     var label = section.querySelector('.js-group-label');
@@ -4578,6 +4767,7 @@ export function renderPage({
   const anchors = buildAnchors(data)
   pageDocsLayout = data.docsLayout ?? null
   pageIdentity = pageIdentityOf(data)
+  pageArchiveData = data
   pageDocTargets = buildDocPathTargets(data, anchors)
   pageDocFiles = buildDocFileSet(data)
   pageTicketIds = ticketIdsOf(pageDocTargets)

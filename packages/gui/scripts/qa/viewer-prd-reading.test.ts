@@ -167,10 +167,12 @@ describe('renderPrdReading', () => {
     expect(withTicket).toContain('data-detail-kind="ticket" data-detail-id="T-9"')
     expect(withTicket).toContain(`${PRD_READING.decideHeading} <span class="ol-badge mono">3</span>`)
   })
-  it('nothing to decide → the single 지금 정할 것이 없어요 line', () => {
+  // T-1612 (user: "prd에 결정할것없으면 빼줘"): count 0 → no box and no outline row.
+  it('nothing to decide → no 「결정할 것」 box and no outline row', () => {
     const html = render({ body: '## v1.12 — r\n\n### Open Questions\n\n**답이 난 것**: all.\n' })
-    expect(html).toContain(PRD_READING.noDecide)
-    expect(html).not.toContain(PRD_READING.noQuestions)
+    expect(html).not.toContain('class="pr-decide"')
+    expect(html).not.toContain('ol-decide')
+    expect(html).not.toContain(PRD_READING.noDecide)
   })
   it('two copies of the same PRD never share an id', () => {
     const ids = (h: string) => [...h.matchAll(/ id="([^"]+)"/g)].map((m) => m[1])

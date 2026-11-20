@@ -464,7 +464,8 @@ export function renderPrdReading({ body, currentVersion, decisionTickets, answer
 
   // outline
   const ol = (cls, go, inner, dot = true) => `<a href="#${esc(go)}" class="ol ${cls}" data-go="${esc(go)}">${inner}${dot ? '<i class="ol-dot"></i>' : ''}</a>`
-  const entries = [
+  // T-1612: count 0 → no 「결정할 것」 box and no outline row (its 「답이 난 것」 fold goes with it).
+  const entries = decideN === 0 ? [] : [
     `<a href="#${esc(titleId)}" class="ol ol-decide" data-go="${esc(`${idPrefix}-decide`)}"><span class="ol-t">${esc(L.decideHeading)}</span><span class="ol-badge mono">${decideN}</span></a>`,
   ]
   if (titleText) entries.push(ol('ol-l1', titleId, `<span class="ol-mark mono">#</span><span class="ol-t">${esc(titleText)}</span>`, false))
@@ -483,7 +484,7 @@ export function renderPrdReading({ body, currentVersion, decisionTickets, answer
   return (
     `<div class="pr-wrap">` +
     `<div class="pr-doc" id="${esc(titleId)}">` +
-    `<div class="pr-decide" role="region" aria-label="${esc(L.decideHeading)}">${box}</div>` +
+    (decideN === 0 ? '' : `<div class="pr-decide" role="region" aria-label="${esc(L.decideHeading)}">${box}</div>`) +
     `<div class="pr-tools"><button type="button" class="pr-btn" data-pr-act="all">${esc(L.expandAll)}</button><button type="button" class="pr-btn" data-pr-act="none">${esc(L.collapseAll)}</button><button type="button" class="pr-btn" data-pr-act="reset">${esc(L.resetFolds)}</button></div>` +
     (titleText ? `<h1 class="pr-title">${inline(tree.title.title)}</h1>` : '') +
     (tree.pre.trim() ? `<details class="pr-pre"><summary>${esc(L.metaSummary)}</summary><div class="v-body">${tagTables(md(tree.pre))}</div></details>` : '') +
