@@ -346,3 +346,116 @@ print("AFTER_CMD_UPDATE")
     expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(true)
   })
 })
+
+/**
+ * T-1617 (design table ③ T, update-nudge-c.html): `prdt update` ends like codex —
+ * install, print the result and a restart hint for open Claude Code sessions,
+ * return to the shell (no re-run of the original command). The cached
+ * `known_update` the installed version satisfies is cleared; the cache write
+ * takes the check lock only when it is free (never waits on a running check).
+ */
+describe.skipIf(!PYTHON3)('T-1617 · prdt update ends at the shell', () => {
+  const RESTART = '열려 있는 Claude Code 세션은 다시 시작해야 새 규칙이 들어가요.'
+
+  function run(clone: string, answer: string, state: object | null, opts: { holdLock?: boolean } = {}) {
+    const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
+    fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(home, '.prdt', 'prdt.env'), `PRDT_REPO=${clone}\n`)
+    fs.writeFileSync(path.join(home, '.prdt', 'user-lang'), 'ko\n')
+    if (state) fs.writeFileSync(path.join(home, '.prdt', 'update-state.json'), JSON.stringify(state))
+    const hold = opts.holdLock
+      ? `
+import fcntl, os
+os.makedirs(os.path.join(os.environ["HOME"], ".prdt", "run"), exist_ok=True)
+held = open(os.path.join(os.environ["HOME"], ".prdt", "run", "update-check.lock"), "a")
+fcntl.flock(held, fcntl.LOCK_EX)   # a running background check holds the lock
+`
+      : ''
+    const script = `
+import importlib.util, importlib.machinery, sys, io, os
+loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+def no_execv(*a, **k): raise SystemExit("EXECV_CALLED")
+os.execv = os.execvp = os.execvpe = os.execve = no_execv
+${hold}
+class Tty:
+    def __init__(self, s): self._s = s
+    def isatty(self): return True
+    def __getattr__(self, n): return getattr(self._s, n)
+sys.stdin = Tty(io.StringIO(${JSON.stringify(answer)}))
+sys.stdout = Tty(sys.stdout)
+m.cmd_update(None)
+print("RETURNED_TO_SHELL")
+`
+    const out = execFileSync('python3', ['-c', script], {
+      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'),
+      env: { ...process.env, HOME: home },
+    })
+    const p = path.join(home, '.prdt', 'update-state.json')
+    const after = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf-8')) : null
+    return { out, after }
+  }
+
+  test('"1" → result line, then the restart hint, then back to the shell (no re-run)', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const { out } = run(clone, '1\n', null)
+    const lines = out.trimEnd().split('\n')
+    // the number prompt has no trailing newline, so the result line shares its line
+    expect(lines.at(-3)).toMatch(/업데이트 완료: v1\.5 → v1\.6$/)
+    expect(lines.slice(-2)).toEqual([RESTART, 'RETURNED_TO_SHELL'])
+    expect(out).not.toContain('EXECV_CALLED')
+    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(true)
+  })
+
+  test('"1" clears the cached known_update the installed version satisfies, keeps the rest of the cache', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const state = { last_check: '2026-11-20', last_check_basis: 'local', last_result: 'ok', known_update: { new: 'v1.6' } }
+    const { after } = run(clone, '1\n', state)
+    expect(after.known_update).toBeUndefined()
+    expect(after.last_result).toBe('ok')
+    expect(after.last_check).toBe('2026-11-20')
+  })
+
+  test('"1" keeps a known_update still above the installed version', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const { after } = run(clone, '1\n', { last_result: 'ok', known_update: { new: 'v1.8' } })
+    expect(after.known_update).toEqual({ new: 'v1.8' })
+  })
+
+  test('"2" (skip) prints no restart hint and keeps the pending version cached', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const { out, after } = run(clone, '2\n', null)
+    expect(out).not.toContain(RESTART)
+    expect(after.known_update).toEqual({ new: 'v1.6' })
+  })
+
+  test('up to date → no restart hint; a stale known_update at the installed version is cleared', () => {
+    const { clone } = makeRemoteAndClone()
+    const { out, after } = run(clone, '', { last_result: 'ok', known_update: { new: 'v1.5' } })
+    expect(out.trim().split('\n')).toEqual(['지금 버전이 최신이에요 (v1.5). 업데이트할 것이 없어요.', 'RETURNED_TO_SHELL'])
+    expect(after.known_update).toBeUndefined()
+  })
+
+  test('a running background check holds the lock → the update never waits on it, cache still cleared', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const { out, after } = run(clone, '1\n', { last_result: 'ok', known_update: { new: 'v1.6' } }, { holdLock: true })
+    expect(out).toContain('RETURNED_TO_SHELL')
+    expect(after.known_update).toBeUndefined()
+  })
+
+  test('"2" (skip) with the lock held still records the skip without waiting', () => {
+    const { origin, clone } = makeRemoteAndClone()
+    advanceOrigin(origin, ['v1.6', 'v1.5'])
+    const { out, after } = run(clone, '2\n', null, { holdLock: true })
+    expect(out).toContain('RETURNED_TO_SHELL')
+    expect(after.known_update).toEqual({ new: 'v1.6' })
+    expect(after.last_check_basis).toBe('local')
+  })
+})
