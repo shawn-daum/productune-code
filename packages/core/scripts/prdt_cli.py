@@ -9751,20 +9751,15 @@ def _remote_target_sha(code_root, timeout=None):
 def cmd_update(_args):
     """구 productune update 계승: repo pull --ff-only → install.sh 재실행.
 
-    T-749: 묻지 않고 바로 pull+install 하던 as-is를 고친다 — 설치된 버전 → 새
-    버전과 그 사이 RELEASES.md 노트를 먼저 보여주고 `1. update`/`2. skip` 을
-    물은 뒤에야 pull 한다(`_prompt_update_choice`; T-1231: 터미널이면
-    화살표 · Enter · Esc 메뉴, 아니면 번호 입력).
+    T-749: 설치된 버전 → 새 버전과 그 사이 RELEASES.md 노트를 먼저 보여준다.
+    T-1624: 보여준 뒤 묻지 않고 바로 pull+install 한다 — 명령을 직접 친 것이
+    곧 동의이고, update/skip 메뉴는 T-1614 에서 사라진 시작 시점 넛지의 것이었다.
 
-    T-749b (QA grill finding #2): T-749 위 문단의 "묻고서만 pull" 규칙을 새
-    RELEASES.md 섹션이 없는 두 경우까지 잘못 확대해, 그 두 경우엔 pull도
-    install.sh도 아예 돌지 않게 됐다 — `packages/gui/electron/ipc/settings.ts`
-    와 두 README 모두 "prdt update 는 늘 install.sh 를 다시 돈다(미러/메뉴판
-    갱신)"는 구 계약을 그대로 전제한다. 그래서 원격이 하나도 안 앞서 있으면(=
-    새 섹션이 있을 수조차 없음) 옛 무조건 pull+install 미러 갱신 경로를 그대로
-    묻지 않고 돈다. 원격은 앞서 있는데 그 커밋들에 해당하는 RELEASES.md 섹션이
-    없으면(예: 아직 태그 전) — 그래도 묻는다, 다만 노트 자리에 "릴리즈 노트
-    없음" 한 줄과 커밋 해시를 "새 버전" 자리에 보여준다."""
+    T-749b: 원격이 하나도 안 앞서 있으면 새 섹션이 있을 수 없으므로, "prdt update 는
+    늘 install.sh 를 다시 돈다(미러/메뉴판 갱신)"는 구 계약(`packages/gui/electron/
+    ipc/settings.ts` · 두 README)대로 install.sh 만 돌고 "최신" 한 줄을 찍는다.
+    원격은 앞서 있는데 해당 RELEASES.md 섹션이 없으면(예: 아직 태그 전) 노트 자리에
+    "릴리즈 노트 없음" 한 줄, "새 버전" 자리에 커밋 해시를 보이고 설치한다."""
     m = load_messages()
     if sys.stdin.isatty() and sys.stdout.isatty():
         # T-1281: a machine installed before the chat-language question existed is
@@ -9807,14 +9802,14 @@ def cmd_update(_args):
     target_sha = _remote_target_sha(code_root)
     if not new_version or not _newer_version(new_version, installed):
         # T-749b: origin IS ahead, but no RELEASES.md section qualifies as a
-        # newer version — still ask, with a "no release notes" line and the
+        # newer version — install anyway, with a "no release notes" line and the
         # remote's short SHA standing in for the version number.
         new_version = target_sha[:7] if target_sha else "?"
         sections = []
 
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # T-785 F4 (2차 발견 — grep sweep, code review 대상은 아니었음): 이 분기는
-        # `_render_update_notes`/`_prompt_update_choice`를 거치지 않고 REMOTE
+        # `_render_update_notes`를 거치지 않고 REMOTE
         # RELEASES.md 헤더에서 뽑은 `new_version`을 직접 찍는다 — 같은 제어 문자
         # 통과 결함이 여기도 있었다.
         print(msg(m, "update.noninteractive", installed=installed or "?", new=_strip_control_chars(new_version)))
@@ -9823,18 +9818,10 @@ def cmd_update(_args):
     if not target_sha:
         sys.exit(msg(m, "update.error.offline"))
 
-    choice = _prompt_update_choice(m, installed or "?", new_version, sections)
-    if choice == "skip":
-        # T-1231: "skip — don't ask again today" must hold: stamp the same daily
-        # slot the background check spends (T-1614), so today's start starts none.
-        def _stamp_skip(st):
-            st["last_check"] = _local_day()
-            st["last_check_basis"] = "local"
-            st["known_update"] = {"new": _strip_control_chars(new_version)}
-        _update_state_modify(_stamp_skip)
-    if choice != "update":
-        return
-
+    # T-1624: the explicit command installs — the update/skip menu belonged to the
+    # removed start-time nudge (T-1614); its skip stamp (last_check/known_update)
+    # had no other writer, so the whole path goes.
+    _render_update_notes(m, installed or "?", new_version, sections)
     _run_pull_install(repo, target_sha=target_sha)
     _clear_known_update_upto(releases_local(code_root)[0])
     # T-785 F4: same REMOTE-derived `new_version` printed again here, unstripped
@@ -10567,7 +10554,7 @@ def _strip_control_chars(s):
     return _CONTROL_CHAR_RE.sub("", s or "")
 
 
-def _render_update_notes(m, installed, new_version, sections, numbered=True):
+def _render_update_notes(m, installed, new_version, sections):
     """The version+notes box `cmd_update` shows (the run-time nudge is gone, T-1614)
     (T-749). Rules-only frame (no right border) — sidesteps CJK double-width
     misalignment that a boxed layout would get wrong; each section's own body
@@ -10601,213 +10588,6 @@ def _render_update_notes(m, installed, new_version, sections, numbered=True):
             line = _strip_control_chars(line)
             print(f"    {line}" if line.strip() else "")
     print(rule)
-    if numbered:                       # T-1231: the arrow menu draws its own two lines
-        print(f"  {msg(m, 'update.choice1')}")
-        print(f"  {msg(m, 'update.choice2')}")
-
-
-def _read_menu_key(fd):
-    """One key off the raw tty fd: "up" | "down" | "enter" | "esc" | "eof" |
-    "other". A lone ESC (no byte follows within 50ms) is Esc; `ESC [ A` / `ESC O A`
-    are the arrows. A truncated or over-long escape sequence never blocks: every
-    follow-up byte is waited for 50ms (timeout = Esc), parameter bytes are capped
-    at 16, and a control byte inside a sequence aborts it (ESC = Esc, else the
-    key is ignored)."""
-    import select
-
-    def more():
-        return bool(select.select([fd], [], [], 0.05)[0])
-
-    b = os.read(fd, 1)
-    if not b:
-        return "eof"
-    if b in (b"\r", b"\n"):
-        return "enter"
-    if b == b"\x04":
-        return "eof"
-    if b != b"\x1b":
-        return "other"
-    if not more():
-        return "esc"
-    nxt = os.read(fd, 1)
-    if nxt not in (b"[", b"O"):
-        return "other"
-    for _ in range(16):                # CSI: params/intermediates 0x20-0x3f, then a final byte 0x40-0x7e
-        if not more():
-            return "esc"               # truncated sequence
-        c = os.read(fd, 1)
-        if not c:
-            return "eof"
-        if 0x40 <= c[0] <= 0x7e:
-            return {b"A": "up", b"B": "down"}.get(c, "other")
-        if not 0x20 <= c[0] <= 0x3f:
-            return "esc" if c == b"\x1b" else "other"
-    return "other"                     # over-long: ignore
-
-
-def _clip(s, width):
-    """`s` cut to at most `width` display columns (CJK counts 2)."""
-    out, used = "", 0
-    for ch in s:
-        w = _display_width(ch)
-        if used + w > width:
-            break
-        out += ch
-        used += w
-    return out
-
-
-def _arrow_menu(m, items, hint_key):
-    """T-1231: arrow / Enter / Esc selection on a real terminal. `items`:
-    [(label_key, desc_key), ...]; the first cursor sits on item 0 (user T-1238:
-    reverses T-749's number-only prompt). Returns the chosen index, or None for
-    Esc / Ctrl-D / EOF (the guide line is erased first). Returns "unsupported"
-    when the terminal can't enter cbreak mode (stdin is not a real tty, termios
-    missing) so the caller falls back to the number prompt. Ctrl-C raises
-    KeyboardInterrupt after the terminal is restored. SIGTERM / SIGHUP restore
-    the terminal and cursor, then die by the signal; SIGTSTP restores, stops,
-    and re-enters on resume. Each row is clipped to the terminal width so a
-    redraw always moves up exactly len(rows)+1 physical rows. Stdlib only."""
-    try:
-        import signal, termios, tty
-        fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-    except Exception:                  # no termios, no fileno, or not a tty (pipe behind an isatty shim)
-        return "unsupported"
-    rows = [(msg(m, lk), msg(m, dk)) for lk, dk in items]
-    hint = msg(m, hint_key)
-    color = not os.environ.get("NO_COLOR")
-    bold, dim, off = ("\x1b[1m", "\x1b[2m", "\x1b[0m") if color else ("", "", "")
-    out = sys.stdout
-    cur = 0
-    first = True
-
-    def draw():
-        nonlocal first
-        width = max(shutil.get_terminal_size((80, 24)).columns - 1, 1)   # never touch the last column: no wrap
-        if not first:
-            out.write(f"\x1b[{len(rows) + 1}A\r")   # back up over the items + hint
-        first = False
-        for i, (label, desc) in enumerate(rows):
-            head = _clip(("❯ " if i == cur else "  ") + label, width)
-            room = width - _display_width(head) - 3
-            tail = f"   {dim}{_clip(desc, room)}{off}" if room > 0 else ""
-            head = f"{bold}{head}{off}" if i == cur else head
-            out.write(f"\x1b[2K{head}{tail}\n")
-        out.write(f"\x1b[2K{dim}{_clip(hint, width)}{off}\n")
-        out.flush()
-
-    def enter():
-        tty.setcbreak(fd)
-        out.write("\x1b[?25l")         # hide the caret while the menu is up
-        out.flush()
-
-    def restore(now=False):
-        try:
-            out.write("\x1b[?25h")
-            out.flush()
-        except Exception:
-            pass
-        try:
-            termios.tcsetattr(fd, termios.TCSANOW if now else termios.TCSADRAIN, saved)
-        except Exception:                # TCSANOW in signal handlers: a drain can block behind an unread pty
-            pass
-
-    def on_die(signum, _frame):
-        restore(now=True)
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
-
-    def on_stop(signum, _frame):
-        restore(now=True)
-        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTSTP)      # stops here; continues on SIGCONT
-        signal.signal(signal.SIGTSTP, on_stop)
-        enter()
-        draw()
-
-    old = {}
-    try:
-        for sig, h in ((signal.SIGTERM, on_die), (signal.SIGHUP, on_die), (signal.SIGTSTP, on_stop)):
-            old[sig] = signal.signal(sig, h)
-    except ValueError:                 # not the main thread — no handlers, terminal still restored on normal exits
-        pass
-    try:
-        enter()
-        draw()
-        while True:
-            key = _read_menu_key(fd)
-            if key == "enter":
-                return cur
-            if key in ("esc", "eof"):
-                out.write("\x1b[1A\r\x1b[2K")   # Esc state: the guide line goes away
-                return None
-            if key == "up":
-                cur = (cur - 1) % len(rows)
-            elif key == "down":
-                cur = (cur + 1) % len(rows)
-            else:
-                continue
-            draw()
-    finally:
-        restore()
-        for sig, h in old.items():
-            signal.signal(sig, h)
-
-
-def _prompt_update_choice(m, installed, new_version, sections):
-    """Render the version+notes box and ask: update or skip. On a real terminal
-    (T-1231) that is an arrow / Enter / Esc menu with the cursor first on
-    "update"; Esc installs nothing (`update.cancelled`). Anything else (pipe,
-    `isatty()` shim with no real tty) keeps the T-749 plain `1`/`2` number
-    prompt. Returns "update", "skip", or "cancel" — never None.
-
-    T-749 (why the number prompt exists): gum/fzf's arrow-select confirmed its
-    PRE-HIGHLIGHTED first option on a single bare Enter. T-1231 brings the arrow
-    menu back on user decision T-1238 row 1 (first cursor on update), so a bare
-    Enter on a terminal now installs by design; the number path has no default:
-    a bare Enter (or anything else) just re-prompts.
-
-    T-749b (QA grill findings #3/#4), number path: EOF on stdin reads as "skip"
-    (never installs) with a fresh-line newline first; Ctrl-C (KeyboardInterrupt)
-    is caught — one fresh line + one catalog message, returns "cancel", never
-    installs, both callers fall through normally. The menu path treats Ctrl-C
-    the same way."""
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if interactive:
-        _render_update_notes(m, installed, new_version, sections, numbered=False)
-        try:
-            picked = _arrow_menu(
-                m, [("update.item.go", "update.item.go.d"), ("update.item.skip", "update.item.skip.d")],
-                "update.hint")
-        except KeyboardInterrupt:
-            print()
-            print(msg(m, "update.cancelled"))
-            return "cancel"
-        if picked != "unsupported":
-            if picked is None:
-                print(msg(m, "update.cancelled"))
-                return "cancel"
-            return "update" if picked == 0 else "skip"
-        print(f"  {msg(m, 'update.choice1')}")      # no real tty behind the isatty(): number prompt
-        print(f"  {msg(m, 'update.choice2')}")
-    else:
-        _render_update_notes(m, installed, new_version, sections)
-    while True:
-        try:
-            raw = input(msg(m, "update.prompt")).strip()
-        except EOFError:
-            print()          # fresh line — Ctrl-D echoes none of its own
-            return "skip"
-        except KeyboardInterrupt:
-            print()          # fresh line — Ctrl-C echoes none of its own either
-            print(msg(m, "update.cancelled"))
-            return "cancel"
-        if raw == "1":
-            return "update"
-        if raw == "2":
-            return "skip"
-        print(msg(m, "update.error.badchoice"))
 
 
 def _nudge_known_update_to_stderr():
@@ -21856,6 +21636,141 @@ def resident_machine_resource_warnings():
     return resident_resource_lines(resources, _uptime_load_1m(), _memory_pressure_free_pct())
 
 
+# ── T-1620: iPhone line — is `iph` installed, does a connected iPhone meet iOS 27+ ──
+# Read-only probe: `iph devices` (listing, ~10 ms, exit 0 even with no device) and, only when a
+# device qualifies, `iph apps` (a non-input listing) to see a stale daemon. Never `iph read`
+# (captures the front app), never `iph doctor` (can hang 120 s, sends a touch), never an input command.
+IPH_INSTALL_CMD = "curl -fsSL https://raw.githubusercontent.com/HyunSeob/iphone-cli/main/install.sh | sh"
+IPH_MIN_IOS = 27
+IPH_HAND_STEPS = "plug the iPhone in over USB, tap Trust on it, turn on Developer Mode (Settings > Privacy & Security)"
+
+
+def _iph_exe():
+    exe = shutil.which("iph")
+    if exe:
+        return exe
+    cand = Path.home() / ".local" / "bin" / "iph"   # the installer's default folder, maybe not on PATH
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
+def _iph_json(exe, args):
+    """(parsed dict or None, raw text). Never raises; a hang is cut at 10 s."""
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    text = (r.stdout or "") + (r.stderr or "")
+    try:
+        obj = json.loads(r.stdout or "")
+    except ValueError:
+        return None, text
+    return (obj if isinstance(obj, dict) else None), text
+
+
+def _iph_device_missing(d):
+    """The one missing condition of a listed device, or None when it qualifies."""
+    m = re.match(r"(\d+)", str(d.get("ios_version") or ""))
+    if not m or int(m.group(1)) < IPH_MIN_IOS:
+        return "iOS < 27"
+    state = str(d.get("state") or "").lower()
+    if d.get("paired") is False or "not_paired" in state:
+        return "not paired/trusted"
+    if "developer" in state:
+        return "Developer Mode off"
+    if "lock" in state:
+        return "locked"
+    if d.get("ready") is False or (state and state != "ready"):
+        return f"not ready ({safe_label(state or 'unknown')})"
+    return None
+
+
+def iphone_probe():
+    """The machine record: {iph_installed, devices:[{model, ios_version, missing}], verdict, stale}.
+    `verdict`: qualifying | iph not installed | no device | <missing condition> | stale daemon | unreadable."""
+    exe = _iph_exe()
+    if not exe:
+        return {"iph_installed": False, "devices": [], "verdict": "iph not installed", "stale": False}
+    obj, _t = _iph_json(exe, ["devices"])
+    if obj is None or not isinstance(obj.get("devices"), list):
+        return {"iph_installed": True, "devices": [], "verdict": "unreadable", "stale": False}
+    devs = [{"model": safe_label(str(d.get("model") or "?")),
+             "ios_version": safe_label(str(d.get("ios_version") or "?")),
+             "missing": _iph_device_missing(d)} for d in obj["devices"] if isinstance(d, dict)]
+    rec = {"iph_installed": True, "devices": devs, "stale": False}
+    if not devs:
+        rec["verdict"] = "no device"
+    elif any(d["missing"] is None for d in devs):
+        aobj, atext = _iph_json(exe, ["apps"])
+        if aobj is None or aobj.get("ok") is False or "ServiceNotFound" in atext:
+            rec["stale"] = True
+            rec["verdict"] = "stale daemon"
+        else:
+            rec["verdict"] = "qualifying"
+    else:
+        rec["verdict"] = devs[0]["missing"]
+    return rec
+
+
+def iphone_doctor_line(rec):
+    v = rec.get("verdict")
+    devs = rec.get("devices") or []
+    ok = "; ".join(f"{d['model']} · iOS {d['ios_version']}" for d in devs if d.get("missing") is None)
+    if v == "qualifying":
+        return f"iPhone: qualifying — {ok}"
+    if v == "iph not installed":
+        return f"iPhone: iph not installed — install: {IPH_INSTALL_CMD} ; then by hand: {IPH_HAND_STEPS}"
+    if v == "no device":
+        return f"iPhone: no device — by hand: {IPH_HAND_STEPS}"
+    if v == "stale daemon":
+        return f"iPhone: {ok} listed but iph services fail (ServiceNotFound) — run `iph stop` once"
+    if v == "unreadable":
+        return "iPhone: could not read `iph devices` — iph installed, listing failed"
+    d0 = devs[0] if devs else {}
+    who = f"{d0.get('model', '?')} · iOS {d0.get('ios_version', '?')}"
+    hand = {"iOS < 27": "iph needs iOS 27+; update the iPhone by hand",
+            "not paired/trusted": "by hand: plug in over USB, unlock, tap Trust on the iPhone",
+            "Developer Mode off": "by hand: Settings > Privacy & Security > Developer Mode, turn on and restart the iPhone",
+            "locked": "by hand: unlock the iPhone"}.get(v, "by hand: check the iPhone's screen")
+    return f"iPhone: {v} — {who} — {hand}"
+
+
+def project_has_ios_target(root):
+    """True when the project holds an iOS app target: an `ios/` folder (a Flutter project's included)
+    or an `*.xcodeproj`, at the project root, its code root, or one folder below either."""
+    try:
+        bases = {Path(root)}
+        try:
+            bases.add(Path(code_root(root)))
+        except Exception:
+            pass
+        skip = {"node_modules", ".git", "tracks", "Pods", "build"}
+        for b in list(bases):
+            if not b.is_dir():
+                continue
+            for d in [b] + [c for c in sorted(b.iterdir()) if c.is_dir() and c.name not in skip and not c.name.startswith(".")]:
+                if (d / "ios").is_dir() or any(d.glob("*.xcodeproj")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def iphone_machine_line(root=None):
+    """Probe, write the per-machine record under tooling-owned run/, return the doctor line —
+    or None when it is irrelevant: iph not installed AND the project has no iOS app target."""
+    rec = iphone_probe()
+    if not rec.get("iph_installed") and not (root is not None and project_has_ios_target(root)):
+        return None
+    rec["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        home = prdt_home()
+        (home / "run").mkdir(parents=True, exist_ok=True)   # state_write walks below its root, never creates it
+        state_write(home, home / "run" / "iphone.json", json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        pass   # the record is a convenience; the line is the answer
+    return iphone_doctor_line(rec)
+
+
 def resource_stop_failure_warnings():
     """T-680 S4: a stop that failed must not vanish with the marker that
     triggered it — this reads the same `resource-stop-failures.json`
@@ -22358,6 +22273,9 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
+    iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
+    if iph_line:
+        print("doctor: " + iph_line)   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
     print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")
