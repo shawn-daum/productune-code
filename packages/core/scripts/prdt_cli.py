@@ -21856,6 +21856,117 @@ def resident_machine_resource_warnings():
     return resident_resource_lines(resources, _uptime_load_1m(), _memory_pressure_free_pct())
 
 
+# ── T-1620: iPhone line — is `iph` installed, does a connected iPhone meet iOS 27+ ──
+# Read-only probe: `iph devices` (listing, ~10 ms, exit 0 even with no device) and, only when a
+# device qualifies, `iph apps` (a non-input listing) to see a stale daemon. Never `iph read`
+# (captures the front app), never `iph doctor` (can hang 120 s, sends a touch), never an input command.
+IPH_INSTALL_CMD = "curl -fsSL https://raw.githubusercontent.com/HyunSeob/iphone-cli/main/install.sh | sh"
+IPH_MIN_IOS = 27
+IPH_HAND_STEPS = "plug the iPhone in over USB, tap Trust on it, turn on Developer Mode (Settings > Privacy & Security)"
+
+
+def _iph_exe():
+    exe = shutil.which("iph")
+    if exe:
+        return exe
+    cand = Path.home() / ".local" / "bin" / "iph"   # the installer's default folder, maybe not on PATH
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
+def _iph_json(exe, args):
+    """(parsed dict or None, raw text). Never raises; a hang is cut at 10 s."""
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    text = (r.stdout or "") + (r.stderr or "")
+    try:
+        obj = json.loads(r.stdout or "")
+    except ValueError:
+        return None, text
+    return (obj if isinstance(obj, dict) else None), text
+
+
+def _iph_device_missing(d):
+    """The one missing condition of a listed device, or None when it qualifies."""
+    m = re.match(r"(\d+)", str(d.get("ios_version") or ""))
+    if not m or int(m.group(1)) < IPH_MIN_IOS:
+        return "iOS < 27"
+    state = str(d.get("state") or "").lower()
+    if d.get("paired") is False or "not_paired" in state:
+        return "not paired/trusted"
+    if "developer" in state:
+        return "Developer Mode off"
+    if "lock" in state:
+        return "locked"
+    if d.get("ready") is False or (state and state != "ready"):
+        return f"not ready ({safe_label(state or 'unknown')})"
+    return None
+
+
+def iphone_probe():
+    """The machine record: {iph_installed, devices:[{model, ios_version, missing}], verdict, stale}.
+    `verdict`: qualifying | iph not installed | no device | <missing condition> | stale daemon | unreadable."""
+    exe = _iph_exe()
+    if not exe:
+        return {"iph_installed": False, "devices": [], "verdict": "iph not installed", "stale": False}
+    obj, _t = _iph_json(exe, ["devices"])
+    if obj is None or not isinstance(obj.get("devices"), list):
+        return {"iph_installed": True, "devices": [], "verdict": "unreadable", "stale": False}
+    devs = [{"model": safe_label(str(d.get("model") or "?")),
+             "ios_version": safe_label(str(d.get("ios_version") or "?")),
+             "missing": _iph_device_missing(d)} for d in obj["devices"] if isinstance(d, dict)]
+    rec = {"iph_installed": True, "devices": devs, "stale": False}
+    if not devs:
+        rec["verdict"] = "no device"
+    elif any(d["missing"] is None for d in devs):
+        aobj, atext = _iph_json(exe, ["apps"])
+        if aobj is None or aobj.get("ok") is False or "ServiceNotFound" in atext:
+            rec["stale"] = True
+            rec["verdict"] = "stale daemon"
+        else:
+            rec["verdict"] = "qualifying"
+    else:
+        rec["verdict"] = devs[0]["missing"]
+    return rec
+
+
+def iphone_doctor_line(rec):
+    v = rec.get("verdict")
+    devs = rec.get("devices") or []
+    ok = "; ".join(f"{d['model']} · iOS {d['ios_version']}" for d in devs if d.get("missing") is None)
+    if v == "qualifying":
+        return f"iPhone: qualifying — {ok}"
+    if v == "iph not installed":
+        return f"iPhone: iph not installed — install: {IPH_INSTALL_CMD} ; then by hand: {IPH_HAND_STEPS}"
+    if v == "no device":
+        return f"iPhone: no device — by hand: {IPH_HAND_STEPS}"
+    if v == "stale daemon":
+        return f"iPhone: {ok} listed but iph services fail (ServiceNotFound) — run `iph stop` once"
+    if v == "unreadable":
+        return "iPhone: could not read `iph devices` — iph installed, listing failed"
+    d0 = devs[0] if devs else {}
+    who = f"{d0.get('model', '?')} · iOS {d0.get('ios_version', '?')}"
+    hand = {"iOS < 27": "iph needs iOS 27+; update the iPhone by hand",
+            "not paired/trusted": "by hand: plug in over USB, unlock, tap Trust on the iPhone",
+            "Developer Mode off": "by hand: Settings > Privacy & Security > Developer Mode, turn on and restart the iPhone",
+            "locked": "by hand: unlock the iPhone"}.get(v, "by hand: check the iPhone's screen")
+    return f"iPhone: {v} — {who} — {hand}"
+
+
+def iphone_machine_line():
+    """Probe, write the per-machine record under tooling-owned run/, return the doctor line."""
+    rec = iphone_probe()
+    rec["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        home = prdt_home()
+        (home / "run").mkdir(parents=True, exist_ok=True)   # state_write walks below its root, never creates it
+        state_write(home, home / "run" / "iphone.json", json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        pass   # the record is a convenience; the line is the answer
+    return iphone_doctor_line(rec)
+
+
 def resource_stop_failure_warnings():
     """T-680 S4: a stop that failed must not vanish with the marker that
     triggered it — this reads the same `resource-stop-failures.json`
@@ -22358,6 +22469,7 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
+    print(iphone_machine_line())   # T-1620: informational, never counted in violations
     for line in doctor_verdict_lines(records):
         print(line)
     print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")
