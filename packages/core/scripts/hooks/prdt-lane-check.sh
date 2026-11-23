@@ -229,6 +229,8 @@ def idle_lanes(pl, root):
             os.replace(tmp, p)
         except OSError:
             pass
+    if not lanes:
+        return []  # T-1445 B2: no idle candidate — no track / merge / settled read can add one
     status = {t: v for _n, _ids, ms in lanes for t, v in ms.items()}
     working = pl.open_track_tickets(root, set(status), status)
     merging = pl._merging_ticket(root)
