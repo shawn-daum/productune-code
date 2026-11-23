@@ -129,7 +129,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("trust", "meta_prepush", "wiki_refs", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "meta_backup", "usage", "meta", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("trust", "meta_prepush", "wiki_refs", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "meta_backup", "usage", "meta", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
 
 
 def _cli_part(name):
@@ -3918,36 +3918,7 @@ _cli_part("tickets_prior")  # T-1585: tickets prior (T-1471) → prdt_cmd/ticket
 
 
 
-def cmd_po(args):
-    """Launch the PO conversation (thin exec over Claude Code)."""
-    root = find_project_root()
-    if root is None:
-        kind = legacy_kind(os.getcwd())
-        if kind:
-            print(f"구 productune({kind}) 프로젝트네요 — prdt로 마이그레이션이 필요해요.")
-            print("(상태·티켓·위키를 이식하고, 구 마커는 *.migrated로 백업 개명합니다)")
-            try:
-                ans = input("지금 마이그레이션할까요? [Y/n] ").strip()
-            except EOFError:
-                ans = "n"
-            if ans.lower().startswith("n"):
-                sys.exit("중단했어요 — 준비되면 `prdt migrate --dry-run`으로 미리 본 뒤 `prdt`를 다시 실행하세요.")
-            cmd_migrate(argparse.Namespace(path=os.getcwd(), dry_run=False, force=False))
-            print()
-        else:
-            print("아직 prdt 프로젝트가 아니에요 — 먼저 init을 진행합니다.\n")
-            init_project(os.getcwd())
-    # T-408 launch self-heal (old-launcher parity): an already-init'd project on
-    # a NEW machine has no ~/.claude.json trust entry — init never re-runs, so
-    # heal here on every launch. Idempotent, best-effort, never blocks exec.
-    trust_accept_project(root or find_project_root() or Path(os.getcwd()))
-    # T-799: last thing before Claude Code owns the tty.
-    reset_terminal_input_modes()
-    cmd = ["claude", "--agent", "prdt-po"] + (getattr(args, "rest", None) or [])
-    try:
-        run_claude_then_restore(cmd)
-    except FileNotFoundError:
-        sys.exit("prdt po: `claude` CLI를 찾을 수 없어요 — Claude Code 설치/PATH 확인")
+_cli_part("po")  # T-1585: po → prdt_cmd/po.py
 
 
 def _resolve_prdt_repo():
