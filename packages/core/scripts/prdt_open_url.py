@@ -18,7 +18,8 @@ homeEnvDir · lineEnvDir). Opened only when ALL hold:
     tooling (a line of $PRDT_HOME/run/open-roots, written by the viewer
     generator) — a planted dir with a po-state.json is not a project here;
   - file matches `.env` / `.env.<suffix>` ([A-Za-z0-9_.-]), no separator;
-  - the file in that code folder is a regular file, not a symlink.
+  - the file in that code folder is a regular file, not a symlink;
+  - the name is not a production env file, any case (T-1349, is_prod_env_name).
 Anything else is refused and logged; the file's bytes are never read here —
 `open -t` hands it to the user's default text editor on their own screen.
 
@@ -41,6 +42,21 @@ LOG_CAP = 256 * 1024
 
 class Refused(Exception):
     pass
+
+
+def is_prod_env_name(name):
+    """T-1349: a production env file name — never opened. One rule, any case (a
+    case-insensitive disk opens `.env.PROD` as `.env.prod`): `.env.` then either
+    the `prod*` glob (`.env.prod*` · `.env.production*`) or a dot-part `prod` /
+    `production`. Kept here, not imported: this handler runs `python3 -I`, which
+    drops the script folder from sys.path. Twin of prdt_cli._env_is_prod_name and
+    env-status.mjs isProdEnvFile — prod-env-guard.test.ts pins all three to one
+    spec table."""
+    n = name.lower()
+    if not n.startswith(".env."):
+        return False
+    rest = n[5:]
+    return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
 
 
 def _home():
@@ -149,10 +165,10 @@ def resolve(url):
         raise Refused("root is not a prdt project")
     if line and not LINE_RE.match(line):
         raise Refused("bad line name")
+    if is_prod_env_name(name):
+        raise Refused("production env files are not opened")  # T-1349: any case, before the name pattern
     if not ENV_NAME_RE.match(name) or ".." in name:
         raise Refused("file is not an env file name")
-    if name.startswith(".env.") and any(seg in ("prod", "production") for seg in name[5:].split(".")):
-        raise Refused("production env files are not opened")  # T-1349
     cfg = {}
     cfg_path = os.path.join(root, ".prdt", "config.json")
     if _regular(cfg_path):
@@ -167,6 +183,8 @@ def resolve(url):
     target = os.path.join(os.path.realpath(os.path.join(root, rel)), name)
     if not _regular(target):
         raise Refused("env file missing, or not a regular file")
+    if is_prod_env_name(os.path.basename(os.path.realpath(target))):
+        raise Refused("production env files are not opened")  # T-1349: by the resolved target too
     return target
 
 

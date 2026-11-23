@@ -24227,7 +24227,7 @@ def _env_parse_line(raw):
 
 
 def _env_parse_file(p):
-    """Path -> {KEY: length} — the value-free view (`prdt env check`)."""
+    """Path (or an already-open text stream, T-1349) -> {KEY: length} — the value-free view (`prdt env check`)."""
     return {k: len(v) for k, v in _env_parse_values(p).items()}
 
 
@@ -24251,7 +24251,7 @@ def _env_parse_values(p):
     # translation, which otherwise turns a BARE \r into \n before this
     # function ever sees it — defeating the \n-only split below (T-677 QA
     # S1: a bare \r must stay embedded, never act as a line separator).
-    with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
+    with (p if hasattr(p, "read") else p.open("r", encoding="utf-8", errors="replace", newline="")) as f:
         text = f.read()
     if text.startswith("﻿"):  # T-677 QA S4: a leading UTF-8 BOM must not
         text = text[1:]  # hide the first key from _ENV_KEY_RE.
@@ -25685,8 +25685,72 @@ def _env_code_folder():
 
 
 def _env_is_prod_name(name):
-    """T-1349: `.env.` followed by a dot-part `prod` / `production` — a file prdt never opens."""
-    return name.startswith(".env.") and any(seg in ("prod", "production") for seg in name[5:].split("."))
+    """T-1349: a production env file name — prdt never opens it. One rule, any
+    case (a case-insensitive disk opens `.env.PROD` as `.env.prod`): `.env.`
+    then either the `prod*` glob (`.env.prod*` · `.env.production*`) or a
+    dot-part `prod` / `production`. Twin of prdt_open_url.is_prod_env_name and
+    env-status.mjs isProdEnvFile — prod-env-guard.test.ts pins all three to
+    one spec table."""
+    n = name.lower()
+    if not n.startswith(".env."):
+        return False
+    rest = n[5:]
+    return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
+
+
+def _env_fd_path(fd):
+    """The path the kernel holds for an open fd (macOS F_GETPATH, Linux
+    /proc/self/fd), or None when the platform cannot say."""
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is not None:
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, getpath, b"\0" * 1024).split(b"\0", 1)[0]) or None
+        except OSError:
+            return None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+_ENV_REFUSE_PROD = "거절: 운영 파일은 열지 않아요."
+
+
+def _env_open_checked(file_arg):
+    """T-1349 QA: open `prdt env check`'s file only when its RESOLVED target is
+    a regular, non-production file — the argument text decides nothing alone.
+    Refused (exit 2, the argument never echoed): a production name on the
+    argument or its realpath (symlink); a non-regular target (directory, FIFO,
+    a pipe or tty behind /dev/fd); a regular file whose kernel path is
+    production (`/dev/fd/0 < .env.prod`); an fd alias whose file cannot be
+    named. Returns the open text stream; an unreadable path exits 3 as before."""
+    rp = os.path.realpath(file_arg)
+    if _env_is_prod_name(os.path.basename(file_arg)) or _env_is_prod_name(os.path.basename(rp)):
+        _env_fail(_ENV_REFUSE_PROD, 2)
+    try:
+        st = os.stat(file_arg)
+    except OSError as e:
+        print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
+        sys.exit(3)
+    if not stat.S_ISREG(st.st_mode):
+        _env_fail("거절: 보통 파일이 아니라 열지 않아요.", 2)
+    try:
+        fd = os.open(file_arg, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
+        sys.exit(3)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            _env_fail("거절: 보통 파일이 아니라 열지 않아요.", 2)
+        held = _env_fd_path(fd)
+        if held is not None and _env_is_prod_name(os.path.basename(held)):
+            _env_fail(_ENV_REFUSE_PROD, 2)
+        if held is None and (rp.startswith("/dev/") or rp.startswith("/proc/")):
+            _env_fail("거절: 어느 파일인지 알 수 없어 열지 않아요.", 2)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="")
 
 
 def _env_dev_refs():
@@ -26207,8 +26271,11 @@ def _env_use(args_rest):
     """T-1349: `prdt env use <KEY>` — append `KEY=@machine` to the code folder's
     `.env.dev` (created when absent). Writes a reference, never a value. A bad
     KEY argument is never echoed (it may be a pasted value)."""
-    if len(args_rest) != 1 or not _ENV_KEY_RE.match(args_rest[0]):
+    if len(args_rest) != 1:
         _env_fail("추가 실패: 키 이름 하나가 필요해요. 쓴 줄이 없어요.\n다음: prdt env use <KEY> 로 실행하세요.", 2)
+    if not _ENV_MACHINE_KEY_RE.fullmatch(args_rest[0]):
+        # never echoed: a mistaken argument may BE the value (T-677 precedent); fullmatch so `FOO\n` fails
+        _env_fail("추가 실패: 키 이름이 맞지 않아요. 영문 대문자 · 숫자 · _ 만 쓸 수 있어요. 쓴 줄이 없어요.\n다음: 키 이름을 고쳐 다시 실행하세요.", 2)
     key = args_rest[0]
     pn, d, _fb = _env_code_folder()
     if d is None:
@@ -26268,11 +26335,9 @@ def _env_check(args):
     unexpanded), the literal words `set` / `empty` / `absent`, and an
     integer length. No branch formats a value."""
     file_arg = args.file
-    p = Path(file_arg)
-    if _env_is_prod_name(p.name):  # T-1349: refused before any open; the arg is not echoed
-        _env_fail("거절: 운영 파일은 열지 않아요.", 2)
+    f = _env_open_checked(file_arg)  # T-1349: decided on the resolved target; the arg is not echoed
     try:
-        lengths = _env_parse_file(p)
+        lengths = _env_parse_file(f)
     except OSError as e:
         # T-677 QA S2 (PO decision): the given path is caller-supplied text
         # too — a mistaken paste can put a value where a path belongs — so it
