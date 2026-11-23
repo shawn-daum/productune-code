@@ -134,12 +134,18 @@ function pythonUsable(): boolean {
 
 /** T-1585: every part the CLI body at `bodyDir/prdt_cli.py` declares in `CLI_PARTS` is a file in
  *  `bodyDir/prdt_cmd/` — the body execs each one at load, so an empty or partial parts dir is a broken CLI.
- *  A body with no `CLI_PARTS` line (pre-split) needs none; an unreadable body is not complete. */
+ *  Fails closed: a body that never names CLI_PARTS is pre-split (needs none); one that names it must hold
+ *  exactly one top-level `CLI_PARTS = ("a", "b", …)` assignment of plain name literals (one line or
+ *  several, no comment inside) — any other shape, a second assignment or an unreadable body is incomplete. */
 export function cliPartsPresent(bodyDir: string): boolean {
   let src: string
   try { src = fs.readFileSync(path.join(bodyDir, 'prdt_cli.py'), 'utf-8') } catch { return false }
-  const m = /^CLI_PARTS\s*=\s*\(([^)]*)\)/m.exec(src)
-  if (!m) return true
+  if (!/\bCLI_PARTS\b/.test(src)) return true
+  const assigns = src.split('\n').filter((l) => /^\s*CLI_PARTS\s*(?::[^=]*)?[-+*|]?=/.test(l))
+  if (assigns.length !== 1) return false
+  const lit = String.raw`(?:"[A-Za-z0-9_]+"|'[A-Za-z0-9_]+')`
+  const m = new RegExp(String.raw`^CLI_PARTS = \(\s*((?:${lit}\s*,\s*)*(?:${lit}\s*,?\s*)?)\)[ \t]*$`, 'm').exec(src)
+  if (!m) return false
   const names = [...m[1].matchAll(/["']([A-Za-z0-9_]+)["']/g)].map((x) => x[1])
   return names.every((n) => {
     try { return fs.statSync(path.join(bodyDir, 'prdt_cmd', `${n}.py`)).isFile() } catch { return false }
