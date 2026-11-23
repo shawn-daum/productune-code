@@ -132,6 +132,20 @@ function pythonUsable(): boolean {
 
 // ── Decision ──────────────────────────────────────────────────────────────────
 
+/** T-1585: every part the CLI body at `bodyDir/prdt_cli.py` declares in `CLI_PARTS` is a file in
+ *  `bodyDir/prdt_cmd/` — the body execs each one at load, so an empty or partial parts dir is a broken CLI.
+ *  A body with no `CLI_PARTS` line (pre-split) needs none; an unreadable body is not complete. */
+export function cliPartsPresent(bodyDir: string): boolean {
+  let src: string
+  try { src = fs.readFileSync(path.join(bodyDir, 'prdt_cli.py'), 'utf-8') } catch { return false }
+  const m = /^CLI_PARTS\s*=\s*\(([^)]*)\)/m.exec(src)
+  if (!m) return true
+  const names = [...m[1].matchAll(/["']([A-Za-z0-9_]+)["']/g)].map((x) => x[1])
+  return names.every((n) => {
+    try { return fs.statSync(path.join(bodyDir, 'prdt_cmd', `${n}.py`)).isFile() } catch { return false }
+  })
+}
+
 function mirrorComplete(homeDir: string): boolean {
   const prdt = path.join(homeDir, '.prdt')
   const required = [
@@ -147,7 +161,7 @@ function mirrorComplete(homeDir: string): boolean {
   ]
   return required.every((p) => {
     try { return fs.existsSync(p) } catch { return false }
-  })
+  }) && cliPartsPresent(path.join(prdt, 'bin'))
 }
 
 export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
@@ -177,7 +191,7 @@ function payloadValid(payloadRoot: string): boolean {
   return ['scripts/prdt', 'scripts/prdt-messages.json', 'scripts/statusline-prdt.sh', 'scripts/prdt_safe_fs.py', 'scripts/prdt_lanes.py', 'scripts/prdt_cli.py', 'scripts/prdt_cmd', 'doctrine.md', 'discipline']
     .every((rel) => {
       try { return fs.existsSync(path.join(payloadRoot, rel)) } catch { return false }
-    })
+    }) && cliPartsPresent(path.join(payloadRoot, 'scripts'))
 }
 
 /** Unconditional provision — the install.sh-equivalent steps. Synchronous by
