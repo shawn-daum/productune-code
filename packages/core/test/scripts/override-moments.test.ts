@@ -14,6 +14,11 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, vi, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 vi.setConfig({ testTimeout: subprocessTimeout('doctor') * 2 })
 
@@ -78,7 +83,7 @@ function clearOverrides() {
 }
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1559-'))
+  sandbox = tmpDir('prdt-t1559-')
   home = path.join(sandbox, 'home')
   fs.mkdirSync(home)
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
@@ -179,9 +184,9 @@ describe.skipIf(!READY)('override moment marks (T-1559)', () => {
     expect(start).toContain('| - project plain rule')
     expect(start).not.toContain('S-LINE')
     expect(start).toContain('po override lines bound to moments: stage')
-    const m = run(PROJECT, ['--moment', 'stage', '--cwd', proj], null, {}, os.tmpdir())
+    const m = run(PROJECT, ['--moment', 'stage', '--cwd', proj], null, {}, SCRATCH_CWD)
     expect(m).toBe(`${HEADER('project', 'po', 'stage')}\n| - S-LINE stage thing\n`)
-    expect(run(PROJECT, ['--moment', 'stage', '--cwd', os.tmpdir()], null, {}, os.tmpdir())).toBe('') // no project there
+    expect(run(PROJECT, ['--moment', 'stage', '--cwd', SCRATCH_CWD], null, {}, SCRATCH_CWD)).toBe('') // no project there
   })
 
   test('header: the T-1551 text, 221 B rendered as machine · po @reply; the developer stand-ins are gone', () => {

@@ -21,6 +21,11 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, vi, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 vi.setConfig({ testTimeout: subprocessTimeout('doctor') * 2 })
 
@@ -89,7 +94,7 @@ hot_for: {shared: [qa]}
 `
 
 function mkHome(prefix: string): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const home = tmpDir(prefix)
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   return home
@@ -109,7 +114,7 @@ function slotCount(hooksDir = HOOKS): number {
 function rawPart(home: string, persona: Persona, part: number, opts: { hook?: string; event?: string; sid?: string; env?: Record<string, string> } = {}): string {
   return execFileSync('bash', [opts.hook ?? SESSION_HOOK, '--part', String(part)], {
     input: JSON.stringify({ hook_event_name: opts.event ?? 'SubagentStart', agent_type: `prdt-${persona}`,
-      cwd: os.tmpdir(), session_id: opts.sid ?? SID }),
+      cwd: SCRATCH_CWD, session_id: opts.sid ?? SID }),
     encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0', PRDT_VIEWER_ENSURE: '0', PRDT_LAYOUT_PROPOSAL: '0', ...(opts.env ?? {}) },
     timeout: subprocessTimeout('hook'),
   })
@@ -132,7 +137,7 @@ function selfLoadAll(home: string, persona: Persona, hook = SESSION_HOOK): strin
   let all = ''
   for (let page = 1; page <= 6; page++) {
     const r = spawnSync('bash', [hook, '--self-load', `prdt-${persona}`, '--page', String(page)], {
-      cwd: os.tmpdir(), encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: SCRATCH_CWD, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
       timeout: subprocessTimeout('hook'),
     })
     if (r.status !== 0) break
@@ -309,7 +314,7 @@ describe.skipIf(!READY)('no moment file installed: session start is byte-identic
       cwd: CORE_ROOT, encoding: 'utf8', timeout: subprocessTimeout('quick'),
     })
     if (r.status !== 0 || !r.stdout) return
-    baseHooks = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1552-base-'))
+    baseHooks = tmpDir('prdt-t1552-base-')
     fs.writeFileSync(path.join(baseHooks, 'prdt-session-start.sh'), r.stdout, { mode: 0o755 })
     for (const f of fs.readdirSync(HOOKS)) {
       if (/^prdt-session-start-p\d+\.sh$/.test(f) || f === 'prdt-post-compact.sh') {
@@ -341,7 +346,7 @@ describe.skipIf(!READY)('per-session moment marks (T-1552)', () => {
   let home: string
   const runDir = () => path.join(home, 'run', 'moments')
   const mark = (name: string, sid: string) => spawnSync('python3', [PRDT_CLI, 'moment', 'mark', name, '--session', sid], {
-    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, cwd: os.tmpdir(), timeout: subprocessTimeout('cli'),
+    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, cwd: SCRATCH_CWD, timeout: subprocessTimeout('cli'),
   })
   beforeAll(() => {
     home = mkHome('prdt-t1552-marks-')
@@ -375,7 +380,7 @@ describe.skipIf(!READY)('per-session moment marks (T-1552)', () => {
   })
 
   test('a symlinked session dir or mark is never followed', () => {
-    const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1552-victim-'))
+    const victim = tmpDir('prdt-t1552-victim-')
     try {
       fs.symlinkSync(victim, path.join(runDir(), 'linked-sid'))
       const r = mark('ticket', 'linked-sid')
@@ -430,7 +435,7 @@ describe.skipIf(!READY)('doctor: moment hooks installed, never-fired moments (T-
     fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ hooks }))
   }
   beforeAll(() => {
-    sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1552-doctor-'))
+    sandbox = tmpDir('prdt-t1552-doctor-')
     disciplineDir = path.join(sandbox, 'discipline')
     fs.cpSync(path.join(CORE_ROOT, 'discipline'), disciplineDir, { recursive: true })
     fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(sandbox, 'doctrine.md'))

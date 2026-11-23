@@ -20,6 +20,11 @@ import { createHash } from 'crypto'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-lane-check.sh')
@@ -37,7 +42,7 @@ afterEach(() => {
 type T = { id: string; type?: string; status?: string; assignee?: string; deps?: string[]; body?: string; lane?: string }
 
 function makeProject(tickets: T[]) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1272-'))
   roots.push(root)
   const proj = path.join(root, 'proj')
   const home = path.join(root, 'home')
@@ -184,7 +189,7 @@ describe('prdt-lane-check.sh', () => {
   test('a running wait of THIS project counts as in flight; another project\'s wait does not', () => {
     const p = makeProject(BASE)
     stubPs(p.bin, WAIT_PS)
-    waitMarker(p.home, os.tmpdir(), process.pid)  // another project's key
+    waitMarker(p.home, SCRATCH_CWD, process.pid)  // another project's key
     expect(JSON.parse(runHook(p)).decision).toBe('block')
     waitMarker(p.home, p.proj, process.pid)
     expect(runHook(p)).toBe('')
@@ -678,7 +683,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   }
 
   test('blocks until every cap over at start clears, exits 0 naming them, writes nothing', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1272w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     const counter = path.join(root, 'n')
@@ -693,7 +698,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   })
 
   test('T-1290: --persona developer keeps waiting while the gate yields for that persona + project root', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1290w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1290w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     const proj = path.join(root, 'proj')
@@ -721,7 +726,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   })
 
   test('--timeout exits non-zero naming what is still over', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1272w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     stubGate(home, path.join(root, 'n'), 1000)
@@ -732,7 +737,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   })
 
   test('nothing over → exits 0 at once', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1272w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     const counter = path.join(root, 'n')
@@ -744,7 +749,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   })
 
   test('--persona designer ignores CPU load; developer and default wait on it', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1272w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     const counter = path.join(root, 'n')
@@ -761,7 +766,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
   })
 
   test('a wait in a project writes its own marker under run/lane-waits and removes it on exit', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1272w-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1272w-'))
     roots.push(root)
     const home = path.join(root, 'home')
     const proj = path.join(root, 'proj')
@@ -784,7 +789,7 @@ echo "       applies to: developer, qa dispatches (test-running work)"
 describe('T-1590 — a product with only the 기본 lane, in a two-product project', () => {
   type P = { stage?: string; version: string; tickets: T[] }
   function makeProducts(home: P, arch?: P) {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1590-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1590-'))
     roots.push(root)
     const proj = path.join(root, 'proj')
     const homeDir = path.join(root, 'home')

@@ -22,6 +22,11 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-overrides-inject.sh')
@@ -31,7 +36,7 @@ function hasJq(): boolean {
 }
 
 function makeHome(opts: { personaBody?: string; store?: Record<string, string> } = {}): string {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t586-pb-')))
+  const home = fs.realpathSync(tmpDir('prdt-t586-pb-'))
   const pbs = path.join(home, 'discipline', 'developer', 'playbooks')
   fs.mkdirSync(pbs, { recursive: true })
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
@@ -47,7 +52,7 @@ function makeHome(opts: { personaBody?: string; store?: Record<string, string> }
 
 function runHook(home: string): string {
   return execFileSync('bash', [HOOK], {
-    input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: os.tmpdir() }),
+    input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: SCRATCH_CWD }),
     encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
   })
 }

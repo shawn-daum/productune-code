@@ -34,6 +34,11 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-question-check.sh')
@@ -48,7 +53,7 @@ const TAG = '[prdt question check]'
 // QC_FAKE_ARGS and its stdin in QC_FAKE_INPUT. The judgment itself is evaluated outside
 // the unit suite (T-1379 log: QA sentence sets + recorded-reply replay; T-1470: the
 // QC_REAL_JUDGE=1 replay below); here everything around it is pinned.
-const FAKE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-fake-claude-'))
+const FAKE_DIR = tmpDir('qc-fake-claude-')
 fs.writeFileSync(path.join(FAKE_DIR, 'claude'), [
   '#!/bin/bash',
   'if [ -n "$QC_FAKE_INPUT" ]; then cat > "$QC_FAKE_INPUT"; else cat >/dev/null; fi',
@@ -62,7 +67,7 @@ fs.writeFileSync(path.join(FAKE_DIR, 'claude'), [
   'printf \'{"type":"result","subtype":"success","is_error":false,"structured_output":{"asks":[%s],"reasks":%s}}\\n\' "$QC_FAKE_ASKS" "${QC_FAKE_REASKS:-[]}"',
   '',
 ].join('\n'), { mode: 0o755 })
-const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-home-'))
+const FAKE_HOME = tmpDir('qc-home-')
 afterAll(() => {
   fs.rmSync(FAKE_DIR, { recursive: true, force: true })
   fs.rmSync(FAKE_HOME, { recursive: true, force: true })
@@ -91,7 +96,7 @@ type Store = Record<string, Ticket>
 const DAY_AGO = (Date.now() - 86_400_000) / 1000
 
 function makeProject(store: Store, opts: { prdt?: boolean } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t985-'))
+  const root = tmpDir('prdt-t985-')
   roots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, 'docs', 'tickets', 'v1.13'), { recursive: true })
@@ -192,7 +197,7 @@ describe('T-1495 — the 2026-10-06 ticketless asks (judge-named) no longer bloc
 describe('T-1116 — the language clause', () => {
   // HOME = sandbox: no macOS global-preferences plist; locale env empty → no device language
   const langEnv = (userLang?: string): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-lang-'))
+    const home = tmpDir('qc-lang-')
     roots.push(home)
     if (userLang) fs.writeFileSync(path.join(home, 'user-lang'), userLang + '\n')
     return J([], { ...ON, HOME: home, PRDT_HOME: home, LC_ALL: '', LC_MESSAGES: '', LANG: 'C' })
@@ -317,7 +322,7 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''
   }
   const fresh = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-judge-'))
+    const home = tmpDir('qc-judge-')
     roots.push(home)
     return { ...ON, PRDT_HOME: home, QC_FAKE_CALLS: path.join(home, 'calls'), QC_FAKE_ARGS: path.join(home, 'args'), ...extra }
   }
@@ -353,7 +358,7 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
 
   test('T-1445 B1 — the cache write goes through prdt_safe_fs: a linked judged/ dir is refused, never written through, and every Stop is judged', () => {
     const env = fresh({ QC_FAKE_ASKS: '3' })
-    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-judged-target-'))
+    const elsewhere = tmpDir('qc-judged-target-')
     roots.push(elsewhere)
     fs.mkdirSync(path.join(env.PRDT_HOME as string, 'run', 'question-check'), { recursive: true })
     fs.symlinkSync(elsewhere, path.join(env.PRDT_HOME as string, 'run', 'question-check', 'judged'))
@@ -576,7 +581,7 @@ describe('T-1285 — an ask the judge names as asking a recorded decision again 
   const PRDT = path.join(CORE_ROOT, 'scripts', 'prdt')
   const REASK = '[prdt re-ask check]'
   const env = (): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-reask-'))
+    const home = tmpDir('qc-reask-')
     roots.push(home)
     return { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT, QC_FAKE_INPUT: path.join(home, 'judge-input') }
   }
@@ -865,7 +870,7 @@ describe('T-1377 — L1 replays: a re-ask never hides batch-ask or question chec
   const REASK = '[prdt re-ask check]'
   const BATCH = '[prdt batch-ask check]'
   const env = (): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-l1-'))
+    const home = tmpDir('qc-l1-')
     roots.push(home)
     return { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT }
   }
@@ -1008,7 +1013,7 @@ describe('T-1389 — PostToolUse first (the reply draft of `prdt wordlist check 
   const BATCH = '[prdt batch-ask check]'
   // r1's ask (line 5) re-asks T-001: the judge is stubbed to say so whenever line 5 is an ask
   const env = (asks: number[]): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-ptu-'))
+    const home = tmpDir('qc-ptu-')
     roots.push(home)
     return RA(asks.includes(5) ? [[5, 'T-001']] : [], J(asks, { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT, QC_FAKE_CALLS: path.join(home, 'calls') }))
   }
@@ -1120,7 +1125,7 @@ describe('T-1495 (replaces T-1428 / T-1477) — a confirm request on a body is n
   // neither the judge nor the confirm sentence blocks them any more.
   const PRDT = path.join(CORE_ROOT, 'scripts', 'prdt')
   const env = (asks: number[] = [], extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-t1428-'))
+    const home = tmpDir('qc-t1428-')
     roots.push(home)
     return J(asks, { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT, ...extra })
   }
@@ -1186,7 +1191,7 @@ describe('T-1429 — a confirm request on a new body that cites a done decision 
   const PRDT = path.join(CORE_ROOT, 'scripts', 'prdt')
   const REASK = '[prdt re-ask check]'
   const env = (asks: number[], extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-t1429-'))
+    const home = tmpDir('qc-t1429-')
     roots.push(home)
     return J(asks, { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT, ...extra })
   }
@@ -1284,7 +1289,7 @@ describe('T-1470 — the re-ask subject is the judge\'s reading of meaning, shar
     return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
   }
   const fresh = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-t1470-'))
+    const home = tmpDir('qc-t1470-')
     roots.push(home)
     return { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT, QC_FAKE_INPUT: path.join(home, 'judge-input'), ...extra }
   }
@@ -1416,7 +1421,7 @@ describe('T-1495 (replaces T-1477) — a read-back, a pick or a consent ask is n
   })
 
   test('the judge prompt text is the T-1492 wording; the block reason keeps its approved text', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-t1477-'))
+    const home = tmpDir('qc-t1477-')
     roots.push(home)
     const args = path.join(home, 'args')
     stop({ 'T-001': DEC('done') }, '범위를 v1.17 로 미룰까요? (T-001)', {}, {}, J([1], { ...ON, PRDT_HOME: home, QC_FAKE_ARGS: args }))
@@ -1468,7 +1473,7 @@ describe('T-1495 — the numbered-body shape rule (R4), no model', () => {
   }, 240_000)
 
   test('a draft with the shape is flagged on PostToolUse once per turn, with no model call', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-t1495-'))
+    const home = tmpDir('qc-t1495-')
     roots.push(home)
     const env = J([], { ...ON, PRDT_HOME: home, QC_FAKE_CALLS: path.join(home, 'calls') })
     const { root, proj } = makeProject({})
@@ -1550,7 +1555,7 @@ describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
       expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
       expect(j.hookSpecificOutput.permissionDecisionReason).toContain('`needs_info` + `next_question`')
     }
-    expect(ask(os.tmpdir())).toBe('')
+    expect(ask(SCRATCH_CWD)).toBe('')
   })
   test('denied from cwd inside a tracks/T-NNN worktree for every persona; silent for a track outside a project; other walks keep the boundary', () => {
     const proj = makeProject({} as Store)
@@ -1567,7 +1572,7 @@ describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
       }
     }
     // outside any project: a bare track-shaped worktree stays silent
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-track-out-'))
+    const out = tmpDir('qc-track-out-')
     const t2 = path.join(out, 'tracks', 'T-1558')
     fs.mkdirSync(t2, { recursive: true })
     fs.writeFileSync(path.join(t2, '.git'), 'gitdir: /nowhere\n')

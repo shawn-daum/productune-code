@@ -22,6 +22,7 @@ import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -29,7 +30,7 @@ const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 const POST = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 // An under-every-cap machine for the gate (same shim as dispatch-gate-hook.test.ts).
@@ -57,8 +58,12 @@ let code: string
 let home: string
 let userHome: string
 
+// T-1632: `track land --test` runs a nested vitest, which makes `<nanoid>/ssr` under its
+// os.tmpdir() and leaves it when its close is cut short; this dir is removed with the file.
+const childTmp = tmpDir('prdt-track-child-')
+
 function env(): NodeJS.ProcessEnv {
-  return { ...process.env, HOME: userHome, PATH: `${BIN}:${process.env.PATH}`, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC', SHIM_LOG: path.join(userHome, 'vitest-shim.log') }
+  return { ...process.env, TMPDIR: childTmp, HOME: userHome, PATH: `${BIN}:${process.env.PATH}`, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC', SHIM_LOG: path.join(userHome, 'vitest-shim.log') }
 }
 
 function git(cwd: string, ...args: string[]): string {

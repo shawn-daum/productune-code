@@ -13,6 +13,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const CLI = path.join(CORE, 'scripts', 'prdt_cli.py')
@@ -70,7 +71,7 @@ const out = (deaths: number, assertions: number, rows: string[], failedFiles: nu
 
 let pkg: string
 beforeEach(() => {
-  pkg = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-retry-'))
+  pkg = tmpDir('prdt-retry-')
   for (const f of ['test/a.test.ts', 'test/b.test.ts']) {
     fs.mkdirSync(path.dirname(path.join(pkg, f)), { recursive: true })
     fs.writeFileSync(path.join(pkg, f), '')
@@ -78,12 +79,17 @@ beforeEach(() => {
 })
 afterEach(() => fs.rmSync(pkg, { recursive: true, force: true }))
 
+// T-1632: the real runner starts a nested vitest, which makes `<nanoid>/ssr` under its
+// os.tmpdir() and leaves it when its close is cut short; this dir is removed with the file.
+const childTmp = tmpDir('prdt-track-retry-child-')
+
 type R = { rc: number; calls: string[]; said: string[]; texts: string[]; logged: string[]; timeouts: (number | null)[] }
 const run = (sc: unknown, dir = pkg): R =>
   JSON.parse(
     // the real runner prints its label line on stdout first; the result is the last line
     execFileSync('python3', ['-I', '-c', PY, CLI, dir, JSON.stringify(sc)], {
       encoding: 'utf8',
+      env: { ...process.env, TMPDIR: childTmp },
       timeout: subprocessTimeout('cli'),
       maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -426,7 +432,7 @@ const SELECTED = ['t/ok.test.ts', 't/slow.test.ts']
 describe('on real vitest', () => {
   let scratch: string
   beforeAll(() => {
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-retry-real-'))
+    scratch = tmpDir('prdt-retry-real-')
   })
   afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }))
 
@@ -533,7 +539,7 @@ ${writer === 'config' ? "process.stdout.write('config-writer: exitCode = 1\\n')\
 describe('fixtures on real vitest (T-1601)', () => {
   let scratch: string
   beforeAll(() => {
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-retry-fx-'))
+    scratch = tmpDir('prdt-retry-fx-')
   })
   afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }))
 

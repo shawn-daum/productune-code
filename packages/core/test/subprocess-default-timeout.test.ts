@@ -15,13 +15,14 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { subprocessTimeout } from './helpers/subprocess-timeout'
+import { tmpDir } from './helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..')
 const SHIM = path.resolve(CORE_ROOT, '../../scripts/vitest-subprocess-timeout-shim.cjs')
 const VITEST_BIN = path.join(CORE_ROOT, 'node_modules', 'vitest', 'vitest.mjs')
 
 let scratch: string
-beforeAll(() => { scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1478-')) })
+beforeAll(() => { scratch = tmpDir('prdt-t1478-') })
 afterAll(() => { fs.rmSync(scratch, { recursive: true, force: true }) })
 
 /** Run `body` in a bare node process with the shim preloaded; `out` is printed
@@ -130,6 +131,9 @@ describe('a hook that never exits fails only its own test (T-1478)', () => {
     // would otherwise colour the nested summary (`Tests  \x1b[31m1 failed`).
     delete env.FORCE_COLOR
     env.NO_COLOR = '1'
+    // T-1632: a nested vitest makes `<nanoid>/ssr` under its os.tmpdir() and leaves it when
+    // its close is cut short; this dir is removed with the file, not left in the run's TMPDIR.
+    env.TMPDIR = tmpDir('prdt-nested-vitest-')
     const t0 = Date.now()
     const r = spawnSync(process.execPath, [VITEST_BIN, 'run', '--config', 'test/fixtures/subprocess-hang/hang.vitest.ts'], {
       cwd: CORE_ROOT, env, encoding: 'utf8', timeout: subprocessTimeout('doctor'),

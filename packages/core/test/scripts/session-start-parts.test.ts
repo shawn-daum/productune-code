@@ -29,6 +29,11 @@ import { subprocessTimeout } from '../helpers/subprocess-timeout'
 // (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
 vi.setConfig({ testTimeout: subprocessTimeout('cli') })
 import { test, expect, describe, vi } from 'vitest'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -50,14 +55,14 @@ const PERSONAS = ['po', 'designer', 'developer', 'qa'] as const
 type Persona = (typeof PERSONAS)[number]
 
 function realHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t577-home-'))
+  const home = tmpDir('prdt-t577-home-')
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   return home
 }
 
 /** Run one part slot exactly as the harness would; '' when the slot printed nothing. */
-function runPart(home: string, persona: Persona, part: number, cwd = os.tmpdir()): string {
+function runPart(home: string, persona: Persona, part: number, cwd = SCRATCH_CWD): string {
   const out = execFileSync('bash', [SESSION_HOOK, '--part', String(part)], {
     input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: `prdt-${persona}`, cwd }),
     encoding: 'utf8',
@@ -227,7 +232,7 @@ describe.skipIf(!READY)('a part that cannot be delivered is said, never silent',
     // Slots run in parallel; if part 1 consumed the migration flag before part 3
     // computed its plan, a flag-dependent plan would split differently per slot.
     const home = realHome()
-    const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t577-proj-'))
+    const proj = tmpDir('prdt-t577-proj-')
     fs.mkdirSync(path.join(proj, '.prdt'))
     fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1', current_task: null }))
     const before = plan(home, 'po')
@@ -260,7 +265,7 @@ describe.skipIf(!READY)('slots are registered hooks, one per part', () => {
     const home = realHome()
     const p3 = runPart(home, 'po', 3)
     const out = execFileSync('bash', [path.join(HOOKS, 'prdt-session-start-p3.sh')], {
-      input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-po', cwd: os.tmpdir() }),
+      input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-po', cwd: SCRATCH_CWD }),
       encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
     })
     expect(JSON.parse(out).hookSpecificOutput.additionalContext).toBe(p3)

@@ -28,6 +28,11 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const OVERRIDES_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-overrides-inject.sh')
@@ -40,7 +45,7 @@ function hasJq(): boolean {
 /** Build a minimal ~/.prdt mirror. `oversized` pads doctrine/contracts/habit to a
  *  realistic incident-sized payload (~18KB combined) to prove size independence. */
 function makePrdtHome(opts: { overrideBody?: string; oversized?: boolean }): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t358-'))
+  const home = tmpDir('prdt-t358-')
   const disc = path.join(home, 'discipline')
   fs.mkdirSync(path.join(disc, 'developer', 'playbooks'), { recursive: true })
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
@@ -71,7 +76,7 @@ function runHook(script: string, prdtHome: string): string {
   const event = {
     hook_event_name: 'SubagentStart',
     agent_type: 'prdt-developer',
-    cwd: os.tmpdir(),
+    cwd: SCRATCH_CWD,
   }
   return execFileSync('bash', [script], {
     input: JSON.stringify(event),
@@ -137,7 +142,7 @@ describe('realistic oversized fixture (~18KB discipline payload, incident-scale)
     const parts: string[] = []
     for (let n = 1; n <= 12; n++) {
       const out = execFileSync('bash', [SESSION_START_HOOK, '--part', String(n)], {
-        input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: os.tmpdir() }),
+        input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: SCRATCH_CWD }),
         encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
       })
       const ctx = additionalContextOf(out)
