@@ -12,7 +12,7 @@ Local green proves nothing about production. Verify the REAL environment the use
 ## Checks
 1. **Reachability** — live URL / binary / endpoint responds; no build-time placeholder, no default page.
 2. **Env wiring** — env vars present and effective per layer (a missing key usually fails silently); health endpoint if one exists.
-3. **Critical path on live** — walk the product's one core flow end-to-end on the deployed instance through its full functional chain (generation/data/API layers), not just the render — renders OK ≠ works OK. Auth round-trip if the product has auth.
+3. **Critical path on live** — walk the product's one core flow end-to-end on the deployed instance through its full functional chain (generation/data/API layers), not just the render — renders OK ≠ works OK. Auth round-trip if the product has auth. iOS app on a device → `smoke` §2 iph lines.
 4. **Delta focus on re-verify** — patch loop: re-walk the failed rows first, then a quick core-flow pass.
 
 ## Rules
