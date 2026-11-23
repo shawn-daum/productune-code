@@ -51,6 +51,7 @@ const ENV = {
   copied: '경로를 복사했어요',
   sampleKeys: (n) => `견본 · ${n}개 키`,
   sampleNote: '견본 파일은 설정 여부를 세지 않아요.',
+  prodFile: '운영 파일 · 열지 않음',
   homeNone: '코드 폴더에 env 파일이 없어요.',
   machineScope: '기기 범위',
   machineNoKey: '키 없음',

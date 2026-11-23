@@ -25650,11 +25650,12 @@ def _track_top(start=None):
     return None
 
 
-def _env_product_code_keys():
-    """(product name, {KEY: set?}) of the current project's code folder — real
-    `.env` / `.env.*` files at its top (samples excluded); (None, {}) outside a
-    project or with no real file. A key is set when any file gives it a
-    non-empty value."""
+def _env_code_folder():
+    """(product name, code folder Path, fallback folder Path | None) where the
+    program's own env files live — `(None, None, None)` outside a project and a
+    track. Inside a track the folder is the track top; the fallback is the code
+    folder of the project the track came from (T-1349 — a track with no
+    `.env.dev` of its own reads that one)."""
     root = find_project_root()
     if root:
         d = code_root(root)
@@ -25669,29 +25670,51 @@ def _env_product_code_keys():
             if here == rc or rc in here.parents:
                 d, pn = Path(c), ps[0]
                 break
-    else:
-        d = _track_top()
-        if not d:
-            return None, {}
-        pn = d.name
-    keys = {}
-    found = False
-    try:
-        names = sorted(n for n in os.listdir(d) if (n == ".env" or n.startswith(".env.")) and not n.endswith(".example"))
-    except OSError:
-        return None, {}
-    for n in names:
-        f = d / n
+        return pn, d, None
+    d = _track_top()
+    if not d:
+        return None, None, None
+    fb = None
+    proj = d.parent.parent  # <project>/tracks/T-NNN
+    if (proj / ".prdt").is_dir():
+        try:
+            fb = code_root(proj)
+        except Exception:
+            fb = None
+    return d.name, d, fb
+
+
+def _env_is_prod_name(name):
+    """T-1349: `.env.` followed by a dot-part `prod` / `production` — a file prdt never opens."""
+    return name.startswith(".env.") and any(seg in ("prod", "production") for seg in name[5:].split("."))
+
+
+def _env_dev_refs():
+    """T-1349: `(product name, shown path, machine keys, literal keys)` of the code
+    folder's `.env.dev` — the ONE env file prdt opens there. `machine keys` are
+    the lines written `KEY=@machine` (quotes and surrounding spaces ignored);
+    `literal keys` carry some other value (names only). `machine keys` is None
+    when there is no usable file (absent, symlink, not a regular file)."""
+    pn, d, fb = _env_code_folder()
+    if d is None:
+        return None, ".env.dev", None, []
+    for folder in (d, fb):
+        if folder is None:
+            continue
+        f = folder / ".env.dev"
         if f.is_symlink() or not f.is_file():
             continue
         try:
-            vals = _env_parse_file(f)
+            vals = _env_parse_values(f)
         except OSError:
             continue
-        found = True
-        for k, ln in vals.items():
-            keys[k] = keys.get(k, False) or ln > 0
-    return (pn, keys) if found else (None, {})
+        def val(v):
+            v = v.strip()
+            return v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+        mk = [k for k, v in vals.items() if val(v) == "@machine"]
+        lk = [k for k, v in vals.items() if val(v) != "@machine" and val(v)]
+        return pn, ".env.dev", mk, lk
+    return pn, ".env.dev", None, []
 
 
 _ENV_NO_TTY = "저장 실패: 값을 숨겨서 받을 수 있는 터미널이 아니에요. 저장한 키가 없어요.\n다음: 터미널에서 직접 실행하세요."
@@ -25812,14 +25835,14 @@ def _env_unset(args_rest):
 
 def _env_ls():
     values = _machine_env_values()
-    if not values:
+    pname, shown, mkeys, lkeys = _env_dev_refs()
+    if not values and not mkeys:
         print("기기 범위에 저장된 키가 없어요.\n\n다음: prdt env set <KEY> 로 저장하세요.")
         return
-    pname, pkeys = _env_product_code_keys()
     plain = {k for k in _machine_env_plain_keys() if values.get(k)}
-    nset = sum(1 for v in values.values() if v)
-    empties = [k for k, v in values.items() if not v]
-    if not pkeys:
+    if mkeys is None:
+        nset = sum(1 for v in values.values() if v)
+        empties = [k for k, v in values.items() if not v]
         print(f"기기 범위 키 {len(values)}개 · 설정됨 {nset} · 비어 있음 {len(empties)} · {_env_shown_path(machine_env_file())}")
         print()
         w = max(_display_width(k) for k in list(values) + ["키"]) + 2
@@ -25831,36 +25854,42 @@ def _env_ls():
         if empties:
             print()
             print(f"{', '.join(empties)} 는 값이 비어 있어요. 다음: prdt env set {empties[0]} 로 값을 저장하세요.")
+        print()
+        print(f"{shown} 가 없어 env run 은 기기 범위 키를 넣지 않아요. 다음: prdt env use <KEY>")
         return
-    same = [k for k, v in values.items() if v and pkeys.get(k)]
-    print(f"기기 범위 키 {len(values)}개 · {pname} 제품 코드 키 {len(pkeys)}개 · 같은 이름 {len(same)}개")
+    missing = [k for k in mkeys if not values.get(k)]
+    label = f"{pname} {shown}" if pname else shown
+    print(f"기기 범위 키 {len(values)}개 · {label} 가 받는 키 {len(mkeys)}개 · 기기에 없음 {len(missing)}개")
     print()
-    union = list(values) + [k for k in pkeys if k not in values]
-    order = {k: (0 if k in same else 1 if k in values else 2) for k in union}
+    union = list(values) + [k for k in mkeys if k not in values]
+    order = {k: (0 if k in mkeys and values.get(k) else 1 if k in mkeys else 2) for k in union}
     union.sort(key=lambda k: (order[k], k))
 
-    def cell(d, k):
-        if k not in d:
+    def cell(k):
+        if k not in values:
             return "—"
-        if not d[k]:
+        if not values[k]:
             return "비어 있음"
-        return "설정됨 · 보통 값" if d is values and k in plain else "설정됨"
+        return "설정됨 · 보통 값" if k in plain else "설정됨"
 
     def used(k):
-        if pkeys.get(k):
-            return "제품 코드 값"
-        return "기기 범위 값" if values.get(k) else "값 없음"
-    head = ["키", "기기 범위", f"{pname} 제품 코드", "쓰이는 값"]
-    rows = [[k, cell(values, k), cell(pkeys, k), used(k)] for k in union[:_ENV_LS_MAX_ROWS]]
+        if k not in mkeys:
+            return "넣지 않음"
+        return "기기 범위 값" if values.get(k) else "없음 · env run 멈춤"
+    head = ["키", "기기 범위", shown, "넣는 값"]
+    rows = [[k, cell(k), "@machine" if k in mkeys else "—", used(k)] for k in union[:_ENV_LS_MAX_ROWS]]
     widths = [max(_display_width(r[i]) for r in rows + [head]) + 2 for i in range(3)]
     print("".join(_pad(h, widths[i]) for i, h in enumerate(head[:3])) + head[3])
     for r in rows:
         print("".join(_pad(r[i], widths[i]) for i in range(3)) + r[3])
     if len(union) > _ENV_LS_MAX_ROWS:
         print(f"… 키 {len(union) - _ENV_LS_MAX_ROWS}개 더")
-    if same:
+    for k in missing:
         print()
-        print(f"같은 이름 {len(same)}개는 제품 코드 값을 써요. 기기 범위 값을 쓰려면 제품 코드 파일에서 그 키를 지우세요.")
+        print(f"{k} 이 기기 범위에 없어요. 다음: prdt env set {k} 로 저장하세요.")
+    if lkeys:
+        print()
+        print(f"{shown} 에 값이 적힌 줄: {', '.join(lkeys)}. prdt 는 넣지 않아요.")
 
 
 _ENV_MASK = "[가림]".encode("utf-8")
@@ -26146,11 +26175,19 @@ def _env_run(args_rest):
         _env_fail("실행 실패: 실행할 명령이 없어요. 키를 넣은 프로세스가 없어요.\n다음: prdt env run -- <명령> 으로 실행하세요.", 2)
     values = _machine_env_values()
     plain = _machine_env_plain_keys()
-    _, pkeys = _env_product_code_keys()
-    skipped = [k for k, v in values.items() if v and pkeys.get(k)]
-    inject = {k: v for k, v in values.items() if v and not pkeys.get(k)}
-    note = f" 같은 이름 {len(skipped)}개는 제품 코드 값을 써요." if skipped else ""
-    intro = f"기기 범위 키 {len(inject)}개를 넣어 {' '.join(shlex.quote(a) for a in argv)} 를 실행해요.{note}\n"
+    _, shown, mkeys, _lk = _env_dev_refs()
+    cmdline = " ".join(shlex.quote(a) for a in argv)
+    if mkeys is None:
+        inject = {}
+        intro = f"{shown} 가 없어 기기 범위 키를 넣지 않아요. 다음: prdt env use <KEY>\n{cmdline} 를 실행해요.\n"
+    else:
+        missing = [k for k in mkeys if not values.get(k)]
+        if missing:
+            _env_fail(f"실행 안 함: {shown} 가 받는 {', '.join(missing)} 가 기기 범위에 없거나 비어 있어요. 실행한 프로세스가 없어요.\n"
+                      f"다음: prdt env set {missing[0]} 로 저장하세요.", 2)
+        inject = {k: values[k] for k in mkeys}
+        names = f" 키: {', '.join(mkeys)}" if mkeys else ""
+        intro = f"{shown} 가 받는 키 {len(mkeys)}개를 기기 범위 값으로 넣어 {cmdline} 를 실행해요.{names}\n"
     child_env = dict(os.environ)
     child_env.update(inject)
     # every secret key's value is masked, the skipped ones too: a secret machine value is never
@@ -26166,6 +26203,43 @@ def _env_run(args_rest):
         _env_fail(f"실행 실패: {shlex.quote(argv[0])} 를 실행할 수 없어요. 키를 넣은 프로세스가 없어요.", 127)
 
 
+def _env_use(args_rest):
+    """T-1349: `prdt env use <KEY>` — append `KEY=@machine` to the code folder's
+    `.env.dev` (created when absent). Writes a reference, never a value. A bad
+    KEY argument is never echoed (it may be a pasted value)."""
+    if len(args_rest) != 1 or not _ENV_KEY_RE.match(args_rest[0]):
+        _env_fail("추가 실패: 키 이름 하나가 필요해요. 쓴 줄이 없어요.\n다음: prdt env use <KEY> 로 실행하세요.", 2)
+    key = args_rest[0]
+    pn, d, _fb = _env_code_folder()
+    if d is None:
+        _env_fail("추가 실패: 프로젝트나 track 안이 아니에요. 쓴 줄이 없어요.\n다음: 프로젝트 폴더 안에서 실행하세요.", 2)
+    f = d / ".env.dev"
+    if f.is_symlink() or (f.exists() and not f.is_file()):
+        _env_fail("추가 실패: .env.dev 가 링크라서 쓰지 않았어요. 쓴 줄이 없어요.", 1)
+    text = ""
+    if f.exists():
+        try:
+            vals = _env_parse_values(f)
+            text = f.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError as e:
+            _env_fail(f"추가 실패: .env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}). 쓴 줄이 없어요.", 3)
+        if key in vals:
+            if vals[key].strip().strip("'\"").strip() == "@machine":
+                print(f"{key} 는 이미 .env.dev 에 기기 범위 키로 적혀 있어요.")
+                return
+            _env_fail(f"추가 실패: {key} 가 .env.dev 에 다른 값으로 적혀 있어요. 쓴 줄이 없어요.\n다음: 그 줄을 직접 {key}=@machine 으로 고치세요.", 1)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(f, text + f"{key}=@machine\n", errors="surrogateescape")
+    except OSError as e:
+        _env_fail(f"추가 실패: .env.dev 에 쓸 수 없어요 ({e.strerror or 'write error'}). 쓴 줄이 없어요.", 3)
+    have = bool(_machine_env_values().get(key))
+    nxt = "prdt env run -- <명령> 으로 실행하세요." if have else f"prdt env set {key} 로 값을 저장하세요."
+    print(f"{key}=@machine 을 .env.dev 에 적었어요.\n다음: {nxt}")
+
+
 def cmd_env(args):
     action = args.action
     rest = list(args.rest or [])
@@ -26177,6 +26251,8 @@ def cmd_env(args):
         return _env_ls()
     if action == "run":
         return _env_run(rest)
+    if action == "use":
+        return _env_use(rest)
     if not rest:
         _env_fail("prdt env check: a file is required", 2)
     return _env_check(argparse.Namespace(file=rest[0], keys=rest[1:]))
@@ -26193,6 +26269,8 @@ def _env_check(args):
     integer length. No branch formats a value."""
     file_arg = args.file
     p = Path(file_arg)
+    if _env_is_prod_name(p.name):  # T-1349: refused before any open; the arg is not echoed
+        _env_fail("거절: 운영 파일은 열지 않아요.", 2)
     try:
         lengths = _env_parse_file(p)
     except OSError as e:
@@ -27399,9 +27477,9 @@ def main():
                                    "exit 0 all set, 1 a KEY is absent, 2 a KEY is present but empty, "
                                    "3 the file could not be read; several KEYs print one line each and "
                                    "exit with the worst of their codes; no KEY lists every key in <file> · "
-                                   "set <KEY> (hidden prompt, terminal only) · unset <KEY> · ls · "
+                                   "set <KEY> (hidden prompt, terminal only) · unset <KEY> · ls · use <KEY> (add KEY=@machine to .env.dev) · "
                                    "run -- <cmd> — the machine-scope store ~/.prdt/env/.env")
-    p.add_argument("action", choices=("check", "set", "unset", "ls", "run"))
+    p.add_argument("action", choices=("check", "set", "unset", "ls", "run", "use"))
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="ARG")
     p.set_defaults(fn=cmd_env)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "

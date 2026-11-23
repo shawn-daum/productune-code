@@ -151,6 +151,8 @@ def resolve(url):
         raise Refused("bad line name")
     if not ENV_NAME_RE.match(name) or ".." in name:
         raise Refused("file is not an env file name")
+    if name.startswith(".env.") and any(seg in ("prod", "production") for seg in name[5:].split(".")):
+        raise Refused("production env files are not opened")  # T-1349
     cfg = {}
     cfg_path = os.path.join(root, ".prdt", "config.json")
     if _regular(cfg_path):

@@ -2633,6 +2633,8 @@ function envActions(f, where) {
 }
 
 function envFileBody(f, dir, where) {
+  // T-1349: a production-named file is never opened — its card is the name and one line.
+  if (f.prod) return `<div class="dash-card env-card"><div class="env-h"><b>${escapeHtml(f.name)}</b><span class="env-dir">${escapeHtml(dir || '')}</span></div><p class="env-note">${ENV.prodFile}</p></div>`
   const set = envSetCount(f)
   // A sample file counts no set / empty (every key reads empty by design): names only.
   const tags = (k) => (k.codeWins ? `<span class="tagw">${ENV.codeWins}</span>` : '') + (k.plain ? `<span class="tagw">${ENV.plainValue}</span>` : '')

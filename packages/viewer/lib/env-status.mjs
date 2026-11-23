@@ -21,6 +21,11 @@ const QUOTES = new Set([0x22, 0x27])
 const EXPORT = [0x65, 0x78, 0x70, 0x6f, 0x72, 0x74] // "export"
 
 /** A sample file (`.env.example`): listed dim as 견본; its keys count as empty in the real files. */
+/** T-1349: `.env.` + a dot-part `prod` / `production` — a production file; never opened, listed by name only. */
+export function isProdEnvFile(name) {
+  return name.startsWith('.env.') && name.slice(5).split('.').some((seg) => seg === 'prod' || seg === 'production')
+}
+
 export function isSampleEnvFile(name) {
   return name.endsWith('.example')
 }
@@ -195,7 +200,7 @@ export function collectMachineEnv(home, productEnv) {
     if (!fs.lstatSync(dir).isSymbolicLink() && !fs.lstatSync(file).isSymbolicLink()) keys = readEnvKeys(file, { plainMarker: true })
   } catch {}
   const code = new Set()
-  for (const f of (productEnv && productEnv.files) || []) if (!f.sample) for (const k of f.keys) if (k.set) code.add(k.name)
+  for (const f of (productEnv && productEnv.files) || []) if (!f.sample && !f.prod && f.name !== '.env.dev') for (const k of f.keys) if (k.set) code.add(k.name)
   return { dir: '~/.prdt/env', absDir: dir, keys: (keys || []).map((k) => ({ name: k.name, set: k.set, codeWins: k.set && code.has(k.name), ...(k.plain && k.set ? { plain: true } : {}) })) }
 }
 
@@ -248,13 +253,17 @@ export function collectEnv(repoRoot, rel) {
   } catch {}
   const read = []
   for (const name of names.sort()) {
+    if (isProdEnvFile(name)) {
+      read.push({ name, sample: false, prod: true, keys: [] }) // T-1349: not opened — name only
+      continue
+    }
     const keys = readEnvKeys(path.join(abs, name))
     if (keys) read.push({ name, sample: isSampleEnvFile(name), keys })
   }
   const sampleKeys = []
   for (const f of read) if (f.sample) for (const k of f.keys) if (!sampleKeys.includes(k.name)) sampleKeys.push(k.name)
   for (const f of read) {
-    if (f.sample) continue
+    if (f.sample || f.prod) continue
     const own = new Set(f.keys.map((k) => k.name))
     for (const k of sampleKeys) if (!own.has(k)) f.keys.push({ name: k, set: false })
   }
