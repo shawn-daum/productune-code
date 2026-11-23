@@ -129,7 +129,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("menus", "init_prompt", "trust", "meta_prepush", "init", "wiki_refs", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "meta_backup", "usage", "meta", "artifacts", "features", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("menus", "init_prompt", "trust", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "meta_backup", "usage", "meta", "artifacts", "features", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
 
 
 def _cli_part(name):
@@ -1932,30 +1932,7 @@ def require_root():
     return root
 
 
-def cmd_index(args):
-    """`prdt index rebuild` — the derived-index seam made visible as a command
-    (T-674 slice 2c, design linkage §4): drop `.prdt/index.db` and re-derive
-    every slice, `edges` included. Same primitive `wiki reindex`/`doctor`/
-    `migrate` already call (`rebuild_index`) — this just names it for the one
-    case none of those own: proving the table is derived, not hand-kept."""
-    root = require_root()
-    con, v, pages, mpages = rebuild_index(root)
-    n = con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
-    print(f"index rebuilt: {len(pages)} wiki pages + {len(mpages)} machine + {n} edges" +
-          (f", {len(v)} ticket violations (see `prdt doctor`)" if v else ""))
-
-
-def cmd_shared_state_guard(args):
-    """`prdt _shared-state-guard <label>` — install.sh's own seam onto
-    `live_dispatch_warning` (T-601). Not a project command (no `require_root`):
-    install.sh's mirror write is machine-scoped (PRDT_HOME), not project-scoped,
-    and runs from the repo checkout before any project directory is assumed.
-    Single source of truth stays in `live_dispatch_warning`/
-    `SHARED_DERIVED_STATE_WRITERS` — this is a thin CLI wrapper so a bash
-    script (no forks allowed in the call-governor hook itself, but install.sh
-    already hard-depends on python3) can reuse it instead of re-deriving the
-    threshold or the counter filename shape a second time."""
-    warn_live_dispatch(args.label)
+_cli_part("index")  # T-1585: index (T-674) · _shared-state-guard (T-601) → prdt_cmd/index.py
 
 
 def write_machine_index(mpages):
