@@ -19,7 +19,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { copyPrdtCli } from '../helpers/copy-prdt'
+import { copyPrdtCli, prdtSource } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
 
@@ -491,7 +491,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T)
 
   test('row 3: the close gate, fmt --check and doctor judge the same tickets by the one landing date', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const D = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)![1]
     const shift = (n: number) => new Date(Date.parse(`${D}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
     // five in-scope ids, each a way to sit on one side of the date
@@ -524,7 +524,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T * 2)
 
   test('contracts/tickets.md names the landing date the CLI uses', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const date = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)?.[1]
     expect(date).toBeTruthy()
     expect(fs.readFileSync(path.join(CORE, 'discipline', 'contracts', 'tickets.md'), 'utf8'))
