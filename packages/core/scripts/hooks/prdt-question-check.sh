@@ -172,6 +172,15 @@ case "$EVENT_JSON" in
 esac
 [ "${PRDT_QUESTION_CHECK:-on}" != "off" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
+# T-1445: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or the source
+# checkout one level up from hooks/). Empty when absent: the judge-answer cache is
+# then not written (never a raw fallback).
+PRDT_SAFE_DIR=""
+_hd="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)"
+for _d in "$_hd/../bin" "$_hd/.."; do
+  [ -f "$_d/prdt_safe_fs.py" ] && { PRDT_SAFE_DIR="$(cd -P -- "$_d" 2>/dev/null && pwd -P)"; break; }
+done
+export PRDT_SAFE_DIR
 printf '%s' "$EVENT_JSON" | python3 -I -c "$(sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d')"
 exit 0
 # The heredoc below is never executed (`exit 0` above): it only keeps the python
@@ -760,16 +769,22 @@ def _judge_once(cmd, env, text, timeout, cwd):
 JUDGE_CACHE_TTL_S = 86400
 
 
+JUDGE_CACHE_PARTS = ("run", "question-check", "judged")
+
+
+def _judge_cache_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
 def _judge_cache_dir():
-    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
-    return os.path.join(home, "run", "question-check", "judged")
+    return os.path.join(_judge_cache_home(), *JUDGE_CACHE_PARTS)
 
 
 def judge_cache_get(key):
     """(nums, reasks) a judge call answered for this exact input within a day, else None."""
     p = os.path.join(_judge_cache_dir(), key + ".json")
     try:
-        if time.time() - os.stat(p).st_mtime > JUDGE_CACHE_TTL_S:
+        if JUDGE_CACHE_TTL_S < time.time() - os.stat(p).st_mtime:
             return None
         with open(p, encoding="utf-8") as f:
             d = json.load(f)
@@ -781,23 +796,30 @@ def judge_cache_get(key):
 
 
 def judge_cache_put(key, nums, reasks):
-    """Keep a successful answer; drop cached answers older than the TTL. Never raises."""
-    d = _judge_cache_dir()
+    """Keep a successful answer through prdt_safe_fs (link-refusing walk, atomic
+    replace); drop cached answers older than the TTL. prdt_safe_fs absent -> no
+    cache write, never a raw fallback. Never raises."""
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return
     try:
-        os.makedirs(d, exist_ok=True)
-        now = time.time()
-        for name in os.listdir(d):
-            fp = os.path.join(d, name)
-            try:
-                if now - os.stat(fp).st_mtime > JUDGE_CACHE_TTL_S:
-                    os.unlink(fp)
-            except OSError:
-                pass
-        p = os.path.join(d, key + ".json")
-        tmp = "%s.tmp%d" % (p, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"nums": list(nums), "reasks": [list(r) for r in reasks]}, f)
-        os.replace(tmp, p)
+        if sd not in sys.path:
+            sys.path.append(sd)
+        import prdt_safe_fs
+        dfd = prdt_safe_fs.open_dir(_judge_cache_home(), JUDGE_CACHE_PARTS, create=True, mode=0o700)
+        try:
+            now = time.time()
+            for name in os.listdir(dfd):
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if JUDGE_CACHE_TTL_S < now - st.st_mtime:
+                        os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+            data = json.dumps({"nums": list(nums), "reasks": [list(r) for r in reasks]})
+            prdt_safe_fs.write_atomic(dfd, key + ".json", data, 0o600)
+        finally:
+            os.close(dfd)
     except Exception:
         pass
 
@@ -1203,7 +1225,7 @@ def prune_turn_files(d, keep_s=30 * 86400):
         for name in os.listdir(d):
             fp = os.path.join(d, name)
             try:
-                if os.path.isfile(fp) and now - os.stat(fp).st_mtime > keep_s:
+                if os.path.isfile(fp) and keep_s < now - os.stat(fp).st_mtime:
                     os.unlink(fp)
             except OSError:
                 pass

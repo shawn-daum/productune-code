@@ -351,6 +351,23 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
     expect(calls(env)).toBe(2)
   })
 
+  test('T-1445 B1 — the cache write goes through prdt_safe_fs: a linked judged/ dir is refused, never written through, and every Stop is judged', () => {
+    const env = fresh({ QC_FAKE_ASKS: '3' })
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-judged-target-'))
+    roots.push(elsewhere)
+    fs.mkdirSync(path.join(env.PRDT_HOME as string, 'run', 'question-check'), { recursive: true })
+    fs.symlinkSync(elsewhere, path.join(env.PRDT_HOME as string, 'run', 'question-check', 'judged'))
+    const { root, proj } = makeProject(ST)
+    const stopOn = (text: string) => runHook({
+      hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+      cwd: proj, transcript_path: writeTranscript(root, text), last_assistant_message: text,
+    }, env)
+    stopOn(ASK)
+    stopOn(ASK)
+    expect(fs.readdirSync(elsewhere)).toEqual([])
+    expect(calls(env)).toBe(2)
+  })
+
   test('T-1465 — the judge prompt keeps the proceed-confirm / consent boundary and the cited-decision rule', () => {
     const env = fresh({ QC_FAKE_ASKS: '3' })
     stop(ST, ASK, {}, {}, env)

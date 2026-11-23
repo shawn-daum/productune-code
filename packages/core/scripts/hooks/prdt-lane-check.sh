@@ -353,7 +353,7 @@ def prune_turn_files(d, keep_s=30 * 86400):
         for name in os.listdir(d):
             fp = os.path.join(d, name)
             try:
-                if os.path.isfile(fp) and now - os.stat(fp).st_mtime > keep_s:
+                if os.path.isfile(fp) and keep_s < now - os.stat(fp).st_mtime:
                     os.unlink(fp)
             except OSError:
                 pass
