@@ -25,6 +25,7 @@ const POST = path.join(HOOKS, 'prdt-post-dispatch.sh')
 const GUARD = path.join(HOOKS, 'prdt-worktree-guard.sh')
 const GATE = path.join(HOOKS, 'prdt-dispatch-gate.sh')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt_cli.py')  // T-1170: source text lives in the CLI body
+const SCHEDULE_PART = path.join(CORE_ROOT, 'scripts', 'prdt_cmd', 'schedule.py')  // T-1585: _ctx_from_prompt's text moved here
 
 function has(cmd: string, arg: string): boolean {
   try { execFileSync(cmd, [arg], { stdio: 'ignore' }); return true } catch { return false }
@@ -83,7 +84,7 @@ exec(lift(sys.argv[2], "ctx_worktree"))
 exec(lift(sys.argv[4], "_ctx_from_prompt"))
 p = sys.argv[3]
 print(json.dumps([ctx_from_prompt(p), list(ctx_worktree(p)), _ctx_from_prompt(p)]))
-`, [POST, GUARD, prompt, PRDT_CLI]) as [unknown, [boolean, string | null], unknown]
+`, [POST, GUARD, prompt, SCHEDULE_PART]) as [unknown, [boolean, string | null], unknown]
       expect(post, name).toEqual(gate)
       // scripts/prdt's own copy (the schedule record's [ctx] read).
       expect(cli, name).toEqual(gate)
