@@ -103,6 +103,13 @@ beforeAll(() => {
   const PART = (n: string) => `packages/core/scripts/prdt_cmd/${n}.py`
   commit('T-1590', 'feat: part tag (T-1590)', { [PART('x')]: 'Z = "[prdt part] p"\n' })
   commit('T-1591', 'chore: move into a part (T-1591)', { [CLI_PY]: base27, [PART('y')]: 'def f():\n    return "[prdt printed] z"\n' })
+  // an unchanged rename — of a part, or of the body itself into a part and back — moves text, adds none
+  const mv = (key: string, subject: string, from: string, to: string) => {
+    git(['mv', from, to]); git(['commit', '-q', '-m', subject]); hash[key] = git(['log', '-1', '--format=%h'])
+  }
+  mv('T-1592', 'chore: rename a part (T-1592)', PART('y'), PART('w'))
+  mv('T-1593', 'chore: body into a part (T-1593)', CLI_PY, PART('body'))
+  mv('T-1594', 'chore: body back (T-1594)', PART('body'), CLI_PY)
 
   // the meta repo: an override committed under T-30's close autosave
   git(['init', '-q', '--bare', path.join(root, '.prdt', 'meta.git')], root)
@@ -199,6 +206,7 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
     // T-1585: prdt_cmd/*.py parts are judged with the body
     expect(denyOf(close('T-1590'))).toContain(`it edits hook text (${hash['T-1590']})`)
     expect(close('T-1591')).toBe('')
+    for (const id of ['T-1592', 'T-1593', 'T-1594']) expect(close(id), id).toBe('')
   }, T)
 
   test('E4 · E5 · E6 are denied with their draft text and next act', () => {

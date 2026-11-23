@@ -7410,7 +7410,8 @@ def effect_scopes(root, tids):
     croot = code_root(root)
     if (croot / ".git").exists():
         try:
-            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", *grep,
+            # --no-renames: a rename lists both paths, so the old one's text is in the before side (T-1585)
+            out = _effect_git(["-C", str(croot), "log", "--no-merges", "--no-renames", "--all", "-F", *grep,
                                "--format=%x1e%h%x1f%s", "--name-only"], croot)
             for rec in out.split("\x1e")[1:]:
                 head, _, files = rec.partition("\n")
