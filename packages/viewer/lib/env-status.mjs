@@ -191,71 +191,105 @@ function readEnvKeys(file, opts) {
   }
 }
 
-const pathIsProd = (p) => p.split(path.sep).some((part) => part && isProdEnvFile(part))
+/** T-1349 (direction D): the ONLY env files prdt reads — these fixed names, directly in a code folder. Twin of prdt_cli.ENV_NAMES · prdt_open_url.ENV_NAMES. */
+export const ENV_NAMES = ['.env.dev', '.env.local', '.env']
 
-/** T-1349: `d` and each ancestor up to the project root (nearest folder holding `.prdt`, inclusive); none → `d` alone. Twin of prdt_cli._env_scan_dirs. */
-function scanDirs(d) {
-  const chain = []
-  for (;;) {
-    chain.push(d)
-    try {
-      if (fs.statSync(path.join(d, '.prdt')).isDirectory()) return chain
-    } catch {}
-    const up = path.dirname(d)
-    if (up === d) return chain.slice(0, 1)
-    d = up
+const C = fs.constants
+
+/**
+ * T-1349 (D): a path that names "this name inside the folder held by `fd`" by the
+ * folder's identity, not by any path to it — Node has no openat. macOS: volfs
+ * `/.vol/<dev>/<ino>` (the held folder's own dev/ino; the fd keeps the inode alive,
+ * so the number cannot be reused while held, and a rename of the folder is
+ * followed, as openat would). Linux: `/proc/self/fd/<fd>`. Elsewhere null (→ no read).
+ */
+function heldDir(fd) {
+  if (process.platform === 'darwin') {
+    const st = fs.fstatSync(fd, { bigint: true })
+    return `/.vol/${st.dev}/${st.ino}`
+  }
+  if (process.platform === 'linux') return `/proc/self/fd/${fd}`
+  return null
+}
+
+class Refused extends Error {
+  constructor(why) {
+    super(why)
+    this.why = why
   }
 }
 
-/** T-1349: `dev:ino` of every prod-named entry (lstat and stat) in those folders — names and inode numbers only, nothing opened. */
-function prodIds(dirs) {
+/** `dev:ino` of every prod-named entry (lstat and stat — nothing opened) in the held folder. */
+function prodIdsHeld(fd) {
   const ids = new Set()
-  const seen = new Set()
-  for (const top of dirs)
-    for (const d of scanDirs(top)) {
-      if (seen.has(d)) continue
-      seen.add(d)
-      let names = []
+  const d = heldDir(fd)
+  let names = []
+  try {
+    names = fs.readdirSync(d)
+  } catch {}
+  for (const n of names) {
+    if (!isProdEnvFile(n)) continue
+    for (const f of [fs.lstatSync, fs.statSync]) {
       try {
-        names = fs.readdirSync(d)
+        const st = f(`${d}/${n}`, { bigint: true })
+        ids.add(`${st.dev}:${st.ino}`)
       } catch {}
-      for (const n of names) {
-        if (!isProdEnvFile(n)) continue
-        for (const f of [fs.lstatSync, fs.statSync]) {
-          try {
-            const st = f(path.join(d, n), { bigint: true })
-            ids.add(`${st.dev}:${st.ino}`)
-          } catch {}
-        }
-      }
     }
+  }
   return ids
 }
 
 /**
- * T-1349 QA qa2: a name does not identify a production file. Open first, decide
- * on the OPENED file, read only from that fd — twin of prdt_cli._env_read_identified:
- * any path part (given or real) prod-named → 'prod'; the realpath opened O_NOFOLLOW;
- * fstat not a regular file → 'notreg'; st_nlink !== 1 (a hard link) → 'link';
- * (dev, ino) equal to a prod-named entry's (or its target's) in its folder or an
- * ancestor up to the project root → 'prod'. Checked before and after the read.
- * @returns {{ buf: Buffer } | { refused: 'prod' | 'link' | 'notreg' | 'unknown' } | null} null = unreadable
+ * T-1349 (D): open the folder `parts` (absolute, from `/`) pinned — each part opened
+ * O_DIRECTORY|O_NOFOLLOW inside the folder held one step up (`heldDir`), so a
+ * symlink at any part fails the walk ('folder') and nothing is followed. Prod ids
+ * are gathered from part index `scanFrom` down (the project root and below).
+ * @returns {{ fd: number, ids: Set<string> }}
  */
-export function readEnvIdentified(file) {
-  const ap = path.resolve(file)
-  let rp
+function openFolder(parts, scanFrom) {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Refused('unsupported')
+  let fd = fs.openSync('/', C.O_RDONLY | C.O_DIRECTORY)
+  const ids = new Set()
   try {
-    rp = fs.realpathSync(ap)
-  } catch {
-    return null
+    parts.forEach((part, i) => {
+      if (!part || part === '.' || part === '..' || part.includes('/')) throw new Refused('folder')
+      if (isProdEnvFile(part)) throw new Refused('prod')
+      if (i >= scanFrom) for (const x of prodIdsHeld(fd)) ids.add(x)
+      let n
+      try {
+        n = fs.openSync(`${heldDir(fd)}/${part}`, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW)
+      } catch (e) {
+        if (e && (e.code === 'ELOOP' || e.code === 'ENOTDIR')) throw new Refused('folder')
+        throw e
+      }
+      fs.closeSync(fd)
+      fd = n
+    })
+    for (const x of prodIdsHeld(fd)) ids.add(x)
+    return { fd, ids }
+  } catch (e) {
+    fs.closeSync(fd)
+    throw e
   }
-  if (pathIsProd(ap) || pathIsProd(rp)) return { refused: 'prod' }
-  if (rp === '/dev' || rp.startsWith('/dev/') || rp === '/proc' || rp.startsWith('/proc/')) return { refused: 'unknown' }
+}
+
+/**
+ * T-1349 (D): read `name` (one of ENV_NAMES) in the pinned folder — twin of
+ * prdt_cli._env_read_fixed: opened O_NOFOLLOW inside the held folder (a symlink →
+ * 'symlink'), then on the fd: a regular file ('notreg'), st_nlink === 1 ('link'),
+ * (dev, ino) no prod-named entry's or its target's in the walked folders ('prod');
+ * checked before and after the read, bytes only from that fd.
+ * Accepted limit: a regular, neutrally named file whose CONTENT is production is
+ * read like any dev file.
+ * @returns {{ buf: Buffer } | { refused: string } | null} null = absent / unreadable
+ */
+function readHeld(dfd, ids, name) {
+  if (!ENV_NAMES.includes(name)) return { refused: 'name' }
   let fd
   try {
-    fd = fs.openSync(rp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    fd = fs.openSync(`${heldDir(dfd)}/${name}`, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK)
   } catch (e) {
-    return e && e.code === 'ELOOP' ? { refused: 'unknown' } : null
+    return e && e.code === 'ELOOP' ? { refused: 'symlink' } : null
   }
   let buf = null
   try {
@@ -263,7 +297,8 @@ export function readEnvIdentified(file) {
       const st = fs.fstatSync(fd, { bigint: true })
       if (!st.isFile()) return 'notreg'
       if (st.nlink !== 1n) return 'link'
-      if (prodIds([path.dirname(rp), path.dirname(ap)]).has(`${st.dev}:${st.ino}`)) return 'prod'
+      const id = `${st.dev}:${st.ino}`
+      if (ids.has(id) || prodIdsHeld(dfd).has(id)) return 'prod'
       return null
     }
     let why = verify()
@@ -288,6 +323,37 @@ export function readEnvIdentified(file) {
     return null
   } finally {
     fs.closeSync(fd)
+  }
+}
+
+/** `{ parts, scanFrom, abs }` of `<repoRoot>/<rel>`: the root's realpath is the known root; `rel` is applied lexically and then walked without following anything. Null when the root is gone. */
+function folderParts(repoRoot, rel) {
+  let anchor
+  try {
+    anchor = fs.realpathSync(repoRoot)
+  } catch {
+    return null
+  }
+  const abs = path.resolve(anchor, rel)
+  const parts = abs.split(path.sep).filter(Boolean)
+  const inside = abs === anchor || abs.startsWith(anchor + path.sep)
+  return { parts, scanFrom: inside ? anchor.split(path.sep).filter(Boolean).length : 0, abs }
+}
+
+/** T-1349 (D): one fixed-name env file of `<repoRoot>/<rel>`, read through the pinned folder. The test seam for the swap race. */
+export function readEnvFixed(repoRoot, rel, name) {
+  const fp = folderParts(repoRoot, rel)
+  if (!fp) return null
+  let held
+  try {
+    held = openFolder(fp.parts, fp.scanFrom)
+  } catch (e) {
+    return e instanceof Refused ? { refused: e.why } : null
+  }
+  try {
+    return readHeld(held.fd, held.ids, name)
+  } finally {
+    fs.closeSync(held.fd)
   }
 }
 
@@ -332,61 +398,52 @@ export function lineEnvDir(cfg, line) {
 }
 
 /**
- * The env files at the top of one code folder, real files first then
- * samples, each name-sorted. A real file's list also carries, as empty, every
- * sample key it lacks (screen set: 「견본에만 있는 키도 비어 있음」).
+ * The env files at the top of one code folder. T-1349 (D): only ENV_NAMES are
+ * read, each through the pinned folder (`readEnvFixed`'s walk, one folder fd for
+ * all three); a production-named entry is listed by name only (never opened);
+ * every other name — `.env.example`, `.env.staging`, a symlinked `.env.local` —
+ * is neither read nor listed. A folder whose path holds a symlink or a prod name
+ * lists nothing.
  * @param {string} repoRoot
  * @param {string | null} rel code folder relative to repoRoot
- * @returns {{ dir: string | null, files: Array<{ name: string, sample: boolean, keys: Array<{ name: string, set: boolean }> }> }}
+ * @returns {{ dir: string | null, absDir?: string | null, files: Array<{ name: string, sample: boolean, prod?: boolean, keys: Array<{ name: string, set: boolean }> }> }}
  */
 export function collectEnv(repoRoot, rel) {
   if (!rel) return { dir: null, files: [] }
-  const abs = path.resolve(repoRoot, rel)
-  let names
+  const fp = folderParts(repoRoot, rel)
+  if (!fp) return { dir: rel, files: [] }
+  let held
   try {
-    names = fs.readdirSync(abs).filter((n) => {
-      if (!ENV_FILE_RE.test(n)) return false
-      try {
-        return fs.statSync(path.join(abs, n)).isFile()
-      } catch {
-        return false
-      }
-    })
+    held = openFolder(fp.parts, fp.scanFrom)
   } catch {
     return { dir: rel, files: [] }
   }
-  // T-1191: the real folder, for the page's 경로 복사 · VS Code link (a path, never a value).
-  let absDir = null
+  const files = []
   try {
-    absDir = fs.realpathSync(abs)
-  } catch {}
-  const read = []
-  for (const name of names.sort()) {
-    if (isProdEnvFile(name)) {
-      read.push({ name, sample: false, prod: true, keys: [] }) // T-1349: not opened — name only
-      continue
-    }
-    // T-1349 QA qa2: decided on the opened file (hard link · prod-named link at it · prod folder · swap race), read from that fd
-    const r = readEnvIdentified(path.join(abs, name))
-    if (!r) continue
-    if (r.refused) {
-      if (r.refused === 'prod' || r.refused === 'link') read.push({ name, sample: false, prod: true, keys: [] })
-      continue
-    }
+    let names = []
     try {
-      read.push({ name, sample: isSampleEnvFile(name), keys: envKeyStatus(r.buf) })
-    } finally {
-      r.buf.fill(0)
+      names = fs.readdirSync(heldDir(held.fd))
+    } catch {}
+    for (const name of names.slice().sort()) {
+      if (ENV_FILE_RE.test(name) && isProdEnvFile(name)) files.push({ name, sample: false, prod: true, keys: [] }) // name only
+      if (!ENV_NAMES.includes(name)) continue
+      const r = readHeld(held.fd, held.ids, name)
+      if (!r) continue
+      if (r.refused) {
+        if (r.refused === 'prod' || r.refused === 'link') files.push({ name, sample: false, prod: true, keys: [] })
+        continue
+      }
+      try {
+        files.push({ name, sample: false, keys: envKeyStatus(r.buf) })
+      } finally {
+        r.buf.fill(0)
+      }
     }
+  } finally {
+    fs.closeSync(held.fd)
   }
-  const sampleKeys = []
-  for (const f of read) if (f.sample) for (const k of f.keys) if (!sampleKeys.includes(k.name)) sampleKeys.push(k.name)
-  for (const f of read) {
-    if (f.sample || f.prod) continue
-    const own = new Set(f.keys.map((k) => k.name))
-    for (const k of sampleKeys) if (!own.has(k)) f.keys.push({ name: k, set: false })
-  }
-  return { dir: rel, absDir, files: [...read.filter((f) => !f.sample), ...read.filter((f) => f.sample)] }
+  // T-1191: the real folder, for the page's 경로 복사 · VS Code link (a path, never a value).
+  return { dir: rel, absDir: fp.abs, files }
 }
 
 /** T-1191: where VS Code is looked for — the two places a macOS app install lands. */

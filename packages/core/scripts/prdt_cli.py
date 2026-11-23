@@ -25651,15 +25651,19 @@ def _track_top(start=None):
 
 
 def _env_code_folder():
-    """(product name, code folder Path, fallback folder Path | None) where the
-    program's own env files live — `(None, None, None)` outside a project and a
-    track. Inside a track the folder is the track top; the fallback is the code
-    folder of the project the track came from (T-1349 — a track with no
-    `.env.dev` of its own reads that one)."""
+    """(product name, code folder, fallback folder) where the program's own env
+    files live — each folder an `(anchor, rel parts)` pair: `anchor` is the
+    known root the up-walk from cwd resolved (the project root, or a track top),
+    `rel` the folder parts below it, walked without following a symlink
+    (`_env_open_folder`). `(None, None, None)` outside a project and a track.
+    Inside a track the folder is the track top; the fallback is the code folder
+    of the project the track came from (T-1349 — a track with no `.env.dev` of
+    its own reads that one)."""
     root = find_project_root()
     if root:
+        root = Path(root)
         d = code_root(root)
-        pn = Path(root).name
+        pn = root.name
         # T-1529: cwd inside an added product's own code repo → that repo, named by the product
         try:
             here = Path(os.getcwd()).resolve()
@@ -25670,7 +25674,7 @@ def _env_code_folder():
             if here == rc or rc in here.parents:
                 d, pn = Path(c), ps[0]
                 break
-        return pn, d, None
+        return pn, (str(root), Path(d).relative_to(root).parts), None
     d = _track_top()
     if not d:
         return None, None, None
@@ -25678,10 +25682,15 @@ def _env_code_folder():
     proj = d.parent.parent  # <project>/tracks/T-NNN
     if (proj / ".prdt").is_dir():
         try:
-            fb = code_root(proj)
+            fb = (str(proj), code_root(proj).relative_to(proj).parts)
         except Exception:
             fb = None
-    return d.name, d, fb
+    return d.name, (str(d), ()), fb
+
+
+def _env_folder_path(folder):
+    """An `(anchor, rel)` folder as a plain path (for display and messages only — never opened by it)."""
+    return Path(folder[0]).joinpath(*folder[1])
 
 
 def _env_is_prod_name(name):
@@ -25698,19 +25707,11 @@ def _env_is_prod_name(name):
     return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
 
 
-def _env_fd_path(fd):
-    """The path the kernel holds for an open fd (macOS F_GETPATH, Linux
-    /proc/self/fd), or None when the platform cannot say."""
-    getpath = getattr(fcntl, "F_GETPATH", None)
-    if getpath is not None:
-        try:
-            return os.fsdecode(fcntl.fcntl(fd, getpath, b"\0" * 1024).split(b"\0", 1)[0]) or None
-        except OSError:
-            return None
-    try:
-        return os.readlink(f"/proc/self/fd/{fd}")
-    except OSError:
-        return None
+# T-1349 (direction D, 2026-11-23): the ONLY env files prdt reads — by these fixed
+# names, directly in a code folder (or a track top). Twin of prdt_open_url.ENV_NAMES
+# and env-status.mjs ENV_NAMES.
+ENV_NAMES = (".env.dev", ".env.local", ".env")
+_ENV_NAMES_SHOWN = " · ".join(ENV_NAMES)
 
 
 class _EnvRefused(Exception):
@@ -25721,143 +25722,205 @@ class _EnvRefused(Exception):
 _ENV_REFUSE = {
     "prod": "거절: 운영 파일은 열지 않아요.",
     "link": "거절: 다른 이름과 같은 파일 (hard link) 이라 열지 않아요.",
+    "symlink": "거절: 링크 (symlink) 라서 열지 않아요. 링크 말고 파일을 그 자리에 두세요.",
+    "folder": "거절: 코드 폴더 경로에 링크 (symlink) 가 있어 열지 않아요.",
     "notreg": "거절: 보통 파일이 아니라 열지 않아요.",
-    "unknown": "거절: 어느 파일인지 알 수 없어 열지 않아요.",
+    "name": f"거절: 경로는 받지 않아요. {_ENV_NAMES_SHOWN} 이름 하나만 받아요.",
 }
 
 
-def _env_path_is_prod(p):
-    """T-1349: any part of the path (a folder too, not only the file name) matches the prod rule."""
-    return any(_env_is_prod_name(part) for part in Path(p).parts)
-
-
-def _env_scan_dirs(d):
-    """T-1349: the folders whose prod-named entries `_env_prod_ids` compares — `d`
-    and each ancestor up to the project root (the nearest folder holding `.prdt`,
-    inclusive). Outside a project: `d` alone (scanning every ancestor to `/` lists
-    folders like the system temp dir, hundreds of thousands of entries)."""
-    chain = []
-    while True:
-        chain.append(d)
-        if os.path.isdir(os.path.join(d, ".prdt")):
-            return chain
-        up = os.path.dirname(d)
-        if up == d:
-            return chain[:1]
-        d = up
-
-
-def _env_prod_ids(dirs):
-    """T-1349: {(st_dev, st_ino)} of every prod-named entry in `dirs` and their
-    ancestors up to the project root (`_env_scan_dirs`) — both the entry itself
-    (lstat) and what it points at (stat), so a prod-named symlink at a neutral
-    file marks that file. Names and inode numbers only; nothing is opened."""
-    ids, seen = set(), set()
-    for top in dirs:
-        for d in _env_scan_dirs(top):
-            if d in seen:
-                continue
-            seen.add(d)
-            try:
-                names = os.listdir(d)
-            except OSError:
-                names = []
-            for n in names:
-                if _env_is_prod_name(n):
-                    q = os.path.join(d, n)
-                    for f in (os.lstat, os.stat):
-                        try:
-                            st = f(q)
-                            ids.add((st.st_dev, st.st_ino))
-                        except OSError:
-                            pass
+def _env_prod_ids_fd(dfd):
+    """T-1349: {(st_dev, st_ino)} of every prod-named entry in the folder held by
+    `dfd` — the entry itself and, for a link, what it points at (stat only, nothing
+    opened), so a prod-named link at `.env.local` marks it. Names and inode numbers only."""
+    ids = set()
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return ids
+    for n in names:
+        if _env_is_prod_name(n):
+            for follow in (False, True):
+                try:
+                    st = os.stat(n, dir_fd=dfd, follow_symlinks=follow)
+                    ids.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
     return ids
 
 
-def _env_read_identified(path):
-    """T-1349 QA qa2: the ONE way prdt reads an env file (env check, the `.env.dev`
-    of env ls · run · use). A name does not identify a production file, so the
-    file is opened first and the decision is made on the OPENED file:
-      - any part of the given path or its realpath matches the prod rule;
-      - an fd alias (`/dev/…`, `/proc/…`) — the file behind it cannot be named;
-      - the realpath is opened O_NOFOLLOW (a link swapped in after resolving fails);
-      - fstat: not a regular file; st_nlink != 1 (a hard link — another name, maybe
-        a prod one, holds the same bytes); (dev, ino) equal to any prod-named entry
-        (or its target) in its folder or an ancestor folder up to the project root; the kernel's path for
-        the fd (macOS F_GETPATH) has a prod part.
-    Checked before AND after the read; the bytes come only from that fd and are
-    returned only when both checks pass. Raises _EnvRefused(reason) or OSError
-    (unreadable — callers keep their exit 3)."""
-    ap = os.path.abspath(path)
-    rp = os.path.realpath(path)
-    if _env_path_is_prod(ap) or _env_path_is_prod(rp):
-        raise _EnvRefused("prod")
-    if rp == "/dev" or rp.startswith("/dev/") or rp == "/proc" or rp.startswith("/proc/"):
-        raise _EnvRefused("unknown")
+def _env_open_folder(folder):
+    """T-1349 (D): open a code folder once and pin it — `(dirfd, prod ids)`.
+    The anchor's realpath (the known root: the project root or track top the
+    up-walk from cwd already resolved) is walked from `/` one part at a time,
+    each `openat(parent, part, O_DIRECTORY|O_NOFOLLOW)`, then each `rel` part
+    the same way: a symlink at any part fails the walk (ELOOP / ENOTDIR →
+    refused "folder"), so a folder swapped for a link is never entered, and a
+    folder renamed away after the walk is still the one read (the fd follows
+    the folder, not the name). A prod-named part → refused "prod". The prod ids
+    are the prod-named entries of the anchor and every folder walked below it.
+    Missing folder → FileNotFoundError."""
+    anchor, rel = folder
+    top = Path(os.path.realpath(anchor)).parts[1:]
+    parts = list(top) + list(rel)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open("/", flags)
+    ids = set()
     try:
-        fd = os.open(rp, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError as e:
-        if e.errno == errno.ELOOP:
-            raise _EnvRefused("unknown")
-        raise
-    try:
-        def verify():
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise _EnvRefused("notreg")
-            if st.st_nlink != 1:
-                raise _EnvRefused("link")
-            held = _env_fd_path(fd)
-            if held is not None and _env_path_is_prod(held):
+        for i, part in enumerate(parts):
+            if part in ("", ".", "..") or "/" in part:
+                raise _EnvRefused("folder")
+            if _env_is_prod_name(part):
                 raise _EnvRefused("prod")
-            dirs = [os.path.dirname(rp), os.path.dirname(ap)] + ([os.path.dirname(held)] if held else [])
-            if (st.st_dev, st.st_ino) in _env_prod_ids(dirs):
-                raise _EnvRefused("prod")
-        verify()
-        chunks = []
-        while True:
-            b = os.read(fd, 65536)
-            if not b:
-                break
-            chunks.append(b)
-        verify()
-        return b"".join(chunks)
-    finally:
+            if i == len(top):
+                ids |= _env_prod_ids_fd(fd)  # the anchor folder itself
+            try:
+                nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise _EnvRefused("folder")
+                raise
+            os.close(fd)
+            fd = nfd
+        ids |= _env_prod_ids_fd(fd)
+        return fd, ids
+    except BaseException:
         os.close(fd)
+        raise
+
+
+def _env_read_fixed(folder, name):
+    """T-1349 (D): the ONE way prdt reads an env file — `name` (one of ENV_NAMES,
+    else refused "name") directly in the pinned `folder` (`_env_open_folder`):
+    `openat(dirfd, name, O_NOFOLLOW|O_RDONLY)` — a symlink is refused ("symlink"),
+    never followed — then on the opened fd: a regular file ("notreg"), st_nlink == 1
+    ("link": a hard link, another name — maybe a prod one — holds the bytes), and
+    (dev, ino) no prod-named entry's (or its target's) in that folder or the
+    folders above it up to the anchor ("prod"). Checked before and after the
+    read; the bytes come only from that fd. Raises _EnvRefused(reason), or
+    OSError (FileNotFoundError when the file or folder is absent).
+
+    Accepted limit (stated in T-1349): a regular, neutrally named file (one of
+    ENV_NAMES, one name, no prod-named link at it in the scanned folders) whose
+    CONTENT is production cannot be told apart from a dev file — prdt reads it."""
+    if name not in ENV_NAMES:
+        raise _EnvRefused("name")
+    dfd, ids = _env_open_folder(folder)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise _EnvRefused("symlink")
+            raise
+        try:
+            def verify():
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise _EnvRefused("notreg")
+                if st.st_nlink != 1:
+                    raise _EnvRefused("link")
+                if (st.st_dev, st.st_ino) in ids | _env_prod_ids_fd(dfd):
+                    raise _EnvRefused("prod")
+            verify()
+            chunks = []
+            while True:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            verify()
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _env_read_first(folders, name):
+    """`(folder, bytes)` from the first of `folders` (None entries skipped) holding
+    `name`, or `(None, None)` when none does. A refusal is raised, never skipped
+    over to the next folder."""
+    for folder in folders:
+        if folder is None:
+            continue
+        try:
+            return folder, _env_read_fixed(folder, name)
+        except FileNotFoundError:
+            continue
+    return None, None
 
 
 def _env_text(data):
-    """Bytes from `_env_read_identified` -> the text stream `_env_parse_values` reads
+    """Bytes from `_env_read_fixed` -> the text stream `_env_parse_values` reads
     (utf-8, errors replaced, no newline translation — as its own open did)."""
     return io.StringIO(data.decode("utf-8", errors="replace"), newline="")
 
 
 def _env_dev_refs():
     """T-1349: `(product name, shown path, machine keys, literal keys)` of the code
-    folder's `.env.dev` — the ONE env file prdt opens there. `machine keys` are
+    folder's `.env.dev` (a track without one: the project's). `machine keys` are
     the lines written `KEY=@machine` (quotes and surrounding spaces ignored);
     `literal keys` carry some other value (names only). `machine keys` is None
-    when there is no usable file (absent, symlink, not a regular file)."""
+    when there is no `.env.dev`. A `.env.dev` prdt refuses to read (link, hard
+    link, prod, folder link) stops the command with the reason, exit 2."""
     pn, d, fb = _env_code_folder()
     if d is None:
         return None, ".env.dev", None, []
-    for folder in (d, fb):
-        if folder is None:
-            continue
-        f = folder / ".env.dev"
-        if f.is_symlink() or not f.is_file():
-            continue
+    try:
+        _f, data = _env_read_first((d, fb), ".env.dev")
+    except _EnvRefused as e:
+        _env_fail(f".env.dev — {_ENV_REFUSE[e.args[0]]}", 2)
+    except OSError as e:
+        _env_fail(f".env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}).", 3)
+    if data is None:
+        return pn, ".env.dev", None, []
+    vals = _env_parse_values(_env_text(data))
+    def val(v):
+        v = v.strip()
+        return v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+    mk = [k for k, v in vals.items() if val(v) == "@machine"]
+    lk = [k for k, v in vals.items() if val(v) != "@machine" and val(v)]
+    return pn, ".env.dev", mk, lk
+
+
+def _env_dev_write(folder, text):
+    """T-1349 (D): replace `.env.dev` in the pinned `folder` with `text` — a temp
+    file created O_EXCL|O_NOFOLLOW in that folder fd, then renamed onto
+    `.env.dev` inside the same fd: never written through a link, never into a
+    folder swapped in after the walk. Keeps an existing file's mode (else 0644)."""
+    dfd, _ids = _env_open_folder(folder)
+    tmp = ".env.dev.prdt-tmp"
+    try:
         try:
-            vals = _env_parse_values(_env_text(_env_read_identified(f)))  # T-1349: decided on the opened file
-        except (OSError, _EnvRefused):
-            continue
-        def val(v):
-            v = v.strip()
-            return v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
-        mk = [k for k, v in vals.items() if val(v) == "@machine"]
-        lk = [k for k, v in vals.items() if val(v) != "@machine" and val(v)]
-        return pn, ".env.dev", mk, lk
-    return pn, ".env.dev", None, []
+            mode = stat.S_IMODE(os.stat(".env.dev", dir_fd=dfd, follow_symlinks=False).st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+        for attempt in (0, 1):
+            try:
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode, dir_fd=dfd)
+                break
+            except FileExistsError:
+                if attempt:
+                    raise
+                os.unlink(tmp, dir_fd=dfd)  # a leftover or a planted link — removed, never opened
+        try:
+            os.fchmod(fd, mode)
+            data = text.encode("utf-8", errors="surrogateescape")
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, ".env.dev", src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dfd)
 
 
 _ENV_NO_TTY = "저장 실패: 값을 숨겨서 받을 수 있는 터미널이 아니에요. 저장한 키가 없어요.\n다음: 터미널에서 직접 실행하세요."
@@ -26359,17 +26422,16 @@ def _env_use(args_rest):
     pn, d, _fb = _env_code_folder()
     if d is None:
         _env_fail("추가 실패: 프로젝트나 track 안이 아니에요. 쓴 줄이 없어요.\n다음: 프로젝트 폴더 안에서 실행하세요.", 2)
-    f = d / ".env.dev"
-    if f.is_symlink() or (f.exists() and not f.is_file()):
-        _env_fail("추가 실패: .env.dev 가 링크라서 쓰지 않았어요. 쓴 줄이 없어요.", 1)
     text = ""
-    if f.exists():
-        try:
-            data = _env_read_identified(f)  # T-1349: decided on the opened file; read once from that fd
-        except _EnvRefused as e:
-            _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
-        except OSError as e:
-            _env_fail(f"추가 실패: .env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}). 쓴 줄이 없어요.", 3)
+    try:
+        data = _env_read_fixed(d, ".env.dev")  # T-1349 (D): pinned folder fd, never through a link
+    except FileNotFoundError:
+        data = None
+    except _EnvRefused as e:
+        _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
+    except OSError as e:
+        _env_fail(f"추가 실패: .env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}). 쓴 줄이 없어요.", 3)
+    if data is not None:
         vals = _env_parse_values(_env_text(data))
         text = data.decode("utf-8", errors="surrogateescape")
         if key in vals:
@@ -26380,8 +26442,10 @@ def _env_use(args_rest):
     if text and not text.endswith("\n"):
         text += "\n"
     try:
-        d.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(f, text + f"{key}=@machine\n", errors="surrogateescape")
+        _env_folder_path(d).mkdir(parents=True, exist_ok=True)  # the walk below still refuses a link on the way
+        _env_dev_write(d, text + f"{key}=@machine\n")
+    except _EnvRefused as e:
+        _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
     except OSError as e:
         _env_fail(f"추가 실패: .env.dev 에 쓸 수 없어요 ({e.strerror or 'write error'}). 쓴 줄이 없어요.", 3)
     have = bool(_machine_env_values().get(key))
@@ -26403,31 +26467,40 @@ def cmd_env(args):
     if action == "use":
         return _env_use(rest)
     if not rest:
-        _env_fail("prdt env check: a file is required", 2)
+        _env_fail(f"prdt env check: a file name is required — one of {_ENV_NAMES_SHOWN}", 2)
     return _env_check(argparse.Namespace(file=rest[0], keys=rest[1:]))
 
 
 def _env_check(args):
-    """`prdt env check <file> [KEY ...]` — see module header above. Every
-    branch below prints only: a key name FROM THE FILE (never the caller's
-    raw argument text — a KEY argument absent from the file is reported by
-    its 1-based position instead, since it may itself be a pasted value:
-    T-677 QA re-grill, `prdt env check .env "$TOKEN"` must never put the
+    """`prdt env check <name> [KEY ...]` — see module header above. T-1349 (D):
+    `<name>` is one of ENV_NAMES, read from the code folder (a track: its top;
+    `.env.dev` falls back to the project's, as `env run` reads it) — never a
+    path; anything else is refused naming the allowed names, the argument not
+    echoed. Every branch below prints only: a key name FROM THE FILE (never
+    the caller's raw argument text — a KEY argument absent from the file is
+    reported by its 1-based position instead, since it may itself be a pasted
+    value: T-677 QA re-grill, `prdt env check .env "$TOKEN"` must never put the
     expanded value on stdout even when the session record kept `$TOKEN`
-    unexpanded), the literal words `set` / `empty` / `absent`, and an
-    integer length. No branch formats a value."""
-    file_arg = args.file
+    unexpanded), the literal words `set` / `empty` / `absent`, and an integer
+    length. No branch formats a value."""
+    name = args.file
+    if name not in ENV_NAMES:
+        # the argument is never echoed: a mistaken paste can put a value where a name belongs (T-677 QA S2)
+        _env_fail(f"prdt env check: {_ENV_REFUSE['name']}\n다음: 코드 폴더의 파일을 prdt env check .env.local [KEY] 처럼 이름으로 확인하세요.", 2)
+    _pn, d, fb = _env_code_folder()
+    if d is None:
+        _env_fail("prdt env check: 프로젝트나 track 안이 아니에요.\n다음: 프로젝트 폴더 안에서 실행하세요.", 2)
     try:
-        lengths = _env_parse_file(_env_text(_env_read_identified(file_arg)))  # T-1349: decided on the opened file
+        _f, data = _env_read_first((d, fb) if name == ".env.dev" else (d,), name)
     except _EnvRefused as e:
-        _env_fail(_ENV_REFUSE[e.args[0]], 2)  # the arg is not echoed
+        _env_fail(f"prdt env check: {name} — {_ENV_REFUSE[e.args[0]]}", 2)
     except OSError as e:
-        # T-677 QA S2 (PO decision): the given path is caller-supplied text
-        # too — a mistaken paste can put a value where a path belongs — so it
-        # is never echoed back either. Only the errno string, which never
-        # carries file content.
         print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
         sys.exit(3)
+    if data is None:
+        print(f"prdt env check: cannot read the given file: {name} is not in the code folder", file=sys.stderr)
+        sys.exit(3)
+    lengths = _env_parse_file(_env_text(data))
 
     keys = list(args.keys or [])
     if not keys:
@@ -27621,7 +27694,7 @@ def main():
                    help=f"minutes a limit latch stays live (default {LATCH_TTL_MIN})")
     p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser("env", help="credential env (T-677, T-1109), values never shown: "
-                                   "check <file> [KEY ...] — presence + length only; "
+                                   "check <.env.dev|.env.local|.env> [KEY ...] — that file of the code folder, presence + length only; "
                                    "exit 0 all set, 1 a KEY is absent, 2 a KEY is present but empty, "
                                    "3 the file could not be read; several KEYs print one line each and "
                                    "exit with the worst of their codes; no KEY lists every key in <file> · "

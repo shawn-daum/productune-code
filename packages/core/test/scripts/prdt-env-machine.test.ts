@@ -752,7 +752,8 @@ describe('T-1121 B: a key is saved as a secret (default) or a plain value', () =
 
   test('env check still prints presence + length for every key, plain or not', () => {
     seedStore(`${MARK}\nPORT='3000'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
-    const r = run(['env', 'check', storePath()])
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), `${MARK}\nPORT='3000'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
+    const r = run(['env', 'check', '.env.local'], { cwd: proj }) // T-1349 D: a fixed name in the code folder, never the store path
     expect(r.out).toContain('PORT  set  len=4')
     expect(r.out).toContain(`APPLE_TEAM_ID  set  len=${V_TEAM.length}`)
   })
@@ -885,14 +886,15 @@ describe('env run', () => {
     noLeak(r.out)
   })
 
-  test('a symlinked .env.dev is not opened (treated as absent)', () => {
+  test('a symlinked .env.dev is not opened: refused with the reason, nothing run (T-1349 D)', () => {
     seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
     seedProduct('X=1\n')
     rmDev()
     fs.symlinkSync(path.join(proj, 'code', '.env.local'), path.join(proj, 'code', '.env.dev'))
     const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
-    expect(r.code).toBe(0)
-    expect(r.out).toContain('.env.dev 가 없어')
+    expect(r.code).toBe(2)
+    expect(r.out).toContain('.env.dev — 거절: 링크 (symlink)')
+    expect(r.out).not.toContain('ST=')
   })
 
   // T-1216: inside a track, `.env.dev` is the track's own top folder file; none → the project's code folder one.
@@ -968,27 +970,32 @@ describe('T-1349 env use', () => {
 })
 
 describe('T-1349 production-named files are never opened', () => {
-  test.each(['.env.prod', '.env.production', '.env.prod.local', '.env.production.local', 'sub/.env.prod'])('env check %s → refused, exit 2, content unread', (n) => {
-    const f = path.join(sandbox, n)
+  test.each(['.env.prod', '.env.production', '.env.prod.local', '.env.production.local', 'sub/.env.prod'])('env check %s → refused (D: fixed names only), exit 2, content unread', (n) => {
+    const f = path.join(proj, 'code', n)
     fs.mkdirSync(path.dirname(f), { recursive: true })
     fs.writeFileSync(f, `K=${V_CODE}\n`)
-    const r = run(['env', 'check', f])
-    expect(r.code).toBe(2)
-    expect(r.out).toContain('운영 파일은 열지 않아요')
-    noLeak(r.out)
-    expect(r.out).not.toMatch(/len=|\bset\b/)
+    for (const a of [n, f]) {
+      const r = run(['env', 'check', a], { cwd: proj })
+      expect(r.code).toBe(2)
+      expect(r.out).toContain('.env.dev · .env.local · .env')
+      noLeak(r.out)
+      expect(r.out).not.toMatch(/len=|\bset\b/)
+    }
   })
-  test('.env.local / .env.dev / .env.production-ish lookalikes still check', () => {
-    const f = path.join(sandbox, '.env.local')
-    fs.writeFileSync(f, 'K=abc\n')
-    expect(run(['env', 'check', f]).out).toContain('len=3')
+  test('.env.local still checks', () => {
+    fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), 'K=abc\n')
+    expect(run(['env', 'check', '.env.local'], { cwd: proj }).out).toContain('len=3')
   })
 })
 
 describe('env check keeps presence + length', () => {
-  test('check on the machine store file still prints set len=N', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nBLANK=\n`)
-    const r = run(['env', 'check', storePath()])
+  test('check on the code folder .env.local prints set len=N / empty', () => {
+    fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), `APPLE_TEAM_ID='${V_TEAM}'\nBLANK=\n`)
+    const r = run(['env', 'check', '.env.local'], { cwd: proj })
     expect(r.out).toContain(`APPLE_TEAM_ID  set  len=${V_TEAM.length}`)
     expect(r.out).toContain('BLANK  empty')
     for (const v of ALL_VALUES) expect(r.out).not.toContain(v.slice(0, 4))
