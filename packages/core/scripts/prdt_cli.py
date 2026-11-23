@@ -7,7 +7,7 @@ md + frontmatter is the SoT; .prdt/index.db is a derived, rebuildable index.
 """
 # T-1170: this is the CLI body; the `prdt` launcher beside it runs it from the bytecode cache
 # in the launcher's own namespace (`__file__` / `__name__` are the launcher's). Never run it directly.
-import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
+import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, io, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -9751,20 +9751,15 @@ def _remote_target_sha(code_root, timeout=None):
 def cmd_update(_args):
     """구 productune update 계승: repo pull --ff-only → install.sh 재실행.
 
-    T-749: 묻지 않고 바로 pull+install 하던 as-is를 고친다 — 설치된 버전 → 새
-    버전과 그 사이 RELEASES.md 노트를 먼저 보여주고 `1. update`/`2. skip` 을
-    물은 뒤에야 pull 한다(`_prompt_update_choice`; T-1231: 터미널이면
-    화살표 · Enter · Esc 메뉴, 아니면 번호 입력).
+    T-749: 설치된 버전 → 새 버전과 그 사이 RELEASES.md 노트를 먼저 보여준다.
+    T-1624: 보여준 뒤 묻지 않고 바로 pull+install 한다 — 명령을 직접 친 것이
+    곧 동의이고, update/skip 메뉴는 T-1614 에서 사라진 시작 시점 넛지의 것이었다.
 
-    T-749b (QA grill finding #2): T-749 위 문단의 "묻고서만 pull" 규칙을 새
-    RELEASES.md 섹션이 없는 두 경우까지 잘못 확대해, 그 두 경우엔 pull도
-    install.sh도 아예 돌지 않게 됐다 — `packages/gui/electron/ipc/settings.ts`
-    와 두 README 모두 "prdt update 는 늘 install.sh 를 다시 돈다(미러/메뉴판
-    갱신)"는 구 계약을 그대로 전제한다. 그래서 원격이 하나도 안 앞서 있으면(=
-    새 섹션이 있을 수조차 없음) 옛 무조건 pull+install 미러 갱신 경로를 그대로
-    묻지 않고 돈다. 원격은 앞서 있는데 그 커밋들에 해당하는 RELEASES.md 섹션이
-    없으면(예: 아직 태그 전) — 그래도 묻는다, 다만 노트 자리에 "릴리즈 노트
-    없음" 한 줄과 커밋 해시를 "새 버전" 자리에 보여준다."""
+    T-749b: 원격이 하나도 안 앞서 있으면 새 섹션이 있을 수 없으므로, "prdt update 는
+    늘 install.sh 를 다시 돈다(미러/메뉴판 갱신)"는 구 계약(`packages/gui/electron/
+    ipc/settings.ts` · 두 README)대로 install.sh 만 돌고 "최신" 한 줄을 찍는다.
+    원격은 앞서 있는데 해당 RELEASES.md 섹션이 없으면(예: 아직 태그 전) 노트 자리에
+    "릴리즈 노트 없음" 한 줄, "새 버전" 자리에 커밋 해시를 보이고 설치한다."""
     m = load_messages()
     if sys.stdin.isatty() and sys.stdout.isatty():
         # T-1281: a machine installed before the chat-language question existed is
@@ -9807,14 +9802,14 @@ def cmd_update(_args):
     target_sha = _remote_target_sha(code_root)
     if not new_version or not _newer_version(new_version, installed):
         # T-749b: origin IS ahead, but no RELEASES.md section qualifies as a
-        # newer version — still ask, with a "no release notes" line and the
+        # newer version — install anyway, with a "no release notes" line and the
         # remote's short SHA standing in for the version number.
         new_version = target_sha[:7] if target_sha else "?"
         sections = []
 
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # T-785 F4 (2차 발견 — grep sweep, code review 대상은 아니었음): 이 분기는
-        # `_render_update_notes`/`_prompt_update_choice`를 거치지 않고 REMOTE
+        # `_render_update_notes`를 거치지 않고 REMOTE
         # RELEASES.md 헤더에서 뽑은 `new_version`을 직접 찍는다 — 같은 제어 문자
         # 통과 결함이 여기도 있었다.
         print(msg(m, "update.noninteractive", installed=installed or "?", new=_strip_control_chars(new_version)))
@@ -9823,18 +9818,10 @@ def cmd_update(_args):
     if not target_sha:
         sys.exit(msg(m, "update.error.offline"))
 
-    choice = _prompt_update_choice(m, installed or "?", new_version, sections)
-    if choice == "skip":
-        # T-1231: "skip — don't ask again today" must hold: stamp the same daily
-        # slot the background check spends (T-1614), so today's start starts none.
-        def _stamp_skip(st):
-            st["last_check"] = _local_day()
-            st["last_check_basis"] = "local"
-            st["known_update"] = {"new": _strip_control_chars(new_version)}
-        _update_state_modify(_stamp_skip)
-    if choice != "update":
-        return
-
+    # T-1624: the explicit command installs — the update/skip menu belonged to the
+    # removed start-time nudge (T-1614); its skip stamp (last_check/known_update)
+    # had no other writer, so the whole path goes.
+    _render_update_notes(m, installed or "?", new_version, sections)
     _run_pull_install(repo, target_sha=target_sha)
     _clear_known_update_upto(releases_local(code_root)[0])
     # T-785 F4: same REMOTE-derived `new_version` printed again here, unstripped
@@ -10567,7 +10554,7 @@ def _strip_control_chars(s):
     return _CONTROL_CHAR_RE.sub("", s or "")
 
 
-def _render_update_notes(m, installed, new_version, sections, numbered=True):
+def _render_update_notes(m, installed, new_version, sections):
     """The version+notes box `cmd_update` shows (the run-time nudge is gone, T-1614)
     (T-749). Rules-only frame (no right border) — sidesteps CJK double-width
     misalignment that a boxed layout would get wrong; each section's own body
@@ -10601,213 +10588,6 @@ def _render_update_notes(m, installed, new_version, sections, numbered=True):
             line = _strip_control_chars(line)
             print(f"    {line}" if line.strip() else "")
     print(rule)
-    if numbered:                       # T-1231: the arrow menu draws its own two lines
-        print(f"  {msg(m, 'update.choice1')}")
-        print(f"  {msg(m, 'update.choice2')}")
-
-
-def _read_menu_key(fd):
-    """One key off the raw tty fd: "up" | "down" | "enter" | "esc" | "eof" |
-    "other". A lone ESC (no byte follows within 50ms) is Esc; `ESC [ A` / `ESC O A`
-    are the arrows. A truncated or over-long escape sequence never blocks: every
-    follow-up byte is waited for 50ms (timeout = Esc), parameter bytes are capped
-    at 16, and a control byte inside a sequence aborts it (ESC = Esc, else the
-    key is ignored)."""
-    import select
-
-    def more():
-        return bool(select.select([fd], [], [], 0.05)[0])
-
-    b = os.read(fd, 1)
-    if not b:
-        return "eof"
-    if b in (b"\r", b"\n"):
-        return "enter"
-    if b == b"\x04":
-        return "eof"
-    if b != b"\x1b":
-        return "other"
-    if not more():
-        return "esc"
-    nxt = os.read(fd, 1)
-    if nxt not in (b"[", b"O"):
-        return "other"
-    for _ in range(16):                # CSI: params/intermediates 0x20-0x3f, then a final byte 0x40-0x7e
-        if not more():
-            return "esc"               # truncated sequence
-        c = os.read(fd, 1)
-        if not c:
-            return "eof"
-        if 0x40 <= c[0] <= 0x7e:
-            return {b"A": "up", b"B": "down"}.get(c, "other")
-        if not 0x20 <= c[0] <= 0x3f:
-            return "esc" if c == b"\x1b" else "other"
-    return "other"                     # over-long: ignore
-
-
-def _clip(s, width):
-    """`s` cut to at most `width` display columns (CJK counts 2)."""
-    out, used = "", 0
-    for ch in s:
-        w = _display_width(ch)
-        if used + w > width:
-            break
-        out += ch
-        used += w
-    return out
-
-
-def _arrow_menu(m, items, hint_key):
-    """T-1231: arrow / Enter / Esc selection on a real terminal. `items`:
-    [(label_key, desc_key), ...]; the first cursor sits on item 0 (user T-1238:
-    reverses T-749's number-only prompt). Returns the chosen index, or None for
-    Esc / Ctrl-D / EOF (the guide line is erased first). Returns "unsupported"
-    when the terminal can't enter cbreak mode (stdin is not a real tty, termios
-    missing) so the caller falls back to the number prompt. Ctrl-C raises
-    KeyboardInterrupt after the terminal is restored. SIGTERM / SIGHUP restore
-    the terminal and cursor, then die by the signal; SIGTSTP restores, stops,
-    and re-enters on resume. Each row is clipped to the terminal width so a
-    redraw always moves up exactly len(rows)+1 physical rows. Stdlib only."""
-    try:
-        import signal, termios, tty
-        fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-    except Exception:                  # no termios, no fileno, or not a tty (pipe behind an isatty shim)
-        return "unsupported"
-    rows = [(msg(m, lk), msg(m, dk)) for lk, dk in items]
-    hint = msg(m, hint_key)
-    color = not os.environ.get("NO_COLOR")
-    bold, dim, off = ("\x1b[1m", "\x1b[2m", "\x1b[0m") if color else ("", "", "")
-    out = sys.stdout
-    cur = 0
-    first = True
-
-    def draw():
-        nonlocal first
-        width = max(shutil.get_terminal_size((80, 24)).columns - 1, 1)   # never touch the last column: no wrap
-        if not first:
-            out.write(f"\x1b[{len(rows) + 1}A\r")   # back up over the items + hint
-        first = False
-        for i, (label, desc) in enumerate(rows):
-            head = _clip(("❯ " if i == cur else "  ") + label, width)
-            room = width - _display_width(head) - 3
-            tail = f"   {dim}{_clip(desc, room)}{off}" if room > 0 else ""
-            head = f"{bold}{head}{off}" if i == cur else head
-            out.write(f"\x1b[2K{head}{tail}\n")
-        out.write(f"\x1b[2K{dim}{_clip(hint, width)}{off}\n")
-        out.flush()
-
-    def enter():
-        tty.setcbreak(fd)
-        out.write("\x1b[?25l")         # hide the caret while the menu is up
-        out.flush()
-
-    def restore(now=False):
-        try:
-            out.write("\x1b[?25h")
-            out.flush()
-        except Exception:
-            pass
-        try:
-            termios.tcsetattr(fd, termios.TCSANOW if now else termios.TCSADRAIN, saved)
-        except Exception:                # TCSANOW in signal handlers: a drain can block behind an unread pty
-            pass
-
-    def on_die(signum, _frame):
-        restore(now=True)
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
-
-    def on_stop(signum, _frame):
-        restore(now=True)
-        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTSTP)      # stops here; continues on SIGCONT
-        signal.signal(signal.SIGTSTP, on_stop)
-        enter()
-        draw()
-
-    old = {}
-    try:
-        for sig, h in ((signal.SIGTERM, on_die), (signal.SIGHUP, on_die), (signal.SIGTSTP, on_stop)):
-            old[sig] = signal.signal(sig, h)
-    except ValueError:                 # not the main thread — no handlers, terminal still restored on normal exits
-        pass
-    try:
-        enter()
-        draw()
-        while True:
-            key = _read_menu_key(fd)
-            if key == "enter":
-                return cur
-            if key in ("esc", "eof"):
-                out.write("\x1b[1A\r\x1b[2K")   # Esc state: the guide line goes away
-                return None
-            if key == "up":
-                cur = (cur - 1) % len(rows)
-            elif key == "down":
-                cur = (cur + 1) % len(rows)
-            else:
-                continue
-            draw()
-    finally:
-        restore()
-        for sig, h in old.items():
-            signal.signal(sig, h)
-
-
-def _prompt_update_choice(m, installed, new_version, sections):
-    """Render the version+notes box and ask: update or skip. On a real terminal
-    (T-1231) that is an arrow / Enter / Esc menu with the cursor first on
-    "update"; Esc installs nothing (`update.cancelled`). Anything else (pipe,
-    `isatty()` shim with no real tty) keeps the T-749 plain `1`/`2` number
-    prompt. Returns "update", "skip", or "cancel" — never None.
-
-    T-749 (why the number prompt exists): gum/fzf's arrow-select confirmed its
-    PRE-HIGHLIGHTED first option on a single bare Enter. T-1231 brings the arrow
-    menu back on user decision T-1238 row 1 (first cursor on update), so a bare
-    Enter on a terminal now installs by design; the number path has no default:
-    a bare Enter (or anything else) just re-prompts.
-
-    T-749b (QA grill findings #3/#4), number path: EOF on stdin reads as "skip"
-    (never installs) with a fresh-line newline first; Ctrl-C (KeyboardInterrupt)
-    is caught — one fresh line + one catalog message, returns "cancel", never
-    installs, both callers fall through normally. The menu path treats Ctrl-C
-    the same way."""
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if interactive:
-        _render_update_notes(m, installed, new_version, sections, numbered=False)
-        try:
-            picked = _arrow_menu(
-                m, [("update.item.go", "update.item.go.d"), ("update.item.skip", "update.item.skip.d")],
-                "update.hint")
-        except KeyboardInterrupt:
-            print()
-            print(msg(m, "update.cancelled"))
-            return "cancel"
-        if picked != "unsupported":
-            if picked is None:
-                print(msg(m, "update.cancelled"))
-                return "cancel"
-            return "update" if picked == 0 else "skip"
-        print(f"  {msg(m, 'update.choice1')}")      # no real tty behind the isatty(): number prompt
-        print(f"  {msg(m, 'update.choice2')}")
-    else:
-        _render_update_notes(m, installed, new_version, sections)
-    while True:
-        try:
-            raw = input(msg(m, "update.prompt")).strip()
-        except EOFError:
-            print()          # fresh line — Ctrl-D echoes none of its own
-            return "skip"
-        except KeyboardInterrupt:
-            print()          # fresh line — Ctrl-C echoes none of its own either
-            print(msg(m, "update.cancelled"))
-            return "cancel"
-        if raw == "1":
-            return "update"
-        if raw == "2":
-            return "skip"
-        print(msg(m, "update.error.badchoice"))
 
 
 def _nudge_known_update_to_stderr():
@@ -21856,6 +21636,141 @@ def resident_machine_resource_warnings():
     return resident_resource_lines(resources, _uptime_load_1m(), _memory_pressure_free_pct())
 
 
+# ── T-1620: iPhone line — is `iph` installed, does a connected iPhone meet iOS 27+ ──
+# Read-only probe: `iph devices` (listing, ~10 ms, exit 0 even with no device) and, only when a
+# device qualifies, `iph apps` (a non-input listing) to see a stale daemon. Never `iph read`
+# (captures the front app), never `iph doctor` (can hang 120 s, sends a touch), never an input command.
+IPH_INSTALL_CMD = "curl -fsSL https://raw.githubusercontent.com/HyunSeob/iphone-cli/main/install.sh | sh"
+IPH_MIN_IOS = 27
+IPH_HAND_STEPS = "plug the iPhone in over USB, tap Trust on it, turn on Developer Mode (Settings > Privacy & Security)"
+
+
+def _iph_exe():
+    exe = shutil.which("iph")
+    if exe:
+        return exe
+    cand = Path.home() / ".local" / "bin" / "iph"   # the installer's default folder, maybe not on PATH
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
+def _iph_json(exe, args):
+    """(parsed dict or None, raw text). Never raises; a hang is cut at 10 s."""
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    text = (r.stdout or "") + (r.stderr or "")
+    try:
+        obj = json.loads(r.stdout or "")
+    except ValueError:
+        return None, text
+    return (obj if isinstance(obj, dict) else None), text
+
+
+def _iph_device_missing(d):
+    """The one missing condition of a listed device, or None when it qualifies."""
+    m = re.match(r"(\d+)", str(d.get("ios_version") or ""))
+    if not m or int(m.group(1)) < IPH_MIN_IOS:
+        return "iOS < 27"
+    state = str(d.get("state") or "").lower()
+    if d.get("paired") is False or "not_paired" in state:
+        return "not paired/trusted"
+    if "developer" in state:
+        return "Developer Mode off"
+    if "lock" in state:
+        return "locked"
+    if d.get("ready") is False or (state and state != "ready"):
+        return f"not ready ({safe_label(state or 'unknown')})"
+    return None
+
+
+def iphone_probe():
+    """The machine record: {iph_installed, devices:[{model, ios_version, missing}], verdict, stale}.
+    `verdict`: qualifying | iph not installed | no device | <missing condition> | stale daemon | unreadable."""
+    exe = _iph_exe()
+    if not exe:
+        return {"iph_installed": False, "devices": [], "verdict": "iph not installed", "stale": False}
+    obj, _t = _iph_json(exe, ["devices"])
+    if obj is None or not isinstance(obj.get("devices"), list):
+        return {"iph_installed": True, "devices": [], "verdict": "unreadable", "stale": False}
+    devs = [{"model": safe_label(str(d.get("model") or "?")),
+             "ios_version": safe_label(str(d.get("ios_version") or "?")),
+             "missing": _iph_device_missing(d)} for d in obj["devices"] if isinstance(d, dict)]
+    rec = {"iph_installed": True, "devices": devs, "stale": False}
+    if not devs:
+        rec["verdict"] = "no device"
+    elif any(d["missing"] is None for d in devs):
+        aobj, atext = _iph_json(exe, ["apps"])
+        if aobj is None or aobj.get("ok") is False or "ServiceNotFound" in atext:
+            rec["stale"] = True
+            rec["verdict"] = "stale daemon"
+        else:
+            rec["verdict"] = "qualifying"
+    else:
+        rec["verdict"] = devs[0]["missing"]
+    return rec
+
+
+def iphone_doctor_line(rec):
+    v = rec.get("verdict")
+    devs = rec.get("devices") or []
+    ok = "; ".join(f"{d['model']} · iOS {d['ios_version']}" for d in devs if d.get("missing") is None)
+    if v == "qualifying":
+        return f"iPhone: qualifying — {ok}"
+    if v == "iph not installed":
+        return f"iPhone: iph not installed — install: {IPH_INSTALL_CMD} ; then by hand: {IPH_HAND_STEPS}"
+    if v == "no device":
+        return f"iPhone: no device — by hand: {IPH_HAND_STEPS}"
+    if v == "stale daemon":
+        return f"iPhone: {ok} listed but iph services fail (ServiceNotFound) — run `iph stop` once"
+    if v == "unreadable":
+        return "iPhone: could not read `iph devices` — iph installed, listing failed"
+    d0 = devs[0] if devs else {}
+    who = f"{d0.get('model', '?')} · iOS {d0.get('ios_version', '?')}"
+    hand = {"iOS < 27": "iph needs iOS 27+; update the iPhone by hand",
+            "not paired/trusted": "by hand: plug in over USB, unlock, tap Trust on the iPhone",
+            "Developer Mode off": "by hand: Settings > Privacy & Security > Developer Mode, turn on and restart the iPhone",
+            "locked": "by hand: unlock the iPhone"}.get(v, "by hand: check the iPhone's screen")
+    return f"iPhone: {v} — {who} — {hand}"
+
+
+def project_has_ios_target(root):
+    """True when the project holds an iOS app target: an `ios/` folder (a Flutter project's included)
+    or an `*.xcodeproj`, at the project root, its code root, or one folder below either."""
+    try:
+        bases = {Path(root)}
+        try:
+            bases.add(Path(code_root(root)))
+        except Exception:
+            pass
+        skip = {"node_modules", ".git", "tracks", "Pods", "build"}
+        for b in list(bases):
+            if not b.is_dir():
+                continue
+            for d in [b] + [c for c in sorted(b.iterdir()) if c.is_dir() and c.name not in skip and not c.name.startswith(".")]:
+                if (d / "ios").is_dir() or any(d.glob("*.xcodeproj")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def iphone_machine_line(root=None):
+    """Probe, write the per-machine record under tooling-owned run/, return the doctor line —
+    or None when it is irrelevant: iph not installed AND the project has no iOS app target."""
+    rec = iphone_probe()
+    if not rec.get("iph_installed") and not (root is not None and project_has_ios_target(root)):
+        return None
+    rec["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        home = prdt_home()
+        (home / "run").mkdir(parents=True, exist_ok=True)   # state_write walks below its root, never creates it
+        state_write(home, home / "run" / "iphone.json", json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        pass   # the record is a convenience; the line is the answer
+    return iphone_doctor_line(rec)
+
+
 def resource_stop_failure_warnings():
     """T-680 S4: a stop that failed must not vanish with the marker that
     triggered it — this reads the same `resource-stop-failures.json`
@@ -22358,6 +22273,9 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
+    iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
+    if iph_line:
+        print("doctor: " + iph_line)   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
     print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")
@@ -24227,7 +24145,7 @@ def _env_parse_line(raw):
 
 
 def _env_parse_file(p):
-    """Path -> {KEY: length} — the value-free view (`prdt env check`)."""
+    """Path (or an already-open text stream, T-1349) -> {KEY: length} — the value-free view (`prdt env check`)."""
     return {k: len(v) for k, v in _env_parse_values(p).items()}
 
 
@@ -24251,7 +24169,7 @@ def _env_parse_values(p):
     # translation, which otherwise turns a BARE \r into \n before this
     # function ever sees it — defeating the \n-only split below (T-677 QA
     # S1: a bare \r must stay embedded, never act as a line separator).
-    with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
+    with (p if hasattr(p, "read") else p.open("r", encoding="utf-8", errors="replace", newline="")) as f:
         text = f.read()
     if text.startswith("﻿"):  # T-677 QA S4: a leading UTF-8 BOM must not
         text = text[1:]  # hide the first key from _ENV_KEY_RE.
@@ -25650,15 +25568,20 @@ def _track_top(start=None):
     return None
 
 
-def _env_product_code_keys():
-    """(product name, {KEY: set?}) of the current project's code folder — real
-    `.env` / `.env.*` files at its top (samples excluded); (None, {}) outside a
-    project or with no real file. A key is set when any file gives it a
-    non-empty value."""
+def _env_code_folder():
+    """(product name, code folder, fallback folder) where the program's own env
+    files live — each folder an `(anchor, rel parts)` pair: `anchor` is the
+    known root the up-walk from cwd resolved (the project root, or a track top),
+    `rel` the folder parts below it, walked without following a symlink
+    (`_env_open_folder`). `(None, None, None)` outside a project and a track.
+    Inside a track the folder is the track top; the fallback is the code folder
+    of the project the track came from (T-1349 — a track with no `.env.dev` of
+    its own reads that one)."""
     root = find_project_root()
     if root:
+        root = Path(root)
         d = code_root(root)
-        pn = Path(root).name
+        pn = root.name
         # T-1529: cwd inside an added product's own code repo → that repo, named by the product
         try:
             here = Path(os.getcwd()).resolve()
@@ -25669,29 +25592,253 @@ def _env_product_code_keys():
             if here == rc or rc in here.parents:
                 d, pn = Path(c), ps[0]
                 break
-    else:
-        d = _track_top()
-        if not d:
-            return None, {}
-        pn = d.name
-    keys = {}
-    found = False
+        return pn, (str(root), Path(d).relative_to(root).parts), None
+    d = _track_top()
+    if not d:
+        return None, None, None
+    fb = None
+    proj = d.parent.parent  # <project>/tracks/T-NNN
+    if (proj / ".prdt").is_dir():
+        try:
+            fb = (str(proj), code_root(proj).relative_to(proj).parts)
+        except Exception:
+            fb = None
+    return d.name, (str(d), ()), fb
+
+
+def _env_folder_path(folder):
+    """An `(anchor, rel)` folder as a plain path (for display and messages only — never opened by it)."""
+    return Path(folder[0]).joinpath(*folder[1])
+
+
+def _env_is_prod_name(name):
+    """T-1349: a production env file name — prdt never opens it. One rule, any
+    case (a case-insensitive disk opens `.env.PROD` as `.env.prod`): `.env.`
+    then either the `prod*` glob (`.env.prod*` · `.env.production*`) or a
+    dot-part `prod` / `production`. Twin of prdt_open_url.is_prod_env_name and
+    env-status.mjs isProdEnvFile — prod-env-guard.test.ts pins all three to
+    one spec table."""
+    n = name.lower()
+    if not n.startswith(".env."):
+        return False
+    rest = n[5:]
+    return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
+
+
+# T-1349 (direction D, 2026-11-23): the ONLY env files prdt reads — by these fixed
+# names, directly in a code folder (or a track top). Twin of prdt_open_url.ENV_NAMES
+# and env-status.mjs ENV_NAMES.
+ENV_NAMES = (".env.dev", ".env.local", ".env")
+_ENV_NAMES_SHOWN = " · ".join(ENV_NAMES)
+
+
+class _EnvRefused(Exception):
+    """T-1349: an env file prdt will not read — `args[0]` is the reason key of
+    `_ENV_REFUSE` (never a path, never content)."""
+
+
+_ENV_REFUSE = {
+    "prod": "거절: 운영 파일은 열지 않아요.",
+    "link": "거절: 다른 이름과 같은 파일 (hard link) 이라 열지 않아요.",
+    "symlink": "거절: 링크 (symlink) 라서 열지 않아요. 링크 말고 파일을 그 자리에 두세요.",
+    "folder": "거절: 코드 폴더 경로에 링크 (symlink) 가 있어 열지 않아요.",
+    "notreg": "거절: 보통 파일이 아니라 열지 않아요.",
+    "name": f"거절: 경로는 받지 않아요. {_ENV_NAMES_SHOWN} 이름 하나만 받아요.",
+}
+
+
+def _env_prod_ids_fd(dfd):
+    """T-1349: {(st_dev, st_ino)} of every prod-named entry in the folder held by
+    `dfd` — the entry itself and, for a link, what it points at (stat only, nothing
+    opened), so a prod-named link at `.env.local` marks it. Names and inode numbers only."""
+    ids = set()
     try:
-        names = sorted(n for n in os.listdir(d) if (n == ".env" or n.startswith(".env.")) and not n.endswith(".example"))
+        names = os.listdir(dfd)
     except OSError:
-        return None, {}
+        return ids
     for n in names:
-        f = d / n
-        if f.is_symlink() or not f.is_file():
+        if _env_is_prod_name(n):
+            for follow in (False, True):
+                try:
+                    st = os.stat(n, dir_fd=dfd, follow_symlinks=follow)
+                    ids.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
+    return ids
+
+
+def _env_open_folder(folder):
+    """T-1349 (D): open a code folder once and pin it — `(dirfd, prod ids)`.
+    The anchor's realpath (the known root: the project root or track top the
+    up-walk from cwd already resolved) is walked from `/` one part at a time,
+    each `openat(parent, part, O_DIRECTORY|O_NOFOLLOW)`, then each `rel` part
+    the same way: a symlink at any part fails the walk (ELOOP / ENOTDIR →
+    refused "folder"), so a folder swapped for a link is never entered, and a
+    folder renamed away after the walk is still the one read (the fd follows
+    the folder, not the name). A prod-named part → refused "prod". The prod ids
+    are the prod-named entries of the anchor and every folder walked below it.
+    Missing folder → FileNotFoundError."""
+    anchor, rel = folder
+    top = Path(os.path.realpath(anchor)).parts[1:]
+    parts = list(top) + list(rel)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open("/", flags)
+    ids = set()
+    try:
+        for i, part in enumerate(parts):
+            if part in ("", ".", "..") or "/" in part:
+                raise _EnvRefused("folder")
+            if _env_is_prod_name(part):
+                raise _EnvRefused("prod")
+            if i == len(top):
+                ids |= _env_prod_ids_fd(fd)  # the anchor folder itself
+            try:
+                nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise _EnvRefused("folder")
+                raise
+            os.close(fd)
+            fd = nfd
+        ids |= _env_prod_ids_fd(fd)
+        return fd, ids
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _env_read_fixed(folder, name):
+    """T-1349 (D): the ONE way prdt reads an env file — `name` (one of ENV_NAMES,
+    else refused "name") directly in the pinned `folder` (`_env_open_folder`):
+    `openat(dirfd, name, O_NOFOLLOW|O_RDONLY)` — a symlink is refused ("symlink"),
+    never followed — then on the opened fd: a regular file ("notreg"), st_nlink == 1
+    ("link": a hard link, another name — maybe a prod one — holds the bytes), and
+    (dev, ino) no prod-named entry's (or its target's) in that folder or the
+    folders above it up to the anchor ("prod"). Checked before and after the
+    read; the bytes come only from that fd. Raises _EnvRefused(reason), or
+    OSError (FileNotFoundError when the file or folder is absent).
+
+    Accepted limit (stated in T-1349): a regular, neutrally named file (one of
+    ENV_NAMES, one name, no prod-named link at it in the scanned folders) whose
+    CONTENT is production cannot be told apart from a dev file — prdt reads it."""
+    if name not in ENV_NAMES:
+        raise _EnvRefused("name")
+    dfd, ids = _env_open_folder(folder)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise _EnvRefused("symlink")
+            raise
+        try:
+            def verify():
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise _EnvRefused("notreg")
+                if st.st_nlink != 1:
+                    raise _EnvRefused("link")
+                if (st.st_dev, st.st_ino) in ids | _env_prod_ids_fd(dfd):
+                    raise _EnvRefused("prod")
+            verify()
+            chunks = []
+            while True:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            verify()
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _env_read_first(folders, name):
+    """`(folder, bytes)` from the first of `folders` (None entries skipped) holding
+    `name`, or `(None, None)` when none does. A refusal is raised, never skipped
+    over to the next folder."""
+    for folder in folders:
+        if folder is None:
             continue
         try:
-            vals = _env_parse_file(f)
-        except OSError:
+            return folder, _env_read_fixed(folder, name)
+        except FileNotFoundError:
             continue
-        found = True
-        for k, ln in vals.items():
-            keys[k] = keys.get(k, False) or ln > 0
-    return (pn, keys) if found else (None, {})
+    return None, None
+
+
+def _env_text(data):
+    """Bytes from `_env_read_fixed` -> the text stream `_env_parse_values` reads
+    (utf-8, errors replaced, no newline translation — as its own open did)."""
+    return io.StringIO(data.decode("utf-8", errors="replace"), newline="")
+
+
+def _env_dev_refs():
+    """T-1349: `(product name, shown path, machine keys, literal keys)` of the code
+    folder's `.env.dev` (a track without one: the project's). `machine keys` are
+    the lines written `KEY=@machine` (quotes and surrounding spaces ignored);
+    `literal keys` carry some other value (names only). `machine keys` is None
+    when there is no `.env.dev`. A `.env.dev` prdt refuses to read (link, hard
+    link, prod, folder link) stops the command with the reason, exit 2."""
+    pn, d, fb = _env_code_folder()
+    if d is None:
+        return None, ".env.dev", None, []
+    try:
+        _f, data = _env_read_first((d, fb), ".env.dev")
+    except _EnvRefused as e:
+        _env_fail(f".env.dev — {_ENV_REFUSE[e.args[0]]}", 2)
+    except OSError as e:
+        _env_fail(f".env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}).", 3)
+    if data is None:
+        return pn, ".env.dev", None, []
+    vals = _env_parse_values(_env_text(data))
+    def val(v):
+        v = v.strip()
+        return v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+    mk = [k for k, v in vals.items() if val(v) == "@machine"]
+    lk = [k for k, v in vals.items() if val(v) != "@machine" and val(v)]
+    return pn, ".env.dev", mk, lk
+
+
+def _env_dev_write(folder, text):
+    """T-1349 (D): replace `.env.dev` in the pinned `folder` with `text` — a temp
+    file created O_EXCL|O_NOFOLLOW in that folder fd, then renamed onto
+    `.env.dev` inside the same fd: never written through a link, never into a
+    folder swapped in after the walk. Keeps an existing file's mode (else 0644)."""
+    dfd, _ids = _env_open_folder(folder)
+    tmp = ".env.dev.prdt-tmp"
+    try:
+        try:
+            mode = stat.S_IMODE(os.stat(".env.dev", dir_fd=dfd, follow_symlinks=False).st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+        for attempt in (0, 1):
+            try:
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode, dir_fd=dfd)
+                break
+            except FileExistsError:
+                if attempt:
+                    raise
+                os.unlink(tmp, dir_fd=dfd)  # a leftover or a planted link — removed, never opened
+        try:
+            os.fchmod(fd, mode)
+            data = text.encode("utf-8", errors="surrogateescape")
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, ".env.dev", src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dfd)
 
 
 _ENV_NO_TTY = "저장 실패: 값을 숨겨서 받을 수 있는 터미널이 아니에요. 저장한 키가 없어요.\n다음: 터미널에서 직접 실행하세요."
@@ -25706,8 +25853,8 @@ def _env_set(args_rest):
     if len(args_rest) != 1:
         _env_fail("저장 실패: 키 이름 하나가 필요해요. 저장한 키가 없어요.\n다음: prdt env set <KEY> 로 실행하세요.", 2)
     key = args_rest[0]
-    if not _ENV_MACHINE_KEY_RE.match(key):
-        # never echoed: a mistaken argument may BE the value (T-677 precedent)
+    if not _ENV_MACHINE_KEY_RE.fullmatch(key):
+        # never echoed: a mistaken argument may BE the value (T-677 precedent); fullmatch so `FOO\n` fails
         _env_fail("저장 실패: 키 이름이 맞지 않아요. 영문 대문자 · 숫자 · _ 만 쓸 수 있어요.\n다음: 키 이름을 고쳐 다시 실행하세요.")
     if not _env_is_terminal():
         _env_fail(_ENV_NO_TTY)
@@ -25812,14 +25959,14 @@ def _env_unset(args_rest):
 
 def _env_ls():
     values = _machine_env_values()
-    if not values:
+    pname, shown, mkeys, lkeys = _env_dev_refs()
+    if not values and not mkeys:
         print("기기 범위에 저장된 키가 없어요.\n\n다음: prdt env set <KEY> 로 저장하세요.")
         return
-    pname, pkeys = _env_product_code_keys()
     plain = {k for k in _machine_env_plain_keys() if values.get(k)}
-    nset = sum(1 for v in values.values() if v)
-    empties = [k for k, v in values.items() if not v]
-    if not pkeys:
+    if mkeys is None:
+        nset = sum(1 for v in values.values() if v)
+        empties = [k for k, v in values.items() if not v]
         print(f"기기 범위 키 {len(values)}개 · 설정됨 {nset} · 비어 있음 {len(empties)} · {_env_shown_path(machine_env_file())}")
         print()
         w = max(_display_width(k) for k in list(values) + ["키"]) + 2
@@ -25831,36 +25978,42 @@ def _env_ls():
         if empties:
             print()
             print(f"{', '.join(empties)} 는 값이 비어 있어요. 다음: prdt env set {empties[0]} 로 값을 저장하세요.")
+        print()
+        print(f"{shown} 가 없어 env run 은 기기 범위 키를 넣지 않아요. 다음: prdt env use <KEY>")
         return
-    same = [k for k, v in values.items() if v and pkeys.get(k)]
-    print(f"기기 범위 키 {len(values)}개 · {pname} 제품 코드 키 {len(pkeys)}개 · 같은 이름 {len(same)}개")
+    missing = [k for k in mkeys if not values.get(k)]
+    label = f"{pname} {shown}" if pname else shown
+    print(f"기기 범위 키 {len(values)}개 · {label} 가 받는 키 {len(mkeys)}개 · 기기에 없음 {len(missing)}개")
     print()
-    union = list(values) + [k for k in pkeys if k not in values]
-    order = {k: (0 if k in same else 1 if k in values else 2) for k in union}
+    union = list(values) + [k for k in mkeys if k not in values]
+    order = {k: (0 if k in mkeys and values.get(k) else 1 if k in mkeys else 2) for k in union}
     union.sort(key=lambda k: (order[k], k))
 
-    def cell(d, k):
-        if k not in d:
+    def cell(k):
+        if k not in values:
             return "—"
-        if not d[k]:
+        if not values[k]:
             return "비어 있음"
-        return "설정됨 · 보통 값" if d is values and k in plain else "설정됨"
+        return "설정됨 · 보통 값" if k in plain else "설정됨"
 
     def used(k):
-        if pkeys.get(k):
-            return "제품 코드 값"
-        return "기기 범위 값" if values.get(k) else "값 없음"
-    head = ["키", "기기 범위", f"{pname} 제품 코드", "쓰이는 값"]
-    rows = [[k, cell(values, k), cell(pkeys, k), used(k)] for k in union[:_ENV_LS_MAX_ROWS]]
+        if k not in mkeys:
+            return "넣지 않음"
+        return "기기 범위 값" if values.get(k) else "없음 · env run 멈춤"
+    head = ["키", "기기 범위", shown, "넣는 값"]
+    rows = [[k, cell(k), "@machine" if k in mkeys else "—", used(k)] for k in union[:_ENV_LS_MAX_ROWS]]
     widths = [max(_display_width(r[i]) for r in rows + [head]) + 2 for i in range(3)]
     print("".join(_pad(h, widths[i]) for i, h in enumerate(head[:3])) + head[3])
     for r in rows:
         print("".join(_pad(r[i], widths[i]) for i in range(3)) + r[3])
     if len(union) > _ENV_LS_MAX_ROWS:
         print(f"… 키 {len(union) - _ENV_LS_MAX_ROWS}개 더")
-    if same:
+    for k in missing:
         print()
-        print(f"같은 이름 {len(same)}개는 제품 코드 값을 써요. 기기 범위 값을 쓰려면 제품 코드 파일에서 그 키를 지우세요.")
+        print(f"{k} 이 기기 범위에 없어요. 다음: prdt env set {k} 로 저장하세요.")
+    if lkeys:
+        print()
+        print(f"{shown} 에 값이 적힌 줄: {', '.join(lkeys)}. prdt 는 넣지 않아요.")
 
 
 _ENV_MASK = "[가림]".encode("utf-8")
@@ -26146,11 +26299,19 @@ def _env_run(args_rest):
         _env_fail("실행 실패: 실행할 명령이 없어요. 키를 넣은 프로세스가 없어요.\n다음: prdt env run -- <명령> 으로 실행하세요.", 2)
     values = _machine_env_values()
     plain = _machine_env_plain_keys()
-    _, pkeys = _env_product_code_keys()
-    skipped = [k for k, v in values.items() if v and pkeys.get(k)]
-    inject = {k: v for k, v in values.items() if v and not pkeys.get(k)}
-    note = f" 같은 이름 {len(skipped)}개는 제품 코드 값을 써요." if skipped else ""
-    intro = f"기기 범위 키 {len(inject)}개를 넣어 {' '.join(shlex.quote(a) for a in argv)} 를 실행해요.{note}\n"
+    _, shown, mkeys, _lk = _env_dev_refs()
+    cmdline = " ".join(shlex.quote(a) for a in argv)
+    if mkeys is None:
+        inject = {}
+        intro = f"{shown} 가 없어 기기 범위 키를 넣지 않아요. 다음: prdt env use <KEY>\n{cmdline} 를 실행해요.\n"
+    else:
+        missing = [k for k in mkeys if not values.get(k)]
+        if missing:
+            _env_fail(f"실행 안 함: {shown} 가 받는 {', '.join(missing)} 가 기기 범위에 없거나 비어 있어요. 실행한 프로세스가 없어요.\n"
+                      f"다음: prdt env set {missing[0]} 로 저장하세요.", 2)
+        inject = {k: values[k] for k in mkeys}
+        names = f" 키: {', '.join(mkeys)}" if mkeys else ""
+        intro = f"{shown} 가 받는 키 {len(mkeys)}개를 기기 범위 값으로 넣어 {cmdline} 를 실행해요.{names}\n"
     child_env = dict(os.environ)
     child_env.update(inject)
     # every secret key's value is masked, the skipped ones too: a secret machine value is never
@@ -26166,6 +26327,50 @@ def _env_run(args_rest):
         _env_fail(f"실행 실패: {shlex.quote(argv[0])} 를 실행할 수 없어요. 키를 넣은 프로세스가 없어요.", 127)
 
 
+def _env_use(args_rest):
+    """T-1349: `prdt env use <KEY>` — append `KEY=@machine` to the code folder's
+    `.env.dev` (created when absent). Writes a reference, never a value. A bad
+    KEY argument is never echoed (it may be a pasted value)."""
+    if len(args_rest) != 1:
+        _env_fail("추가 실패: 키 이름 하나가 필요해요. 쓴 줄이 없어요.\n다음: prdt env use <KEY> 로 실행하세요.", 2)
+    if not _ENV_MACHINE_KEY_RE.fullmatch(args_rest[0]):
+        # never echoed: a mistaken argument may BE the value (T-677 precedent); fullmatch so `FOO\n` fails
+        _env_fail("추가 실패: 키 이름이 맞지 않아요. 영문 대문자 · 숫자 · _ 만 쓸 수 있어요. 쓴 줄이 없어요.\n다음: 키 이름을 고쳐 다시 실행하세요.", 2)
+    key = args_rest[0]
+    pn, d, _fb = _env_code_folder()
+    if d is None:
+        _env_fail("추가 실패: 프로젝트나 track 안이 아니에요. 쓴 줄이 없어요.\n다음: 프로젝트 폴더 안에서 실행하세요.", 2)
+    text = ""
+    try:
+        data = _env_read_fixed(d, ".env.dev")  # T-1349 (D): pinned folder fd, never through a link
+    except FileNotFoundError:
+        data = None
+    except _EnvRefused as e:
+        _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
+    except OSError as e:
+        _env_fail(f"추가 실패: .env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}). 쓴 줄이 없어요.", 3)
+    if data is not None:
+        vals = _env_parse_values(_env_text(data))
+        text = data.decode("utf-8", errors="surrogateescape")
+        if key in vals:
+            if vals[key].strip().strip("'\"").strip() == "@machine":
+                print(f"{key} 는 이미 .env.dev 에 기기 범위 키로 적혀 있어요.")
+                return
+            _env_fail(f"추가 실패: {key} 가 .env.dev 에 다른 값으로 적혀 있어요. 쓴 줄이 없어요.\n다음: 그 줄을 직접 {key}=@machine 으로 고치세요.", 1)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    try:
+        _env_folder_path(d).mkdir(parents=True, exist_ok=True)  # the walk below still refuses a link on the way
+        _env_dev_write(d, text + f"{key}=@machine\n")
+    except _EnvRefused as e:
+        _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
+    except OSError as e:
+        _env_fail(f"추가 실패: .env.dev 에 쓸 수 없어요 ({e.strerror or 'write error'}). 쓴 줄이 없어요.", 3)
+    have = bool(_machine_env_values().get(key))
+    nxt = "prdt env run -- <명령> 으로 실행하세요." if have else f"prdt env set {key} 로 값을 저장하세요."
+    print(f"{key}=@machine 을 .env.dev 에 적었어요.\n다음: {nxt}")
+
+
 def cmd_env(args):
     action = args.action
     rest = list(args.rest or [])
@@ -26177,31 +26382,43 @@ def cmd_env(args):
         return _env_ls()
     if action == "run":
         return _env_run(rest)
+    if action == "use":
+        return _env_use(rest)
     if not rest:
-        _env_fail("prdt env check: a file is required", 2)
+        _env_fail(f"prdt env check: a file name is required — one of {_ENV_NAMES_SHOWN}", 2)
     return _env_check(argparse.Namespace(file=rest[0], keys=rest[1:]))
 
 
 def _env_check(args):
-    """`prdt env check <file> [KEY ...]` — see module header above. Every
-    branch below prints only: a key name FROM THE FILE (never the caller's
-    raw argument text — a KEY argument absent from the file is reported by
-    its 1-based position instead, since it may itself be a pasted value:
-    T-677 QA re-grill, `prdt env check .env "$TOKEN"` must never put the
+    """`prdt env check <name> [KEY ...]` — see module header above. T-1349 (D):
+    `<name>` is one of ENV_NAMES, read from the code folder (a track: its top;
+    `.env.dev` falls back to the project's, as `env run` reads it) — never a
+    path; anything else is refused naming the allowed names, the argument not
+    echoed. Every branch below prints only: a key name FROM THE FILE (never
+    the caller's raw argument text — a KEY argument absent from the file is
+    reported by its 1-based position instead, since it may itself be a pasted
+    value: T-677 QA re-grill, `prdt env check .env "$TOKEN"` must never put the
     expanded value on stdout even when the session record kept `$TOKEN`
-    unexpanded), the literal words `set` / `empty` / `absent`, and an
-    integer length. No branch formats a value."""
-    file_arg = args.file
-    p = Path(file_arg)
+    unexpanded), the literal words `set` / `empty` / `absent`, and an integer
+    length. No branch formats a value."""
+    name = args.file
+    if name not in ENV_NAMES:
+        # the argument is never echoed: a mistaken paste can put a value where a name belongs (T-677 QA S2)
+        _env_fail(f"prdt env check: {_ENV_REFUSE['name']}\n다음: 코드 폴더의 파일을 prdt env check .env.local [KEY] 처럼 이름으로 확인하세요.", 2)
+    _pn, d, fb = _env_code_folder()
+    if d is None:
+        _env_fail("prdt env check: 프로젝트나 track 안이 아니에요.\n다음: 프로젝트 폴더 안에서 실행하세요.", 2)
     try:
-        lengths = _env_parse_file(p)
+        _f, data = _env_read_first((d, fb) if name == ".env.dev" else (d,), name)
+    except _EnvRefused as e:
+        _env_fail(f"prdt env check: {name} — {_ENV_REFUSE[e.args[0]]}", 2)
     except OSError as e:
-        # T-677 QA S2 (PO decision): the given path is caller-supplied text
-        # too — a mistaken paste can put a value where a path belongs — so it
-        # is never echoed back either. Only the errno string, which never
-        # carries file content.
         print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
         sys.exit(3)
+    if data is None:
+        print(f"prdt env check: cannot read the given file: {name} is not in the code folder", file=sys.stderr)
+        sys.exit(3)
+    lengths = _env_parse_file(_env_text(data))
 
     keys = list(args.keys or [])
     if not keys:
@@ -27395,13 +27612,13 @@ def main():
                    help=f"minutes a limit latch stays live (default {LATCH_TTL_MIN})")
     p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser("env", help="credential env (T-677, T-1109), values never shown: "
-                                   "check <file> [KEY ...] — presence + length only; "
+                                   "check <.env.dev|.env.local|.env> [KEY ...] — that file of the code folder, presence + length only; "
                                    "exit 0 all set, 1 a KEY is absent, 2 a KEY is present but empty, "
                                    "3 the file could not be read; several KEYs print one line each and "
                                    "exit with the worst of their codes; no KEY lists every key in <file> · "
-                                   "set <KEY> (hidden prompt, terminal only) · unset <KEY> · ls · "
+                                   "set <KEY> (hidden prompt, terminal only) · unset <KEY> · ls · use <KEY> (add KEY=@machine to .env.dev) · "
                                    "run -- <cmd> — the machine-scope store ~/.prdt/env/.env")
-    p.add_argument("action", choices=("check", "set", "unset", "ls", "run"))
+    p.add_argument("action", choices=("check", "set", "unset", "ls", "run", "use"))
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="ARG")
     p.set_defaults(fn=cmd_env)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "

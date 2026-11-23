@@ -39,13 +39,15 @@ beforeEach(() => {
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.14', current_task: null }))
 })
+beforeEach(() => { autoDev = true })
 afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
 const env = () => ({ ...process.env, HOME: home, PRDT_HOME: prdtHome, CI: '1', LANG: 'C.UTF-8' } as NodeJS.ProcessEnv)
 
 function run(args: string[], opts: { cwd?: string; input?: string } = {}) {
+  if (args[0] === 'env' && args[1] === 'run') syncDev()
   const r = spawnSync('python3', [PRDT_CLI, ...args], {
-    cwd: opts.cwd ?? sandbox, env: env(), encoding: 'utf8', input: opts.input ?? '',
+    cwd: opts.cwd ?? (args[0] === 'env' && args[1] === 'run' ? proj : sandbox), env: env(), encoding: 'utf8', input: opts.input ?? '',
     timeout: subprocessTimeout('cli'),
   })
   return { out: (r.stdout || '') + (r.stderr || ''), stdout: r.stdout || '', code: r.status ?? -1 }
@@ -112,14 +114,34 @@ function noLeak(out: string, win = 4, lengths = true) {
   if (lengths) for (const v of ALL_VALUES) expect(out).not.toContain(String(v.length))
 }
 
+// T-1349: `env run` injects only what the code folder's .env.dev names — seedStore also writes a
+// .env.dev that references every stored key with a value (a test about .env.dev rewrites it via seedDev).
+let autoDev = true // a test about .env.dev itself turns this off (seedDev / rmDev)
+function syncDev() {
+  if (!autoDev || !fs.existsSync(storePath())) return
+  const keys = [...fs.readFileSync(storePath(), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/gm)].map((m) => m[1])
+  fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+  fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+  fs.writeFileSync(path.join(proj, 'code', '.env.dev'), [...new Set(keys)].map((k) => `${k}=@machine`).join('\n') + '\n')
+}
+const rmDev = () => { autoDev = false; fs.rmSync(path.join(proj, 'code', '.env.dev'), { force: true }) }
 function seedStore(lines: string) {
   fs.mkdirSync(path.dirname(storePath()), { recursive: true })
   fs.writeFileSync(storePath(), lines, { mode: 0o600 })
+  syncDev()
 }
 function seedProduct(lines: string) {
   fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
   fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
   fs.writeFileSync(path.join(proj, 'code', '.env.local'), lines)
+}
+
+function seedDev(lines: string, where = proj) {
+  autoDev = false
+  fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+  const dir = where === proj ? path.join(proj, 'code') : where
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, '.env.dev'), lines)
 }
 
 describe('env set — hidden prompt, terminal only', () => {
@@ -257,17 +279,19 @@ describe('env unset · ls', () => {
     expect(r.out).not.toMatch(/len=|길이/)
   })
 
-  test('ls same name: product code value wins; empty product-code value does NOT win', () => {
-    seedStore(`GOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\nAPPLE_TEAM_ID='${V_TEAM}'\nEMPTY_IN_CODE='${V_TEAM}'\n`)
-    seedProduct(`GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\nEMPTY_IN_CODE=\nPOSTGRES_USER=\n`)
+  test('T-1349 ls with .env.dev: machine · .env.dev · injected-value columns; no other env file is read', () => {
+    seedStore(`GOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedDev('GOOGLE_OIDC_CLIENT_SECRET=@machine\nSLACK_TOKEN="@machine"\nPLAIN_LITERAL=abc123\n')
+    seedProduct(`APPLE_TEAM_ID=${V_CODE}\n`) // .env.local — must not matter
     const r = run(['env', 'ls'], { cwd: proj })
     expect(r.code).toBe(0)
-    expect(r.out).toContain('기기 범위 키 3개 · proj 제품 코드 키 3개 · 같은 이름 1개')
-    expect(r.out).toMatch(/GOOGLE_OIDC_CLIENT_SECRET\s+설정됨\s+설정됨\s+제품 코드 값/)
-    expect(r.out).toMatch(/APPLE_TEAM_ID\s+설정됨\s+—\s+기기 범위 값/)
-    expect(r.out).toMatch(/EMPTY_IN_CODE\s+설정됨\s+비어 있음\s+기기 범위 값/)
-    expect(r.out).toMatch(/POSTGRES_USER\s+—\s+비어 있음\s+값 없음/)
-    expect(r.out).toContain('같은 이름 1개는 제품 코드 값을 써요. 기기 범위 값을 쓰려면 제품 코드 파일에서 그 키를 지우세요.')
+    expect(r.out).toContain('기기 범위 키 2개 · proj .env.dev 가 받는 키 2개 · 기기에 없음 1개')
+    expect(r.out).toMatch(/GOOGLE_OIDC_CLIENT_SECRET\s+설정됨\s+@machine\s+기기 범위 값/)
+    expect(r.out).toMatch(/SLACK_TOKEN\s+—\s+@machine\s+없음 · env run 멈춤/)
+    expect(r.out).toMatch(/APPLE_TEAM_ID\s+설정됨\s+—\s+넣지 않음/)
+    expect(r.out).toContain('SLACK_TOKEN 이 기기 범위에 없어요. 다음: prdt env set SLACK_TOKEN 로 저장하세요.')
+    expect(r.out).toContain('.env.dev 에 값이 적힌 줄: PLAIN_LITERAL. prdt 는 넣지 않아요.')
+    expect(r.out).not.toContain('abc123')
     noLeak(r.out)
   })
 })
@@ -423,7 +447,7 @@ describe('T-1119: env run masks every stored value in the child output', () => {
     // fd 3 is a pipe we own: whatever the child writes there must not be the raw value
     for (const cmd of [['sh', '-c', 'printf "%s\\n" "$SENTRY_DSN" >&3'], ['python3', '-c', 'import os; os.write(3, os.environ["SENTRY_DSN"].encode())']]) {
       const r = spawnSync('python3', [PRDT_CLI, 'env', 'run', '--', ...cmd], {
-        cwd: sandbox, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli'), stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+        cwd: proj, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli'), stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       })
       const fd3 = String((r.output as unknown[])[3] ?? '')
       expect(fd3).not.toContain(S.slice(0, 4))
@@ -465,14 +489,14 @@ describe('T-1119: env run masks every stored value in the child output', () => {
 
   test('exit code and a death by signal are passed on', () => {
     expect(run(['env', 'run', '--', 'python3', '-c', 'import sys; sys.exit(7)']).code).toBe(7)
-    const r = spawnSync('python3', [PRDT_CLI, 'env', 'run', '--', 'sh', '-c', 'kill -TERM $$'], { cwd: sandbox, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') })
+    const r = spawnSync('python3', [PRDT_CLI, 'env', 'run', '--', 'sh', '-c', 'kill -TERM $$'], { cwd: proj, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') })
     expect(r.signal).toBe('SIGTERM')
   })
 
   test('a SIGTERM sent to prdt reaches the child; its exit code comes back', async () => {
     const c = spawn('python3', [PRDT_CLI, 'env', 'run', '--', 'python3', '-c',
       'import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *a: (print("got TERM", flush=True), sys.exit(3)))\nprint("ready", flush=True)\ntime.sleep(30)'],
-    { cwd: sandbox, env: env() })
+    { cwd: proj, env: env() })
     let out = ''
     let sent = false
     const code = await new Promise<number | null>((resolve) => {
@@ -486,7 +510,7 @@ describe('T-1119: env run masks every stored value in the child output', () => {
   test('a SIGTERM that lands while the child is starting is still sent to it, never kills prdt alone', async () => {
     const c = spawn('python3', [PRDT_CLI, 'env', 'run', '--', 'python3', '-c',
       'import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(4))\ntime.sleep(30)'],
-    { cwd: sandbox, env: env() })
+    { cwd: proj, env: env() })
     let out = ''
     let sent = false
     const code = await new Promise<number | null>((resolve) => {
@@ -721,14 +745,15 @@ describe('T-1121 B: a key is saved as a secret (default) or a plain value', () =
     seedStore(`${MARK}\nPORT='3000'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
     seedProduct(`GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
     const r = run(['env', 'ls'], { cwd: proj })
-    expect(r.out).toMatch(/PORT\s+설정됨 · 보통 값\s+—\s+기기 범위 값/)
-    expect(r.out).toMatch(/APPLE_TEAM_ID\s+설정됨\s+—\s+기기 범위 값/)
+    expect(r.out).toMatch(/PORT\s+설정됨 · 보통 값\s+@machine\s+기기 범위 값/)
+    expect(r.out).toMatch(/APPLE_TEAM_ID\s+설정됨\s+@machine\s+기기 범위 값/)
     noLeak(r.out)
   })
 
   test('env check still prints presence + length for every key, plain or not', () => {
     seedStore(`${MARK}\nPORT='3000'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
-    const r = run(['env', 'check', storePath()])
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), `${MARK}\nPORT='3000'\nAPPLE_TEAM_ID='${V_TEAM}'\n`)
+    const r = run(['env', 'check', '.env.local'], { cwd: proj }) // T-1349 D: a fixed name in the code folder, never the store path
     expect(r.out).toContain('PORT  set  len=4')
     expect(r.out).toContain(`APPLE_TEAM_ID  set  len=${V_TEAM.length}`)
   })
@@ -774,7 +799,8 @@ sys.stdout.write(buf.decode("utf-8", "replace"))
 sys.stdout.write("\\nSTATUS=" + str(os.waitstatus_to_exitcode(status)))
 `
   function onPty(args: string[], marker = '', typed = '') {
-    const r = spawnSync('python3', ['-c', DRIVER, JSON.stringify(args), sandbox, marker, JSON.stringify(typed)], { env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') * 3 })
+    syncDev()
+    const r = spawnSync('python3', ['-c', DRIVER, JSON.stringify(args), proj, marker, JSON.stringify(typed)], { env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') * 3 })
     return r.stdout || ''
   }
   beforeEach(() => { seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nPEM_KEY="-----BEGIN FAKE KEY-----\nFAKEpemLineOne\n-----END FAKE KEY-----"\n`) })
@@ -804,27 +830,74 @@ sys.stdout.write("\\nSTATUS=" + str(os.waitstatus_to_exitcode(status)))
 describe('env run', () => {
   const PROBE = ['python3', '-c', 'import os; print("ST=" + str(os.environ.get("APPLE_TEAM_ID") == "' + V_TEAM + '") + " SEC=" + str(os.environ.get("GOOGLE_OIDC_CLIENT_SECRET")))']
 
-  test('injects machine keys into the child; the CLI line names counts, never values', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
-    const r = run(['env', 'run', '--', ...PROBE])
-    expect(r.code).toBe(0)
-    expect(r.out).toContain('기기 범위 키 1개를 넣어 ')
-    expect(r.out).toContain('ST=True SEC=None')
-    expect(r.out).not.toContain('같은 이름')
-  })
-
-  test('same name: the product code key is not injected (its own value stays); empty machine value is not injected', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nGOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\nBLANK=\n`)
-    seedProduct(`GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
+  test('injects only KEY=@machine keys of .env.dev; the CLI line names keys, never values', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nGOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\n`)
+    seedDev('APPLE_TEAM_ID=@machine\n')
     const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
     expect(r.code).toBe(0)
-    expect(r.out).toContain('기기 범위 키 1개를 넣어 ')
-    expect(r.out).toContain('같은 이름 1개는 제품 코드 값을 써요.')
-    expect(r.out).toContain('SEC=None')
-    expect(r.out).not.toContain(V_SECRET)
+    expect(r.out).toContain('.env.dev 가 받는 키 1개를 기기 범위 값으로 넣어 ')
+    expect(r.out).toContain('APPLE_TEAM_ID')
+    expect(r.out).toContain('ST=True SEC=None') // the other stored key is not injected
+    noLeak(r.out)
   })
 
-  // T-1216 (2nd round): inside a track the "code folder" is the track worktree's own top folder.
+  test.each([['quoted', 'APPLE_TEAM_ID="@machine"'], ['single-quoted + spaces', "  APPLE_TEAM_ID = '@machine'  "], ['export', 'export APPLE_TEAM_ID=@machine']])('marker form: %s', (_n, line) => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedDev(line + '\n')
+    expect(run(['env', 'run', '--', ...PROBE], { cwd: proj }).out).toContain('ST=True')
+  })
+
+  test('a .env.dev line with a literal value is not injected', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedDev('APPLE_TEAM_ID=literal\n')
+    const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('ST=False')
+  })
+
+  test('missing machine key → stops before run, names the key + next command, exit 2', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedDev('APPLE_TEAM_ID=@machine\nSLACK_TOKEN=@machine\n')
+    const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
+    expect(r.code).toBe(2)
+    expect(r.out).toContain('SLACK_TOKEN')
+    expect(r.out).toContain('다음: prdt env set SLACK_TOKEN 로 저장하세요.')
+    expect(r.out).toContain('실행한 프로세스가 없어요')
+    expect(r.out).not.toContain('ST=')
+    noLeak(r.out)
+  })
+
+  test('empty machine value → same stop, exit 2', () => {
+    seedStore('SLACK_TOKEN=\n')
+    seedDev('SLACK_TOKEN=@machine\n')
+    const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
+    expect(r.code).toBe(2)
+    expect(r.out).toContain('prdt env set SLACK_TOKEN')
+  })
+
+  test('no .env.dev → runs with no machine values + one notice naming the next command', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    rmDev()
+    fs.writeFileSync(path.join(proj, 'code', '.env.prod'), 'APPLE_TEAM_ID=x\n')
+    const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('.env.dev 가 없어 기기 범위 키를 넣지 않아요. 다음: prdt env use <KEY>')
+    expect(r.out).toContain('ST=False')
+    noLeak(r.out)
+  })
+
+  test('a symlinked .env.dev is not opened: refused with the reason, nothing run (T-1349 D)', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedProduct('X=1\n')
+    rmDev()
+    fs.symlinkSync(path.join(proj, 'code', '.env.local'), path.join(proj, 'code', '.env.dev'))
+    const r = run(['env', 'run', '--', ...PROBE], { cwd: proj })
+    expect(r.code).toBe(2)
+    expect(r.out).toContain('.env.dev — 거절: 링크 (symlink)')
+    expect(r.out).not.toContain('ST=')
+  })
+
+  // T-1216: inside a track, `.env.dev` is the track's own top folder file; none → the project's code folder one.
   const mkTrack = (parent: string, id: string) => {
     const wt = path.join(parent, 'tracks', id)
     fs.mkdirSync(path.join(wt, 'sub'), { recursive: true })
@@ -833,45 +906,28 @@ describe('env run', () => {
   }
   const trackRun = (cwd: string) => run(['env', 'run', '--', ...PROBE], { cwd })
 
-  test('T-1216 C5: track with a committed .env — its key is the code value, subfolder too', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nGOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\n`)
+  test('track with its own .env.dev, also from a subfolder', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
     const wt = mkTrack(proj, 'T-1216')
-    fs.writeFileSync(path.join(wt, '.env'), `GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
-    for (const cwd of [wt, path.join(wt, 'sub')]) {
-      const r = trackRun(cwd)
-      expect(r.code).toBe(0)
-      expect(r.out).toContain('기기 범위 키 1개를 넣어 ')
-      expect(r.out).toContain('같은 이름 1개는 제품 코드 값을 써요.')
-      expect(r.out).toContain('SEC=None')
-      expect(r.out).not.toContain(V_SECRET)
-    }
+    fs.writeFileSync(path.join(wt, '.env.dev'), 'APPLE_TEAM_ID=@machine\n')
+    for (const cwd of [wt, path.join(wt, 'sub')]) expect(trackRun(cwd).out).toContain('ST=True')
   })
 
-  test('T-1216 C5: track with no .env* injects every machine value, even if the project code folder has .env.local', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nGOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\n`)
-    seedProduct(`GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
+  test('track without .env.dev uses the project code folder .env.dev', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedDev('APPLE_TEAM_ID=@machine\n')
     const wt = mkTrack(proj, 'T-1216')
+    expect(trackRun(wt).out).toContain('ST=True')
+  })
+
+  test('track with .env.local only and no project .env.dev: no machine values', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    rmDev()
+    const wt = mkTrack(proj, 'T-1216')
+    fs.writeFileSync(path.join(wt, '.env.local'), 'APPLE_TEAM_ID=x\n')
     const r = trackRun(wt)
-    expect(r.code).toBe(0)
-    expect(r.out).toContain('기기 범위 키 2개를 넣어 ')
-    expect(r.out).not.toContain('같은 이름')
-    expect(r.out).toContain('ST=True')
-    expect(r.out).not.toContain(V_SECRET)
-  })
-
-  test('T-1216 C5: nested track with a marker planted in the outer track — the outer track is not a project; inner top folder rules', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nGOOGLE_OIDC_CLIENT_SECRET='${V_SECRET}'\n`)
-    const outer = mkTrack(proj, 'T-1216')
-    fs.mkdirSync(path.join(outer, '.prdt'), { recursive: true })
-    fs.writeFileSync(path.join(outer, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.14', current_task: null }))
-    fs.writeFileSync(path.join(outer, '.env'), `GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
-    const inner = mkTrack(outer, 'T-2')
-    const r = trackRun(inner)
-    expect(r.out).toContain('기기 범위 키 2개를 넣어 ')
-    expect(r.out).not.toContain('같은 이름')
-    fs.writeFileSync(path.join(inner, '.env'), `GOOGLE_OIDC_CLIENT_SECRET=${V_CODE}\n`)
-    const r2 = trackRun(inner)
-    expect(r2.out).toContain('같은 이름 1개는 제품 코드 값을 써요.')
+    expect(r.out).toContain('ST=False')
+    expect(r.out).toContain('.env.dev 가 없어')
   })
 
   test('a missing command / unknown program fails with no process started', () => {
@@ -882,10 +938,64 @@ describe('env run', () => {
   })
 })
 
+describe('T-1349 env use', () => {
+  const devPath = () => path.join(proj, 'code', '.env.dev')
+  test('creates .env.dev with KEY=@machine; second call is a no-op; other lines kept', () => {
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    const r = run(['env', 'use', 'SLACK_TOKEN'], { cwd: proj })
+    expect(r.code).toBe(0)
+    expect(fs.readFileSync(devPath(), 'utf8')).toBe('SLACK_TOKEN=@machine\n')
+    expect(r.out).toContain('다음: prdt env set SLACK_TOKEN')
+    expect(run(['env', 'use', 'SLACK_TOKEN'], { cwd: proj }).code).toBe(0)
+    expect(fs.readFileSync(devPath(), 'utf8')).toBe('SLACK_TOKEN=@machine\n')
+    fs.writeFileSync(devPath(), '# note\nA=1')
+    run(['env', 'use', 'B_KEY'], { cwd: proj })
+    expect(fs.readFileSync(devPath(), 'utf8')).toBe('# note\nA=1\nB_KEY=@machine\n')
+  })
+  test('a key shaped like a value is refused without echo; a key already holding a literal is untouched', () => {
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    const r = run(['env', 'use', 'not a key=FAKEvalue99'], { cwd: proj })
+    expect(r.code).toBe(2)
+    expect(r.out).not.toContain('FAKEvalue99')
+    seedDev('A=lit\n')
+    expect(run(['env', 'use', 'A'], { cwd: proj }).code).toBe(1)
+    expect(fs.readFileSync(devPath(), 'utf8')).toBe('A=lit\n')
+  })
+  test('inside a track the file is the track top .env.dev', () => {
+    const wt = path.join(proj, 'tracks', 'T-1'); fs.mkdirSync(wt, { recursive: true })
+    fs.writeFileSync(path.join(wt, '.git'), 'gitdir: /x\n')
+    expect(run(['env', 'use', 'K'], { cwd: wt }).code).toBe(0)
+    expect(fs.readFileSync(path.join(wt, '.env.dev'), 'utf8')).toBe('K=@machine\n')
+  })
+})
+
+describe('T-1349 production-named files are never opened', () => {
+  test.each(['.env.prod', '.env.production', '.env.prod.local', '.env.production.local', 'sub/.env.prod'])('env check %s → refused (D: fixed names only), exit 2, content unread', (n) => {
+    const f = path.join(proj, 'code', n)
+    fs.mkdirSync(path.dirname(f), { recursive: true })
+    fs.writeFileSync(f, `K=${V_CODE}\n`)
+    for (const a of [n, f]) {
+      const r = run(['env', 'check', a], { cwd: proj })
+      expect(r.code).toBe(2)
+      expect(r.out).toContain('.env.dev · .env.local · .env')
+      noLeak(r.out)
+      expect(r.out).not.toMatch(/len=|\bset\b/)
+    }
+  })
+  test('.env.local still checks', () => {
+    fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), 'K=abc\n')
+    expect(run(['env', 'check', '.env.local'], { cwd: proj }).out).toContain('len=3')
+  })
+})
+
 describe('env check keeps presence + length', () => {
-  test('check on the machine store file still prints set len=N', () => {
-    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\nBLANK=\n`)
-    const r = run(['env', 'check', storePath()])
+  test('check on the code folder .env.local prints set len=N / empty', () => {
+    fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    fs.writeFileSync(path.join(proj, 'code', '.env.local'), `APPLE_TEAM_ID='${V_TEAM}'\nBLANK=\n`)
+    const r = run(['env', 'check', '.env.local'], { cwd: proj })
     expect(r.out).toContain(`APPLE_TEAM_ID  set  len=${V_TEAM.length}`)
     expect(r.out).toContain('BLANK  empty')
     for (const v of ALL_VALUES) expect(r.out).not.toContain(v.slice(0, 4))
@@ -929,5 +1039,21 @@ describe('viewer machine-scope section', () => {
     // a page is large prose + script: 8-char windows (4-char ones collide with page words) and no bare-number check
     noLeak(html, 8, false)
     expect(html).not.toMatch(/len=/)
+  })
+
+  test('T-1349: a production-named file is listed by name only — body 「운영 파일 · 열지 않음」, no keys, no open link', () => {
+    seedStore(`APPLE_TEAM_ID='${V_TEAM}'\n`)
+    seedProduct(`LOCAL_KEY_NAME=${V_CODE}\n`)
+    fs.writeFileSync(path.join(proj, 'code', '.env.prod'), `PROD_ONLY_KEY_NAME=${V_SECRET}\n`)
+    const viewer = path.resolve(CORE_ROOT, '..', 'viewer')
+    const out = path.join(sandbox, 'out2.html')
+    execFileSync('node', [path.join(viewer, 'cli.mjs'), '--repo-root', proj, '--out', out], { env: env(), cwd: sandbox, timeout: subprocessTimeout('cli') * 3, stdio: 'pipe' })
+    const html = fs.readFileSync(out, 'utf8')
+    expect(html).toContain('.env.prod')
+    expect(html).toContain('운영 파일 · 열지 않음')
+    expect(html).not.toContain('PROD_ONLY_KEY_NAME')
+    expect(html).not.toMatch(/open-env\?[^"]*file=\.env\.prod/)
+    expect(html).toContain('LOCAL_KEY_NAME')
+    noLeak(html, 8, false)
   })
 })

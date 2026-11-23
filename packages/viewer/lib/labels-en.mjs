@@ -29,6 +29,7 @@ const ENV = {
   copied: 'Path copied',
   sampleKeys: (n) => `sample · ${n} keys`,
   sampleNote: 'Sample files are not counted as set or unset.',
+  prodFile: 'Production file · not opened',
   homeNone: 'No env file in the code folder.',
   machineScope: 'Machine scope',
   machineNoKey: 'No keys',

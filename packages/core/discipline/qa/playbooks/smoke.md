@@ -16,6 +16,11 @@ Three checks, in order. Report what you ran, not what you assume.
 ## 2. Smoke the critical path
 - Run `surfaces[X].smoke`. Driver map: web → playwright · electron → playwright-electron (scripted launch, not a browser MCP) · ios/android → maestro.
 - Mobile smoke needs BOTH the config command AND an in-repo `.maestro/*.yaml` flow; either missing = effectively `smoke: null`.
+- iOS acceptance on a real iPhone → you drive it with `iph` when `prdt doctor`'s iPhone line reads qualifying; it names a missing condition → that condition verbatim in `summary`, iph unused. iph acts on the phone, never host focus/IME: the isolated-environment line below does not route it. Under iph:
+  - Non-production build + test account only; never a production account.
+  - Never tap pay · purchase · order · send · transfer · delete, nor confirm their sheet; flow reaches one → stop before it, row `unverified` naming the button.
+  - Before the first `iph read`/`screenshot`: `iph launch <bundle-id>` (or `iph button home`). Front app neither target nor home → `iph button home`, its content unquoted. Never open or read another app (password manager · authenticator · messages · mail).
+  - `iph type` `ok`/`verified` ≠ entered (Flutter fields): re-read the field value before the next step; empty → `iph key` or on-screen key taps. Element tap with no change (Flutter merged node) → coordinate tap from the screenshot. Every non-`read` command `ServiceNotFound`/`not_sent` → `iph stop`, retry once.
 - `smoke: null` · driver / device missing → habit *Commands come from config* · *Env fail ≠ product fail*.
 - Smoke that moves OS window focus, sends synthesized key events, or switches IME/input sources runs in an isolated environment, never on the host — a host run pollutes the user's live session. Which environment: the machine override; none named → `blocked` (env gap), the host is never the fallback. Everything else here stays local.
 
