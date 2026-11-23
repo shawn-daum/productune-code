@@ -284,9 +284,8 @@ describe.skipIf(!PYTHON3)('T-749 · releases_pending_between — notes for every
 })
 
 // T-1614: the start-time prompt is gone (prdt-update-check-background.test.ts covers the
-// detached check and its cache). The prompt itself lives on in `prdt update`: its number-path
-// edge cases (T-749 / T-749b) are driven through `cmd_update` here.
-describe.skipIf(!PYTHON3)('T-749 · the update prompt (cmd_update, number path: tty shim without a real tty)', () => {
+// detached check and its cache). T-1624: `prdt update` itself no longer prompts — it installs.
+describe.skipIf(!PYTHON3)('T-1624 · cmd_update on a tty never prompts (tty shim without a real tty)', () => {
   const fakeHome = (clone: string): string => {
     const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'))
     fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
@@ -320,47 +319,16 @@ print("AFTER_UPDATE")
     })
   }
 
-  test('a bare Enter (no digit) never confirms anything — it re-prompts, then skip on "2"', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const out = runUpdate(clone, '\n2\n')
-    expect(out).toContain('설치됨 v1.5 → 새 버전 v1.6')
-    expect(out).toContain('1 또는 2 를 입력하세요.')
-    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
-  })
-
-  test('EOF (Ctrl-D) at the prompt → a fresh line, read as skip, nothing installs', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin, ['v1.6', 'v1.5'])
-    const out = runUpdate(clone, '')
-    expect(out).toContain('번호를 고르세요 [1/2]: \n')
-    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
-  })
-
-  test('Ctrl-C at the prompt → one catalog line, no traceback, nothing installs, the call returns', () => {
-    const { origin, clone } = makeRemoteAndClone()
-    advanceOrigin(origin)
-    const before = git(clone, 'rev-parse', 'HEAD').trim()
-    const out = runUpdate(clone, '', `
-def raise_kbi(prompt=""):
-    sys.stdout.write(prompt)
-    raise KeyboardInterrupt()
-builtins.input = raise_kbi
-`)
-    expect(out).not.toContain('Traceback')
-    expect((out.match(/취소했어요/g) || []).length).toBe(1)
-    expect(out).toContain('AFTER_UPDATE')
-    expect(git(clone, 'rev-parse', 'HEAD').trim()).toBe(before)
-    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)
-  })
-
-  test('no gum/fzf on PATH at all → the prompt still renders (T-749 dropped the dependency)', () => {
+  test('T-1624: no gum/fzf on PATH, a stray "2" on stdin → no prompt renders, the update installs', () => {
     const { origin, clone } = makeRemoteAndClone()
     advanceOrigin(origin)
     const emptyBin = fs.mkdtempSync(path.join(tmpRoot, 'nobin-'))
     const out = runUpdate(clone, '2\n', '', { PATH: `${emptyBin}:${process.env.PATH}` })
-    expect(out).toContain('1. update')
-    expect(out).toContain('2. skip')
+    expect(out).toContain('설치됨 v1.5 → 새 버전 v1.6')
+    expect(out).not.toContain('1. update')
+    expect(out).not.toContain('2. skip')
+    expect(out).not.toContain('번호를 고르세요')
+    expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(true)
   })
 
   test('T-1100: piped inside a terminal (stdout pipe, stderr tty) with a known update → one stderr line, state untouched; hook-shaped run silent', () => {
