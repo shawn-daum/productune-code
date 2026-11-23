@@ -411,7 +411,7 @@ print(json.dumps(m._track_whole_rerun_ok(a["cmd"], a["wt"], a.get("explicit", Fa
   })
 
   it('TRACK_RETRY_RULE names both paths', () => {
-    const src = fs.readFileSync(CLI, 'utf8')
+    const src = fs.readFileSync(path.join(path.dirname(CLI), 'prdt_cmd', 'track.py'), 'utf8') // T-1585: track code is a part
     const rule = src.slice(src.indexOf('TRACK_RETRY_RULE = ('), src.indexOf('_RE_ANSI = '))
     expect(rule).toContain('Two paths')
     expect(rule).toContain('whole-suite')

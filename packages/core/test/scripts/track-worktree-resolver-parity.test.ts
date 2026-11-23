@@ -50,6 +50,14 @@ function unbounded(script: string): string {
   if (isLauncher) fs.copyFileSync(script, path.join(dir, 'prdt'))
   copyPrdtParts(path.dirname(script), dir) // T-1585: the body's per-command parts
   fs.writeFileSync(p, src.replaceAll('"tracks"', '"tracks-off"').replaceAll('name == "tracks-off"', 'name == "tracks-off"'), { mode: 0o755 })
+  // T-1585: the parts hold code that used to sit in the body (`prdt track`'s worktree path) — neutralize them too
+  const partsDir = path.join(dir, 'prdt_cmd')
+  if (isLauncher && fs.existsSync(partsDir)) {
+    for (const f of fs.readdirSync(partsDir).filter((n) => n.endsWith('.py'))) {
+      const fp = path.join(partsDir, f)
+      fs.writeFileSync(fp, fs.readFileSync(fp, 'utf8').replaceAll('"tracks"', '"tracks-off"'))
+    }
+  }
   return isLauncher ? path.join(dir, 'prdt') : p
 }
 
