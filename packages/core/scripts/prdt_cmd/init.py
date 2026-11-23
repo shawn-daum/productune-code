@@ -76,21 +76,20 @@ def init_project(root, slug=None, version="v0.1", stage="define", interactive=Tr
         # T-1112: a track worktree is never a project of its own — `prdt init`
         # here (or bare `prdt`'s auto-init) would plant tracks/T-N/.prdt and a
         # ~/.claude.json trust entry for a temporary folder.
-        sys.exit(f"prdt init: {root} is inside a track worktree (tracks/T-NNN) — a track is not a project. "
-                 "Run prdt from the project root instead.")
+        sys.exit(msg(load_messages(), "init.refuse.track", root=root))
     prdt = root / ".prdt"
     if os.path.islink(prdt):
         # T-905: before any read, mkdir or write — a `.prdt` link (to a dir or dangling) is never followed.
-        sys.exit(f"prdt init: {prdt} is a symlink — not followed. Remove the link, then run `prdt init` again.")
+        sys.exit(msg(load_messages(), "init.refuse.symlink", path=prdt))
     if (prdt / "po-state.json").exists():
         # Already initialized — no-op. The code `.gitignore` managed block was
         # retired (PRD §v1.3 설계 결정 2, T-377), so there is nothing to resync here.
         return {"status": "exists", "root": str(root)}
     if os.path.lexists(prdt) and not prdt.is_dir():
-        sys.exit(f"prdt init: {prdt} is a file, not a directory — move or remove it, then run `prdt init` again.")
+        sys.exit(msg(load_messages(), "init.refuse.file", path=prdt))
     slug = slug or root.name
     if interactive and sys.stdin.isatty():
-        slug = input(f"project slug [{slug}]: ").strip() or slug
+        slug = input(msg(load_messages(), "init.prompt.slug", default=slug)).strip() or slug
         version = prompt_version(version)
         ask_user_lang_once()
     prdt.mkdir(exist_ok=True)
@@ -168,10 +167,12 @@ def cmd_init(args):
                        interactive=not (args.yes or args.json))
     if args.json:
         print(json.dumps(res))
-    elif res["status"] == "exists":
-        print(f"already initialized: {res['root']}/.prdt")
+        return
+    m = load_messages()  # T-1521: every human line of `prdt init` comes from prdt-messages.json (ko + en)
+    if res["status"] == "exists":
+        print(msg(m, "init.result.exists", root=res["root"]))
     else:
-        print(f"initialized {res['slug']} · {res['version']} · {res['stage']} at {res['root']}/.prdt")
+        print(msg(m, "init.result.created", slug=res["slug"], version=res["version"],
+                  stage=res["stage"], root=res["root"]))
         if str(res.get("meta_git", "ok")).startswith("skipped: "):
-            print(f"prdt init: 메타 저장소(.prdt/meta.git)는 설정하지 않았어요 — {res['meta_git'][len('skipped: '):]}",
-                  file=sys.stderr)
+            print(msg(m, "init.result.meta_skipped", reason=res["meta_git"][len("skipped: "):]), file=sys.stderr)

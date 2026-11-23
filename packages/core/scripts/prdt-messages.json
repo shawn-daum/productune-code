@@ -92,7 +92,21 @@
     "statusline.persona.designer": "designer",
     "statusline.persona.qa": "QA",
     "statusline.persona.po": "PO",
-    "statusline.persona.user": "user"
+    "statusline.persona.user": "user",
+    "init.refuse.track": "prdt init: 트랙 작업 폴더(tracks/T-NNN) 안이라 프로젝트를 만들지 않았어요: {root} — 프로젝트 루트에서 실행하세요.",
+    "init.refuse.symlink": "prdt init: 심볼릭 링크라서 따라가지 않았어요: {path} — 링크를 지운 뒤 `prdt init`을 다시 실행하세요.",
+    "init.refuse.file": "prdt init: 폴더가 아니라 파일이에요: {path} — 옮기거나 지운 뒤 `prdt init`을 다시 실행하세요.",
+    "init.prompt.slug": "프로젝트 이름(slug) [{default}]: ",
+    "init.version.intro.v01": "첫 버전 — v0.1: 아이디어 검증, 먼저 만들고 출시일은 나중에 정함 (기본값)",
+    "init.version.intro.v1": "          v1:   확실한 아이디어를 출시 계획과 함께 출시",
+    "init.version.option.v01": "v0.1 — 아이디어 검증 (기본값)",
+    "init.version.option.v1": "v1 — 확실한 아이디어를 출시 계획과 함께 출시",
+    "init.version.option.other": "직접 입력 — 버전을 직접 적기",
+    "init.version.header": "첫 버전",
+    "init.version.prompt": "첫 버전 (v0.1 / v1, 또는 직접 입력) [{default}]: ",
+    "init.result.exists": "이미 초기화되어 있어요: {root}/.prdt",
+    "init.result.created": "초기화했어요: {slug} · {version} · {stage} — {root}/.prdt",
+    "init.result.meta_skipped": "prdt init: 메타 저장소(.prdt/meta.git)는 설정하지 않았어요 — {reason}"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -187,6 +201,20 @@
     "statusline.persona.designer": "designer",
     "statusline.persona.qa": "qa",
     "statusline.persona.po": "po",
-    "statusline.persona.user": "user"
+    "statusline.persona.user": "user",
+    "init.refuse.track": "prdt init: {root} is inside a track worktree (tracks/T-NNN) — a track is not a project. Run prdt from the project root instead.",
+    "init.refuse.symlink": "prdt init: {path} is a symlink — not followed. Remove the link, then run `prdt init` again.",
+    "init.refuse.file": "prdt init: {path} is a file, not a directory — move or remove it, then run `prdt init` again.",
+    "init.prompt.slug": "project slug [{default}]: ",
+    "init.version.intro.v01": "first version — v0.1: validating an idea, build first, ship date TBD (default)",
+    "init.version.intro.v1": "                v1:   shipping a solid idea with a launch plan",
+    "init.version.option.v01": "v0.1 — validate an idea (default)",
+    "init.version.option.v1": "v1 — ship a solid idea with a launch plan",
+    "init.version.option.other": "other — type a version manually",
+    "init.version.header": "first version",
+    "init.version.prompt": "first version (v0.1 / v1, or type your own) [{default}]: ",
+    "init.result.exists": "already initialized: {root}/.prdt",
+    "init.result.created": "initialized {slug} · {version} · {stage} at {root}/.prdt",
+    "init.result.meta_skipped": "prdt init: meta repository (.prdt/meta.git) not set up — {reason}"
   }
 }

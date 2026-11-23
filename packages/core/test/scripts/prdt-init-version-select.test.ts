@@ -93,7 +93,8 @@ function pinnedLang(projectDir: string): string {
   const home = path.join(path.dirname(projectDir), 'prdt-home')
   fs.mkdirSync(home, { recursive: true })
   fs.writeFileSync(path.join(home, 'user-lang'), 'ko\n')
-  return `set env(PRDT_HOME) "${home}"`
+  // T-1521: the prompts come from prdt-messages.json; this suite matches their English lines.
+  return `set env(PRDT_HOME) "${home}"\nset env(PRDT_LANG) "en"`
 }
 
 function mkProject(prefix: string): string {

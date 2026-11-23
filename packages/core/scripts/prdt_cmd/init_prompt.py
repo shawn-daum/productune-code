@@ -39,14 +39,15 @@ def select_choice(options, header):
 def prompt_version(default):
     """Interactive first-version prompt (v0.1/v1/custom) — arrow-key select via gum/fzf
     when available, text input() fallback otherwise (T-332)."""
-    print("first version — v0.1: validating an idea, build first, ship date TBD (default)")
-    print("                v1:   shipping a solid idea with a launch plan")
+    m = load_messages()  # T-1521: every line below comes from prdt-messages.json (ko + en)
+    print(msg(m, "init.version.intro.v01"))
+    print(msg(m, "init.version.intro.v1"))
     options = [
-        ("v0.1 — validate an idea (default)", "v0.1"),
-        ("v1 — ship a solid idea with a launch plan", "v1"),
-        ("other — type a version manually", "__other__"),
+        (msg(m, "init.version.option.v01"), "v0.1"),
+        (msg(m, "init.version.option.v1"), "v1"),
+        (msg(m, "init.version.option.other"), "__other__"),
     ]
-    chosen = select_choice(options, "first version")
+    chosen = select_choice(options, msg(m, "init.version.header"))
     if chosen is None or chosen == "__other__":
-        return input(f"first version (v0.1 / v1, or type your own) [{default}]: ").strip() or default
+        return input(msg(m, "init.version.prompt", default=default)).strip() or default
     return chosen

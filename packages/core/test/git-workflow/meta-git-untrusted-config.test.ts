@@ -146,7 +146,7 @@ afterEach(() => {
 // `sub` names the project dir) and `w-home/` (the sibling HOME); adoptInit() swaps this test's
 // fresh W for a clone's `w/`, so HOME = W + '-home' and the LOG / bin- siblings sit in the clone.
 function initEnv(home: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1' }
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), PRDT_META_BACKUP: '0', GIT_CONFIG_NOSYSTEM: '1', PRDT_LANG: 'en' }
   for (const k of Object.keys(env)) if (k.startsWith('GIT_') && k !== 'GIT_CONFIG_NOSYSTEM') delete env[k]
   return env
 }
