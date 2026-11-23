@@ -561,18 +561,26 @@ except ChildProcessError:
 })
 
 describe.skipIf(!PYTHON3)('T-927 · the once-a-day check counts LOCAL days (non-UTC TZ)', () => {
-  /** Evaluate `expr` in scripts/prdt with the process TZ pinned. */
-  function pyTz(tz: string, expr: string): unknown {
+  /** Evaluate each `[tz, expr]` in scripts/prdt with the process TZ pinned to `tz`.
+   * T-1631: runs in the per-test `tmpRoot`, never `os.tmpdir()`: `python3 -c` puts
+   * its cwd on sys.path, so every stdlib import the module makes lists that
+   * directory — the shared TMPDIR holds ~600k entries the suite keeps churning, and
+   * that listing took 15-38 s per process (the 48 s timeouts). One python3 loads the
+   * module once and re-pins TZ per case (`time.tzset()`; the base TZ is UTC, so a
+   * re-pin that did not take fails the KST rows). */
+  function pyTz(cases: Array<[tz: string, expr: string]>): unknown[] {
     const script = `
-import importlib.util, importlib.machinery, json
+import importlib.util, importlib.machinery, json, os, time
 loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
 spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec)
 loader.exec_module(m)
-print(json.dumps(${expr}))
+out = []
+${cases.map(([tz, expr]) => `os.environ["TZ"] = ${JSON.stringify(tz)}; time.tzset(); out.append(${expr})`).join('\n')}
+print(json.dumps(out))
 `
     return JSON.parse(execFileSync('python3', ['-c', script], {
-      encoding: 'utf-8', cwd: os.tmpdir(), timeout: subprocessTimeout('cli'), env: { ...process.env, TZ: tz },
+      encoding: 'utf-8', cwd: tmpRoot, timeout: subprocessTimeout('cli'), env: { ...process.env, TZ: 'UTC' },
     }))
   }
   // 2026-10-10T14:59:59Z = 23:59:59 KST Oct 10 · 15:00:00Z = 00:00:00 KST Oct 11
@@ -581,15 +589,17 @@ print(json.dumps(${expr}))
   const EARLY_UTC = Date.UTC(2026, 9, 10, 1, 0, 0) / 1000 // 10:00 KST Oct 10
 
   test('KST rolls over at 00:00 KST, not 09:00 KST', () => {
-    expect(pyTz('Asia/Seoul', `m._local_day(${BEFORE})`)).toBe('2026-10-10')
-    expect(pyTz('Asia/Seoul', `m._local_day(${AFTER})`)).toBe('2026-10-11')
     // a check consumed at 23:59:59 KST is due again one second later (new local day)
     const st = `{"last_check": "2026-10-10", "last_check_basis": "local"}`
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${st}, None, ${BEFORE})`)).toBe(false)
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${st}, None, ${AFTER})`)).toBe(true)
     // 09:00 KST (00:00 UTC) is NOT a rollover: a check at 10:00 KST blocks 20:00 KST same day
     const eve = Date.UTC(2026, 9, 10, 11, 0, 0) / 1000
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${st}, None, ${eve})`)).toBe(false)
+    expect(pyTz([
+      ['Asia/Seoul', `m._local_day(${BEFORE})`],
+      ['Asia/Seoul', `m._local_day(${AFTER})`],
+      ['Asia/Seoul', `m._update_check_due(${st}, None, ${BEFORE})`],
+      ['Asia/Seoul', `m._update_check_due(${st}, None, ${AFTER})`],
+      ['Asia/Seoul', `m._update_check_due(${st}, None, ${eve})`],
+    ])).toEqual(['2026-10-10', '2026-10-11', false, true, false])
   })
 
   test('a western TZ (America/Los_Angeles) also follows its own midnight', () => {
@@ -597,8 +607,10 @@ print(json.dumps(${expr}))
     const a = Date.UTC(2026, 9, 10, 6, 59, 59) / 1000
     const b = Date.UTC(2026, 9, 10, 7, 0, 0) / 1000
     const st = `{"last_check": "2026-10-09", "last_check_basis": "local"}`
-    expect(pyTz('America/Los_Angeles', `m._update_check_due(${st}, None, ${a})`)).toBe(false)
-    expect(pyTz('America/Los_Angeles', `m._update_check_due(${st}, None, ${b})`)).toBe(true)
+    expect(pyTz([
+      ['America/Los_Angeles', `m._update_check_due(${st}, None, ${a})`],
+      ['America/Los_Angeles', `m._update_check_due(${st}, None, ${b})`],
+    ])).toEqual([false, true])
   })
 
   test('legacy UTC last_check: judged by the state file mtime as a local day (no 2nd prompt, no skipped day)', () => {
@@ -606,12 +618,14 @@ print(json.dumps(${expr}))
     const written = Date.UTC(2026, 9, 10, 15, 30, 0) / 1000
     const legacy = `{"last_check": "2026-10-10"}`
     const laterSameLocalDay = Date.UTC(2026, 9, 10, 16, 0, 0) / 1000 // 01:00 KST Oct 11
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${legacy}, ${written}, ${laterSameLocalDay})`)).toBe(false)
     // written 20:00 KST Oct 10 (11:00Z) → next local day Oct 11 is due, not skipped
     const writtenPrev = Date.UTC(2026, 9, 10, 11, 0, 0) / 1000
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${legacy}, ${writtenPrev}, ${laterSameLocalDay})`)).toBe(true)
-    // no mtime available → plain local-date comparison
-    expect(pyTz('Asia/Seoul', `m._update_check_due(${legacy}, None, ${EARLY_UTC})`)).toBe(false)
+    expect(pyTz([
+      ['Asia/Seoul', `m._update_check_due(${legacy}, ${written}, ${laterSameLocalDay})`],
+      ['Asia/Seoul', `m._update_check_due(${legacy}, ${writtenPrev}, ${laterSameLocalDay})`],
+      // no mtime available → plain local-date comparison
+      ['Asia/Seoul', `m._update_check_due(${legacy}, None, ${EARLY_UTC})`],
+    ])).toEqual([false, true, false])
   })
 
   test('start + check end to end: legacy state written today (mtime) throttles; stale legacy state checks and stamps the local basis', () => {
