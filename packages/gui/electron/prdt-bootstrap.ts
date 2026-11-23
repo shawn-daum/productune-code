@@ -140,6 +140,7 @@ function mirrorComplete(homeDir: string): boolean {
     path.join(prdt, 'bin', 'prdt_safe_fs.py'),
     path.join(prdt, 'bin', 'prdt_lanes.py'),
     path.join(prdt, 'bin', 'prdt_cli.py'),
+    path.join(prdt, 'bin', 'prdt_cmd'),  // T-1585: the CLI body's per-command parts
     path.join(prdt, 'doctrine.md'),
     path.join(prdt, 'discipline'),
     ...HOOK_BASENAMES.map((b) => path.join(prdt, 'hooks', b)),
@@ -173,7 +174,7 @@ export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
 // ── Provision ─────────────────────────────────────────────────────────────────
 
 function payloadValid(payloadRoot: string): boolean {
-  return ['scripts/prdt', 'scripts/prdt-messages.json', 'scripts/statusline-prdt.sh', 'scripts/prdt_safe_fs.py', 'scripts/prdt_lanes.py', 'scripts/prdt_cli.py', 'doctrine.md', 'discipline']
+  return ['scripts/prdt', 'scripts/prdt-messages.json', 'scripts/statusline-prdt.sh', 'scripts/prdt_safe_fs.py', 'scripts/prdt_lanes.py', 'scripts/prdt_cli.py', 'scripts/prdt_cmd', 'doctrine.md', 'discipline']
     .every((rel) => {
       try { return fs.existsSync(path.join(payloadRoot, rel)) } catch { return false }
     })
@@ -226,6 +227,11 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
     // `prdt` + the statusline import; T-1170: the CLI body bin/prdt (a launcher) loads (install.sh parity)
     for (const m of ['prdt_safe_fs.py', 'prdt_lanes.py', 'prdt_cli.py']) {
       fs.copyFileSync(path.join(payloadRoot, 'scripts', m), path.join(prdtHome, 'bin', m))
+    }
+    // T-1585: the per-command parts the CLI body executes (install.sh parity: *.py into bin/prdt_cmd/)
+    fs.mkdirSync(path.join(prdtHome, 'bin', 'prdt_cmd'), { recursive: true })
+    for (const f of fs.readdirSync(path.join(payloadRoot, 'scripts', 'prdt_cmd')).filter((n) => n.endsWith('.py'))) {
+      fs.copyFileSync(path.join(payloadRoot, 'scripts', 'prdt_cmd', f), path.join(prdtHome, 'bin', 'prdt_cmd', f))
     }
 
     // T-1191: prdt:// URL scheme (install.sh §1a parity) — best-effort: a payload without it, a

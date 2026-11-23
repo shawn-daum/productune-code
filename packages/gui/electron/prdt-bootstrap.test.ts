@@ -69,6 +69,7 @@ function seedCompleteMirror(homeDir: string): void {
   fs.writeFileSync(path.join(prdt, 'bin', 'prdt_safe_fs.py'), '# helper\n')
   fs.writeFileSync(path.join(prdt, 'bin', 'prdt_lanes.py'), '# lanes\n')
   fs.writeFileSync(path.join(prdt, 'bin', 'prdt_cli.py'), '# cli body\n')
+  fs.mkdirSync(path.join(prdt, 'bin', 'prdt_cmd'), { recursive: true })
   for (const b of hookManifest.basenames) {
     fs.writeFileSync(path.join(prdt, 'hooks', b), '#!/bin/bash\n', { mode: 0o755 })
   }

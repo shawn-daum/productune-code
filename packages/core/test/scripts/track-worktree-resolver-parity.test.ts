@@ -18,6 +18,7 @@ import os from 'os'
 import path from 'path'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
+import { copyPrdtParts } from '../helpers/copy-prdt'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -47,6 +48,7 @@ function unbounded(script: string): string {
   const safeFs = path.join(path.dirname(script), 'prdt_safe_fs.py') // T-1134
   if (fs.existsSync(safeFs)) fs.copyFileSync(safeFs, path.join(dir, 'prdt_safe_fs.py'))
   if (isLauncher) fs.copyFileSync(script, path.join(dir, 'prdt'))
+  copyPrdtParts(path.dirname(script), dir) // T-1585: the body's per-command parts
   fs.writeFileSync(p, src.replaceAll('"tracks"', '"tracks-off"').replaceAll('name == "tracks-off"', 'name == "tracks-off"'), { mode: 0o755 })
   return isLauncher ? path.join(dir, 'prdt') : p
 }

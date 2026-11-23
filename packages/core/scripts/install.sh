@@ -256,6 +256,9 @@ cp "$ROOT/scripts/prdt-messages.json" "$PRDT_HOME/bin/prdt-messages.json"
 cp "$ROOT/scripts/prdt_lanes.py" "$PRDT_HOME/bin/prdt_lanes.py"
 # T-1170: bin/prdt is a launcher; the CLI body it loads (bytecode-cached) always sits beside it.
 cp "$ROOT/scripts/prdt_cli.py" "$PRDT_HOME/bin/prdt_cli.py"
+# T-1585: the per-command parts the CLI body executes (prdt_cmd/*.py) sit in bin/prdt_cmd/ beside it.
+mkdir -p "$PRDT_HOME/bin/prdt_cmd"
+cp "$ROOT/scripts/prdt_cmd/"*.py "$PRDT_HOME/bin/prdt_cmd/"
 cp "$ROOT/scripts/statusline-prdt.sh" "$PRDT_HOME/bin/statusline-prdt.sh"
 # T-906: the shared symlink-safe walk/writers the statusline, prdt-auto-open.sh's
 # regen worker and the post-dispatch / return-check appends import; always
