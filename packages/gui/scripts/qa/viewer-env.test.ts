@@ -122,11 +122,11 @@ describe('collectEnv', () => {
   })
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }))
 
-  it('T-1349 D: reads only .env.dev · .env.local · .env — .env.example and .envrc are neither read nor listed', () => {
+  it('T-1349 D + T-1629: reads .env.dev · .env.local · .env and the .env.example sample (real first, sample last; a sample-only key counts as empty in the real file); .envrc is neither read nor listed', () => {
     const env = collectEnv(dir, 'code')
     expect(env.dir).toBe('code')
-    expect(env.files.map((f: { name: string; sample: boolean }) => [f.name, f.sample])).toEqual([['.env.local', false]])
-    expect(env.files[0].keys).toEqual([{ name: 'DB_URL', set: true }, { name: 'TOKEN', set: false }])
+    expect(env.files.map((f: { name: string; sample: boolean }) => [f.name, f.sample])).toEqual([['.env.local', false], ['.env.example', true]])
+    expect(env.files[0].keys).toEqual([{ name: 'DB_URL', set: true }, { name: 'TOKEN', set: false }, { name: 'ONLY_SAMPLE', set: false }])
     expect(JSON.stringify(env)).not.toContain(SENTINEL)
   })
 
@@ -175,26 +175,29 @@ describe('env item + Home env block — several lines', () => {
     expect(side).toMatch(/data-group-select="decision"[^>]*>[\s\S]*?<\/button>\s*<button[^>]*data-group-select="env"[^>]*>[\s\S]*?<\/button>\s*<button[^>]*data-group-select="glossary"/)
   })
 
-  it('env sidebar: a group per product, one item per file (T-1349 D: fixed names only — no .env.example), counted by keys; no progress card', () => {
+  it('env sidebar: a group per product, one item per file (samples included, counted by keys); no progress card', () => {
     const side = envStore().split('<nav class="sidebar">')[1].split('</nav>')[0]
     expect(side).not.toContain('class="sp"')
-    expect(side).toMatch(/<div class="ls-h"><b>ntf-pm v2\.2<\/b>[\s\S]*?data-group-select="none"[\s\S]*?<div class="ls-h"><b>ntf-archive v1\.2<\/b>[\s\S]*?data-group-select="ntf-archive\/\.env\.local"[^>]*><span>\.env\.local<\/span><span class="nav-item-count">3<\/span><\/button>/)
-    expect(side).not.toContain('.env.example')
+    expect(side).toMatch(/<div class="ls-h"><b>ntf-pm v2\.2<\/b>[\s\S]*?data-group-select="none"[\s\S]*?<div class="ls-h"><b>ntf-archive v1\.2<\/b>[\s\S]*?data-group-select="ntf-archive\/\.env\.local"[^>]*><span>\.env\.local<\/span><span class="nav-item-count">4<\/span><\/button>\s*<button[^>]*data-group-select="ntf-archive\/\.env\.example"[^>]*><span>\.env\.example · 견본<\/span><span class="nav-item-count">4<\/span>/)
   })
 
   it('env pane: every file card shows its key names by default (samples too) — no eye toggle, no value, length or edit control', () => {
-    const pane = envPane('ntf-archive/.env.local')
+    const pane = envPane('ntf-archive/.env.local') + envPane('ntf-archive/.env.example')
     expect(pane).toContain('<b>.env.local</b><span class="env-dir">../ntf-archive/code</span>')
     expect(pane).toContain('<div class="erow"><code>POSTGRES_URL</code><span class="est on">설정됨</span></div>')
     expect(pane).toContain('<div class="erow"><code>CRON_SECRET</code><span class="est off">비어 있음</span></div>')
     expect(pane).toContain('키 이름과 설정 여부만 보여요. 값은 이 화면에 없어요.')
     const cards = pane.split('<div class="dash-card env-card">').slice(1)
-    expect(cards).toHaveLength(1)
+    expect(cards).toHaveLength(2)
     for (const c of cards) {
       expect(c).toContain('<div class="erows">')
       expect(c).not.toContain('hidden')
       expect(c).not.toContain('data-env-eye')
     }
+    // the sample card: key names, no set / empty count
+    expect(cards[1]).toContain('<b>.env.example</b><span class="env-dir">견본 · 4개 키</span>')
+    expect(cards[1]).toContain('견본 파일은 설정 여부를 세지 않아요.')
+    expect(cards[1]).toContain('<div class="erow"><code>PM_INGEST_SECRET</code></div>')
     expect(pane).not.toMatch(/len=|<input|<textarea|contenteditable/i)
     expect(html).not.toContain('data-env-eye')
   })
@@ -203,9 +206,10 @@ describe('env item + Home env block — several lines', () => {
     const realRoot = fs.realpathSync(root)
     const realFile = path.join(fs.realpathSync(path.join(base, 'ntf-archive/code')), '.env.local')
     const noCode = render({ ...data, editors: { vscode: false } })
-    const cards = [envPane('ntf-archive/.env.local', noCode)]
+    const cards = [envPane('ntf-archive/.env.local', noCode), envPane('ntf-archive/.env.example', noCode)]
     const q = (file: string) => `prdt://open-env?root=${encodeURIComponent(realRoot)}&amp;line=ntf-archive&amp;file=${encodeURIComponent(file)}`
     expect(cards[0]).toContain(`<a class="env-act" href="${q('.env.local')}">텍스트 편집기로 열기</a>`)
+    expect(cards[1]).toContain(`<a class="env-act" href="${q('.env.example')}">텍스트 편집기로 열기</a>`)
     expect(cards[0]).toContain(`<button type="button" class="env-act" data-env-copy="${realFile}" data-label-done="경로를 복사했어요">경로 복사</button>`)
     // VS Code: the button follows data.editors.vscode
     expect(noCode).not.toContain('vscode://')

@@ -62,8 +62,7 @@ afterAll(() => fs.rmSync(base, { recursive: true, force: true }))
 describe('prdt_open_url.py — resolves only an env file in a prdt project code folder', () => {
   test('home code folder and a line code folder', () => {
     expect(check(link({ root, file: '.env.local' }))).toMatchObject({ code: 0, out: path.join(root, 'code', '.env.local') })
-    // T-1349 (D): only the fixed names open — a sample (.env.example) is no longer an env file prdt reads
-    expect(check(link({ root, file: '.env.example' })).code).toBe(1)
+    expect(check(link({ root, file: '.env.example' })).out).toBe(path.join(root, 'code', '.env.example'))
     expect(check(link({ root, line: 'inner', file: '.env' })).out).toBe(path.join(root, 'sub', 'code', '.env'))
   })
 

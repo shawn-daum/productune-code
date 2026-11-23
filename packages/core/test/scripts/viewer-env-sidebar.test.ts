@@ -80,6 +80,7 @@ describe.skipIf(!HAS_DEPS)('viewer env screen — sidebar per file (T-1227)', ()
     expect(items(sec).map((i) => [i.label, i.count])).toEqual([
       ['env 파일 없음', undefined],
       ['.env.local', '2'],
+      ['.env.example · 견본', '2'],
       ['.env', '2'],
     ])
   })
@@ -89,9 +90,9 @@ describe.skipIf(!HAS_DEPS)('viewer env screen — sidebar per file (T-1227)', ()
     const keys = items(sec).map((i) => i.key)
     const local = pane(sec, keys[1])
     expect(local).toContain('<b>.env.local</b>')
-    expect(local).not.toContain('.env.example') // T-1349 (D): samples are not listed
+    expect(local).not.toContain('<b>.env.example</b>')
     expect(local).not.toContain('<b>.env</b>')
-    const machine = pane(sec, keys[2])
+    const machine = pane(sec, keys[3])
     expect(machine).toContain('<b>.env</b>')
     expect(machine).toContain('~/.prdt/env')
     expect(machine).not.toContain('.env.local')

@@ -219,9 +219,18 @@ describe('prdt_open_url.py — production names refused, any case, and by resolv
   test('.env.local still resolves', () => {
     expect(check('.env.local')).toMatchObject({ code: 0, out: path.join(root, 'code', '.env.local') })
   })
-  test.each(['.env.example', '.env.staging', '.env.test'])('D: %s is not one of the fixed names → refused', (f) => {
+  test.each(['.env.staging', '.env.test', '.env.example.local'])('D: %s is not one of the fixed names → refused', (f) => {
     fs.writeFileSync(path.join(root, 'code', f), 'A=1\n')
     expect(check(f)).toMatchObject({ code: 1, out: '' })
+  })
+  test('T-1629: the .env.example sample resolves through the same pinned walk (the viewer sample card link)', () => {
+    fs.writeFileSync(path.join(root, 'code', '.env.example'), 'A=\n')
+    expect(check('.env.example')).toMatchObject({ code: 0, out: path.join(root, 'code', '.env.example') })
+  })
+  test('T-1629: a symlinked .env.example (to an ordinary file) is refused', () => {
+    fs.writeFileSync(path.join(root, 'code', 'tmpl'), 'A=\n')
+    fs.symlinkSync(path.join(root, 'code', 'tmpl'), path.join(root, 'code', '.env.example'))
+    expect(check('.env.example')).toMatchObject({ code: 1, out: '' })
   })
   test('D: a symlinked .env.dev (to an ordinary file) is refused', () => {
     fs.symlinkSync(path.join(root, 'code', '.env.local'), path.join(root, 'code', '.env.dev'))
@@ -398,13 +407,29 @@ describe('qa2 — viewer collectEnv decides on the opened file', () => {
     expect(r.files.find((f: any) => f.name === '.env.local').keys).toEqual([{ name: NEUTRAL_KEY, set: true }])
     expect(r.files.find((f: any) => f.name === '.env.dev')).toBeUndefined()
   })
-  test('D: only .env.dev · .env.local · .env are read; .env.example · .env.staging are neither read nor listed', () => {
+  test('D + T-1629: .env.dev · .env.local · .env and the .env.example sample are read; .env.staging is neither read nor listed', () => {
     fs.writeFileSync(path.join(code, '.env'), 'A=1\n')
-    fs.writeFileSync(path.join(code, '.env.example'), `${PROD_KEY}=\n`)
+    fs.writeFileSync(path.join(code, '.env.example'), `${NEUTRAL_KEY}=\n`)
     fs.writeFileSync(path.join(code, '.env.staging'), `${PROD_KEY}=x\n`)
     const r = collectEnv(sandbox, 'code')
-    expect(r.files.map((f: any) => f.name)).toEqual(['.env'])
+    expect(r.files.map((f: any) => [f.name, f.sample])).toEqual([['.env', false], ['.env.example', true]])
+    expect(r.files[1].keys).toEqual([{ name: NEUTRAL_KEY, set: false }])
     noProd(r)
+  })
+  test('T-1629: a symlinked .env.example is neither read nor listed; readEnvFixed names the reason', () => {
+    fs.writeFileSync(path.join(code, 'tmpl'), `${PROD_KEY}=\n`)
+    fs.symlinkSync(path.join(code, 'tmpl'), path.join(code, '.env.example'))
+    const r = collectEnv(sandbox, 'code')
+    expect(r.files.find((f: any) => f.name === '.env.example')).toBeUndefined()
+    noProd(r)
+    expect(readEnvFixed(sandbox, 'code', '.env.example')).toEqual({ refused: 'symlink' })
+  })
+  test('T-1629: a hard link .env.example → .env.prod: name only, no keys', () => {
+    fs.writeFileSync(path.join(code, '.env.prod'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.linkSync(path.join(code, '.env.prod'), path.join(code, '.env.example'))
+    const r = collectEnv(sandbox, 'code')
+    noProd(r)
+    expect(r.files.find((f: any) => f.name === '.env.example')).toMatchObject({ prod: true, keys: [] })
   })
   test('D: a code folder that is a symlink lists nothing', () => {
     const vault = path.join(sandbox, 'vault')
