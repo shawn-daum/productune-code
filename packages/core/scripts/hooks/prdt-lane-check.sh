@@ -91,7 +91,7 @@ exit 0
 # body out of bash's parser, so `bash -n` still reads this file end to end.
 : <<'PYEOF'
 # ---- python ----
-import hashlib, json, os, re, signal, sys, unicodedata
+import hashlib, json, os, re, signal, sys, time, unicodedata
 
 # WORDING: designer inject-edit (T-1272; shortened T-1390, T-1425 = A; T-1607: "idle lane", the 자투리 lane too).
 # %s = the idle lanes with their ready ids ("레인1: T-1270, T-1271 · 자투리: T-1268 (file overlap with T-1250)").
@@ -346,6 +346,21 @@ def reported_this_turn(ev, turn):
     return [k for k in sent if isinstance(k, str)] if isinstance(sent, list) else []
 
 
+def prune_turn_files(d, keep_s=30 * 86400):
+    """T-1445 B3: drop per-session turn records not touched for 30 days (the inbox-seen rule). Never raises."""
+    try:
+        now = time.time()
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            try:
+                if os.path.isfile(fp) and now - os.stat(fp).st_mtime > keep_s:
+                    os.unlink(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def mark_reported(ev, turn, sent):
     p = turn_state_path(ev)
     try:
@@ -354,6 +369,7 @@ def mark_reported(ev, turn, sent):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"turn": turn, "sent": sent}, f)
         os.replace(tmp, p)
+        prune_turn_files(os.path.dirname(p))
     except OSError:
         pass
 

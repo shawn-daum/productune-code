@@ -1196,6 +1196,21 @@ def turn_key(ev):
     return None
 
 
+def prune_turn_files(d, keep_s=30 * 86400):
+    """T-1445 B3: drop per-session turn records not touched for 30 days (the inbox-seen rule). Never raises."""
+    try:
+        now = time.time()
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            try:
+                if os.path.isfile(fp) and now - os.stat(fp).st_mtime > keep_s:
+                    os.unlink(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def unreported(ev, keys):
     """T-1389: the keys not yet reported this turn, recorded as reported now.
     No turn known → every key (nothing to dedupe against)."""
@@ -1221,6 +1236,7 @@ def unreported(ev, keys):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"turn": turn, "sent": sent + new}, f)
             os.replace(tmp, p)
+            prune_turn_files(d)
         except OSError:
             pass
     return new
