@@ -336,6 +336,21 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
     expect(logOf(env)).toMatch(/judge=ok asks=1 tries=1 ms=\d+/)
   })
 
+  test('T-1445 B1 — the same input is judged once: a second Stop reuses the answer (own home: the cache is per PRDT_HOME); changed text is judged again', () => {
+    const env = fresh({ QC_FAKE_ASKS: '3' })
+    const { root, proj } = makeProject(ST)
+    const stopOn = (text: string) => runHook({
+      hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+      cwd: proj, transcript_path: writeTranscript(root, text), last_assistant_message: text,
+    }, env)
+    stopOn(ASK)
+    stopOn(ASK)
+    expect(calls(env)).toBe(1)
+    expect(logOf(env)).toMatch(/judge=cache asks=1 ms=\d+/)
+    stopOn(ASK + ' 부탁해요.')
+    expect(calls(env)).toBe(2)
+  })
+
   test('T-1465 — the judge prompt keeps the proceed-confirm / consent boundary and the cited-decision rule', () => {
     const env = fresh({ QC_FAKE_ASKS: '3' })
     stop(ST, ASK, {}, {}, env)
@@ -433,8 +448,8 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
 
   test('an empty line the judge names is never an ask line', () => {
     const reply = waiting([...ITEMS, '', '- T-204 라, A 로 할까요?'])
-    expect(stop(D4, reply, {}, {}, J([2, 3, 4, 5])).out).toBe('')                         // 3 ids + an empty line
-    expect(stop(D4, reply, {}, {}, J([3, 4, 5, 7])).out).toContain(BATCH)                 // the 4th ask is a real line
+    expect(stop(D4, reply, {}, {}, J([2, 3, 4, 5], fresh())).out).toBe('')                // 3 ids + an empty line
+    expect(stop(D4, reply, {}, {}, J([3, 4, 5, 7], fresh())).out).toContain(BATCH)        // the 4th ask is a real line
   })
 
   test('judged lines out of range are ignored; none left → silent', () => {

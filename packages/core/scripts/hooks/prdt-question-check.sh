@@ -757,6 +757,51 @@ def _judge_once(cmd, env, text, timeout, cwd):
     return (nums, reasks), None, r.returncode
 
 
+JUDGE_CACHE_TTL_S = 86400
+
+
+def _judge_cache_dir():
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    return os.path.join(home, "run", "question-check", "judged")
+
+
+def judge_cache_get(key):
+    """(nums, reasks) a judge call answered for this exact input within a day, else None."""
+    p = os.path.join(_judge_cache_dir(), key + ".json")
+    try:
+        if time.time() - os.stat(p).st_mtime > JUDGE_CACHE_TTL_S:
+            return None
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        nums = [n for n in d["nums"] if isinstance(n, int)]
+        reasks = [(n, k) for n, k in d["reasks"] if isinstance(n, int) and isinstance(k, str)]
+        return nums, reasks
+    except Exception:
+        return None
+
+
+def judge_cache_put(key, nums, reasks):
+    """Keep a successful answer; drop cached answers older than the TTL. Never raises."""
+    d = _judge_cache_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+        now = time.time()
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            try:
+                if now - os.stat(fp).st_mtime > JUDGE_CACHE_TTL_S:
+                    os.unlink(fp)
+            except OSError:
+                pass
+        p = os.path.join(d, key + ".json")
+        tmp = "%s.tmp%d" % (p, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"nums": list(nums), "reasks": [list(r) for r in reasks]}, f)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
 def judge_asks(lines, briefs=None):
     """(0-based indexes of the lines the model judges asks, [(0-based line, id)]
     of the asks it judges re-asks of a decision in `briefs`); None when the
@@ -776,6 +821,17 @@ def judge_asks(lines, briefs=None):
     text = judge_input(lines, briefs)
     t0 = time.monotonic()
     ms = lambda: int((time.monotonic() - t0) * 1000)
+    # T-1445 B1: the same numbered text + records + prompt got the same answer — a draft
+    # checked on PostToolUse and then sent unchanged is not judged again at Stop.
+    ckey = hashlib.sha256("\0".join((JUDGE_MODEL, JUDGE_SYSTEM_PROMPT, JUDGE_SCHEMA, text)).encode("utf-8")).hexdigest()[:32]
+    hit = judge_cache_get(ckey)
+    if hit is not None:
+        nums, reasks = hit
+        idx = sorted({n - 1 for n in nums if 1 <= n <= len(lines)})
+        briefs = briefs or {}
+        re_idx = sorted({(n - 1, k) for n, k in reasks if 1 <= n <= len(lines) and k in briefs})
+        judge_log("judge=cache asks=%d ms=%d" % (len(idx), ms()))
+        return idx, re_idx
     try:
         cwd = tempfile.mkdtemp(prefix="prdt-qc-judge-")
     except OSError as e:
@@ -796,6 +852,7 @@ def judge_asks(lines, briefs=None):
         judge_log("judge=fail reason=%s exit=%s tries=%d ms=%d" % (why, rc, tries, ms()))
         return None
     nums, reasks = got
+    judge_cache_put(ckey, nums, reasks)
     idx = sorted({n - 1 for n in nums if 1 <= n <= len(lines)})
     briefs = briefs or {}
     re_idx = sorted({(n - 1, k) for n, k in reasks if 1 <= n <= len(lines) and k in briefs})
