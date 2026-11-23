@@ -36,6 +36,7 @@ import { naturalizeCommit } from '../../src/history/naturalize'
 import { buildAutosaveMessage } from '../../src/git-workflow/autosave'
 import { networkAlias } from '../helpers/network-remote'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtSource } from '../helpers/copy-prdt'
 
 let projectDir: string
 
@@ -168,10 +169,8 @@ test('.return-flags.json is in BOTH exclude defaults, not one side (T-513)', () 
   // ongoing drift check for everything else in the two lists.
   expect(DEFAULT_META_EXCLUDE).toContain('.return-flags.json')
 
-  const cliSrc = fs.readFileSync(
-    path.resolve(__dirname, '..', '..', 'scripts', 'prdt_cli.py'),  // T-1170: the CLI body
-    'utf-8',
-  )
+  // T-1585: the body with its prdt_cmd parts inlined (META_EXCLUDE_DEFAULT sits in a part)
+  const cliSrc = prdtSource(path.resolve(__dirname, '..', '..', 'scripts', 'prdt_cli.py'))
   const m = /META_EXCLUDE_DEFAULT\s*=\s*\[([^\]]*)\]/.exec(cliSrc)
   expect(m).not.toBeNull()
   const pyExclude = m![1].split(',').map((x) => x.trim().replace(/^["']|["']$/g, '')).filter(Boolean)
