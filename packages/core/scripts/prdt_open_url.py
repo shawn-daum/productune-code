@@ -19,7 +19,8 @@ homeEnvDir · lineEnvDir). Opened only when ALL hold:
     generator) — a planted dir with a po-state.json is not a project here;
   - the name is not a production env file, any case (T-1349, is_prod_env_name);
   - file is exactly one of ENV_NAMES (`.env.dev` · `.env.local` · `.env`,
-    T-1349 direction D) — no other name, no separator;
+    T-1349 direction D) or the SAMPLE_NAMES sample `.env.example` (T-1629, the
+    viewer's sample card) — no other name, no separator;
   - the code folder is walked from `/` one part at a time with
     openat(O_DIRECTORY|O_NOFOLLOW) — a symlink at any part is refused — and the
     file is opened in that pinned folder fd with O_NOFOLLOW (`identify`): a
@@ -45,6 +46,8 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 ENV_NAMES = (".env.dev", ".env.local", ".env")  # T-1349 (D): twin of prdt_cli.ENV_NAMES
+SAMPLE_NAMES = (".env.example",)  # T-1629: the viewer's sample card link; twin of env-status.mjs SAMPLE_NAMES
+OPEN_NAMES = ENV_NAMES + SAMPLE_NAMES
 LINE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 LOG_CAP = 256 * 1024
 
@@ -241,8 +244,8 @@ def resolve(url):
         raise Refused("bad line name")
     if is_prod_env_name(name):
         raise Refused("production env files are not opened")  # T-1349: any case, before the name check
-    if name not in ENV_NAMES:
-        raise Refused("file is not one of " + " · ".join(ENV_NAMES))
+    if name not in OPEN_NAMES:
+        raise Refused("file is not one of " + " · ".join(OPEN_NAMES))
     cfg = {}
     cfg_path = os.path.join(root, ".prdt", "config.json")
     if _regular(cfg_path):

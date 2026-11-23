@@ -170,8 +170,10 @@ function decision(payload: unknown): { deny?: string } {
 const FIXED_DENY_MSG =
   '[prdt secret guard] Denied: this call would print the contents of a credential file ' +
   '(.env / .env.* / *.pem / *.key / credentials.json / *.p12) onto the screen and into the ' +
-  'session record (T-677). Check a key without seeing it: `prdt env check <file> [KEY]` — ' +
-  'presence and length only. Load it for a command: `set -a; . <file>; set +a; <cmd>`. ' +
+  'session record (T-677). Check a key without seeing it: ' +
+  '`prdt env check <.env.dev|.env.local|.env> [KEY]` (name, not path) — ' +
+  'presence and length only; machine store ~/.prdt/env/.env: `prdt env ls`. ' +
+  'Load it for a command: `set -a; . <file>; set +a; <cmd>`. ' +
   'Writing, ls/stat/test -f, grep -q/-l/-c are never denied.'
 
 function expectDeny(payload: unknown, sourceText: string) {

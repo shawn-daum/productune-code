@@ -193,6 +193,9 @@ function readEnvKeys(file, opts) {
 
 /** T-1349 (direction D): the ONLY env files prdt reads — these fixed names, directly in a code folder. Twin of prdt_cli.ENV_NAMES · prdt_open_url.ENV_NAMES. */
 export const ENV_NAMES = ['.env.dev', '.env.local', '.env']
+/** T-1629: the sample (non-secret key template) the viewer also reads — one fixed name, the same pinned read. Viewer card + its open link only; `prdt env check` stays at ENV_NAMES. Twin of prdt_open_url.SAMPLE_NAMES. */
+export const SAMPLE_NAMES = ['.env.example']
+const VIEWER_NAMES = [...ENV_NAMES, ...SAMPLE_NAMES]
 
 const C = fs.constants
 
@@ -274,7 +277,7 @@ function openFolder(parts, scanFrom) {
 }
 
 /**
- * T-1349 (D): read `name` (one of ENV_NAMES) in the pinned folder — twin of
+ * T-1349 (D): read `name` (one of ENV_NAMES, or a SAMPLE_NAMES sample — T-1629) in the pinned folder — twin of
  * prdt_cli._env_read_fixed: opened O_NOFOLLOW inside the held folder (a symlink →
  * 'symlink'), then on the fd: a regular file ('notreg'), st_nlink === 1 ('link'),
  * (dev, ino) no prod-named entry's or its target's in the walked folders ('prod');
@@ -284,7 +287,7 @@ function openFolder(parts, scanFrom) {
  * @returns {{ buf: Buffer } | { refused: string } | null} null = absent / unreadable
  */
 function readHeld(dfd, ids, name) {
-  if (!ENV_NAMES.includes(name)) return { refused: 'name' }
+  if (!VIEWER_NAMES.includes(name)) return { refused: 'name' }
   let fd
   try {
     fd = fs.openSync(`${heldDir(dfd)}/${name}`, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK)
@@ -398,12 +401,14 @@ export function lineEnvDir(cfg, line) {
 }
 
 /**
- * The env files at the top of one code folder. T-1349 (D): only ENV_NAMES are
+ * The env files at the top of one code folder, real files first then the
+ * sample. T-1349 (D): only ENV_NAMES and the SAMPLE_NAMES sample (T-1629) are
  * read, each through the pinned folder (`readEnvFixed`'s walk, one folder fd for
- * all three); a production-named entry is listed by name only (never opened);
- * every other name — `.env.example`, `.env.staging`, a symlinked `.env.local` —
- * is neither read nor listed. A folder whose path holds a symlink or a prod name
- * lists nothing.
+ * all); a production-named entry is listed by name only (never opened); every
+ * other name — `.env.staging`, a symlinked `.env.local` or `.env.example` — is
+ * neither read nor listed. A folder whose path holds a symlink or a prod name
+ * lists nothing. A real file's list also carries, as empty, every sample key it
+ * lacks (screen set: 「견본에만 있는 키도 비어 있음」).
  * @param {string} repoRoot
  * @param {string | null} rel code folder relative to repoRoot
  * @returns {{ dir: string | null, absDir?: string | null, files: Array<{ name: string, sample: boolean, prod?: boolean, keys: Array<{ name: string, set: boolean }> }> }}
@@ -426,7 +431,7 @@ export function collectEnv(repoRoot, rel) {
     } catch {}
     for (const name of names.slice().sort()) {
       if (ENV_FILE_RE.test(name) && isProdEnvFile(name)) files.push({ name, sample: false, prod: true, keys: [] }) // name only
-      if (!ENV_NAMES.includes(name)) continue
+      if (!VIEWER_NAMES.includes(name)) continue
       const r = readHeld(held.fd, held.ids, name)
       if (!r) continue
       if (r.refused) {
@@ -434,7 +439,7 @@ export function collectEnv(repoRoot, rel) {
         continue
       }
       try {
-        files.push({ name, sample: false, keys: envKeyStatus(r.buf) })
+        files.push({ name, sample: SAMPLE_NAMES.includes(name), keys: envKeyStatus(r.buf) })
       } finally {
         r.buf.fill(0)
       }
@@ -442,8 +447,15 @@ export function collectEnv(repoRoot, rel) {
   } finally {
     fs.closeSync(held.fd)
   }
+  const sampleKeys = []
+  for (const f of files) if (f.sample) for (const k of f.keys) if (!sampleKeys.includes(k.name)) sampleKeys.push(k.name)
+  for (const f of files) {
+    if (f.sample || f.prod) continue
+    const own = new Set(f.keys.map((k) => k.name))
+    for (const k of sampleKeys) if (!own.has(k)) f.keys.push({ name: k, set: false })
+  }
   // T-1191: the real folder, for the page's 경로 복사 · VS Code link (a path, never a value).
-  return { dir: rel, absDir: fp.abs, files }
+  return { dir: rel, absDir: fp.abs, files: [...files.filter((f) => !f.sample), ...files.filter((f) => f.sample)] }
 }
 
 /** T-1191: where VS Code is looked for — the two places a macOS app install lands. */
