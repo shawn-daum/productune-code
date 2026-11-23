@@ -21734,9 +21734,33 @@ def iphone_doctor_line(rec):
     return f"iPhone: {v} — {who} — {hand}"
 
 
-def iphone_machine_line():
-    """Probe, write the per-machine record under tooling-owned run/, return the doctor line."""
+def project_has_ios_target(root):
+    """True when the project holds an iOS app target: an `ios/` folder (a Flutter project's included)
+    or an `*.xcodeproj`, at the project root, its code root, or one folder below either."""
+    try:
+        bases = {Path(root)}
+        try:
+            bases.add(Path(code_root(root)))
+        except Exception:
+            pass
+        skip = {"node_modules", ".git", "tracks", "Pods", "build"}
+        for b in list(bases):
+            if not b.is_dir():
+                continue
+            for d in [b] + [c for c in sorted(b.iterdir()) if c.is_dir() and c.name not in skip and not c.name.startswith(".")]:
+                if (d / "ios").is_dir() or any(d.glob("*.xcodeproj")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def iphone_machine_line(root=None):
+    """Probe, write the per-machine record under tooling-owned run/, return the doctor line —
+    or None when it is irrelevant: iph not installed AND the project has no iOS app target."""
     rec = iphone_probe()
+    if not rec.get("iph_installed") and not (root is not None and project_has_ios_target(root)):
+        return None
     rec["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         home = prdt_home()
@@ -22249,7 +22273,9 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
-    print(iphone_machine_line())   # T-1620: informational, never counted in violations
+    iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
+    if iph_line:
+        print("doctor: " + iph_line)   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
     print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")

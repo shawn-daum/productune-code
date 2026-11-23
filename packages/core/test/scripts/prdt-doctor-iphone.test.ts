@@ -37,6 +37,8 @@ let results: Record<string, { line: string; record: any; calls: string[] }>
 beforeAll(() => {
   sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-iphone-'))
   const spec: any[] = []
+  const iosRoot = path.join(sandbox, 'iosproj')
+  fs.mkdirSync(path.join(iosRoot, 'ios'), { recursive: true })
   for (const c of cases) {
     const bin = path.join(sandbox, c.name.replace(/\W/g, '_'), 'bin')
     fs.mkdirSync(bin, { recursive: true })
@@ -49,7 +51,17 @@ beforeAll(() => {
         `#!/bin/sh\necho "$1" >> '${log}'\ncase "$1" in devices) echo '${c.iph}';; apps) ${apps};; *) echo '{"ok":false}'; exit 1;; esac\n`,
         { mode: 0o755 })
     }
-    spec.push({ name: c.name, bin, log, home: path.join(bin, '..', 'home') })
+    spec.push({ name: c.name, bin, log, home: path.join(bin, '..', 'home'), root: iosRoot })
+  }
+  // relevance rule: iph absent -> the line prints only for a project with an iOS app target
+  const rel: Record<string, string[]> = { empty: [], ios_dir: ['ios/'], xcodeproj: ['App.xcodeproj/'], nested_ios: ['app/ios/'] }
+  for (const [name, entries] of Object.entries(rel)) {
+    const root = path.join(sandbox, 'rel_' + name, 'proj')
+    fs.mkdirSync(root, { recursive: true })
+    for (const e of entries) fs.mkdirSync(path.join(root, e), { recursive: true })
+    const bin = path.join(sandbox, 'rel_' + name, 'bin')
+    fs.mkdirSync(bin, { recursive: true })
+    spec.push({ name: 'rel_' + name, bin, log: path.join(bin, 'calls.log'), home: path.join(sandbox, 'rel_' + name, 'home'), root })
   }
   const py = `
 import importlib.util, json, os, sys
@@ -64,8 +76,9 @@ for c in json.loads(sys.argv[2]):
     os.environ["PATH"] = c["bin"] + ":/usr/bin:/bin"
     os.environ["HOME"] = c["home"]
     os.environ["PRDT_HOME"] = os.path.join(c["home"], ".prdt")
-    line = m.iphone_machine_line()
-    rec = json.load(open(os.path.join(c["home"], ".prdt", "run", "iphone.json")))
+    line = m.iphone_machine_line(c["root"])
+    rp = os.path.join(c["home"], ".prdt", "run", "iphone.json")
+    rec = json.load(open(rp)) if os.path.exists(rp) else None
     calls = open(c["log"]).read().split() if os.path.exists(c["log"]) else []
     out[c["name"]] = {"line": line, "record": rec, "calls": calls}
 print(json.dumps(out))
@@ -88,6 +101,27 @@ describe('iPhone doctor line', () => {
       for (const call of r.calls) expect(['devices', 'apps']).toContain(call)
     })
   }
+  test('iph not installed: the line prints only for a project with an iOS app target', () => {
+    expect(results['rel_empty'].line).toBeNull()
+    expect(results['rel_empty'].record).toBeNull()
+    for (const n of ['rel_ios_dir', 'rel_xcodeproj', 'rel_nested_ios']) {
+      expect(results[n].line.startsWith('iPhone: iph not installed')).toBe(true)
+    }
+  })
+  test('iph installed: the line prints with no iOS target in the project', () => {
+    // sandbox with a fake iph and an empty project root
+    const bin = path.join(sandbox, 'qualifying', 'bin')
+    const root = fs.mkdtempSync(path.join(sandbox, 'noios-'))
+    const out = execFileSync('python3', ['-B', '-I', '-c', `
+import sys, os
+from importlib.machinery import SourceFileLoader
+import importlib.util
+l = SourceFileLoader("t", sys.argv[1]); s = importlib.util.spec_from_loader("t", l)
+m = importlib.util.module_from_spec(s); l.exec_module(m)
+os.environ["PATH"] = sys.argv[2] + ":/usr/bin:/bin"; os.environ["HOME"] = sys.argv[3]; os.environ["PRDT_HOME"] = sys.argv[3] + "/.prdt"
+print(m.iphone_machine_line(sys.argv[4]))`, PRDT_CLI_PY, bin, path.join(sandbox, 'noios-home'), root], { encoding: 'utf8' })
+    expect(out.startsWith('iPhone: qualifying')).toBe(true)
+  })
   test('qualifying record carries model and iOS, no udid', () => {
     expect(results['qualifying'].record.devices).toEqual([{ model: 'iPhone19,2', ios_version: '27.2.1', missing: null }])
   })
