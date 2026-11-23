@@ -6,13 +6,14 @@
 import path from 'path'
 import fs from 'fs'
 import { test, expect } from 'vitest'
+import { prdtSource } from '../helpers/copy-prdt'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const read = (...p: string[]) => fs.readFileSync(path.join(SCRIPTS, ...p), 'utf8')
 
 test('B6: RIDER_STAGE_DOMAIN is the same tuple in prdt_cli.py and prdt-user-prompt.sh', () => {
   const re = /^RIDER_STAGE_DOMAIN = (\(.*\))$/m
-  const cli = read('prdt_cli.py').match(re)
+  const cli = prdtSource(path.join(SCRIPTS, 'prdt')).match(re)  // T-1585: the body with its prdt_cmd parts inlined
   const hook = read('hooks', 'prdt-user-prompt.sh').match(re)
   expect(cli).not.toBeNull()
   expect(hook?.[1]).toBe(cli?.[1])
