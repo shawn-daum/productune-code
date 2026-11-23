@@ -15957,10 +15957,13 @@ def _track_py_names(node):
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
-def _track_cli_reach(old_src, new_src, old_lines, new_lines):
+def _track_cli_reach(old_src, new_src, old_lines, new_lines, parts=None):
     """(commands, names) a change to the CLI body reaches. `commands` = the top-level command names
     whose code the change reaches, or None = every command (not attributable); `names` = the top-level
-    functions and constants reached, for tests that call them in-process."""
+    functions and constants reached, for tests that call them in-process. `parts` (T-1585) = {name: source}
+    of the per-command parts the new body executes at its `_cli_part("<name>")` calls: their top-level code
+    counts as if it sat at the call, so a body change still reaches the commands defined there; a called part
+    missing from `parts` or not parsing reaches every command."""
     import ast
     try:
         trees = [(ast.parse(old_src), old_lines), (ast.parse(new_src), new_lines)]
@@ -16043,8 +16046,18 @@ def _track_cli_reach(old_src, new_src, old_lines, new_lines):
             else:
                 every = True
     tree = trees[1][0]
-    refs, import_time, main = {}, set(), None
+    nodes = []
     for n in tree.body:
+        c = n.value if isinstance(n, ast.Expr) else None
+        if (parts is not None and isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_cli_part"
+                and c.args and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str)):
+            try:
+                nodes += ast.parse(parts[c.args[0].value]).body
+            except (KeyError, SyntaxError, ValueError, TypeError):
+                return None, set(), set()
+        nodes.append(n)     # the call itself runs at import: a change to the loader reaches every command
+    refs, import_time, main = {}, set(), None
+    for n in nodes:
         if isinstance(n, (ast.Import, ast.ImportFrom)):
             continue
         if is_main(n):
@@ -16086,7 +16099,8 @@ def _track_cli_reach(old_src, new_src, old_lines, new_lines):
 
 def _track_cli_scope(wt, base_sha, path):
     """(commands or None, reached names, every command name) for a changed CLI body; (None, set(), set())
-    — every command — when either side cannot be read."""
+    — every command — when either side cannot be read. The new body's parts (prdt_cmd/<name>.py beside it,
+    T-1585) are read from the worktree; one that cannot be read reaches every command."""
     old = _tgit(["show", f"{base_sha}:{path}"], wt)
     lines = _track_diff_lines(wt, base_sha, path)
     try:
@@ -16095,7 +16109,13 @@ def _track_cli_scope(wt, base_sha, path):
         return None, set(), set()
     if old.returncode != 0 or lines is None:
         return None, set(), set()
-    return _track_cli_reach(old.stdout, new, *lines)
+    parts = {}
+    for name in re.findall(r'(?m)^_cli_part\("([A-Za-z0-9_]+)"\)', new):
+        try:
+            parts[name] = (Path(wt) / path).parent.joinpath("prdt_cmd", name + ".py").read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return _track_cli_reach(old.stdout, new, *lines, parts)
 
 
 def _track_cli_direct(c, al, ns, stem, text):
