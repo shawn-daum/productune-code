@@ -223,7 +223,7 @@ describe('prdt init speaks the CLI language (T-1521)', () => {
     const lines = runInit(null, 'fresh')
     expect(lines.length).toBeGreaterThanOrEqual(10)
     for (const line of lines) expect(line, line).toMatch(HANGUL)
-    expect(lines).toContain(`초기화했어요: proj · v0.1 · define — <proj>/.prdt`)
+    expect(lines).toContain(`초기화했어요: proj · v0.1 · define (<proj>/.prdt)`)
   })
 
   test('PRDT_LANG=en → the English lines, word for word as before T-1521', () => {
