@@ -147,6 +147,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::_lume_resident_resources': 1,
   'core/scripts/prdt::write_canary_latch': 1,
   'core/scripts/prdt::_machine_env_store': 1, // T-1109: ~/.prdt/env/.env (machine scope, 0600) — outside any project's .prdt/
+  'core/scripts/prdt::_env_use': 1, // T-1349: appends `KEY=@machine` (a reference, no value) to the product code folder's .env.dev — outside .prdt/
   'core/scripts/prdt::_env_write_all': 1, // T-1119: os.write of masked child output to our stdout/stderr fd — no file
   'core/scripts/prdt::_env_run_masked': 1, // T-1119: os.write of relayed terminal input to the child's pty master — no file
   // a log file opened as the child's stdout fd (Popen), not a text write

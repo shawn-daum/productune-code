@@ -90,8 +90,8 @@ beforeAll(() => {
   git(arc, 'tag', 'v1.0')
   fs.mkdirSync(path.join(arc, '.git', 'prdt-cloud'), { recursive: true })
   fs.writeFileSync(path.join(arc, '.git', 'prdt-cloud', 'carve-out-off.json'), JSON.stringify({ ts: '2026-11-19', reason: 'arc-off-marker' }))
-  fs.writeFileSync(path.join(arc, '.env'), 'ARC_ONLY_KEY=x\n')
-  fs.writeFileSync(path.join(root, 'code', '.env'), 'HOME_ONLY_KEY=y\n')
+  fs.writeFileSync(path.join(arc, '.env.dev'), 'ARC_ONLY_KEY=@machine\n')
+  fs.writeFileSync(path.join(root, 'code', '.env.dev'), 'HOME_ONLY_KEY=@machine\n')
 })
 
 describe('T-1529: push · tag · promotion checks per product code repo', () => {
@@ -159,8 +159,8 @@ describe('T-1529: push · tag · promotion checks per product code repo', () => 
   }, T)
 
   test('env: inside arc-code the product code keys are arc-code\'s, named arc; inside code/ they stay the first product\'s', () => {
-    const q = 'print(json.dumps(c._env_product_code_keys()))'
-    expect(py(q, path.join(root, 'arc-code'))).toEqual(['arc', { ARC_ONLY_KEY: true }])
-    expect(py(q, path.join(root, 'code'))).toEqual(['proj', { HOME_ONLY_KEY: true }])
+    const q = 'print(json.dumps(c._env_dev_refs()))'
+    expect(py(q, path.join(root, 'arc-code'))).toEqual(['arc', '.env.dev', ['ARC_ONLY_KEY'], []])
+    expect(py(q, path.join(root, 'code'))).toEqual(['proj', '.env.dev', ['HOME_ONLY_KEY'], []])
   }, T)
 })
