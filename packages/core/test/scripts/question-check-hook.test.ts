@@ -609,6 +609,32 @@ describe('T-1285 — an ask the judge names as asking a recorded decision again 
     expect(decs).not.toContain('## log')
   })
 
+  test('T-1451 canary — secret-shaped strings in the reply and in a cited record are masked in the judge input; line numbers and asks unchanged', () => {
+    // fake values, assembled at run time so no literal credential sits in the repo
+    const fake = {
+      ant: 'sk-' + 'ant-' + 'FAKEFAKEFAKE0123456789',
+      aws: 'AKIA' + 'FAKEFAKEFAKE0123',
+      gh: 'ghp_' + 'FAKEFAKEFAKEFAKE0123456789',
+      pem: '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+      bearer: 'Bearer ' + 'FAKEtoken.FAKE0123456789',
+    }
+    const reply = REASK_REPLY.replace('진행 상황이에요.', `키 ${fake.ant} 와 ${fake.aws} 를 봤어요.`)
+      .replace('| B | 규율 문구 | |', `| B | 규율 문구 ${fake.gh} | |\n| C | ${fake.pem} | |\n| D | ${fake.bearer} | |`)
+    const e = env()
+    run((p) => { record(p, 'T-1313', { outcome: `A (hook 이 막음) ${fake.ant}` }); newTicket(p) }, reply, [], e)
+    const input = judgeInput(e)
+    expect(input).toContain('1| 키 sk-ant-*** 와 AKIA*** 를 봤어요.')
+    for (const v of Object.values(fake)) expect(input).not.toContain(v)
+    expect(input).not.toContain('FAKEFAKE')
+    expect(input).toContain('recorded answer:\n    A (hook 이 막음) sk-ant-***')
+    expect(input).toContain('| C | -----BEGIN ***----- |')
+    expect(input).toContain('| D | Bearer *** |')
+    // masked, not dropped: the reply keeps every line, so the ask is still the same line number
+    expect(input).toMatch(/\n\d+\| 어느 쪽으로 할까요\?/)
+    const asks = (r: string, rk: Array<[number, string]>) => run(both, r, rk)
+    expect(JSON.parse(asks(reply, [[14, 'T-1313']])).reason).toMatch(/^\[prdt re-ask check\] line 14 asks again/)
+  })
+
   test('citation alone never blocks: the record cited beside an ask the judge does not name a re-ask → no re-ask', () => {
     // the 2026-11-09 shape: a proceed-confirm / new question citing a closed decision as its ground
     const reply = ['## v1.17 방향', '', 'T-1313 에 기록된 대로 A 로 가요. 새 결정은 T-1400 에 열었어요.', '', '배포를 오늘 할까요?'].join('\n')
