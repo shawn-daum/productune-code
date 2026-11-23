@@ -32,6 +32,10 @@ print(json.dumps({
     "doc_same": m.__doc__ == ast.get_docstring(ast.parse(src), clean=False),
     "helpers": [h for h in m.BIN_HELPER_MODULES if h.startswith("prdt_cmd/")],
     "names": sorted(m._track_names_of("packages/core/scripts/prdt_cmd/usage.py")),
+    "calls": [n.args[0].value for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Name) and n.func.id == "_cli_part"
+              and len(n.args) == 1 and isinstance(n.args[0], ast.Constant)],
+    "on_disk": sorted(f[:-3] for f in os.listdir(os.path.join(os.path.dirname(body), "prdt_cmd")) if f.endswith(".py")),
 }))
 `
 
@@ -50,6 +54,15 @@ test('every listed part ships, loads into the body namespace, and leaves the bod
   expect(out.helpers).toEqual(out.parts.map((p: string) => `prdt_cmd/${p}.py`))
   // a part change selects the tests that exec the wrapper or load the body in-process
   expect(out.names).toEqual(expect.arrayContaining(["'scripts', 'prdt'", 'prdt_cli', 'prdtSource']))
+})
+
+test('CLI_PARTS, the body\'s `_cli_part(name)` calls and prdt_cmd/*.py name the same parts, each called once', () => {
+  // CLI_PARTS is what install.sh · the GUI mirror · doctor ship and check: a part called but unlisted would
+  // load from the repo yet be missing from an install; a listed part never called would never run
+  const out = load(path.join(SCRIPTS, 'prdt_cli.py'))
+  expect([...out.calls].sort()).toEqual([...new Set(out.calls as string[])].sort())
+  expect([...out.calls].sort()).toEqual([...out.parts].sort())
+  expect(out.on_disk).toEqual([...out.parts].sort())
 })
 
 test('a missing part fails the load, naming the file and the repair', () => {
