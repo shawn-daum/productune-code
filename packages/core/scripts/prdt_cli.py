@@ -16041,9 +16041,38 @@ def _build_gate_met(root, line, ver_tickets, version):
                  f"Ship-entry signal reads every {version} ticket"), None
 
 
+def ship_ended_by(recorded, deployed):
+    """T-1618: True when `deployed` (a DEPLOY.md `deployed.version`) ends the ship of `recorded` (po-state's
+    bare version): the same `v<N>.<m>` — the version itself or a patch of it (the in-ship patch loop). A
+    recorded patch version (x.y.z) follows its own flow → False."""
+    if not (isinstance(recorded, str) and isinstance(deployed, str)
+            and VERSION_ID_RE.fullmatch(recorded) and VERSION_ID_RE.fullmatch(deployed)):
+        return False
+    rp, dp = recorded[1:].split("."), deployed[1:].split(".")
+    if len(rp) > 2:
+        return False
+    return [int(x) for x in (rp + ["0"])[:2]] == [int(x) for x in (dp + ["0"])[:2]]
+
+
+def _ship_deployed(root, version, line):
+    """T-1618: the product's DEPLOY.md `deployed.version` when it ends the ship of `version`, else None."""
+    if root is None or not version:
+        return None
+    try:
+        dep = deployed_record_version(product_docs_dir(root, line_product(root, line)) / "DEPLOY.md")
+    except OSError:
+        return None
+    return dep if ship_ended_by(split_line_id(version)[1], dep) else None
+
+
 def _stage_signal_one(stage, version, tickets, root=None, line=None):
     warns = []
     next_stage = {"build": "Ship", "ship": "Retro"}.get(stage)
+    # T-1618: a recorded deploy (written after live-verify passes) ends ship, open tickets or not.
+    dep = _ship_deployed(root, version, line) if stage == "ship" else None
+    if dep:
+        warns.append(f"stage: {version} deployed ({safe_label(dep)}) at stage=ship — ship over, consider Retro entry")
+        next_stage = None
     if next_stage and version:
         # T-1514: the `lane: 자투리` record stays open until close and is no work — never holds a signal back
         ver_tickets = [t for t in tickets.values() if t["version"] == version and not is_jatturi_record(t)
@@ -20766,6 +20795,13 @@ def cmd_deploy(args):
         except (OSError, UnicodeError, StateLinkError) as e:
             _deploy_die(f"could not write {shown} ({e})")
     print(f"deployed: {before} → {version} · {at} · {ref} ({shown})")
+    # T-1618: the record of the version po-state holds at build/ship ends ship — said here, at that moment.
+    line_name = product if prods and product in project_line_names(root) else None
+    stage, rec, _ = line_state(read_json(root / ".prdt" / "po-state.json"), line_name)
+    rec = split_line_id(rec)[1] if rec else None
+    if stage in ("build", "ship") and ship_ended_by(rec, version):
+        label = f"{product} {rec}" if len(prods) > 1 else rec
+        print(msg(load_messages(), "deploy.ship_done", label=label, stage=stage))
 
 
 # ── `prdt deploy merge|push <T-NNN>` (T-1563): ship exactly the commit the deploy decision recorded ──

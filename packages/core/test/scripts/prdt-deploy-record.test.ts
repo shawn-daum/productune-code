@@ -289,3 +289,41 @@ describe('prdt deploy record', () => {
     }, T)
   })
 })
+
+// T-1618: a record of the version po-state holds at ship (or a patch of it) ends ship — the output says retro is next.
+describe('prdt deploy record — ship end (T-1618)', () => {
+  const SHIP_DONE = (label: string) => `${label} ship is over (deploy recorded · live-verify passed). Retro is next: the stage record still says ship.`
+  const state = (root: string, s: Record<string, unknown>) =>
+    put(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, current_task: null, ...s }) + '\n')
+
+  test('ship v1.2 recorded as v1.2 → the deployed line, then one ship-end line', () => {
+    const p = project()
+    state(p.root, { stage: 'ship', version: 'v1.2' })
+    const r = cli(p.root, p.home, ['deploy', 'record'])
+    expect(r.code).toBe(0)
+    expect(r.out.trim().split('\n')).toEqual([
+      `deployed: (없음) → v1.2 · ${today()} · v1.2 (docs/home/DEPLOY.md)`, SHIP_DONE('v1.2')])
+  }, T)
+
+  test('ship v1.1 recorded as v1.2, or a patch po-state version → only the deployed line', () => {
+    const p = project()
+    state(p.root, { stage: 'ship', version: 'v1.1' })
+    expect(cli(p.root, p.home, ['deploy', 'record']).out.trim().split('\n')).toHaveLength(1)
+    state(p.root, { stage: 'ship', version: 'v1.2.1' })
+    expect(cli(p.root, p.home, ['deploy', 'record']).out.trim().split('\n')).toHaveLength(1)
+  }, T)
+
+  test('per product: the added product reads its own po-state entry, named in the line', () => {
+    const p = project()
+    put(p.root, '.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, products: [{ name: 'arc', code: { dir: 'arc' } }] }) + '\n')
+    put(p.root, 'docs/arc/prd/PRD.md', '# PRD\n')
+    put(p.root, 'docs/arc/DEPLOY.md', FM('') + BODY)
+    const arc = codeRepo(path.join(p.root, 'arc'), 'v3', '\n<!-- arc -->\n')
+    decision(p.root, 'v3', arc.dev, { product: 'arc' })
+    state(p.root, { stage: 'build', version: 'v1.17', products: { arc: { stage: 'ship', version: 'v3' } } })
+    const r = cli(p.root, p.home, ['deploy', 'record', 'arc'])
+    expect(r.code).toBe(0)
+    expect(r.out.trim().split('\n')[1]).toBe(SHIP_DONE('arc v3'))
+    expect(cli(p.root, p.home, ['deploy', 'record', 'home']).out.trim().split('\n')).toHaveLength(1)
+  }, T)
+})
