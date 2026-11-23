@@ -29,10 +29,20 @@ export function copyPrdtParts(fromDir: string, toDir: string): void {
 /** T-1170: the CLI's source text (the body beside the `prdt` launcher), for tests that
  *  assert on what the code says rather than what it does. */
 export function prdtSource(cli: string): string {
-  // T-1585: the body plus its per-command parts (prdt_cmd/*.py) — the code the CLI runs
+  // T-1585: the body with each `_cli_part("<name>")` line replaced by prdt_cmd/<name>.py minus its
+  // part header — the code the CLI runs, in the order it runs, so a test slicing between two section
+  // markers reads what sat between them before the split. Parts no call names are appended.
   const parts = path.join(path.dirname(cli), 'prdt_cmd')
-  const extra = fs.existsSync(parts)
-    ? fs.readdirSync(parts).filter((n) => n.endsWith('.py')).sort().map((n) => fs.readFileSync(path.join(parts, n), 'utf8'))
-    : []
-  return [fs.readFileSync(path.join(path.dirname(cli), 'prdt_cli.py'), 'utf8'), ...extra].join('\n')
+  const names = fs.existsSync(parts) ? fs.readdirSync(parts).filter((n) => n.endsWith('.py')).sort() : []
+  const used = new Set<string>()
+  const body = fs.readFileSync(path.join(path.dirname(cli), 'prdt_cli.py'), 'utf8')
+    .replace(/^_cli_part\("([A-Za-z0-9_]+)"\)[^\n]*\n/gm, (line, name: string) => {
+      const f = path.join(parts, `${name}.py`)
+      if (!fs.existsSync(f)) return line
+      used.add(`${name}.py`)
+      const text = fs.readFileSync(f, 'utf8')
+      const cut = text.indexOf('\n\n\n')
+      return cut >= 0 && text.startsWith('# prdt CLI part ') ? text.slice(cut + 3) : text
+    })
+  return [body, ...names.filter((n) => !used.has(n)).map((n) => fs.readFileSync(path.join(parts, n), 'utf8'))].join('\n')
 }
