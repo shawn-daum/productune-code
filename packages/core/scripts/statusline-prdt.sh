@@ -16,7 +16,8 @@
 #   lane: <name>  d/t | working <ids|0> | next <id> | blockers …   (T-1147; T-1330: every stage, the
 #     only home of in-flight work — no `working` cell on the product row)
 #   T-1019: empty = `0` (never `—`), a stage without a count = `0/0`; no bar follows Hangul.
-#   dec <ids|0> | req <ids|0>
+#   dec <ids|0> | req <ids|0>[ | prdt <v> available · prdt update]   (T-1615: from ~/.prdt/update-state.json,
+#     or `prdt update check unavailable · <reason>`; nothing when up to date — see `update_segment`)
 #   T-1015: every label (branch · stage · ticket · working · persona · dec · req ·
 #   `+N lines`) reads in the CLI language — the same rule as `cli_lang()` in
 #   scripts/prdt (PRDT_LANG en*/ko* wins, else the device token `cli-lang`,
@@ -983,23 +984,89 @@ def action_seg(wait_lim, succ_lim):
                        L("request") + " " + (fmt_group(req, wait_lim, succ_lim) if req else "0")])
 
 
+# ── T-1615: the `prdt` update segment (design table ① P1, artifacts/v1.17/update-nudge-c.html)
+# Read from the T-1614 cache `~/.prdt/update-state.json` (UPDATE_STATE_SHAPE in
+# prdt_cli.py — HOME, never PRDT_HOME, the path `_update_state_path` writes). One
+# small JSON read per tick: no network, no git, no import of prdt_cli. The decision
+# below is a copy of `update_notice` in prdt_cli.py, called without `installed`
+# (reading the clone's RELEASES.md would be a second file per tick); KEEP IN
+# LOCKSTEP — parity test: test/scripts/statusline-update-segment.test.ts.
+# >>> T-1615 update_notice mirror
+_UPD_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+UPDATE_CHECK_STALE_DAYS = 3
+
+
+def update_notice(state, today=None):
+    if not isinstance(state, dict):
+        return None
+    result = state.get("last_result")
+    if result == "norepo":
+        return {"kind": "norepo"}
+    known = state.get("known_update")
+    new = known.get("new") if isinstance(known, dict) else None
+    if isinstance(new, str) and new:
+        return {"kind": "new", "new": _UPD_CTRL_RE.sub("", new)}
+    if result != "failed":
+        return None
+    ok_at = state.get("last_ok_at")
+    last_ok = ok_at[:10] if isinstance(ok_at, str) and ok_at else None
+    if last_ok is None and isinstance(state.get("last_check"), str):
+        last_ok = state["last_check"]
+    try:
+        age = (datetime.strptime(today or datetime.now().strftime("%Y-%m-%d"), "%Y-%m-%d")
+               - datetime.strptime(last_ok, "%Y-%m-%d")).days if last_ok else None
+    except ValueError:
+        age, last_ok = None, None
+    if age is not None and age <= UPDATE_CHECK_STALE_DAYS:
+        return None
+    return {"kind": "failed", "last_ok": last_ok}
+# <<< T-1615 update_notice mirror
+
+
+def update_segment():
+    """The segment text, or "" for nothing (up to date · no cache · unreadable cache)."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".prdt", "update-state.json"), encoding="utf-8") as f:
+            n = update_notice(json.load(f))
+    except Exception:
+        return ""
+    if not n:
+        return ""
+    if n["kind"] == "new":
+        seg = L("update.new", new=clean(n["new"], cap=24))
+    elif n["kind"] == "norepo":
+        seg = L("update.norepo")
+    elif n.get("last_ok"):
+        seg = L("update.failed", day=n["last_ok"][5:])
+    else:
+        seg = L("update.failed.never")
+    return clean(seg, cap=60)
+
+
+UPDATE_SEG = update_segment()
+
+
 def action_row():
     """T-1044: the action row is its own row, so it has its own width budget —
     it lists every open id that fits (successors tier 2/1/0 before an id is
     dropped), `+N` only on overflow. Width = `$COLUMNS` when a positive integer
-    (capped at LINE_CAP), else LINE_CAP; the belt-clean at the end stays."""
+    (capped at LINE_CAP), else LINE_CAP; the belt-clean at the end stays.
+    T-1615: the `prdt` update segment, when there is one, is reserved at the
+    row's end (like `fit`'s tail) — the dec/req ids collapse to make room."""
     try:
         cols = int(os.environ.get("COLUMNS", ""))
     except ValueError:
         cols = 0
     cap = min(cols, LINE_CAP) if cols > 0 else LINE_CAP
+    tail = " | " + UPDATE_SEG if UPDATE_SEG else ""
+    cap = max(cap - dw(tail), 1)
     candidate = ""
     for lim in range(max(len(dec), len(req), 1), 0, -1):
         for succ in (2, 1, 0):
             candidate = action_seg(lim, succ)
             if dw(candidate) <= cap:
-                return clean(candidate, cap=cap, bar=True)
-    return clean(candidate, cap=cap, bar=True)
+                return clean(candidate, cap=cap, bar=True) + tail
+    return clean(candidate, cap=cap, bar=True) + tail
 
 
 def fit(build, tail=""):
@@ -1282,6 +1349,8 @@ if len(out_rows) >= MAX_ROWS:
     out_rows = kept + [(None, L("lines", n=len(out_rows) - len(kept)))]
 if LISTING is not None:   # T-1561: no enumeration → no `decision 0 | request 0` (absent, never a zero)
     out_rows.append((None, action_row()))
+elif UPDATE_SEG:          # T-1615: the update segment still shows, as the last row on its own
+    out_rows.append((None, UPDATE_SEG))
 
 
 def wrap_links(text, link_map):

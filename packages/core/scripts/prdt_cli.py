@@ -8803,6 +8803,7 @@ def run_claude_then_restore(cmd, env=None):
             reset_terminal_input_modes(after_session=True)
         except Exception:
             pass
+    print_session_end_update_line()        # T-1616: never changes rc
     if rc < 0:
         try:
             signal.signal(-rc, signal.SIG_DFL)  # SIGKILL/SIGSTOP are uncatchable
@@ -8811,6 +8812,38 @@ def run_claude_then_restore(cmd, env=None):
         os.kill(os.getpid(), -rc)
         sys.exit(128 - rc)
     sys.exit(rc)
+
+
+def session_end_update_line():
+    """T-1616 (design P3, update-nudge-c.html): the one line the terminal shows after
+    the Claude Code session started by bare `prdt` ends, from the T-1614 cache via
+    `update_notice` — or None (up to date, nothing to say)."""
+    repo = prdt_repo_dir()
+    code_root = git_toplevel(repo) if repo else None
+    installed = releases_local(code_root)[0] if code_root else None
+    notice = update_notice(_read_update_state(), installed=installed)
+    if not notice:
+        return None
+    m = load_messages()
+    if notice["kind"] == "new":
+        return msg(m, "update.session-end.new", new=notice["new"], installed=installed or "?")
+    if notice["kind"] == "norepo":
+        return msg(m, "update.session-end.norepo")
+    if notice.get("last_ok"):
+        return msg(m, "update.session-end.failed", day=notice["last_ok"][5:])   # MM-DD
+    return msg(m, "update.session-end.failed-never")
+
+
+def print_session_end_update_line():
+    """Print `session_end_update_line` on a tty stdout only; any failure prints nothing."""
+    try:
+        if not sys.stdout.isatty():
+            return
+        line = session_end_update_line()
+        if line:
+            print(line, flush=True)
+    except Exception:
+        pass
 
 
 # ── decisions find (T-1257, design decision-question-design §3) ──────────────
