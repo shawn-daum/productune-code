@@ -1383,7 +1383,9 @@ describe('T-695: the machine resource cap', () => {
     fsCaps(-1)
     const count = (ps: string) => Number(/running full test suites: (-?\d+) \//.exec(report({ machine: { ps: [PS_QUIET, ps].join('\n') }, home: capsHome }))![1])
     // never `detached` (T-442 isolation rule): the tree is reaped by walking `ps` from the child's pid
-    const child = spawn(cmd, cmdArgs, { cwd: root, stdio: 'ignore', env: { ...process.env, CI: '1' } })
+    // the child vitest is SIGKILLed below, so it never removes its `<nanoid>/ssr` module dir:
+    // its TMPDIR is a tmp() dir removed with this file, not the run's TMPDIR (T-1632)
+    const child = spawn(cmd, cmdArgs, { cwd: root, stdio: 'ignore', env: { ...process.env, CI: '1', TMPDIR: tmp('prdt-t695-vt-tmp-') } })
     try {
       // wait until the vitest entry process of THIS tree is up (ps shows the entry script)
       const deadline = Date.now() + 30_000
