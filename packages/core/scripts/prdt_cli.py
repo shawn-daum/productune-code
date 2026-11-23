@@ -8803,6 +8803,7 @@ def run_claude_then_restore(cmd, env=None):
             reset_terminal_input_modes(after_session=True)
         except Exception:
             pass
+    print_session_end_update_line()        # T-1616: never changes rc
     if rc < 0:
         try:
             signal.signal(-rc, signal.SIG_DFL)  # SIGKILL/SIGSTOP are uncatchable
@@ -8811,6 +8812,38 @@ def run_claude_then_restore(cmd, env=None):
         os.kill(os.getpid(), -rc)
         sys.exit(128 - rc)
     sys.exit(rc)
+
+
+def session_end_update_line():
+    """T-1616 (design P3, update-nudge-c.html): the one line the terminal shows after
+    the Claude Code session started by bare `prdt` ends, from the T-1614 cache via
+    `update_notice` — or None (up to date, nothing to say)."""
+    repo = prdt_repo_dir()
+    code_root = git_toplevel(repo) if repo else None
+    installed = releases_local(code_root)[0] if code_root else None
+    notice = update_notice(_read_update_state(), installed=installed)
+    if not notice:
+        return None
+    m = load_messages()
+    if notice["kind"] == "new":
+        return msg(m, "update.session-end.new", new=notice["new"], installed=installed or "?")
+    if notice["kind"] == "norepo":
+        return msg(m, "update.session-end.norepo")
+    if notice.get("last_ok"):
+        return msg(m, "update.session-end.failed", day=notice["last_ok"][5:])   # MM-DD
+    return msg(m, "update.session-end.failed-never")
+
+
+def print_session_end_update_line():
+    """Print `session_end_update_line` on a tty stdout only; any failure prints nothing."""
+    try:
+        if not sys.stdout.isatty():
+            return
+        line = session_end_update_line()
+        if line:
+            print(line, flush=True)
+    except Exception:
+        pass
 
 
 # ── decisions find (T-1257, design decision-question-design §3) ──────────────
@@ -9763,6 +9796,7 @@ def cmd_update(_args):
         # repro: local `dev` tracking `origin/main`) and would silently
         # install something right after this "최신" line prints.
         _run_pull_install(repo, pull=False)
+        _clear_known_update_upto(installed)
         print(msg(m, "update.uptodate", version=installed or "?"))
         return
 
@@ -9793,18 +9827,53 @@ def cmd_update(_args):
     if choice == "skip":
         # T-1231: "skip — don't ask again today" must hold: stamp the same daily
         # slot the background check spends (T-1614), so today's start starts none.
-        st = _read_update_state()
-        st["last_check"] = _local_day()
-        st["last_check_basis"] = "local"
-        st["known_update"] = {"new": _strip_control_chars(new_version)}
-        _write_update_state(st)
+        def _stamp_skip(st):
+            st["last_check"] = _local_day()
+            st["last_check_basis"] = "local"
+            st["known_update"] = {"new": _strip_control_chars(new_version)}
+        _update_state_modify(_stamp_skip)
     if choice != "update":
         return
 
     _run_pull_install(repo, target_sha=target_sha)
+    _clear_known_update_upto(releases_local(code_root)[0])
     # T-785 F4: same REMOTE-derived `new_version` printed again here, unstripped
     # in the original fix — stripped now too, same reason as the box above.
     print(msg(m, "update.done", old=installed or "?", new=_strip_control_chars(new_version)))
+    # T-1617 (design table ③ T, like codex): result + restart hint, then back to
+    # the shell — nothing re-runs; open Claude Code sessions keep the old rules
+    # beside the new hooks until restarted.
+    print(msg(m, "update.restart-hint"))
+
+
+def _update_state_modify(change):
+    """T-1617: one read-modify-write of the update cache from `prdt update`.
+    Takes the check lock only when it is free — a running background check holds
+    it across network steps, and the interactive command never waits on that; a
+    busy or unusable lock writes unlocked (last write wins, as before T-1617)."""
+    lock = _update_check_lock_try()
+    try:
+        st = _read_update_state()
+        change(st)
+        _write_update_state(st)
+    finally:
+        if lock is not None and lock is not _UPDATE_CHECK_UNLOCKED:
+            lock.close()
+
+
+def _clear_known_update_upto(installed):
+    """T-1617: drop the cached `known_update` once the installed version is not
+    below it (a version still above `installed` stays). No cache write when there
+    is nothing to drop."""
+    if "known_update" not in _read_update_state():
+        return
+
+    def _drop(st):
+        k = st.get("known_update")
+        new = k.get("new") if isinstance(k, dict) else None
+        if not (isinstance(new, str) and installed and _newer_version(new, installed)):
+            st.pop("known_update", None)
+    _update_state_modify(_drop)
 
 
 # ── update check (T-393 → T-1614: once a day, detached, cache only) ──────────
