@@ -665,11 +665,36 @@ def judge_log(msg):
         pass
 
 
+# T-1451: secret-shaped strings are masked before the text leaves for the judge. The rules
+# are those of redact() in prdt-cloud-condense.mjs / prdt-cloud-test.sh (same order, same
+# masks), per line — a mask never adds or removes a newline, so the judge's line numbers
+# stay the reply's — plus a private-key header. Masked, never dropped.
+SECRET_MASKS = [
+    (re.compile(r"(://)[^/@\s]*@"), r"\1***@"),
+    (re.compile(r"(gh[opusr]_|github_pat_|glpat-)[A-Za-z0-9_]+"), r"\1***"),
+    (re.compile(r"(sk-ant-)[A-Za-z0-9_-]+"), r"\1***"),
+    (re.compile(r"(^|[^A-Za-z0-9_-])(sk-)[A-Za-z0-9_-]{8,}"), r"\1\2***"),
+    (re.compile(r"(AKIA)[0-9A-Z]{16}"), r"\1***"),
+    (re.compile(r"(xox[abpr]-)[A-Za-z0-9-]+"), r"\1***"),
+    (re.compile(r"(npm_)[A-Za-z0-9]{20,}"), r"\1***"),
+    (re.compile(r"([Aa]uthorization|AUTHORIZATION)([:=][ \t]*)[^\n]*"), r"\1\2***"),
+    (re.compile(r"([Bb]earer|[Bb]asic)[ \t]+[A-Za-z0-9._~+/=-]+"), r"\1 ***"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "-----BEGIN ***-----"),
+]
+
+
+def mask_secrets(text):
+    for rx, rep in SECRET_MASKS:
+        text = rx.sub(rep, text)
+    return text
+
+
 def judge_input(lines, briefs=None):
     """The reply as `N| text` lines; past JUDGE_HEAD_CHARS + JUDGE_TAIL_CHARS the
     middle is left out (one `…` line), every kept line keeps its own number.
-    T-1470: `briefs` ({id: (question, answer)}) follow the reply, unnumbered."""
-    return reply_input(lines) + decisions_input(briefs)
+    T-1470: `briefs` ({id: (question, answer)}) follow the reply, unnumbered.
+    T-1451: the whole text is secret-masked (mask_secrets)."""
+    return mask_secrets(reply_input(lines) + decisions_input(briefs))
 
 
 def decisions_input(briefs):
