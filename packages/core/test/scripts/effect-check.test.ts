@@ -98,6 +98,11 @@ beforeAll(() => {
   const base27 = '# moved\nX = "[prdt old tag] a"\nY = "[prdt new tag] b"\n'
   commit('T-1570', 'docs: comment only (T-1570)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return 1\n' })
   commit('T-1571', 'feat: printed string (T-1571)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return "[prdt printed] z"\n' })
+  // T-1585: a part in prdt_cmd/ is CLI source too — a string added there is hook text; one moved from the
+  // body into a part (the split) is not
+  const PART = (n: string) => `packages/core/scripts/prdt_cmd/${n}.py`
+  commit('T-1590', 'feat: part tag (T-1590)', { [PART('x')]: 'Z = "[prdt part] p"\n' })
+  commit('T-1591', 'chore: move into a part (T-1591)', { [CLI_PY]: base27, [PART('y')]: 'def f():\n    return "[prdt printed] z"\n' })
 
   // the meta repo: an override committed under T-30's close autosave
   git(['init', '-q', '--bare', path.join(root, '.prdt', 'meta.git')], root)
@@ -191,6 +196,9 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
   test('T-1525: comment or docstring lines naming `[prdt ` are not scope; an added printed string is', () => {
     expect(close('T-1570')).toBe('')
     expect(denyOf(close('T-1571'))).toContain(`it edits hook text (${hash['T-1571']})`)
+    // T-1585: prdt_cmd/*.py parts are judged with the body
+    expect(denyOf(close('T-1590'))).toContain(`it edits hook text (${hash['T-1590']})`)
+    expect(close('T-1591')).toBe('')
   }, T)
 
   test('E4 · E5 · E6 are denied with their draft text and next act', () => {
@@ -548,6 +556,21 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
     } finally {
       git(['checkout', '--', 'packages/core/discipline/contracts.md'])
       fs.rmSync(path.join(code, 'packages/core/scripts/hooks/prdt-new.sh'))
+    }
+  }, T)
+
+  test('E1 (T-1585): an uncommitted new part with a printed `[prdt …]` string is hook text; a part file without one is not', () => {
+    const f = ticket('T-41', { status: 'done', closed: '2026-11-12' })
+    const part = 'packages/core/scripts/prdt_cmd/z.py'
+    put(part, 'def g():\n    return 1\n')
+    try {
+      expect(prior(f, closeEdit, 'sess-p1')).toBe('')
+      put(part, 'def g():\n    return "[prdt zz] q"\n')
+      expect(JSON.parse(prior(f, closeEdit, 'sess-p2')).hookSpecificOutput.additionalContext).toBe(
+        '[prdt effect check] T-41 closed while the code repo has uncommitted hook text changes and no commit names T-41: ' +
+        'if they are its work, reopen, commit with (T-41), close again.')
+    } finally {
+      fs.rmSync(path.join(code, part))
     }
   }, T)
 

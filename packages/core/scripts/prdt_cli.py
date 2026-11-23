@@ -7292,8 +7292,14 @@ EFFECT_CHECK_LANDING_DATE = "2026-11-11"   # contracts/tickets.md names the same
 EFFECT_TAG = "[prdt effect check]"
 EFFECT_CLASSES = ("discipline", "agent stub", "hook", "hook text", "override")
 EFFECT_CLI_PATH = "packages/core/scripts/prdt_cli.py"
+EFFECT_CLI_PARTS_DIR = "packages/core/scripts/prdt_cmd"   # T-1585: the CLI body's per-command parts
 EFFECT_CODE_PATHS = ("packages/core/discipline", "packages/core/doctrine.md", "packages/core/agents",
-                     "packages/core/scripts/hooks", EFFECT_CLI_PATH)
+                     "packages/core/scripts/hooks", EFFECT_CLI_PATH, EFFECT_CLI_PARTS_DIR)
+
+
+def _effect_is_cli(p):
+    """The CLI body or one of its parts: a `[prdt …]` string added in any of them is hook text."""
+    return p == EFFECT_CLI_PATH or (p.startswith(EFFECT_CLI_PARTS_DIR + "/") and p.endswith(".py"))
 _EFFECT_PATH_CLASS = (
     (re.compile(r"^packages/core/(?:discipline/.+|doctrine\.md)$"), "discipline"),
     (re.compile(r"^packages/core/agents/[^/]+\.md$"), "agent stub"),
@@ -7419,9 +7425,11 @@ def effect_scopes(root, tids):
                     continue
                 fl = [f for f in files.splitlines() if f]
                 got = set().union(*(_effect_path_classes(f) for f in fl)) if fl else set()
-                if EFFECT_CLI_PATH in fl and _effect_tag_net_added(
-                        _effect_show_or_empty(croot, f"{h}^:{EFFECT_CLI_PATH}"),
-                        _effect_show_or_empty(croot, f"{h}:{EFFECT_CLI_PATH}")):
+                # body + parts judged as one text: a string moved between them (T-1585 split) adds nothing
+                clis = [f for f in fl if _effect_is_cli(f)]
+                if clis and _effect_tag_net_added(
+                        "\n".join(_effect_show_or_empty(croot, f"{h}^:{f}") for f in clis),
+                        "\n".join(_effect_show_or_empty(croot, f"{h}:{f}") for f in clis)):
                     got.add("hook text")
                 if got:
                     for t in named:
@@ -7482,14 +7490,19 @@ def effect_uncommitted_classes(root):
     croot = code_root(root)
     if not (croot / ".git").exists():
         return _effect_order(cls)
-    for line in _effect_git(["-C", str(croot), "status", "--porcelain", "--", *EFFECT_CODE_PATHS], croot).splitlines():
-        p = line[3:].split(" -> ")[-1].strip().strip('"')
+    clis = []
+    for line in _effect_git(["-C", str(croot), "status", "--porcelain", "-uall", "--", *EFFECT_CODE_PATHS],
+                            croot).splitlines():
+        old, _, new = line[3:].partition(" -> ")
+        p = (new or old).strip().strip('"')
         cls |= _effect_path_classes(p)
-        if p == EFFECT_CLI_PATH and _effect_tag_net_added(
-                _effect_show_or_empty(croot, f"HEAD:{EFFECT_CLI_PATH}"),
-                (croot / EFFECT_CLI_PATH).read_text(encoding="utf-8", errors="replace")
-                if (croot / EFFECT_CLI_PATH).is_file() else ""):
-            cls.add("hook text")
+        clis += [q.strip().strip('"') for q in (old, new) if q and _effect_is_cli(q.strip().strip('"'))]
+    # body + parts judged as one text: a string moved between them (T-1585 split) adds nothing
+    if clis and _effect_tag_net_added(
+            "\n".join(_effect_show_or_empty(croot, f"HEAD:{p}") for p in clis),
+            "\n".join((croot / p).read_text(encoding="utf-8", errors="replace") if (croot / p).is_file() else ""
+                       for p in clis)):
+        cls.add("hook text")
     return _effect_order(cls)
 
 
