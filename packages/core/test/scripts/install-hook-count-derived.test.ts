@@ -20,6 +20,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -73,7 +74,7 @@ test('prdt-prior-tickets.sh is registered for Write|Edit|MultiEdit and, T-1556, 
 })
 
 test.skipIf(!hasJq())('a real install prints the manifest count', () => {
-  const sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-count-')))
+  const sb = fs.realpathSync(tmpDir('core-install-count-'))
   const home = path.join(sb, 'home')
   const prdtHome = path.join(sb, 'prdt')
   const claudeDir = path.join(sb, 'claude')

@@ -25,6 +25,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -114,7 +115,7 @@ print(json.dumps({"res": res, "lines": m.tidy_first_lines(res), "render": render
 describe.skipIf(!PYTHON3)('merge row function names (git diff -U0 hunk headers)', () => {
   let repo: string
   beforeAll(() => {
-    repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1596-git-')))
+    repo = fs.realpathSync(tmpDir('prdt-t1596-git-'))
     const g = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: repo, encoding: 'utf-8' })
     g('init', '-q')
     const body = (x: string) => ['def alpha():', '    a = 1', '    b = 2', '    c = 3', '    return a', '', '',
@@ -160,7 +161,7 @@ describe.skipIf(!PYTHON3)('prdt schedule hold (CLI)', () => {
     }
   }
   beforeAll(() => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1596-'))
+    tmpRoot = tmpDir('prdt-t1596-')
     projectDir = path.join(tmpRoot, 'proj')
     prdtHome = path.join(tmpRoot, 'home')
     fs.mkdirSync(path.join(projectDir, 'docs', 'prd'), { recursive: true })

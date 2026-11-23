@@ -20,6 +20,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -34,7 +35,7 @@ let tmpRoot: string
 /** Seed a project dir with a `.prdt/` state dir + config.json (+ po-state so
  *  find_project_root's FILE marker matches), and optional extra subdirs. */
 function makeProject(cfg: unknown, subdirs: string[] = []): string {
-  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-parity-')), 'proj')
+  const root = path.join(tmpDir('prdt-parity-'), 'proj')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify(cfg ?? {}))
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1 }))
@@ -74,7 +75,7 @@ print(json.dumps({
 }
 
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-parity-outer-'))
+  tmpRoot = tmpDir('prdt-parity-outer-')
 })
 afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true })
@@ -156,7 +157,7 @@ const SESSION_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-star
 
 /** Minimal ~/.prdt so the hook reaches its "in a prdt project (<root>)" branch. */
 function miniPrdtHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-outer-home-'))
+  const home = tmpDir('prdt-outer-home-')
   fs.mkdirSync(path.join(home, 'discipline', 'po', 'playbooks'), { recursive: true })
   fs.writeFileSync(path.join(home, 'doctrine.md'), '# d\n')
   fs.writeFileSync(path.join(home, 'discipline', 'contracts.md'), '# c\n')

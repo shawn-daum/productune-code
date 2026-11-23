@@ -21,6 +21,7 @@ import path from 'path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const CLI = path.join(CORE, 'scripts', 'prdt')
@@ -68,7 +69,7 @@ function ticket(id: string, o: Tk = {}): string {
 }
 
 beforeAll(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'effect-1440-')))
+  sb = fs.realpathSync(tmpDir('effect-1440-'))
   root = path.join(sb, 'proj'); code = path.join(root, 'code'); home = path.join(sb, 'home'); prdtHome = path.join(home, '.prdt')
   for (const d of [code, path.join(root, 'docs', 'tickets', 'v1.0'), path.join(prdtHome, 'bin'), path.join(prdtHome, 'hooks')])
     fs.mkdirSync(d, { recursive: true })

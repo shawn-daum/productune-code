@@ -16,6 +16,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 vi.setConfig({ testTimeout: subprocessTimeout('cli') })
 
@@ -24,7 +25,7 @@ const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const hasPy = (() => { try { execFileSync('python3', ['-V']); return true } catch { return false } })()
 
 let tmpRoot: string
-beforeEach(() => { tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-upd-end-'))) })
+beforeEach(() => { tmpRoot = fs.realpathSync(tmpDir('prdt-upd-end-')) })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
 /** Fake HOME with a cache and (optionally) a clone whose local RELEASES.md names the installed version. */

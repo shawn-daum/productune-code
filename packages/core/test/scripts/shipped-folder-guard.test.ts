@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { beforeEach, describe, expect, test } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-worktree-guard.sh')
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
@@ -17,7 +18,7 @@ const PY = spawnSync('python3', ['--version']).status === 0
 const T = 120_000
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 function put(root: string, rel: string, body: string) {
   const p = path.join(root, rel)

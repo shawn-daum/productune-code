@@ -36,6 +36,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
+import { tmpDir } from './tmp-dir'
 
 export const CORE_ROOT = path.resolve(__dirname, '..', '..')
 export const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -61,7 +62,7 @@ export function makeSandbox(prefix = 'core-install-', seedSettings: unknown = {}
   // /var/folders/… would assert against /private/var/folders/… strings. The sandbox
   // hands out canonical paths; the spelling variants are the SUBJECT of
   // install-measure-home-untouched.test.ts, never an accident of os.tmpdir().
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  const root = fs.realpathSync(tmpDir(prefix))
   const home = path.join(root, 'home')
   const prdtHome = path.join(root, 'prdt')
   const claudeDir = path.join(root, 'claude')

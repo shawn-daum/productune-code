@@ -7,6 +7,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOKS = path.resolve(__dirname, '..', '..', 'scripts', 'hooks')
 const dirs: string[] = []
@@ -22,7 +23,7 @@ prune_turn_files(sys.argv[2])
 `
 
 test.each(['prdt-question-check.sh', 'prdt-lane-check.sh'])('%s drops turn records older than 30 days, keeps recent ones', (hook) => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1445-turns-'))
+  const d = tmpDir('prdt-t1445-turns-')
   dirs.push(d)
   const old = path.join(d, 'old.json')
   const fresh = path.join(d, 'fresh.json')

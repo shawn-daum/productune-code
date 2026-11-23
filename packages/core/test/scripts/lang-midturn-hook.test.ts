@@ -15,6 +15,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, afterEach, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-user-prompt.sh')
 
@@ -24,7 +25,7 @@ afterEach(() => {
 })
 
 function sandbox(userLang: string | null) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1307-'))
+  const root = tmpDir('prdt-t1307-')
   roots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })

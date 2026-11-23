@@ -22,6 +22,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-auto-open.sh')
@@ -39,7 +40,7 @@ function hasJq(): boolean {
  *  .html→public.html, .png→public.png, .pdf→com.adobe.pdf,
  *  PRD.md→net.daringfireball.markdown) and shimming it would test nothing. */
 function fakeOpenBin(): { bin: string; log: string; path: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-open-'))
+  const dir = tmpDir('prdt-t409-open-')
   const log = path.join(dir, 'open.log')
   const bin = path.join(dir, 'open')
   fs.writeFileSync(bin, `#!/usr/bin/env bash\necho "$@" >> "${log}"\nexit 0\n`)
@@ -60,7 +61,7 @@ function fakeOpenBin(): { bin: string; log: string; path: string } {
  *  same file the hook reads to learn which app a UTI would launch. Built from
  *  JSON through plutil so the hook parses a REAL plist, not a shim's output. */
 function fakeHome(handlers: Record<string, string>): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t571-home-'))
+  const home = tmpDir('prdt-t571-home-')
   const dir = path.join(home, 'Library', 'Preferences', 'com.apple.LaunchServices')
   fs.mkdirSync(dir, { recursive: true })
   const src = path.join(home, 'handlers.json')
@@ -114,7 +115,7 @@ function run(opts: RunOpts): { stdout: string; log: string; prdtHome: string } {
   const { path: fakePath, log } = opts.fakePath !== undefined && opts.log !== undefined
     ? { path: opts.fakePath, log: opts.log }
     : fakeOpenBin()
-  const prdtHome = opts.prdtHome ?? fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-home-'))
+  const prdtHome = opts.prdtHome ?? tmpDir('prdt-t409-home-')
   if (opts.autoOpenMode !== undefined) {
     fs.mkdirSync(prdtHome, { recursive: true })
     fs.writeFileSync(path.join(prdtHome, 'auto-open'), opts.autoOpenMode)
@@ -133,7 +134,7 @@ function run(opts: RunOpts): { stdout: string; log: string; prdtHome: string } {
   if (opts.agentId !== undefined) event.agent_id = opts.agentId
   const handlers = opts.handlers === undefined ? WARM_HANDLERS : opts.handlers
   const home = handlers === null
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t571-home-'))
+    ? tmpDir('prdt-t571-home-')
     : fakeHome(handlers)
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -159,7 +160,7 @@ function debounceKeyFor(filePath: string): string {
 }
 
 function makeFile(basename: string, sizeBytes = 16): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-file-'))
+  const dir = tmpDir('prdt-t409-file-')
   const p = path.join(dir, basename)
   fs.writeFileSync(p, 'x'.repeat(sizeBytes))
   return p
@@ -168,7 +169,7 @@ function makeFile(basename: string, sizeBytes = 16): string {
 /** Same as makeFile, but nested under one or more path segments (relative to
  *  a fresh tmpdir) — used to exercise the `.prdt/` segment exclusion. */
 function makeNestedFile(relDir: string, basename: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-file-'))
+  const dir = tmpDir('prdt-t409-file-')
   const full = path.join(dir, relDir)
   fs.mkdirSync(full, { recursive: true })
   const p = path.join(full, basename)
@@ -469,7 +470,7 @@ describe('same-path debounce', () => {
   test.skipIf(!hasJq())('immediate second Write of the same path → first opens, second is silent', () => {
     const p = makeFile('PRD.md')
     const { path: fakePath, log } = fakeOpenBin()
-    const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-home-'))
+    const prdtHome = tmpDir('prdt-t409-home-')
 
     const r1 = run({ filePath: p, fakePath, log, prdtHome })
     expect(r1.stdout).toBe('{}')
@@ -484,7 +485,7 @@ describe('same-path debounce', () => {
     const p1 = makeFile('PRD.md')
     const p2 = makeFile('report.pdf')
     const { path: fakePath, log } = fakeOpenBin()
-    const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-home-'))
+    const prdtHome = tmpDir('prdt-t409-home-')
 
     run({ filePath: p1, fakePath, log, prdtHome })
     run({ filePath: p2, fakePath, log, prdtHome })
@@ -495,7 +496,7 @@ describe('same-path debounce', () => {
   test.skipIf(!hasJq())('marker older than the debounce window → fires again (time-independent: marker age is seeded, not slept)', () => {
     const p = makeFile('PRD.md')
     const { path: fakePath, log } = fakeOpenBin()
-    const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-home-'))
+    const prdtHome = tmpDir('prdt-t409-home-')
 
     run({ filePath: p, fakePath, log, prdtHome })
     expect(readLog(log)).toBe(p)
@@ -514,7 +515,7 @@ describe('same-path debounce', () => {
   test.skipIf(!hasJq())('PRDT_AUTO_OPEN_DEBOUNCE_SECS=0 disables debounce entirely', () => {
     const p = makeFile('PRD.md')
     const { path: fakePath, log } = fakeOpenBin()
-    const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t409-home-'))
+    const prdtHome = tmpDir('prdt-t409-home-')
 
     run({ filePath: p, fakePath, log, prdtHome, debounceSecs: 0 })
     run({ filePath: p, fakePath, log, prdtHome, debounceSecs: 0 })
@@ -535,7 +536,7 @@ describe('prdt settings viewer.auto-open ↔ hook parity (T-750)', () => {
 
   for (const content of [undefined, 'off\n', ' off \n', 'off', 'OFF\n', 'on\n', '', 'garbage\n']) {
     test.skipIf(!hasJq())(`file content ${JSON.stringify(content)} → CLI value matches hook behavior`, () => {
-      const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t750-home-'))
+      const prdtHome = tmpDir('prdt-t750-home-')
       if (content !== undefined) fs.writeFileSync(path.join(prdtHome, 'auto-open'), content)
       const p = makeFile('PRD.md')
       const { log } = run({ filePath: p, prdtHome })
@@ -544,7 +545,7 @@ describe('prdt settings viewer.auto-open ↔ hook parity (T-750)', () => {
   }
 
   test.skipIf(!hasJq())('set off → hook silent; set on → hook opens', () => {
-    const prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t750-home-'))
+    const prdtHome = tmpDir('prdt-t750-home-')
     settings(prdtHome, 'set', 'viewer.auto-open', 'off')
     const p = makeFile('PRD.md')
     expect(readLog(run({ filePath: p, prdtHome }).log)).toBe('')

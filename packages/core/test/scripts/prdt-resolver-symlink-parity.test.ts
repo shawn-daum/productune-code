@@ -31,6 +31,7 @@ import os from 'os'
 import path from 'path'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -60,7 +61,7 @@ function lexicalCopyOf(script: string): string {
   const [from, to] = PRE_FIX[script]
   const src = fs.readFileSync(script, 'utf8')
   expect(src, `the physical resolve must be present in ${path.basename(script)} to be undone`).toContain(from)
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-prefix-'))
+  const dir = tmpDir('prdt-t493-prefix-')
   const p = path.join(dir, path.basename(script))
   fs.writeFileSync(p, src.replace(from, to), { mode: 0o755 })
   return p
@@ -79,7 +80,7 @@ interface Fixture {
  *  a symlinked checkout produces; `<rlink> -> <real>` is the same project reached
  *  by another name, where a lexical walk answers a path string nothing else uses. */
 function makeFixture(): Fixture {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-')))
+  const base = fs.realpathSync(tmpDir('prdt-t493-'))
   const seed = (root: string, id: string, version: string, stage: string, ticket: string) => {
     fs.mkdirSync(path.join(root, '.prdt', 'overrides'), { recursive: true })
     fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({
@@ -97,7 +98,7 @@ function makeFixture(): Fixture {
   fs.symlinkSync(path.join(real, 'code'), path.join(decoy, 'link'))
   fs.symlinkSync(real, path.join(base, 'rlink'))
 
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-home-'))
+  const home = tmpDir('prdt-t493-home-')
   for (const p of ['po', 'designer', 'developer', 'qa']) {
     fs.mkdirSync(path.join(home, 'discipline', p, 'playbooks'), { recursive: true })
     fs.writeFileSync(path.join(home, 'discipline', p, 'habit.md'), `# ${p}\n`)

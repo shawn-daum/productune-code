@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
@@ -93,7 +94,7 @@ done
 // A project whose root is the code repo (tickets, .prdt and docs/_shared ignored, so no ticket changes the tree):
 // main = base, dev = base + RELEASES.md `## v1.2` (the target), both pushed to a scratch bare `origin`.
 function setup(stage = 'ship', version = 'v1.2', rel = 'v1.2') {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1563-')))
+  const tmp = fs.realpathSync(tmpDir('prdt-t1563-'))
   const root = path.join(tmp, 'proj')
   const put = (rel: string, body: string) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body) }
   put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')

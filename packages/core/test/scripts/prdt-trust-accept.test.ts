@@ -22,6 +22,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -57,8 +58,8 @@ function trustKey(dir: string): string {
 }
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-trust-'))
-  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-trust-home-'))
+  projectDir = tmpDir('prdt-trust-')
+  fakeHome = tmpDir('prdt-trust-home-')
 })
 
 afterEach(() => {
@@ -137,7 +138,7 @@ describe('bare `prdt` launch — trust self-heal (T-408, new-machine parity)', (
     }
 
     // Stub `claude` so execvp succeeds without a real session.
-    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-trust-shim-'))
+    const shimDir = tmpDir('prdt-trust-shim-')
     const shim = path.join(shimDir, 'claude')
     fs.writeFileSync(shim, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     try {

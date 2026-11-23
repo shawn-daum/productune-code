@@ -14,6 +14,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 vi.setConfig({ testTimeout: 60000 })
 
@@ -38,7 +39,7 @@ let home = ''
 let proj = ''
 
 function setup(moments: string[]) {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1553-'))
+  tmp = tmpDir('prdt-t1553-')
   home = path.join(tmp, 'home')
   proj = path.join(tmp, 'proj')
   fs.mkdirSync(path.join(home, 'discipline', 'moments'), { recursive: true })

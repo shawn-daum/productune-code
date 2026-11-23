@@ -23,6 +23,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 process.env.PRDT_REMOTE_AHEAD_TIMEOUT_S = String(subprocessTimeout('quick') / 1000)
 vi.setConfig({ testTimeout: subprocessTimeout('cli') })
@@ -32,7 +33,7 @@ const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const hasPy = (() => { try { execFileSync('python3', ['-V']); return true } catch { return false } })()
 
 let tmpRoot: string
-beforeEach(() => { tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-upd-bg-'))) })
+beforeEach(() => { tmpRoot = fs.realpathSync(tmpDir('prdt-upd-bg-')) })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
 function git(cwd: string, ...args: string[]): string {

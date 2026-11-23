@@ -25,11 +25,12 @@ import {
   isFableEligible,
   DEFAULT_PLAN_TIER,
 } from '../../src/settings/plan-tier'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let home: string
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-tier-'))
+  home = tmpDir('plan-tier-')
 })
 
 afterEach(() => {

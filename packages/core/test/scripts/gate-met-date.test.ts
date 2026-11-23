@@ -14,6 +14,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, beforeEach, afterEach, afterAll } from 'vitest'
 import { cloneTree } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -66,7 +67,7 @@ const lanesDone = (out: string) => (out.match(/^lanes done: .*$/m) ?? [''])[0]
 
 beforeAll(() => {
   if (!PYTHON3) return
-  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-gate-date-tpl-'))
+  templateRoot = tmpDir('prdt-gate-date-tpl-')
   projectDir = path.join(templateRoot, 'proj')
   prdtHome = path.join(templateRoot, 'home')
   fs.mkdirSync(path.join(projectDir, 'docs', 'prd'), { recursive: true })
@@ -76,7 +77,7 @@ beforeAll(() => {
 })
 afterAll(() => { if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true }) })
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-gate-date-'))
+  tmpRoot = tmpDir('prdt-gate-date-')
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   if (PYTHON3) cloneTree(templateRoot, tmpRoot)

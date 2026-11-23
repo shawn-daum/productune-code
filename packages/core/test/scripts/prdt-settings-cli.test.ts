@@ -22,6 +22,7 @@ import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -35,7 +36,7 @@ const READY = has('python3') && has('jq')
 const catalog = JSON.parse(fs.readFileSync(CATALOG, 'utf8'))
 
 let prdtHome: string
-beforeEach(() => { prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-settings-cli-')) })
+beforeEach(() => { prdtHome = tmpDir('prdt-settings-cli-') })
 afterEach(() => { fs.rmSync(prdtHome, { recursive: true, force: true }) })
 
 function prdt(lang: 'ko' | 'en', ...args: string[]) {

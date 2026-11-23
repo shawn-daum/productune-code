@@ -11,6 +11,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { beforeEach, describe, expect, test } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-worktree-guard.sh')
 const CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
@@ -26,7 +27,7 @@ function put(rel: string, body: string) {
 }
 const setState = (st: Record<string, unknown>) => fs.writeFileSync(state, JSON.stringify({ schema_version: 1, current_task: null, ...st }, null, 1))
 function mk(st: Record<string, unknown> = { stage: 'define', version: 'v1.2' }, config: Record<string, unknown> = { slug: 'p' }) {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wg-1497-')))
+  sb = fs.realpathSync(tmpDir('wg-1497-'))
   root = path.join(sb, 'proj'); home = path.join(sb, 'home')
   fs.mkdirSync(path.join(home, '.prdt', 'run'), { recursive: true })
   state = path.join(root, '.prdt', 'po-state.json')

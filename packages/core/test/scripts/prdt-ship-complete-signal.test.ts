@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CLI_PY = path.resolve(__dirname, '..', '..', 'scripts', 'prdt_cli.py')
 let tmp = ''
@@ -39,11 +40,11 @@ print(json.dumps(m._stage_signal_one(a[0], a[1], a[2], Path(a[3]), a[4])))
 }
 
 function legacy() {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1618-ship-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1618-ship-'))
   put('.prdt/po-state.json', '{}')
 }
 function products() {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1618-ship-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1618-ship-'))
   put('.prdt/config.json', JSON.stringify({ slug: 'home', products: [{ name: 'arc' }] }))
   put('docs/_shared/.keep', '')
   put('docs/home/prd/PRD.md', '# PRD\n')

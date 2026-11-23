@@ -19,6 +19,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 vi.setConfig({ testTimeout: 60000 })
 
@@ -35,7 +36,7 @@ type St = { stage: string; version: string; arc?: [string, string] }
 
 /** ntf-pm's shape: first product `ntf-pm` (config slug) at po-state's top level, `ntf-archive` under `products`. */
 function setup(st: St) {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1618-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1618-'))
   home = path.join(tmp, 'home')
   proj = path.join(tmp, 'proj')
   fs.mkdirSync(home, { recursive: true })
@@ -175,7 +176,7 @@ describe('frequency', () => {
 
 describe('legacy layout (no docs/_shared): top-level record', () => {
   test('docs/tickets/v1.3/ while ship v1.2 → the line without a product name', () => {
-    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1618-')))
+    tmp = fs.realpathSync(tmpDir('prdt-t1618-'))
     home = path.join(tmp, 'home'); proj = path.join(tmp, 'proj')
     fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
     fs.mkdirSync(home, { recursive: true })

@@ -14,6 +14,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
 import { waitsOnUserNow, buildHomeGraph } from '../../../viewer/lib/home-graph.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -42,7 +43,7 @@ function put(root: string, rel: string, text: string): void {
   fs.writeFileSync(path.join(root, rel), text)
 }
 function makeProject(): string {
-  const r = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1583-')))
+  const r = fs.realpathSync(tmpDir('prdt-t1583-'))
   roots.push(r)
   put(r, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: VERSION, current_task: null }))
   put(r, '.prdt/config.json', JSON.stringify({ slug: 'pa' }))

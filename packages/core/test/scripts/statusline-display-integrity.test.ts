@@ -23,6 +23,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const STATUSLINE = path.join(CORE_ROOT, 'scripts', 'statusline-prdt.sh')
@@ -77,7 +78,7 @@ function unsanitizedCopy(): string {
     expect(weak, `the production line must exist to be undone: ${from.slice(0, 40)}`).toContain(from)
     weak = weak.replace(from, to)
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-sl-prefix-'))
+  const dir = tmpDir('prdt-t493-sl-prefix-')
   const p = path.join(dir, 'statusline-prdt.sh')
   fs.writeFileSync(p, weak, { mode: 0o755 })
   // T-1015: labels come from the sibling catalog.
@@ -95,7 +96,7 @@ const run = (script = STATUSLINE) =>
   })
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-sl-')))
+  root = fs.realpathSync(tmpDir('prdt-t493-sl-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   seed({ slug: 'realproj' }, GOOD_STATE)
 })

@@ -21,6 +21,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const STATUSLINE_SH = path.resolve(__dirname, '..', '..', 'scripts', 'statusline-prdt.sh')
 
@@ -33,7 +34,7 @@ let root: string
 let prdtHome: string
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 function seed(cfg: Record<string, unknown>, state: Record<string, unknown>): void {

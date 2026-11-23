@@ -6,6 +6,7 @@
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import { tmpDir } from './tmp-dir'
 
 function spellings(p: string): string[] {
   const real = fs.realpathSync(p)
@@ -50,11 +51,11 @@ export function fileTemplate(prefix: string, build: (root: string) => void): { c
   return {
     clone() {
       if (tpl === null) {
-        const t = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}tpl-`))
+        const t = tmpDir(`${prefix}tpl-`)
         try { build(t) } catch (e) { fs.rmSync(t, { recursive: true, force: true }); throw e }
         tpl = t
       }
-      const dst = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+      const dst = tmpDir(prefix)
       cloneTree(tpl, dst)
       return dst
     },

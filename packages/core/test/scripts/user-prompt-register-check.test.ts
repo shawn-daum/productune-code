@@ -33,6 +33,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
@@ -48,7 +49,7 @@ const sandboxRoots: string[] = []
 
 /** Throwaway project + its own sandbox PRDT_HOME (never the real ~/.prdt). */
 function makeSandbox() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t651-'))
+  const root = tmpDir('prdt-t651-')
   sandboxRoots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })

@@ -24,6 +24,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -80,7 +81,7 @@ function cliWithBridgeFixture(opts: {
   packageJsonOffsetSec?: number | null
   tsconfigOffsetSec?: number | null
 }): string {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-bridge-'))
+  const tmp = tmpDir('prdt-cli-bridge-')
   tmpRoots.push(tmp)
   fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
   const cli = path.join(tmp, 'scripts', 'prdt')
@@ -134,7 +135,7 @@ function repoRootFixture(opts: {
   srcFiles: Record<string, number>
   bridgeOffsetSec?: number | null
 }): string {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-repo-root-'))
+  const tmp = tmpDir('prdt-repo-root-')
   tmpRoots.push(tmp)
   fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
   copyPrdtCli(PRDT_CLI, path.join(tmp, 'scripts', 'prdt'))
@@ -167,17 +168,17 @@ function repoRootFixture(opts: {
  *  `doctor(cli, { PRDT_HOME: home })` call reads it back out of via
  *  `prdt_repo_from_env()`. */
 function prdtHomeWithRepo(repoRoot: string): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-home-'))
+  const home = tmpDir('prdt-home-')
   tmpRoots.push(home)
   fs.writeFileSync(path.join(home, 'prdt.env'), `PRDT_REPO=${repoRoot}\n`)
   return home
 }
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bridge-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-doctor-bridge-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   tmpRoots = []
-  isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bridge-home-'))
+  isolatedHome = tmpDir('prdt-doctor-bridge-home-')
   tmpRoots.push(isolatedHome)
 })
 
@@ -190,7 +191,7 @@ afterEach(() => {
 describe.skipIf(!PYTHON3)('prdt doctor — meta-cli bridge staleness (T-731)', () => {
   test('installed mirror (no src/bin/meta-cli.ts anywhere nearby) skips the check silently', () => {
     runInit()
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-noSrc-'))
+    const tmp = tmpDir('prdt-cli-noSrc-')
     tmpRoots.push(tmp)
     fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
     const cli = path.join(tmp, 'scripts', 'prdt')

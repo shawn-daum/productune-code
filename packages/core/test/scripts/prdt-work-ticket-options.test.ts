@@ -13,6 +13,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { buildHomeGraph, waitLists, ticketBodyWaitsOnOptions } from '../../../viewer/lib/home-graph.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -65,7 +66,7 @@ function writeTicket(id: string, o: { type?: string; assignee?: string; options?
 }
 
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-wt-options-'))
+  tmpRoot = tmpDir('prdt-wt-options-')
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(projectDir, { recursive: true })

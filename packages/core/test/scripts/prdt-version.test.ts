@@ -10,6 +10,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -30,7 +31,7 @@ function run(cli: string, env: Record<string, string>) {
 }
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-version-'))
+  sandbox = tmpDir('prdt-version-')
   const first = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'RELEASES.md'), 'utf8')
     .split('\n').find((l) => l.startsWith('## '))!
   expected = first.slice(3).split(/\s+/)[0]

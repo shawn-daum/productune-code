@@ -8,14 +8,15 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const STATUSLINE_SH = path.resolve(__dirname, '..', '..', 'scripts', 'statusline-prdt.sh')
 let python = true
 try { execFileSync('which', ['python3']) } catch { python = false }
 
 function run(list: string | null, lang: 'ko' | 'en' = 'ko', slug = 'alpha'): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1249-')))
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1249-home-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1249-'))
+  const home = fs.realpathSync(tmpDir('prdt-t1249-home-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug }))
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'),

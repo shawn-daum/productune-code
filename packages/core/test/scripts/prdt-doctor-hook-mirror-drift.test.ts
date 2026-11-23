@@ -39,6 +39,7 @@ import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, vi 
 import { freshInstall, hasJq } from '../helpers/install-fixture'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { cloneTree } from '../helpers/project-template'
+import { tmpDir } from '../helpers/tmp-dir'
 
 // T-1518: slow for a real reason: freshInstall() runs the real install.sh (~7 s alone), then init + doctor ×2 + the printed repair, all in one test; beforeAll builds a git history. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
 // test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `doctor` budget
@@ -132,7 +133,7 @@ function buildRepoHistory(root: string) {
 
 beforeAll(() => {
   if (!PYTHON3 || !GIT) return
-  template = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hook-drift-seed-')))
+  template = fs.realpathSync(tmpDir('prdt-doctor-hook-drift-seed-'))
   scaffold(template)
   buildRepoHistory(template)
 })
@@ -142,7 +143,7 @@ afterAll(() => {
 })
 
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hook-drift-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-doctor-hook-drift-'))
   repoRoot = path.join(sandbox, 'repo')
   hooksRepoDir = path.join(repoRoot, 'packages', 'core', 'scripts', 'hooks')
   cliCopy = path.join(repoRoot, 'packages', 'core', 'scripts', 'prdt')
@@ -567,7 +568,7 @@ describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — installed copy finds the repo
   let otherProjectDir: string
 
   beforeEach(() => {
-    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t576-')))
+    root = fs.realpathSync(tmpDir('prdt-t576-'))
     repo = path.join(root, 'source-repo')
     const scriptsDir = path.join(repo, 'packages', 'core', 'scripts')
     fs.mkdirSync(path.join(scriptsDir, 'hooks'), { recursive: true })

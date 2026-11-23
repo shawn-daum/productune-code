@@ -17,6 +17,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const STATUSLINE_SH = path.join(SCRIPTS, 'statusline-prdt.sh')
@@ -26,7 +27,7 @@ const hasPy = (() => { try { execFileSync('python3', ['-c', 'pass']); return tru
 let tmpRoot: string
 let root: string
 beforeAll(() => {
-  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1615-')))
+  tmpRoot = fs.realpathSync(tmpDir('prdt-t1615-'))
   root = path.join(tmpRoot, 'proj')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'proj' }))

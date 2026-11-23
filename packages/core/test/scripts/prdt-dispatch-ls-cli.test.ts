@@ -20,6 +20,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -35,7 +36,7 @@ let machineHome: string
 let projectDir: string
 
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dispatch-ls-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-dispatch-ls-'))
   machineHome = path.join(sandbox, 'home')
   fs.mkdirSync(machineHome, { recursive: true })
   projectDir = path.join(sandbox, 'proj')
@@ -115,7 +116,7 @@ const MEMP_OK = 'The system has 2147483648 (524288 pages with a page size of 409
  *  dispatches axis (forced to always-deny via `inflight_max: -1`, or left to
  *  go `unmeasured` on a corrupt marker) drives the gate's reported text. */
 function shimBin(): string {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dispatch-ls-bin-'))
+  const bin = tmpDir('prdt-dispatch-ls-bin-')
   const write = (name: string, body: string) => {
     const f = path.join(bin, name)
     fs.writeFileSync(f, `#!/bin/sh\n${body}\n`)

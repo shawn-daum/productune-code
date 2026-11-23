@@ -22,6 +22,7 @@ import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -53,7 +54,7 @@ function rec(ts: string, persona: string, model: string, input: number, output: 
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-estimate-'))
+  sandbox = tmpDir('prdt-estimate-')
   root = path.join(sandbox, 'ntf-products')
   fs.mkdirSync(root, { recursive: true })
 })

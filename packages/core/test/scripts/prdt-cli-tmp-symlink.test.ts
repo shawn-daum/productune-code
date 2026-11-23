@@ -30,6 +30,7 @@ import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { prdtSource } from '../helpers/copy-prdt'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PKG = path.resolve(__dirname, '..', '..')
 const LIVE = path.join(PKG, 'scripts', 'prdt')
@@ -161,7 +162,7 @@ function dedent(s: string): string {
 }
 
 let W: string
-beforeEach(() => { W = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t656-cli-'))) })
+beforeEach(() => { W = fs.realpathSync(tmpDir('prdt-t656-cli-')) })
 afterEach(() => { fs.rmSync(W, { recursive: true, force: true }) })
 
 function runRow(row: Row, cli: string): { victim: string } {

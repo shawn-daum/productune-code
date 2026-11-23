@@ -9,6 +9,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 let tmp: string
@@ -29,7 +30,7 @@ function marker(dir: string) {
   fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), '{}')
 }
 
-beforeEach(() => { tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-trackroot-'))) })
+beforeEach(() => { tmp = fs.realpathSync(tmpDir('prdt-trackroot-')) })
 afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }) })
 
 test('cwd inside a linked track worktree does not reach the enclosing project', () => {

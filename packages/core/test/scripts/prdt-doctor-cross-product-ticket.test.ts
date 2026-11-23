@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 
@@ -27,7 +28,7 @@ print(json.dumps(m.cross_product_ticket_warnings(root, rows)))
 `
 
 let base: string
-beforeAll(() => { base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1588-'))) })
+beforeAll(() => { base = fs.realpathSync(tmpDir('prdt-t1588-')) })
 afterAll(() => { fs.rmSync(base, { recursive: true, force: true }) })
 
 function put(root: string, rel: string, body: string) {

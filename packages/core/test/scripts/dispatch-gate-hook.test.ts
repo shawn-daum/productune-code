@@ -35,13 +35,14 @@ import os from 'os'
 import { spawn, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 const CONTRACTS = path.join(CORE_ROOT, 'discipline', 'contracts.md')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 /** A project dir carrying the `.prdt/po-state.json` marker the hooks up-walk for. */

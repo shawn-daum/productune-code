@@ -21,6 +21,7 @@ import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -38,7 +39,7 @@ let fakeRepo: string
 let callsLog: string
 
 function makeFakeRepo(): string {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-repo-'))
+  const repo = tmpDir('prdt-t504-repo-')
   fs.mkdirSync(path.join(repo, 'dist', 'bin'), { recursive: true })
   callsLog = path.join(repo, 'calls.log')
   fs.writeFileSync(
@@ -103,9 +104,9 @@ let savedHome: string | undefined
 
 beforeEach(() => {
   savedHome = process.env.HOME
-  ownHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-home-'))
+  ownHome = tmpDir('prdt-t504-home-')
   process.env.HOME = ownHome
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-proj-'))
+  projectDir = tmpDir('prdt-t504-proj-')
   fakeRepo = makeFakeRepo()
 })
 
@@ -189,7 +190,7 @@ describe.skipIf(!PYTHON3 || !NODE)('prdt CLI main — detached backup tick (T-50
     execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
       cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
     })
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-bare-'))
+    const bare = tmpDir('prdt-t504-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     fs.writeFileSync(path.join(projectDir, '.prdt', 'meta.git', 'prdt-backup-state.json'), JSON.stringify({
@@ -221,7 +222,7 @@ describe.skipIf(!PYTHON3 || !NODE)('prdt CLI main — detached backup tick (T-50
     execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
       cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
     })
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-bare-'))
+    const bare = tmpDir('prdt-t504-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     metaGit(['push', '-q', 'backup', 'HEAD'])
@@ -269,7 +270,7 @@ describe.skipIf(!PYTHON3 || !NODE)('prdt CLI main — detached backup tick (T-50
     execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
       cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
     })
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-bare-'))
+    const bare = tmpDir('prdt-t504-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     fs.writeFileSync(path.join(projectDir, '.prdt', 'config.json'), JSON.stringify({ slug: 'proj', meta: { backup_remote: '--force' } }))
@@ -281,7 +282,7 @@ describe.skipIf(!PYTHON3 || !NODE)('prdt CLI main — detached backup tick (T-50
 
 describe.skipIf(!NODE || !JQ || !PYTHON3)('session-start hook — PO SessionStart only (T-504)', () => {
   function makePrdtHome(): string {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t504-home-'))
+    const home = tmpDir('prdt-t504-home-')
     const disc = path.join(home, 'discipline')
     for (const p of ['po', 'developer']) fs.mkdirSync(path.join(disc, p, 'playbooks'), { recursive: true })
     fs.writeFileSync(path.join(home, 'doctrine.md'), '# doctrine\n')

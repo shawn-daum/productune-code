@@ -25,6 +25,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -89,7 +90,7 @@ function doctor(): Run {
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-byte-caps-'))
+  sandbox = tmpDir('prdt-byte-caps-')
   // Real discipline tree + real doctrine.md copied into the sandbox at the same
   // relative layout `discipline_root()` expects (droot.parent / doctrine.md);
   // one test's target file gets overwritten, everything else stays real so

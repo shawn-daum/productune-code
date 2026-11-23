@@ -18,6 +18,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -100,7 +101,7 @@ print(json.dumps([ctx_from_prompt(p), list(ctx_worktree(p)), _ctx_from_prompt(p)
 
 describe.skipIf(!OK)('[ctx] → ticket — post-dispatch and scripts/prdt agree', () => {
   test('slug match (open first, then highest id), else a T-NNN token, else none', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t789-parity-'))
+    const root = tmpDir('prdt-t789-parity-')
     const t = (dir: string, id: string, slug: string, status: string) => {
       fs.mkdirSync(path.join(root, 'docs', 'tickets', dir), { recursive: true })
       fs.writeFileSync(path.join(root, 'docs', 'tickets', dir, `${id}.md`),

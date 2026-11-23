@@ -8,6 +8,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE, 'scripts', 'hooks', 'prdt-user-prompt.sh')
@@ -15,8 +16,8 @@ const HOOK = path.join(CORE, 'scripts', 'hooks', 'prdt-user-prompt.sh')
 let home: string
 let proj: string
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1586-home-')))
-  proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1586-proj-')))
+  home = fs.realpathSync(tmpDir('prdt-t1586-home-'))
+  proj = fs.realpathSync(tmpDir('prdt-t1586-proj-'))
 })
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true })

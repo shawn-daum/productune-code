@@ -15,6 +15,7 @@ import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -22,7 +23,7 @@ const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 
 // An under-every-cap machine for the gate (same shim as prdt-track.test.ts).
 const BIN = (() => {
-  const bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1589-bin-')))
+  const bin = fs.realpathSync(tmpDir('prdt-t1589-bin-'))
   const write = (name: string, body: string) => {
     fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`)
     fs.chmodSync(path.join(bin, name), 0o755)

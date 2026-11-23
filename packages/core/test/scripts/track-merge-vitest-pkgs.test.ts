@@ -9,6 +9,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PKG = path.resolve(__dirname, '..', '..')
 const CODE = path.resolve(PKG, '..', '..')
@@ -26,7 +27,7 @@ print("\\n".join(str(p.relative_to(wt)) or "." for p in m._track_vitest_pkgs(wt)
 `
 
 let wt: string
-beforeEach(() => { wt = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-track-vpkgs-')) })
+beforeEach(() => { wt = tmpDir('prdt-track-vpkgs-') })
 afterEach(() => { fs.rmSync(wt, { recursive: true, force: true }) })
 
 const put = (rel: string, body: string) => {

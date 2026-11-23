@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, beforeEach, afterEach, afterAll } from 'vitest'
 import { cloneTree } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -81,7 +82,7 @@ let templateRoot: string
 
 beforeAll(() => {
   if (!PYTHON3) return
-  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-stage-gate-tpl-'))
+  templateRoot = tmpDir('prdt-stage-gate-tpl-')
   projectDir = path.join(templateRoot, 'proj')
   prdtHome = path.join(templateRoot, 'home')
   fs.mkdirSync(path.join(projectDir, 'docs', 'prd'), { recursive: true })
@@ -93,7 +94,7 @@ beforeAll(() => {
 afterAll(() => { if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true }) })
 
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-stage-gate-'))
+  tmpRoot = tmpDir('prdt-stage-gate-')
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   if (PYTHON3) cloneTree(templateRoot, tmpRoot)

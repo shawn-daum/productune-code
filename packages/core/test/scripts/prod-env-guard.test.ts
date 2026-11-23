@@ -17,6 +17,7 @@ import { spawn, spawnSync, execFileSync } from 'child_process'
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { isProdEnvFile, collectEnv, readEnvFixed } from '../../../viewer/lib/env-status.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const PRDT_CLI = path.join(SCRIPTS, 'prdt')
@@ -58,7 +59,7 @@ print(json.dumps({"cli": [bool(cli._env_is_prod_name(n)) for n in names], "url":
 let sandbox: string
 let home: string
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1349-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-t1349-'))
   home = path.join(sandbox, 'home')
   fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
 })

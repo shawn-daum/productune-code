@@ -10,6 +10,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -20,7 +21,7 @@ let projectRoot: string
 let env: NodeJS.ProcessEnv
 
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-bundles-'))
+  sandbox = tmpDir('prdt-bundles-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   const binDir = path.join(sandbox, 'bin')

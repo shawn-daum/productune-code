@@ -17,6 +17,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { beforeEach, describe, expect, test } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-worktree-guard.sh')
 const PY = spawnSync('python3', ['--version']).status === 0
@@ -25,7 +26,7 @@ let sb: string, root: string, code: string, wt: string, prdtHome: string, scratc
 const SID = 'sess-1'
 
 function mk(legacy = false): void {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-guard-')))
+  sb = fs.realpathSync(tmpDir('wt-guard-'))
   root = path.join(sb, 'proj')
   code = legacy ? root : path.join(root, 'code')
   wt = path.join(root, 'tracks', 'T-9')

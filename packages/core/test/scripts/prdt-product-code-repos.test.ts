@@ -12,6 +12,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const PRDT_CLI = path.join(SCRIPTS, 'prdt')
@@ -64,7 +65,7 @@ const hookPath = (dir: string) => path.join(root, dir, '.git', 'hooks', 'pre-pus
 const findings = (out: string, needle: string) => out.split('\n').filter((l) => l.startsWith('⚠ ') && l.includes(needle)).length
 
 beforeAll(() => {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1529-')))
+  const base = fs.realpathSync(tmpDir('prdt-t1529-'))
   root = path.join(base, 'proj')
   home = path.join(base, 'prdt-home')
   userHome = path.join(base, 'user-home')

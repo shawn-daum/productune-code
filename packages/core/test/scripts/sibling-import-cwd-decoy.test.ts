@@ -10,6 +10,7 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const STATUSLINE = path.join(SCRIPTS, 'statusline-prdt.sh')
@@ -19,7 +20,7 @@ let root: string
 let decoy: string
 let marker: string
 beforeEach(() => {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1166-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1166-'))
   root = path.join(tmp, 'proj')
   decoy = path.join(tmp, 'decoy-cwd')
   marker = path.join(tmp, 'MARKER')

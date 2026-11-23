@@ -23,6 +23,7 @@ import {
   MetaGitUntrustedError,
 } from '../../src/git-workflow/meta-git'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 
@@ -133,7 +134,7 @@ async function tsRun(): Promise<unknown[]> {
 }
 
 beforeEach(() => {
-  W = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t848-')))
+  W = fs.realpathSync(tmpDir('prdt-t848-'))
   LOG = path.join(W, '..', `log-${path.basename(W)}`)
 })
 afterEach(() => {
@@ -269,7 +270,7 @@ describe('trust check edges', () => {
   })
 
   test('symlinked meta.git and commondir are refused', () => {
-    const elsewhere = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t848-out-')))
+    const elsewhere = fs.realpathSync(tmpDir('prdt-t848-out-'))
     try {
       git(['init', '-q', '--bare', path.join(elsewhere, 'm.git')])
       fs.mkdirSync(path.join(W, '.prdt'))
@@ -453,7 +454,7 @@ describe('T-848 fix1 — trust edges', () => {
     const c = await commitMeta(W, 'snap')
     expect(c.committed).toBe(true)
     expect((await scanMetaHistory(W)).length).toBe(1)
-    const remote = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t848-bk-')))
+    const remote = fs.realpathSync(tmpDir('prdt-t848-bk-'))
     try {
       git(['init', '-q', '--bare', remote])
       // T-917: an https URL the sandbox HOME's gitconfig rewrites to the bare repo

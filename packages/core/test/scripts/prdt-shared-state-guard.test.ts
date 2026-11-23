@@ -28,6 +28,7 @@ import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -42,8 +43,8 @@ let projectDir: string
 let machineHome: string
 
 beforeEach(() => {
-  projectDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-ssg-proj-')))
-  machineHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-ssg-home-')))
+  projectDir = fs.realpathSync(tmpDir('prdt-ssg-proj-'))
+  machineHome = fs.realpathSync(tmpDir('prdt-ssg-home-'))
   fs.mkdirSync(path.join(projectDir, "docs", "prd"), { recursive: true }) // T-1104: legacy fixture (As-Is docs before init)
   const r = spawnSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
     cwd: projectDir,
@@ -176,7 +177,7 @@ describe('T-601 shared-derived-state CLI guard', () => {
     let root: string, home: string, prdtHome: string, claudeDir: string
 
     beforeEach(() => {
-      root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-ssg-install-')))
+      root = fs.realpathSync(tmpDir('prdt-ssg-install-'))
       home = path.join(root, 'home')
       prdtHome = path.join(root, 'prdt')
       claudeDir = path.join(root, 'claude')

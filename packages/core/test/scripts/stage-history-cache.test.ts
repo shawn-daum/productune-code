@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { describe, it, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '../../scripts')
 
@@ -18,7 +19,7 @@ function git(root: string, args: string[], date: string) {
 
 describe('stage_history cache', () => {
   it('hits without git, misses after a new snapshot', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-shc-')))
+    const root = fs.realpathSync(tmpDir('prdt-shc-'))
     fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
     execFileSync('git', ['init', '-q', '--separate-git-dir', path.join(root, '.prdt/meta.git'), root], { stdio: 'pipe' })
     fs.rmSync(path.join(root, '.git'), { force: true })

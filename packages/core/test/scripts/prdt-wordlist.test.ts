@@ -16,6 +16,7 @@ import os from 'os'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -28,7 +29,7 @@ let prdtHome: string
 let project: string
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t977-'))
+  sandbox = tmpDir('prdt-t977-')
   home = path.join(sandbox, 'home')
   prdtHome = path.join(home, '.prdt')
   // An installed-mirror shape: discipline/wordlist + bin/prdt, the layout the

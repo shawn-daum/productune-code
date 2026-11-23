@@ -11,6 +11,7 @@ import { spawnSync } from 'child_process'
 import { test, expect } from 'vitest'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 
@@ -66,7 +67,7 @@ test('CLI_PARTS, the body\'s `_cli_part(name)` calls and prdt_cmd/*.py name the 
 })
 
 test('a missing part fails the load, naming the file and the repair', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1585-parts-'))
+  const dir = tmpDir('prdt-t1585-parts-')
   try {
     copyPrdtCli(path.join(SCRIPTS, 'prdt'), path.join(dir, 'prdt'))
     fs.rmSync(path.join(dir, 'prdt_cmd', 'usage.py'))

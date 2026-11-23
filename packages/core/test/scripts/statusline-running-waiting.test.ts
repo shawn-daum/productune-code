@@ -42,6 +42,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const STATUSLINE_SH = path.join(CORE_ROOT, 'scripts', 'statusline-prdt.sh')
@@ -51,7 +52,7 @@ let root: string
 let prdtHome: string
 
 function tmp(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  return tmpDir(prefix)
 }
 
 function makeProject(prefix = 'prdt-t682-sl-proj-', currentTask: Record<string, unknown> | null = null): string {
@@ -417,7 +418,7 @@ describe.skipIf(!PYTHON3)('T-682 slice 2 — statusline running/waiting footer s
     writeMarker({ agentId: 'linked', ticketId: 'T-682', ageMs: 60_000 })
     buildIndexDb([{ id: 'T-682', relPath: 'docs/tickets/v9.9/T-682.md' }], [])
     stubViewerHtml()
-    const victimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t842-victim-'))
+    const victimDir = tmpDir('prdt-t842-victim-')
     const victim = path.join(victimDir, 'T-682.html')
     fs.writeFileSync(victim, 'victim\n')
     const old = Date.now() / 1000 - 3600
@@ -441,7 +442,7 @@ describe.skipIf(!PYTHON3)('T-682 slice 2 — statusline running/waiting footer s
       writeMarker({ agentId: 'linked', ticketId: 'T-682', ageMs: 60_000 })
       buildIndexDb([{ id: 'T-682', relPath: 'docs/tickets/v9.9/T-682.md' }], [])
       stubViewerHtml()
-      const victimRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t906-victim-'))
+      const victimRoot = tmpDir('prdt-t906-victim-')
       const mk = (rel: string, body = 'victim\n') => {
         const f = path.join(victimRoot, rel)
         fs.mkdirSync(path.dirname(f), { recursive: true })

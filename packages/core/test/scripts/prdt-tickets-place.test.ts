@@ -10,18 +10,19 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
 
 function project() {
-  const root = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1497-'))), 'proj')
+  const root = path.join(fs.realpathSync(tmpDir('prdt-t1497-')), 'proj')
   const put = (rel: string, body: string) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body) }
   put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
   put('.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.2', current_task: null }) + '\n')
   put('docs/_shared/.keep', '')
   put('docs/home/prd/PRD.md', '# PRD\n')
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1497-home-')))
+  const home = fs.realpathSync(tmpDir('prdt-t1497-home-'))
   return { root, home, put }
 }
 function cli(p: { root: string; home: string }, args: string[]) {

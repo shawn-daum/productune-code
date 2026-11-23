@@ -26,6 +26,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -46,7 +47,7 @@ const gutter = (b: string) => b.split('\n').map((l) => '| ' + l).join('\n')
 
 /** Throwaway ~/.prdt mirror (minimal but complete enough for session-start). */
 function makePrdtHome(opts: { machineBody?: string } = {}): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t445-home-'))
+  const home = tmpDir('prdt-t445-home-')
   const disc = path.join(home, 'discipline')
   fs.mkdirSync(path.join(disc, 'developer', 'playbooks'), { recursive: true })
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
@@ -61,7 +62,7 @@ function makePrdtHome(opts: { machineBody?: string } = {}): string {
 /** Throwaway project: `.prdt/po-state.json` at the root, plus a `code/` child
  *  standing in for the v1.3 meta split's code root. */
 function makeProject(opts: { projectBody?: string } = {}): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t445-proj-'))
+  const root = tmpDir('prdt-t445-proj-')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.mkdirSync(path.join(root, 'code'), { recursive: true })
   fs.writeFileSync(
@@ -138,7 +139,7 @@ describe('absent / out-of-scope → byte-identical silence', () => {
 
   test.skipIf(!hasJq())('cwd outside any prdt project → no stdout at all', () => {
     const prdtHome = makePrdtHome()
-    const loose = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t445-loose-'))
+    const loose = tmpDir('prdt-t445-loose-')
     expect(runHook(PROJECT_HOOK, { prdtHome, cwd: loose })).toBe('')
   })
 

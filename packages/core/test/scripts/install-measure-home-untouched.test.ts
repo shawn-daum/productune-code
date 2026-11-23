@@ -23,6 +23,7 @@ import crypto from 'crypto'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const MANIFEST_SRC = path.join(CORE_ROOT, 'scripts', 'hook-manifest.json')
@@ -34,7 +35,7 @@ function hasJq(): boolean {
 let payloadTemplate: string | undefined
 function payloadSrc(): string {
   if (payloadTemplate === undefined) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-measure-payload-'))
+    const dir = tmpDir('core-install-measure-payload-')
     for (const entry of ['discipline', 'agents', 'scripts', 'doctrine.md']) {
       execFileSync('cp', ['-R', path.join(CORE_ROOT, entry), path.join(dir, entry)])
     }
@@ -67,7 +68,7 @@ function makeFixture(): Fixture {
   // realpath'd: install.sh resolves paths physically and writes the resolved ones, so
   // the fixture's own paths are canonical and every spelling variant below is one this
   // test asked for, not one os.tmpdir() smuggled in (/var → /private/var on macOS).
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-measure-')))
+  const root = fs.realpathSync(tmpDir('core-install-measure-'))
   roots.push(root)
   const payload = path.join(root, 'payload')
   fs.cpSync(payloadSrc(), payload, { recursive: true })

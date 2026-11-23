@@ -19,6 +19,7 @@ import path from 'path'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
 import { copyPrdtParts } from '../helpers/copy-prdt'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -41,7 +42,7 @@ function unbounded(script: string): string {
   const isLauncher = path.basename(script) === 'prdt' && fs.existsSync(body)
   const src = fs.readFileSync(isLauncher ? body : script, 'utf8')
   expect(src).toContain('"tracks"')
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1112-prefix-'))
+  const dir = tmpDir('prdt-t1112-prefix-')
   const p = path.join(dir, path.basename(isLauncher ? body : script))
   const lanes = path.join(path.dirname(script), 'prdt_lanes.py')
   if (fs.existsSync(lanes)) fs.copyFileSync(lanes, path.join(dir, 'prdt_lanes.py'))
@@ -63,7 +64,7 @@ function unbounded(script: string): string {
 
 interface Fx { proj: string; wt: string; deep: string; wtOwn: string; home: string }
 function makeFx(): Fx {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1112-')))
+  const base = fs.realpathSync(tmpDir('prdt-t1112-'))
   const seed = (root: string, id: string, version: string, stage: string) => {
     fs.mkdirSync(path.join(root, '.prdt', 'overrides'), { recursive: true })
     fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({
@@ -78,7 +79,7 @@ function makeFx(): Fx {
   fs.writeFileSync(path.join(wt, '.git'), 'gitdir: /nonexistent\n')
   const wtOwn = path.join(proj, 'tracks', 'T-7'); seed(wtOwn, 'OWNPROJ', 'v7.7', 'ship')
   fs.writeFileSync(path.join(wtOwn, '.git'), 'gitdir: /nonexistent\n')
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1112-home-'))
+  const home = tmpDir('prdt-t1112-home-')
   for (const p of ['po', 'designer', 'developer', 'qa']) {
     fs.mkdirSync(path.join(home, 'discipline', p, 'playbooks'), { recursive: true })
     fs.writeFileSync(path.join(home, 'discipline', p, 'habit.md'), `# ${p}\n`)

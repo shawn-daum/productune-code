@@ -15,6 +15,7 @@ import path from 'path'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -27,7 +28,7 @@ function hasPython(): boolean {
 }
 const READY = hasPython()
 
-const tmp = (p: string) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)))
+const tmp = (p: string) => fs.realpathSync(tmpDir(p))
 
 /** Runs `body` (python) with `sfs` imported and `root` = argv[1]; returns the exit code + stderr. */
 function py(body: string, root: string, umask = 0o022) {

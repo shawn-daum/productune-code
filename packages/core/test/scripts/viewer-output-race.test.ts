@@ -14,6 +14,7 @@ import os from 'os'
 import path from 'path'
 import { spawnSync } from 'child_process'
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const REAL_PRDT = process.env.PRDT_UNDER_TEST ?? path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const NODE = process.execPath
@@ -45,7 +46,7 @@ if (a.includes('--emit')) {
 let sb: string, home: string, root: string, outside: string, viewer: string
 
 beforeEach(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't908-')))
+  sb = fs.realpathSync(tmpDir('t908-'))
   home = path.join(sb, 'home'); fs.mkdirSync(path.join(home, '.prdt'), { recursive: true })
   outside = path.join(sb, 'outside'); fs.mkdirSync(outside)
   const code = path.join(sb, 'code')

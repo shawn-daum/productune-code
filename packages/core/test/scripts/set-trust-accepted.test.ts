@@ -19,6 +19,7 @@ import os from 'os'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 // @ts-expect-error — plain .mjs SoT with .d.mts companion resolved at build; vitest imports it directly
 import { setTrustAccepted } from '../../scripts/lib/init-project.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 let fakeHome: string
@@ -38,8 +39,8 @@ function baks(): string[] {
 }
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'trust-js-'))
-  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'trust-js-home-'))
+  projectDir = tmpDir('trust-js-')
+  fakeHome = tmpDir('trust-js-home-')
   savedHome = process.env.HOME
   process.env.HOME = fakeHome
 })

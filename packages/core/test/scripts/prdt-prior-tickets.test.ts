@@ -20,6 +20,7 @@ import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -49,7 +50,7 @@ function ticket(id: string, fm: Record<string, string>, body: string): string {
 }
 
 beforeAll(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1471-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-t1471-'))
   home = path.join(sandbox, 'home')
   prdtHome = path.join(home, '.prdt')
   for (const d of ['bin', 'hooks']) fs.mkdirSync(path.join(prdtHome, d), { recursive: true })

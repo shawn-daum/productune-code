@@ -20,6 +20,7 @@ import os from 'os'
 import { spawnSync, execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
@@ -29,7 +30,7 @@ const PO_HABIT = path.join(CORE_ROOT, 'discipline', 'po', 'habit.md')
 const HABIT_CLAUSE = "**Next dispatch** = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 // An under-every-cap machine (same shape as dispatch-gate-hook.test.ts's shim).

@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -36,7 +37,7 @@ function put(root: string, rel: string, text: string): void {
   fs.writeFileSync(path.join(root, rel), text)
 }
 function makeProject(): string {
-  const r = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1561-')))
+  const r = fs.realpathSync(tmpDir('prdt-t1561-'))
   roots.push(r)
   put(r, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: VERSION, current_task: null }))
   put(r, '.prdt/config.json', JSON.stringify({ slug: 'pa' }))
@@ -109,7 +110,7 @@ describe.skipIf(!PYTHON3)('one ticket-file enumeration for schedule, statusline 
 
   test('docs/ itself a symlink to a target outside the repo: all three screens show 0/0', () => {
     const r = makeProject()
-    const out = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1561-out-')))
+    const out = fs.realpathSync(tmpDir('prdt-t1561-out-'))
     roots.push(out)
     fs.renameSync(path.join(r, 'docs'), path.join(out, 'docs'))
     fs.symlinkSync(path.join(out, 'docs'), path.join(r, 'docs'))
@@ -127,7 +128,7 @@ describe.skipIf(!PYTHON3)('one ticket-file enumeration for schedule, statusline 
   test('FALLBACK: without prdt_lanes the statusline shows no ticket total and the viewer no tickets (never a second listing)', () => {
     const r = makeProject()
     expect(statusline(r)).toBe('1/2')
-    const lone = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1561-sl-'))
+    const lone = tmpDir('prdt-t1561-sl-')
     roots.push(lone)
     fs.copyFileSync(STATUSLINE_SH, path.join(lone, 'statusline-prdt.sh'))
     expect(statusline(r, path.join(lone, 'statusline-prdt.sh'))).toBe('none')

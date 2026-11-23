@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const PRDT_CLI = path.join(SCRIPTS, 'prdt')
@@ -26,7 +27,7 @@ function env(p: P): NodeJS.ProcessEnv {
   return e
 }
 function sandbox(): P {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1529-same-')))
+  const base = fs.realpathSync(tmpDir('prdt-t1529-same-'))
   const p = { base, root: path.join(base, 'proj'), home: path.join(base, 'prdt-home'), userHome: path.join(base, 'user-home') }
   for (const d of [p.root, p.home, p.userHome]) fs.mkdirSync(d, { recursive: true })
   return p

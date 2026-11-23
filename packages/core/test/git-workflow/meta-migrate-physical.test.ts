@@ -25,6 +25,7 @@ import {
   runPhysicalMigration,
 } from '../../src/git-workflow/meta-migrate'
 import { initMetaRepo, commitMeta, metaGitDir } from '../../src/git-workflow/meta-git'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function which(bin: string): string | null {
   try { return execFileSync('which', [bin], { encoding: 'utf8' }).trim() || null } catch { return null }
@@ -42,7 +43,7 @@ afterEach(() => {
 })
 
 function mkTmp(prefix: string): string {
-  const r = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const r = tmpDir(prefix)
   tmpRoots.push(r)
   return r
 }

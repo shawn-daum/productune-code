@@ -26,6 +26,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 // T-1100: remote_ahead's git calls cap at 2 s; under machine load that returns None.
 // Child processes inherit this load-scaled budget (default stays 2 s in production).
@@ -135,7 +136,7 @@ function pinnedPrdtHome(): string {
   fs.writeFileSync(path.join(d, 'user-lang'), 'ko\n')
   return d
 }
-beforeEach(() => { tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-nudge-'))) })
+beforeEach(() => { tmpRoot = fs.realpathSync(tmpDir('prdt-nudge-')) })
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
 describe.skipIf(!PYTHON3)('T-456 · remote_ahead asserts direction', () => {

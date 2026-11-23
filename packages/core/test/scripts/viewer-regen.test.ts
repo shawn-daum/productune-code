@@ -22,6 +22,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-auto-open.sh')
@@ -54,7 +55,7 @@ function project(dir: string): string {
  *  overlap for the coalescing test), then writes viewer.html under the cwd
  *  it was called with (the worker always sets cwd=root). */
 function sandbox() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t802-'))
+  const dir = tmpDir('prdt-t802-')
   const bin = path.join(dir, 'bin')
   fs.mkdirSync(bin)
   const openLog = path.join(dir, 'open.log')
@@ -244,7 +245,7 @@ describe.skipIf(!RUN)('T-802 — background regen on any docs/**/*.md write', ()
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 
 function cliSandbox(opts: { fail?: boolean; sleep?: string; viewer?: boolean } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t838-'))
+  const dir = tmpDir('prdt-t838-')
   const bin = path.join(dir, 'bin')
   fs.mkdirSync(bin)
   const openLog = path.join(dir, 'open.log')
@@ -648,7 +649,7 @@ describe.skipIf(!RUN)('T-842 — regen state files and scratch writers never fol
         `os.umask(0o${umask})`,
         'root = Path(sys.argv[2]); viewer = root / ".prdt/scratch/viewer/viewer.html"',
         'page = m.viewer_jump(viewer, "T-001")',
-        'base = m.atomic_write_text(Path(tempfile.mkdtemp()) / "base.html", "x")',
+        'base = m.atomic_write_text(Path(tempfile.mkdtemp(dir=root)) / "base.html", "x")',  // T-1632: inside the sandbox, not TMPDIR
         'print(oct(os.stat(page).st_mode & 0o777), oct(os.stat(base).st_mode & 0o777))',
       ].join('\n')
       const out = execFileSync('python3', ['-c', probe, PRDT_CLI, s.root], { env: s.env, encoding: 'utf8' }).trim()
@@ -741,7 +742,7 @@ describe.skipIf(!RUN)('T-842 — regen state files and scratch writers never fol
 describe('viewer_jump — the page it forwards to is the viewer file it was given', () => {
   for (const name of ['viewer.html', 'custom.html']) {
     test(`${name}: prdt and jump-pages.mjs write the same bytes, pointing at ../${name}`, async () => {
-      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1076-')))
+      const root = fs.realpathSync(tmpDir('prdt-t1076-'))
       fs.mkdirSync(path.join(root, '.prdt', 'scratch', 'viewer'), { recursive: true })
       const probe = [
         'import importlib.machinery, importlib.util, sys',

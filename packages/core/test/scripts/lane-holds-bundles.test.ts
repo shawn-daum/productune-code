@@ -13,6 +13,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const STATUSLINE_SH = path.join(CORE, 'scripts', 'statusline-prdt.sh')
@@ -75,7 +76,7 @@ function plan(over: { w1?: string } = {}) {
 }
 
 beforeEach(() => {
-  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1545-')))
+  tmpRoot = fs.realpathSync(tmpDir('prdt-t1545-'))
   root = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })

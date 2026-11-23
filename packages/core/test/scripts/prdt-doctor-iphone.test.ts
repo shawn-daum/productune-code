@@ -11,6 +11,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI_PY = path.resolve(__dirname, '..', '..', 'scripts', 'prdt_cli.py')
 
@@ -35,7 +36,7 @@ let sandbox: string
 let results: Record<string, { line: string; record: any; calls: string[] }>
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-iphone-'))
+  sandbox = tmpDir('prdt-iphone-')
   const spec: any[] = []
   const iosRoot = path.join(sandbox, 'iosproj')
   fs.mkdirSync(path.join(iosRoot, 'ios'), { recursive: true })

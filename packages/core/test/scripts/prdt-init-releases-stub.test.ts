@@ -23,6 +23,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -60,7 +61,7 @@ print(json.dumps(${expr}))
 const RELEASES_REL = path.join('docs', 'RELEASES.md')
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-init-releases-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-init-releases-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
 })
 

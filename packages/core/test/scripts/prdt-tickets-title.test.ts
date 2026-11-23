@@ -9,6 +9,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -16,7 +17,7 @@ const VIEWER_CLI = path.join(CORE_ROOT, '..', 'viewer', 'cli.mjs')
 const viewerReady = fs.existsSync(path.join(CORE_ROOT, '..', 'viewer', 'node_modules', 'marked'))
 
 function project(): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1276-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1276-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'home', surfaces: {} }))
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0', current_task: null }))
@@ -33,7 +34,7 @@ function prdt(root: string, home: string, args: string[]) {
 
 describe('T-1276 ticket title', () => {
   const root = project()
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1276-home-'))
+  const home = tmpDir('prdt-t1276-home-')
   const titles = ['로그인 화면 개선', 'ログイン画面を改善: 2 件目 #x']
 
   test('new writes title for two languages; a ticket without one stays valid', () => {

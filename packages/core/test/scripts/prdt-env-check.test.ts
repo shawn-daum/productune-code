@@ -18,6 +18,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -80,7 +81,7 @@ function assertNoValueLeak(output: string) {
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-env-check-'))
+  sandbox = tmpDir('prdt-env-check-')
   fs.mkdirSync(path.join(sandbox, '.prdt'))
   fs.writeFileSync(path.join(sandbox, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.17', current_task: null }))
   fs.writeFileSync(path.join(sandbox, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))

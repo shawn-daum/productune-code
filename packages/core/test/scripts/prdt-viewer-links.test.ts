@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -21,7 +22,7 @@ function write(root: string, rel: string, text: string) {
 }
 
 function project() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t973-'))
+  const dir = tmpDir('prdt-t973-')
   const root = path.join(dir, 'proj')
   write(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0', current_task: null }))
   write(root, 'docs/tickets/v1.0/T-001.md',

@@ -35,6 +35,7 @@ import { runMetaMigration } from '../../src/git-workflow/meta-migrate'
 import { naturalizeCommit } from '../../src/history/naturalize'
 import { buildAutosaveMessage } from '../../src/git-workflow/autosave'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 
@@ -85,13 +86,13 @@ function buildProject(root: string): void {
 // once per file, copied per test. The copy carries no absolute path (a plain repo).
 let template: string
 beforeAll(() => {
-  template = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-tpl-'))
+  template = tmpDir('core-meta-tpl-')
   buildProject(template)
 })
 afterAll(() => { fs.rmSync(template, { recursive: true, force: true }) })
 
 function makeProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-'))
+  const root = tmpDir('core-meta-')
   fs.cpSync(template, root, { recursive: true, verbatimSymlinks: true })
   return root
 }
@@ -354,7 +355,7 @@ test('addMetaRemote records a remote without pushing; re-add updates url', async
 /** A bare git repo usable as a backup/origin remote. Cleaned up per-test. */
 const bareRepos: string[] = []
 function makeBareRemote(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bare-'))
+  const dir = tmpDir('core-meta-bare-')
   execFileSync('git', ['init', '--bare', '-q', dir])
   bareRepos.push(dir)
   return dir
@@ -421,7 +422,7 @@ test('two-machine cycle: A splits + pushes → B (split-pulled, meta gone) boots
   // Machine B: clone the already-split CODE repo — the meta files are untracked
   // there, so B's work-tree never receives them (exactly the pull-deletes-meta
   // end state) and B has no meta.git.
-  const B = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-B-'))
+  const B = tmpDir('core-meta-B-')
   bareRepos.push(B) // reuse cleanup list
   git(['clone', '-q', origin, B])
   expect(fs.existsSync(path.join(B, 'docs', 'prd', 'PRD.md'))).toBe(false)
@@ -470,7 +471,7 @@ test('T-378 re-anchor: code cloned into code/ (no .prdt yet) → meta.git at pro
 
   // Machine B: fresh — projectRoot has NO .prdt and is NOT itself a git repo.
   // The code repo is cloned into the conventional `<projectRoot>/code` (§타기기).
-  const B = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-B3-'))
+  const B = tmpDir('core-meta-B3-')
   bareRepos.push(B)
   git(['clone', '-q', origin, path.join(B, 'code')])
   expect(fs.existsSync(path.join(B, '.git'))).toBe(false) // projectRoot is not the code repo
@@ -519,7 +520,7 @@ test('bootstrap on a not-yet-pulled machine leaves a differing local file UNTOUC
 
   // Machine B: a separate project that has NOT pulled the split — a local meta
   // file exists on disk and DIFFERS from the backup history.
-  const B = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-B2-'))
+  const B = tmpDir('core-meta-B2-')
   bareRepos.push(B)
   execFileSync('git', ['init', '-q', B])
   fs.mkdirSync(path.join(B, 'docs', 'prd'), { recursive: true })
@@ -671,7 +672,7 @@ test('leaked GIT_* env (hook context) never corrupts the code repo', async () =>
 
 test('global gpgsign/hooksPath neither break nor hijack meta commits', async () => {
   // A fake user "global" config with signing + a custom hooks dir.
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-home-'))
+  const home = tmpDir('core-meta-home-')
   const hookDir = path.join(home, 'hooks')
   fs.mkdirSync(hookDir, { recursive: true })
   const marker = path.join(home, 'hook-ran.marker')
@@ -765,7 +766,7 @@ test('C3: bootstrap restores config THEN refreshes info/exclude with <code.dir>/
 
   // Machine B: fresh split clone — code cloned into code/, projectRoot has no .prdt
   // and the config (with code.dir) is not yet on disk when bootstrap's init ① runs.
-  const B = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-B-c3-'))
+  const B = tmpDir('core-meta-B-c3-')
   bareRepos.push(B)
   execFileSync('git', ['init', '-q', path.join(B, 'code')])
 

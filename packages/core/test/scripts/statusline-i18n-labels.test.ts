@@ -12,6 +12,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const STATUSLINE_SH = path.resolve(__dirname, '..', '..', 'scripts', 'statusline-prdt.sh')
 function which(bin: string): string | null {
@@ -22,7 +23,7 @@ const READY = !!which('python3')
 let root: string
 let prdtHome: string
 
-const tmp = (p: string) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)))
+const tmp = (p: string) => fs.realpathSync(tmpDir(p))
 const OSC8_RE = /\x1b\]8;;[^\x1b]*\x1b\\([^\x1b]*)\x1b\]8;;\x1b\\/g
 const unwrap = (s: string) => s.replace(OSC8_RE, '$1')
 

@@ -11,13 +11,14 @@ import crypto from 'crypto'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-post-dispatch.sh')
 const GATE = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 
 let root: string
 let home: string
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p))
+const tmp = (p: string) => tmpDir(p)
 
 function markerFile(aid: string): string {
   return path.join(home, 'run', 'dispatches', `${crypto.createHash('sha256').update(aid, 'utf8').digest('hex')}.json`)
