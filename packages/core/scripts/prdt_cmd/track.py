@@ -904,6 +904,13 @@ def _track_py_names(node):
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
+def _track_names_cli_part(tree):
+    """Every reference to the part loader `_cli_part` in `tree` (a name or an attribute)."""
+    import ast
+    return [x for x in ast.walk(tree) if (isinstance(x, ast.Name) and x.id == "_cli_part")
+            or (isinstance(x, ast.Attribute) and x.attr == "_cli_part")]
+
+
 def _track_cli_reach(old_src, new_src, old_lines, new_lines, parts=None):
     """(commands, names) a change to the CLI body reaches. `commands` = the top-level command names
     whose code the change reaches, or None = every command (not attributable); `names` = the top-level
@@ -993,16 +1000,26 @@ def _track_cli_reach(old_src, new_src, old_lines, new_lines, parts=None):
             else:
                 every = True
     tree = trees[1][0]
-    nodes = []
+    nodes, inlined = [], set()
     for n in tree.body:
         c = n.value if isinstance(n, ast.Expr) else None
         if (parts is not None and isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_cli_part"
-                and c.args and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str)):
+                and len(c.args) == 1 and not c.keywords and isinstance(c.args[0], ast.Constant)
+                and isinstance(c.args[0].value, str) and n.col_offset == 0):
             try:
-                nodes += ast.parse(parts[c.args[0].value]).body
+                part_tree = ast.parse(parts[c.args[0].value])
             except (KeyError, SyntaxError, ValueError, TypeError):
                 return None, set(), set()
+            if any(_track_names_cli_part(part_tree)):
+                return None, set(), set()       # a part that loads a part: not inlined, so not attributable
+            nodes += part_tree.body
+            inlined.add(id(c.func))
         nodes.append(n)     # the call itself runs at import: a change to the loader reaches every command
+    # T-1585 QA d-v117-t1585-qa6: only a literal, top-level `_cli_part("x")` is inlined above. Any other use of
+    # the loader in the body (in a loop, under `if`, inside a function, with a variable, passed by name) hides
+    # that part's code from the graph, so the change reaches every command.
+    if any(id(x) not in inlined for x in _track_names_cli_part(tree)):
+        return None, set(), set()
     refs, import_time, main = {}, set(), None
     for n in nodes:
         if isinstance(n, (ast.Import, ast.ImportFrom)):
