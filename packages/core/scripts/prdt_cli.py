@@ -7,7 +7,7 @@ md + frontmatter is the SoT; .prdt/index.db is a derived, rebuildable index.
 """
 # T-1170: this is the CLI body; the `prdt` launcher beside it runs it from the bytecode cache
 # in the launcher's own namespace (`__file__` / `__name__` are the launcher's). Never run it directly.
-import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
+import argparse, collections, contextlib, difflib, errno, fcntl, fnmatch, hashlib, io, json, math, os, re, shlex, shutil, sqlite3, stat, statistics, subprocess, sys, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -25713,44 +25713,123 @@ def _env_fd_path(fd):
         return None
 
 
-_ENV_REFUSE_PROD = "거절: 운영 파일은 열지 않아요."
+class _EnvRefused(Exception):
+    """T-1349: an env file prdt will not read — `args[0]` is the reason key of
+    `_ENV_REFUSE` (never a path, never content)."""
 
 
-def _env_open_checked(file_arg):
-    """T-1349 QA: open `prdt env check`'s file only when its RESOLVED target is
-    a regular, non-production file — the argument text decides nothing alone.
-    Refused (exit 2, the argument never echoed): a production name on the
-    argument or its realpath (symlink); a non-regular target (directory, FIFO,
-    a pipe or tty behind /dev/fd); a regular file whose kernel path is
-    production (`/dev/fd/0 < .env.prod`); an fd alias whose file cannot be
-    named. Returns the open text stream; an unreadable path exits 3 as before."""
-    rp = os.path.realpath(file_arg)
-    if _env_is_prod_name(os.path.basename(file_arg)) or _env_is_prod_name(os.path.basename(rp)):
-        _env_fail(_ENV_REFUSE_PROD, 2)
+_ENV_REFUSE = {
+    "prod": "거절: 운영 파일은 열지 않아요.",
+    "link": "거절: 다른 이름과 같은 파일 (hard link) 이라 열지 않아요.",
+    "notreg": "거절: 보통 파일이 아니라 열지 않아요.",
+    "unknown": "거절: 어느 파일인지 알 수 없어 열지 않아요.",
+}
+
+
+def _env_path_is_prod(p):
+    """T-1349: any part of the path (a folder too, not only the file name) matches the prod rule."""
+    return any(_env_is_prod_name(part) for part in Path(p).parts)
+
+
+def _env_scan_dirs(d):
+    """T-1349: the folders whose prod-named entries `_env_prod_ids` compares — `d`
+    and each ancestor up to the project root (the nearest folder holding `.prdt`,
+    inclusive). Outside a project: `d` alone (scanning every ancestor to `/` lists
+    folders like the system temp dir, hundreds of thousands of entries)."""
+    chain = []
+    while True:
+        chain.append(d)
+        if os.path.isdir(os.path.join(d, ".prdt")):
+            return chain
+        up = os.path.dirname(d)
+        if up == d:
+            return chain[:1]
+        d = up
+
+
+def _env_prod_ids(dirs):
+    """T-1349: {(st_dev, st_ino)} of every prod-named entry in `dirs` and their
+    ancestors up to the project root (`_env_scan_dirs`) — both the entry itself
+    (lstat) and what it points at (stat), so a prod-named symlink at a neutral
+    file marks that file. Names and inode numbers only; nothing is opened."""
+    ids, seen = set(), set()
+    for top in dirs:
+        for d in _env_scan_dirs(top):
+            if d in seen:
+                continue
+            seen.add(d)
+            try:
+                names = os.listdir(d)
+            except OSError:
+                names = []
+            for n in names:
+                if _env_is_prod_name(n):
+                    q = os.path.join(d, n)
+                    for f in (os.lstat, os.stat):
+                        try:
+                            st = f(q)
+                            ids.add((st.st_dev, st.st_ino))
+                        except OSError:
+                            pass
+    return ids
+
+
+def _env_read_identified(path):
+    """T-1349 QA qa2: the ONE way prdt reads an env file (env check, the `.env.dev`
+    of env ls · run · use). A name does not identify a production file, so the
+    file is opened first and the decision is made on the OPENED file:
+      - any part of the given path or its realpath matches the prod rule;
+      - an fd alias (`/dev/…`, `/proc/…`) — the file behind it cannot be named;
+      - the realpath is opened O_NOFOLLOW (a link swapped in after resolving fails);
+      - fstat: not a regular file; st_nlink != 1 (a hard link — another name, maybe
+        a prod one, holds the same bytes); (dev, ino) equal to any prod-named entry
+        (or its target) in its folder or an ancestor folder up to the project root; the kernel's path for
+        the fd (macOS F_GETPATH) has a prod part.
+    Checked before AND after the read; the bytes come only from that fd and are
+    returned only when both checks pass. Raises _EnvRefused(reason) or OSError
+    (unreadable — callers keep their exit 3)."""
+    ap = os.path.abspath(path)
+    rp = os.path.realpath(path)
+    if _env_path_is_prod(ap) or _env_path_is_prod(rp):
+        raise _EnvRefused("prod")
+    if rp == "/dev" or rp.startswith("/dev/") or rp == "/proc" or rp.startswith("/proc/"):
+        raise _EnvRefused("unknown")
     try:
-        st = os.stat(file_arg)
+        fd = os.open(rp, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as e:
-        print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
-        sys.exit(3)
-    if not stat.S_ISREG(st.st_mode):
-        _env_fail("거절: 보통 파일이 아니라 열지 않아요.", 2)
-    try:
-        fd = os.open(file_arg, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError as e:
-        print(f"prdt env check: cannot read the given file: {e.strerror or 'read error'}", file=sys.stderr)
-        sys.exit(3)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            _env_fail("거절: 보통 파일이 아니라 열지 않아요.", 2)
-        held = _env_fd_path(fd)
-        if held is not None and _env_is_prod_name(os.path.basename(held)):
-            _env_fail(_ENV_REFUSE_PROD, 2)
-        if held is None and (rp.startswith("/dev/") or rp.startswith("/proc/")):
-            _env_fail("거절: 어느 파일인지 알 수 없어 열지 않아요.", 2)
-    except BaseException:
-        os.close(fd)
+        if e.errno == errno.ELOOP:
+            raise _EnvRefused("unknown")
         raise
-    return os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="")
+    try:
+        def verify():
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise _EnvRefused("notreg")
+            if st.st_nlink != 1:
+                raise _EnvRefused("link")
+            held = _env_fd_path(fd)
+            if held is not None and _env_path_is_prod(held):
+                raise _EnvRefused("prod")
+            dirs = [os.path.dirname(rp), os.path.dirname(ap)] + ([os.path.dirname(held)] if held else [])
+            if (st.st_dev, st.st_ino) in _env_prod_ids(dirs):
+                raise _EnvRefused("prod")
+        verify()
+        chunks = []
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        verify()
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _env_text(data):
+    """Bytes from `_env_read_identified` -> the text stream `_env_parse_values` reads
+    (utf-8, errors replaced, no newline translation — as its own open did)."""
+    return io.StringIO(data.decode("utf-8", errors="replace"), newline="")
 
 
 def _env_dev_refs():
@@ -25769,8 +25848,8 @@ def _env_dev_refs():
         if f.is_symlink() or not f.is_file():
             continue
         try:
-            vals = _env_parse_values(f)
-        except OSError:
+            vals = _env_parse_values(_env_text(_env_read_identified(f)))  # T-1349: decided on the opened file
+        except (OSError, _EnvRefused):
             continue
         def val(v):
             v = v.strip()
@@ -25793,8 +25872,8 @@ def _env_set(args_rest):
     if len(args_rest) != 1:
         _env_fail("저장 실패: 키 이름 하나가 필요해요. 저장한 키가 없어요.\n다음: prdt env set <KEY> 로 실행하세요.", 2)
     key = args_rest[0]
-    if not _ENV_MACHINE_KEY_RE.match(key):
-        # never echoed: a mistaken argument may BE the value (T-677 precedent)
+    if not _ENV_MACHINE_KEY_RE.fullmatch(key):
+        # never echoed: a mistaken argument may BE the value (T-677 precedent); fullmatch so `FOO\n` fails
         _env_fail("저장 실패: 키 이름이 맞지 않아요. 영문 대문자 · 숫자 · _ 만 쓸 수 있어요.\n다음: 키 이름을 고쳐 다시 실행하세요.")
     if not _env_is_terminal():
         _env_fail(_ENV_NO_TTY)
@@ -26286,10 +26365,13 @@ def _env_use(args_rest):
     text = ""
     if f.exists():
         try:
-            vals = _env_parse_values(f)
-            text = f.read_text(encoding="utf-8", errors="surrogateescape")
+            data = _env_read_identified(f)  # T-1349: decided on the opened file; read once from that fd
+        except _EnvRefused as e:
+            _env_fail(f"추가 실패: .env.dev — {_ENV_REFUSE[e.args[0]]} 쓴 줄이 없어요.", 2)
         except OSError as e:
             _env_fail(f"추가 실패: .env.dev 를 읽을 수 없어요 ({e.strerror or 'read error'}). 쓴 줄이 없어요.", 3)
+        vals = _env_parse_values(_env_text(data))
+        text = data.decode("utf-8", errors="surrogateescape")
         if key in vals:
             if vals[key].strip().strip("'\"").strip() == "@machine":
                 print(f"{key} 는 이미 .env.dev 에 기기 범위 키로 적혀 있어요.")
@@ -26335,9 +26417,10 @@ def _env_check(args):
     unexpanded), the literal words `set` / `empty` / `absent`, and an
     integer length. No branch formats a value."""
     file_arg = args.file
-    f = _env_open_checked(file_arg)  # T-1349: decided on the resolved target; the arg is not echoed
     try:
-        lengths = _env_parse_file(f)
+        lengths = _env_parse_file(_env_text(_env_read_identified(file_arg)))  # T-1349: decided on the opened file
+    except _EnvRefused as e:
+        _env_fail(_ENV_REFUSE[e.args[0]], 2)  # the arg is not echoed
     except OSError as e:
         # T-677 QA S2 (PO decision): the given path is caller-supplied text
         # too — a mistaken paste can put a value where a path belongs — so it

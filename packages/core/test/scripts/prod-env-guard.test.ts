@@ -8,7 +8,7 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { spawnSync, execFileSync } from 'child_process'
+import { spawn, spawnSync, execFileSync } from 'child_process'
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { isProdEnvFile, collectEnv } from '../../../viewer/lib/env-status.mjs'
@@ -196,4 +196,243 @@ describe('viewer collectEnv — production by resolved target, any case', () => 
     expect(byName['.env.dev'].prod).toBeFalsy()
     expect(JSON.stringify(r)).not.toContain(PROD_KEY)
   })
+})
+
+// ---------------------------------------------------------------------------
+// T-1349 QA qa2 (d-v117-t1349-qa2): a name does not identify a production file.
+// Every env-file read opens first, then decides on the OPENED file: refused when
+// its (dev, ino) is any prod-named file's in its folder or an ancestor folder, when
+// st_nlink > 1 (a hard link), when it is not a regular file, or when any path part
+// matches the prod rule; content comes only from that same fd. FAKE values only.
+// ---------------------------------------------------------------------------
+const NEUTRAL_KEY = 'NEUTRAL_KEY_NAME'
+
+describe('qa2 — env check decides on the opened file', () => {
+  test.each(['neutral.txt', '.env.local', '.env.dev'])('a hard link %s → .env.prod is refused', (n) => {
+    const l = path.join(sandbox, n)
+    fs.linkSync(prodFile(), l)
+    refusedClean(cli(['env', 'check', l]))
+  })
+  test.each(['.env.prod', '.ENV.Prod', '.env.production'])('a file inside a %s folder is refused', (dir) => {
+    const d = path.join(sandbox, dir)
+    fs.mkdirSync(d)
+    const f = path.join(d, 'values')
+    fs.writeFileSync(f, `${PROD_KEY}=${V_PROD}\n`)
+    refusedClean(cli(['env', 'check', f]))
+  })
+  test('a neutral file that a prod-named symlink points at is refused (same dev/ino)', () => {
+    const f = path.join(sandbox, 'neutral.txt')
+    fs.writeFileSync(f, `${PROD_KEY}=${V_PROD}\n`)
+    fs.symlinkSync(f, path.join(sandbox, '.env.prod'))
+    refusedClean(cli(['env', 'check', f]))
+  })
+  test('a file a prod-named symlink in an ancestor folder (up to the project root) points at is refused', () => {
+    fs.mkdirSync(path.join(sandbox, '.prdt'))
+    const sub = path.join(sandbox, 'a', 'b')
+    fs.mkdirSync(sub, { recursive: true })
+    const f = path.join(sub, 'config.txt')
+    fs.writeFileSync(f, `${PROD_KEY}=${V_PROD}\n`)
+    fs.symlinkSync(f, path.join(sandbox, '.env.production'))
+    refusedClean(cli(['env', 'check', f]))
+  })
+  test('`env set` takes the key whole-string: FOO<newline> is a bad key, not a no-terminal stop', () => {
+    const r = cli(['env', 'set', 'FOO\n'])
+    expect(r.code).not.toBe(0)
+    expect(r.out).toContain('키 이름이 맞지 않아요')
+  })
+})
+
+describe('qa2 — .env.dev hard-linked to .env.prod: env ls · env run · env use never read it', () => {
+  let proj: string
+  beforeEach(() => {
+    proj = path.join(sandbox, 'proj')
+    fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
+    fs.mkdirSync(path.join(proj, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.17', current_task: null }))
+    fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+    fs.writeFileSync(path.join(proj, 'code', '.env.prod'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.linkSync(path.join(proj, 'code', '.env.prod'), path.join(proj, 'code', '.env.dev'))
+  })
+  const clean = (out: string) => {
+    expect(out).not.toContain(PROD_KEY)
+    for (let i = 0; i + 4 <= V_PROD.length; i++) expect(out).not.toContain(V_PROD.slice(i, i + 4))
+  }
+  test('env ls', () => {
+    fs.mkdirSync(path.join(home, '.prdt', 'env'), { recursive: true })
+    fs.writeFileSync(path.join(home, '.prdt', 'env', '.env'), 'OTHER_KEY=x\n', { mode: 0o600 })
+    clean(cli(['env', 'ls'], { cwd: proj }).out)
+  })
+  test('env run', () => {
+    const r = cli(['env', 'run', '--', 'python3', '-c', `import os; print("HAS=" + str(("PROD_ONLY" + "_KEY_NAME") in os.environ))`], { cwd: proj })
+    clean(r.out)
+    expect(r.out).toContain('HAS=False')
+  })
+  test('env use refuses, writes nothing, the prod file untouched', () => {
+    const r = cli(['env', 'use', 'SLACK_TOKEN'], { cwd: proj })
+    expect(r.code).not.toBe(0)
+    clean(r.out)
+    expect(fs.readFileSync(path.join(proj, 'code', '.env.prod'), 'utf8')).toBe(`${PROD_KEY}=${V_PROD}\n`)
+    expect(fs.statSync(path.join(proj, 'code', '.env.dev')).ino).toBe(fs.statSync(path.join(proj, 'code', '.env.prod')).ino)
+  })
+})
+
+describe('qa2 — prdt_open_url.py decides on the opened file', () => {
+  let root: string
+  let prdtHome: string
+  beforeEach(() => {
+    root = path.join(sandbox, 'proj')
+    prdtHome = path.join(sandbox, 'ph')
+    fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'code'), { recursive: true })
+    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), '{}')
+    fs.mkdirSync(path.join(prdtHome, 'run'), { recursive: true })
+    fs.writeFileSync(path.join(prdtHome, 'run', 'open-roots'), root + '\n')
+  })
+  const check = (file: string) => {
+    const url = 'prdt://open-env?' + new URLSearchParams({ root, file }).toString()
+    const r = spawnSync('python3', ['-I', OPEN_URL, '--check', url], { env: { PATH: process.env.PATH, PRDT_HOME: prdtHome }, encoding: 'utf8' })
+    return { code: r.status, out: r.stdout.trim(), err: r.stderr }
+  }
+  test('a hard link .env.local → .env.prod is refused', () => {
+    fs.writeFileSync(path.join(root, 'code', '.env.prod'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.linkSync(path.join(root, 'code', '.env.prod'), path.join(root, 'code', '.env.local'))
+    expect(check('.env.local')).toMatchObject({ code: 1, out: '' })
+  })
+  test('.env.local that a prod-named symlink points at is refused', () => {
+    fs.writeFileSync(path.join(root, 'code', '.env.local'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.symlinkSync(path.join(root, 'code', '.env.local'), path.join(root, 'code', '.env.prod'))
+    expect(check('.env.local')).toMatchObject({ code: 1, out: '' })
+  })
+  test('a code folder named .env.prod is refused', () => {
+    fs.mkdirSync(path.join(root, '.env.prod'))
+    fs.writeFileSync(path.join(root, '.env.prod', '.env.local'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ code: { dir: '.env.prod' } }))
+    expect(check('.env.local')).toMatchObject({ code: 1, out: '' })
+  })
+})
+
+describe('qa2 — viewer collectEnv decides on the opened file', () => {
+  let code: string
+  beforeEach(() => {
+    code = path.join(sandbox, 'code')
+    fs.mkdirSync(code)
+  })
+  const noProd = (r: unknown) => expect(JSON.stringify(r)).not.toContain(PROD_KEY)
+  test('a hard link .env.local → .env.prod: name only, no keys', () => {
+    fs.writeFileSync(path.join(code, '.env.prod'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.linkSync(path.join(code, '.env.prod'), path.join(code, '.env.local'))
+    const r = collectEnv(sandbox, 'code')
+    noProd(r)
+    expect(r.files.find((f: any) => f.name === '.env.local')).toMatchObject({ prod: true, keys: [] })
+  })
+  test('.env.local that a prod-named symlink points at: no keys', () => {
+    fs.writeFileSync(path.join(code, '.env.local'), `${PROD_KEY}=${V_PROD}\n`)
+    fs.symlinkSync(path.join(code, '.env.local'), path.join(code, '.env.prod'))
+    noProd(collectEnv(sandbox, 'code'))
+  })
+  test('a code folder inside a .env.prod folder: no keys', () => {
+    const d = path.join(sandbox, '.env.prod', 'app')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, '.env.local'), `${PROD_KEY}=${V_PROD}\n`)
+    noProd(collectEnv(sandbox, '.env.prod/app'))
+  })
+  test('an ordinary .env.local and a symlink to an ordinary file still list their keys', () => {
+    fs.writeFileSync(path.join(code, '.env.local'), `${NEUTRAL_KEY}=x\n`)
+    fs.symlinkSync(path.join(code, '.env.local'), path.join(code, '.env.dev'))
+    const r = collectEnv(sandbox, 'code')
+    expect(r.files.find((f: any) => f.name === '.env.local').keys).toEqual([{ name: NEUTRAL_KEY, set: true }])
+    expect(r.files.find((f: any) => f.name === '.env.dev').keys).toEqual([{ name: NEUTRAL_KEY, set: true }])
+  })
+})
+
+// The QA swap loop: another process keeps pointing `.env.local` at `.env.prod`, then at a
+// neutral file (atomic rename of a fresh symlink / hard link), while we read it.
+const SWAP_PY = `
+import os, sys, time
+mode, target, prod, neutral, ready, secs = sys.argv[1:7]
+tmp = os.path.join(os.path.dirname(target), "swap.tmp")
+open(ready, "w").close()
+end = time.time() + float(secs)
+i = 0
+while time.time() < end:
+    src = prod if i % 2 == 0 else neutral
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    (os.symlink if mode == "symlink" else os.link)(src, tmp)
+    os.replace(tmp, target)
+    i += 1
+`
+function startSwap(mode: 'symlink' | 'hardlink', dir: string, secs: number) {
+  const prod = path.join(dir, '.env.prod')
+  const neutral = path.join(dir, 'neutral.txt')
+  fs.writeFileSync(prod, `${PROD_KEY}=${V_PROD}\n`)
+  fs.writeFileSync(neutral, `${NEUTRAL_KEY}=x\n`)
+  const ready = path.join(sandbox, `ready-${mode}`)
+  const child = spawn('python3', ['-c', SWAP_PY, mode, path.join(dir, '.env.local'), prod, neutral, ready, String(secs)], { stdio: 'ignore' })
+  const deadline = Date.now() + 10000
+  while (!fs.existsSync(ready) && Date.now() < deadline) { /* wait for the loop to start */ }
+  return child
+}
+
+describe('qa2 — swap race: 0 leaks', () => {
+  test.each(['symlink', 'hardlink'] as const)('viewer collectEnv under a %s swap loop', (mode) => {
+    const code = path.join(sandbox, 'code')
+    fs.mkdirSync(code)
+    const child = startSwap(mode, code, 3)
+    let leaks = 0
+    let neutral = 0
+    let n = 0
+    try {
+      const end = Date.now() + 2500
+      while (Date.now() < end) {
+        const s = JSON.stringify(collectEnv(sandbox, 'code'))
+        if (s.includes(PROD_KEY)) leaks++
+        if (s.includes(NEUTRAL_KEY)) neutral++
+        n++
+      }
+    } finally {
+      child.kill()
+    }
+    expect(n).toBeGreaterThan(200)
+    expect(leaks).toBe(0)
+    if (mode === 'symlink') expect(neutral).toBeGreaterThan(0)
+  }, 20000)
+
+  test.each(['symlink', 'hardlink'] as const)('CLI env-file read (_env_read_identified) under a %s swap loop', (mode) => {
+    const dir = path.join(sandbox, 'code')
+    fs.mkdirSync(dir)
+    const child = startSwap(mode, dir, 4)
+    const py = `
+import importlib.machinery, json, sys, time
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+cli = importlib.machinery.SourceFileLoader("prdt_cli_m", ${JSON.stringify(path.join(SCRIPTS, 'prdt_cli.py'))}).load_module()
+target, key = sys.argv[1], sys.argv[2].encode()
+leaks = ok = refused = 0
+end = time.time() + 2.5
+while time.time() < end:
+    try:
+        b = cli._env_read_identified(target)
+    except cli._EnvRefused:
+        refused += 1
+        continue
+    except OSError:
+        continue
+    if key in b:
+        leaks += 1
+    else:
+        ok += 1
+print(json.dumps({"leaks": leaks, "ok": ok, "refused": refused}))
+`
+    let got: { leaks: number; ok: number; refused: number }
+    try {
+      got = JSON.parse(execFileSync('python3', ['-c', py, path.join(dir, '.env.local'), PROD_KEY], { encoding: 'utf8', timeout: 20000 }))
+    } finally {
+      child.kill()
+    }
+    expect(got.ok + got.refused).toBeGreaterThan(200)
+    expect(got.leaks).toBe(0)
+    if (mode === 'symlink') expect(got.ok).toBeGreaterThan(0)
+  }, 30000)
 })

@@ -19,7 +19,11 @@ homeEnvDir · lineEnvDir). Opened only when ALL hold:
     generator) — a planted dir with a po-state.json is not a project here;
   - file matches `.env` / `.env.<suffix>` ([A-Za-z0-9_.-]), no separator;
   - the file in that code folder is a regular file, not a symlink;
-  - the name is not a production env file, any case (T-1349, is_prod_env_name).
+  - the name is not a production env file, any case (T-1349, is_prod_env_name);
+  - the OPENED file (T-1349 QA qa2, `identify`) is a regular file with one name
+    (st_nlink 1), no path part matches the prod rule, and its (dev, ino) is no
+    prod-named entry's (or that entry's target) in its folder or an ancestor
+    up to the project root.
 Anything else is refused and logged; the file's bytes are never read here —
 `open -t` hands it to the user's default text editor on their own screen.
 
@@ -57,6 +61,65 @@ def is_prod_env_name(name):
         return False
     rest = n[5:]
     return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
+
+
+def _path_is_prod(p):
+    return any(is_prod_env_name(part) for part in p.split(os.sep) if part)
+
+
+def _prod_ids(d):
+    """{(st_dev, st_ino)} of every prod-named entry (lstat and stat) in `d` and its
+    ancestors up to the project root (the nearest folder holding `.prdt`, inclusive;
+    none → `d` alone) — names and inode numbers only, nothing opened. Twin of
+    prdt_cli._env_prod_ids / _env_scan_dirs."""
+    chain = []
+    while True:
+        chain.append(d)
+        if os.path.isdir(os.path.join(d, ".prdt")):
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            chain = chain[:1]
+            break
+        d = up
+    ids = set()
+    for d in chain:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            names = []
+        for n in names:
+            if is_prod_env_name(n):
+                for f in (os.lstat, os.stat):
+                    try:
+                        st = f(os.path.join(d, n))
+                        ids.add((st.st_dev, st.st_ino))
+                    except OSError:
+                        pass
+    return ids
+
+
+def identify(target):
+    """T-1349 QA qa2: a name does not identify a production file — open `target`
+    (a realpath) O_NOFOLLOW and decide on the opened file. Twin of the checks in
+    prdt_cli._env_read_identified. Nothing is read; the fd is closed before the
+    editor gets the path (`open -t` can only take a path)."""
+    if _path_is_prod(target):
+        raise Refused("production env files are not opened")
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused("env file missing, or not a regular file")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused("env file missing, or not a regular file")
+        if st.st_nlink != 1:
+            raise Refused("env file has another name (hard link)")
+        if (st.st_dev, st.st_ino) in _prod_ids(os.path.dirname(target)):
+            raise Refused("production env files are not opened")
+    finally:
+        os.close(fd)
 
 
 def _home():
@@ -185,6 +248,7 @@ def resolve(url):
         raise Refused("env file missing, or not a regular file")
     if is_prod_env_name(os.path.basename(os.path.realpath(target))):
         raise Refused("production env files are not opened")  # T-1349: by the resolved target too
+    identify(target)  # T-1349 QA qa2: decided on the opened file
     return target
 
 

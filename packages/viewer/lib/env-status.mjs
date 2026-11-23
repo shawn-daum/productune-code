@@ -191,6 +191,106 @@ function readEnvKeys(file, opts) {
   }
 }
 
+const pathIsProd = (p) => p.split(path.sep).some((part) => part && isProdEnvFile(part))
+
+/** T-1349: `d` and each ancestor up to the project root (nearest folder holding `.prdt`, inclusive); none → `d` alone. Twin of prdt_cli._env_scan_dirs. */
+function scanDirs(d) {
+  const chain = []
+  for (;;) {
+    chain.push(d)
+    try {
+      if (fs.statSync(path.join(d, '.prdt')).isDirectory()) return chain
+    } catch {}
+    const up = path.dirname(d)
+    if (up === d) return chain.slice(0, 1)
+    d = up
+  }
+}
+
+/** T-1349: `dev:ino` of every prod-named entry (lstat and stat) in those folders — names and inode numbers only, nothing opened. */
+function prodIds(dirs) {
+  const ids = new Set()
+  const seen = new Set()
+  for (const top of dirs)
+    for (const d of scanDirs(top)) {
+      if (seen.has(d)) continue
+      seen.add(d)
+      let names = []
+      try {
+        names = fs.readdirSync(d)
+      } catch {}
+      for (const n of names) {
+        if (!isProdEnvFile(n)) continue
+        for (const f of [fs.lstatSync, fs.statSync]) {
+          try {
+            const st = f(path.join(d, n), { bigint: true })
+            ids.add(`${st.dev}:${st.ino}`)
+          } catch {}
+        }
+      }
+    }
+  return ids
+}
+
+/**
+ * T-1349 QA qa2: a name does not identify a production file. Open first, decide
+ * on the OPENED file, read only from that fd — twin of prdt_cli._env_read_identified:
+ * any path part (given or real) prod-named → 'prod'; the realpath opened O_NOFOLLOW;
+ * fstat not a regular file → 'notreg'; st_nlink !== 1 (a hard link) → 'link';
+ * (dev, ino) equal to a prod-named entry's (or its target's) in its folder or an
+ * ancestor up to the project root → 'prod'. Checked before and after the read.
+ * @returns {{ buf: Buffer } | { refused: 'prod' | 'link' | 'notreg' | 'unknown' } | null} null = unreadable
+ */
+export function readEnvIdentified(file) {
+  const ap = path.resolve(file)
+  let rp
+  try {
+    rp = fs.realpathSync(ap)
+  } catch {
+    return null
+  }
+  if (pathIsProd(ap) || pathIsProd(rp)) return { refused: 'prod' }
+  if (rp === '/dev' || rp.startsWith('/dev/') || rp === '/proc' || rp.startsWith('/proc/')) return { refused: 'unknown' }
+  let fd
+  try {
+    fd = fs.openSync(rp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  } catch (e) {
+    return e && e.code === 'ELOOP' ? { refused: 'unknown' } : null
+  }
+  let buf = null
+  try {
+    const verify = () => {
+      const st = fs.fstatSync(fd, { bigint: true })
+      if (!st.isFile()) return 'notreg'
+      if (st.nlink !== 1n) return 'link'
+      if (prodIds([path.dirname(rp), path.dirname(ap)]).has(`${st.dev}:${st.ino}`)) return 'prod'
+      return null
+    }
+    let why = verify()
+    if (why) return { refused: why }
+    const chunks = []
+    for (;;) {
+      const c = Buffer.alloc(65536)
+      const n = fs.readSync(fd, c, 0, c.length, null)
+      if (n <= 0) break
+      chunks.push(n === c.length ? c : c.subarray(0, n))
+    }
+    buf = Buffer.concat(chunks)
+    for (const c of chunks) c.fill(0)
+    why = verify()
+    if (why) {
+      buf.fill(0)
+      return { refused: why }
+    }
+    return { buf }
+  } catch {
+    if (buf) buf.fill(0)
+    return null
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 /**
  * T-1109: the machine-scope store `<PRDT_HOME>/env/.env` — key names, one
  * set/empty boolean per key, whether it was saved as a plain value (T-1121 B:
@@ -262,19 +362,22 @@ export function collectEnv(repoRoot, rel) {
   } catch {}
   const read = []
   for (const name of names.sort()) {
-    // T-1349: decided on the name AND the resolved target (a `.env.local` link to a `.env.prod`); unresolvable → skipped, unopened
-    let real
+    if (isProdEnvFile(name)) {
+      read.push({ name, sample: false, prod: true, keys: [] }) // T-1349: not opened — name only
+      continue
+    }
+    // T-1349 QA qa2: decided on the opened file (hard link · prod-named link at it · prod folder · swap race), read from that fd
+    const r = readEnvIdentified(path.join(abs, name))
+    if (!r) continue
+    if (r.refused) {
+      if (r.refused === 'prod' || r.refused === 'link') read.push({ name, sample: false, prod: true, keys: [] })
+      continue
+    }
     try {
-      real = fs.realpathSync(path.join(abs, name))
-    } catch {
-      continue
+      read.push({ name, sample: isSampleEnvFile(name), keys: envKeyStatus(r.buf) })
+    } finally {
+      r.buf.fill(0)
     }
-    if (isProdEnvFile(name) || isProdEnvFile(path.basename(real))) {
-      read.push({ name, sample: false, prod: true, keys: [] }) // not opened — name only
-      continue
-    }
-    const keys = readEnvKeys(path.join(abs, name))
-    if (keys) read.push({ name, sample: isSampleEnvFile(name), keys })
   }
   const sampleKeys = []
   for (const f of read) if (f.sample) for (const k of f.keys) if (!sampleKeys.includes(k.name)) sampleKeys.push(k.name)
