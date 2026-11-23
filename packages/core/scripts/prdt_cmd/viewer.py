@@ -389,8 +389,9 @@ def _viewer_prune(root, parts, keep, match):
 
 def _viewer_refused(rel, kind):
     """One stderr line for a viewer path `state_write` refused (T-908)."""
-    what = "심볼릭 링크" if kind == "symlink" else f"폴더/일반 파일이 아닌 항목({kind})"
-    print(f"prdt viewer: {rel} 가 {what}라서 쓰지 않고 건너뛰었어요 — 링크 자체를 지우면 다시 만들어요.", file=sys.stderr)
+    m = load_messages()
+    what = msg(m, "viewer.refused.symlink") if kind == "symlink" else msg(m, "viewer.refused.other", kind=kind)
+    print(msg(m, "viewer.refused", rel=rel, what=what), file=sys.stderr)
 
 
 def viewer_apply_bundle(root, bundle):
@@ -486,8 +487,8 @@ def viewer_generate(root):
     # T-1063: a page with a diagram whose renderer (mermaid) could not load still
     # builds, the diagram as source — say so once, naming the fix.
     if VIEWER_MERMAID_WARN_MARK in (r.stderr or ""):
-        print(f"prdt viewer: 다이어그램이 있는 페이지인데 mermaid 의존성을 불러오지 못해 그림 대신 원문으로 보여요 — "
-              f"`cd {cli.parent.parent.parent} && {VIEWER_INSTALL_CMD}`", file=sys.stderr)
+        print(msg(load_messages(), "viewer.mermaid", dir=cli.parent.parent.parent, cmd=VIEWER_INSTALL_CMD),
+              file=sys.stderr)
     # T-850 (review C3): a success clears the regen worker's failure stamp, so
     # the next doc write regenerates at once instead of waiting out the backoff.
     # unlink never follows a link; the directory chain is re-walked with O_NOFOLLOW.
@@ -714,7 +715,7 @@ def viewer_links(root, targets, labels=None):
     viewer, problem = viewer_generate(root) if any(keys.values()) else (None, None)
     if problem:
         # T-868: the markdown fallback below stays; one stderr line says why.
-        print(f"prdt: 뷰어 링크 대신 파일 링크를 냈어요 — {problem}", file=sys.stderr)
+        print(msg(load_messages(), "viewer.fallback", problem=problem), file=sys.stderr)
     lines = []
     for t in targets:
         key = keys[t]
@@ -823,7 +824,7 @@ def cmd_viewer(args):
         ver = release if release.startswith("v") else f"v{release}"
         versions = viewer_release_versions(root)
         if versions is None:
-            sys.exit(f"prdt viewer: {VIEWER_RELEASES_REL} 파일이 없어서 릴리스 노트 링크를 만들지 않았어요.")
+            sys.exit(msg(load_messages(), "viewer.release.nofile", path=VIEWER_RELEASES_REL))
         hit = viewer_release_match(ver, versions)
         if hit is None:
             sys.exit(viewer_release_missing_message(ver, versions))
@@ -851,7 +852,7 @@ def cmd_viewer(args):
             sys.exit(viewer_scratch_message(*problem))
         viewer, problem = viewer_generate(root)
         if viewer is None:
-            sys.exit(f"prdt viewer: 뷰어를 만들지 못했어요 — {problem}")
+            sys.exit(msg(load_messages(), "viewer.failed", problem=problem))
         print(f"[viewer](file://{file_url_path(viewer)})")
         return
     for line in viewer_links(root, targets, labels=labels):

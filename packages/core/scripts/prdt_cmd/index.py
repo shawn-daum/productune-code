@@ -13,8 +13,9 @@ def cmd_index(args):
     root = require_root()
     con, v, pages, mpages = rebuild_index(root)
     n = con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
-    print(f"index rebuilt: {len(pages)} wiki pages + {len(mpages)} machine + {n} edges" +
-          (f", {len(v)} ticket violations (see `prdt doctor`)" if v else ""))
+    m = load_messages()
+    print(msg(m, "index.rebuilt", pages=len(pages), machine=len(mpages), edges=n,
+              violations=msg(m, "index.violations", n=len(v)) if v else ""))
 
 
 def cmd_shared_state_guard(args):

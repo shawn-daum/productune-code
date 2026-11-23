@@ -43,7 +43,8 @@ CANARY_TIMEOUT_S = 60
 # it, and an unmapped model returns route null rather than inventing a tier.
 CANARY_FALLBACK = {"fable": "opus", "opus": "sonnet", "sonnet": "haiku"}
 LATCH_TTL_MIN = 30
-RE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RE_MODEL_SHAPE = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"  # named in the refusal line (T-1521)
+RE_MODEL = re.compile(f"^{RE_MODEL_SHAPE}$")
 RE_CANARY_SESSION = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 RE_SENTINEL_ONLY = re.compile(rf"^[\W_]*{CANARY_SENTINEL}[\W_]*$", re.I)
 
@@ -297,10 +298,10 @@ def cmd_preflight(args):
     then read as "unavailable", the one direction that must never be guessed."""
     model = (args.model or "").strip()
     if not RE_MODEL.match(model):
-        sys.exit("prdt preflight: model must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+        sys.exit(msg(load_messages(), "preflight.error.model", pattern=RE_MODEL_SHAPE))
     fallback = args.fallback if args.fallback is not None else CANARY_FALLBACK.get(model)
     if fallback is not None and not RE_MODEL.match(fallback):
-        sys.exit("prdt preflight: --fallback must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+        sys.exit(msg(load_messages(), "preflight.error.fallback", pattern=RE_MODEL_SHAPE))
     ttl = args.latch_ttl
 
     out = {"model": model, "fallback": fallback}

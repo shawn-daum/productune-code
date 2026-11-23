@@ -56,7 +56,7 @@ afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 function prdt(...args: string[]) {
   const r = spawnSync('python3', [PRDT_CLI, ...args], {
     cwd: projectDir, encoding: 'utf8', timeout: subprocessTimeout('cli'),
-    env: { ...process.env, PRDT_HOME: prdtHome, PRDT_DISCIPLINE: disciplineDir },
+    env: { ...process.env, PRDT_HOME: prdtHome, PRDT_DISCIPLINE: disciplineDir, PRDT_LANG: 'en' },
   })
   return { status: r.status, out: r.stdout, err: r.stderr }
 }

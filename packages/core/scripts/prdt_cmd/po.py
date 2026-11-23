@@ -10,18 +10,19 @@ def cmd_po(args):
     if root is None:
         kind = legacy_kind(os.getcwd())
         if kind:
-            print(f"구 productune({kind}) 프로젝트네요 — prdt로 마이그레이션이 필요해요.")
-            print("(상태·티켓·위키를 이식하고, 구 마커는 *.migrated로 백업 개명합니다)")
+            m = load_messages()  # T-1521: every line of `prdt po` comes from prdt-messages.json
+            print(msg(m, "po.migrate.detected", kind=kind))
+            print(msg(m, "po.migrate.detail"))
             try:
-                ans = input("지금 마이그레이션할까요? [Y/n] ").strip()
+                ans = input(msg(m, "po.migrate.prompt")).strip()
             except EOFError:
                 ans = "n"
             if ans.lower().startswith("n"):
-                sys.exit("중단했어요 — 준비되면 `prdt migrate --dry-run`으로 미리 본 뒤 `prdt`를 다시 실행하세요.")
+                sys.exit(msg(m, "po.migrate.aborted"))
             cmd_migrate(argparse.Namespace(path=os.getcwd(), dry_run=False, force=False))
             print()
         else:
-            print("아직 prdt 프로젝트가 아니에요 — 먼저 init을 진행합니다.\n")
+            print(msg(load_messages(), "po.init.first"))
             init_project(os.getcwd())
     # T-408 launch self-heal (old-launcher parity): an already-init'd project on
     # a NEW machine has no ~/.claude.json trust entry — init never re-runs, so
@@ -33,4 +34,4 @@ def cmd_po(args):
     try:
         run_claude_then_restore(cmd)
     except FileNotFoundError:
-        sys.exit("prdt po: `claude` CLI를 찾을 수 없어요 — Claude Code 설치/PATH 확인")
+        sys.exit(msg(load_messages(), "po.error.noclaude"))
