@@ -35,7 +35,10 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-vitest-machine-stub-'))
+// T-1632: under the run's harness dir (scripts/vitest-run-tmpdir.cjs). The exit
+// hook below never ran for a worker the pool tore down: 44k of these were left
+// in the real TMPDIR. The run dir's removal takes them with it.
+const dir = fs.mkdtempSync(path.join(process.env.PRDT_VITEST_HARNESS_TMPDIR ?? os.tmpdir(), 'prdt-vitest-machine-stub-'))
 fs.writeFileSync(path.join(dir, 'uptime'),
   '#!/bin/sh\necho "12:00  up 1 day, 2 users, load averages: 1.00 1.00 1.00"\n', { mode: 0o755 })
 fs.writeFileSync(path.join(dir, 'memory_pressure'),
