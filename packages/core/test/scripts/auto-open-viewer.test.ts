@@ -47,7 +47,7 @@ function sandbox() {
   execFileSync('plutil', ['-convert', 'xml1', '-o', path.join(ls, 'com.apple.launchservices.secure.plist'), src])
   const prdtHome = path.join(dir, 'prdt-home')
   fs.mkdirSync(prdtHome)
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, PRDT_HOME: prdtHome }
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, PRDT_HOME: prdtHome, PRDT_LANG: 'en' }
   delete env.PRDT_GUI_SESSION
   delete env.PRDT_AUTO_OPEN_DEBOUNCE_SECS
   return { dir, log, env, prdtHome }

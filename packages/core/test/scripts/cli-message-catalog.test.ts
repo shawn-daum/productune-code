@@ -34,7 +34,7 @@ const CATALOG = JSON.parse(fs.readFileSync(path.join(SCRIPTS, 'prdt-messages.jso
 
 /** Parts whose every human line is catalogued — they may carry no bypass and no allowlist entry. */
 const CATALOGUED = ['init', 'init_prompt', 'settings', 'update', 'viewer', 'po', 'menus', 'index', 'preflight',
-  'prd_layout', 'prdt_cli']
+  'prd_layout', 'prdt_cli', 'tickets', 'tickets_cmd', 'tickets_prior', 'decisions']
 
 /** Literals the scan reaches that are machine tokens, not human sentences — the same in every
  *  language, so never catalogued. Each entry is one occurrence; an entry the code no longer has fails. */
@@ -46,6 +46,9 @@ const MACHINE: Record<string, string[]> = {
   viewer: ['[viewer](file://{})', 'prdt viewer: {}'],
   // `prdt --version` output (`prdt v1.17`); `prdt: ` prefix over a StateLinkError's own text
   prdt_cli: ['prdt {}', 'prdt: {}'],
+  // `prdt tickets new`: the `[T-NNN](file://…)` link prdt-auto-open.sh and the prior-tickets hook parse;
+  // `prdt tickets fmt --check`: `<id>: ok`, the pass line beside the finding lines the worktree guard relays
+  tickets: ['[{}](file://{})', '{}: ok'],
 }
 
 const SCAN = String.raw`

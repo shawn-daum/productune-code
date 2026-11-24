@@ -10,8 +10,7 @@ def cmd_tickets(args):
         return
     if getattr(args, "action", None) == "effect-check":
         if not getattr(args, "gate", False):
-            sys.exit("usage: prdt tickets effect-check --gate  (stdin JSON; prdt-worktree-guard.sh's close refusal — "
-                     "a ticket's own report: `prdt tickets fmt <id> --check`)")
+            sys.exit(msg(load_messages(), "tickets.effect_check.usage"))
         cmd_tickets_effect_gate()   # T-1440: root comes in the request
         return
     root = require_root()
@@ -52,7 +51,7 @@ def cmd_tickets(args):
         links = dict(zip(found, viewer_links(root, found,
                                              labels={t: str(root / hit[t]) for t in found})))
         for tid in args.link:
-            print(links[tid] if tid in hit else f"{tid} (not found)")
+            print(links[tid] if tid in hit else msg(load_messages(), "tickets.not_found", id=tid))
         return
     q, params = ("SELECT id, slug, type, status, assignee, version, deps, "
                  "(SELECT also FROM ticket_also WHERE ticket_also.id = tickets.id) AS also, path FROM tickets"), []
@@ -110,4 +109,4 @@ def cmd_tickets(args):
             dep_s += f" carried={'; '.join(fm['carried'])}"
         print(f"{r[0]} [{r[3]:>7}] {r[2]:<6} {r[5]:<8} {name} → {r[4] or '-'}{dep_s}")
     if not rows:
-        print("(no tickets)")
+        print(msg(load_messages(), "tickets.list.none"))
