@@ -121,6 +121,16 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     expect(stageSignal()).toMatch(SIGNAL)
   })
 
+  // QA d-v117-t1636-qa1: every other test here calls stage_signal_warnings() directly, so dropping the
+  // `stage signals` entry from doctor's roster would go unnoticed — the whole doctor is spawned once for it.
+  test('roster wiring: the whole doctor prints the build stage signal', () => {
+    writePrd([rowA])
+    writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })
+    writeTicket('v0.1', 'T-002', {}) // 자투리, open
+    setStage('build')
+    expect(run(['doctor'], 'doctor')).toMatch(SIGNAL)
+  })
+
   test('silent: one lane unfinished, even though the other lane and 자투리 are closed', () => {
     writePrd([rowA, rowB])
     writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })

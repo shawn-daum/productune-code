@@ -127,14 +127,37 @@ def _track_slow_limit(root):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else float(TRACK_SLOW_TEST_S)
 
 
-def _track_slow_report(texts, limit, say=print):
-    """Prints the top slowest test files and a warning past `limit` seconds. Information only: never raises,
-    never changes the merge verdict."""
+def _track_slow_traced(trace_dir):
+    """T-1636: {test file: seconds} from the tracer's .dur files (see TRACK_FS_TRACER) — reporter-independent.
+    Per worker the span first seen → last seen; across workers and retries the longest. Unreadable → {}."""
+    best = {}
     try:
-        best = {}
-        for t in texts:
-            for f, sec in _track_slow_files(t):
-                best[f] = max(sec, best.get(f, 0.0))
+        for f in Path(trace_dir).glob("*.dur"):
+            span = {}
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    t, a, b = json.loads(line)
+                    lo, hi = span.get(t, (a, b))
+                    span[t] = (min(lo, a), max(hi, b))
+                except (ValueError, TypeError):
+                    continue
+            for t, (lo, hi) in span.items():
+                best[t] = max((hi - lo) / 1000.0, best.get(t, 0.0))
+    except Exception:
+        return {}
+    return best
+
+
+def _track_slow_report(texts, limit, say=print, trace_dir=None):
+    """Prints the top slowest test files and a warning past `limit` seconds. Information only: never raises,
+    never changes the merge verdict. The tracer's per-file spans win (they exist under any vitest reporter);
+    the reporter's file lines in `texts` are the fallback when the tracer left none."""
+    try:
+        best = _track_slow_traced(trace_dir) if trace_dir else {}
+        if not best:
+            for t in texts:
+                for f, sec in _track_slow_files(t):
+                    best[f] = max(sec, best.get(f, 0.0))
         rows = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
         if not rows:
             return
@@ -1250,6 +1273,29 @@ TRACK_FS_TRACER = r"""'use strict'
       o.writeSync(fd, JSON.stringify([t, kind, r]) + '\n')
     } catch {}
   }
+  // T-1636: per-test-file wall time, whatever reporter vitest runs (vitest 4 picks a silent `agent` reporter
+  // under an agent shell). A worker polls the file it runs and appends [file, first seen, last seen] to a
+  // .dur file at most once a second (a worker killed at the end of its file loses under a second).
+  try {
+    let cur = null, wrote = 0, dfd = -1
+    const flush = () => {
+      if (!cur) return
+      try {
+        if (dfd < 0) dfd = o.openSync(path.join(OUT, process.pid + '-' + wt.threadId + '.dur'), 'a')
+        o.writeSync(dfd, JSON.stringify([cur.f, cur.t0, Date.now()]) + '\n')
+        wrote = Date.now()
+      } catch {}
+    }
+    const tick = () => {
+      const st = globalThis.__vitest_worker__, tf = st && st.filepath, r = tf ? rel(tf) : null
+      if (cur && (r == null || r !== cur.f)) { flush(); cur = null }
+      if (!cur && r != null) { cur = { f: r, t0: Date.now() }; wrote = 0 }
+      if (cur && Date.now() - wrote >= 1000) flush()
+    }
+    const iv = setInterval(tick, 100)
+    if (iv.unref) iv.unref()
+    process.on('exit', () => { try { tick(); flush() } catch {} })
+  } catch {}
   const recursive = (a) => !!(a && typeof a === 'object' && a.recursive)
   const wrap = (obj, name, kindOf) => {
     const f = obj && obj[name]
@@ -1715,7 +1761,7 @@ def cmd_track_merge(args):
                         break
                 ran = msg(load_messages(), "track.ran.relevant", n=n)
                 ran_plain = False
-        _track_slow_report(slow_texts, _track_slow_limit(root))
+        _track_slow_report(slow_texts, _track_slow_limit(root), trace_dir=trace_dir)
         if rc != 0:
             # T-835 (decision T-822 「C」): 141 = SIGPIPE — a later pipeline stage closed the pipe early.
             why = msg(load_messages(), "track.error.sigpipe") if rc == 141 else ""

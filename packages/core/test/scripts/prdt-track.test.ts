@@ -1806,4 +1806,41 @@ print(json.dumps({
     expect(r.plain).toEqual([])
     expect(r.none).toEqual([])
   })
+
+  // QA d-v117-t1636-qa1: under an agent shell vitest 4 (no reporters configured) picks its `agent` reporter,
+  // which prints no per-file lines — the notice has to come from the tracer's per-file spans instead.
+  test('the notice prints under CLAUDECODE / AI_AGENT with no vitest reporter configured', () => {
+    const fx = tmp('prdt-t1636-agent-')
+    fs.writeFileSync(path.join(fx, 'vitest.config.mjs'), 'export default {}\n')
+    fs.mkdirSync(path.join(fx, 'test'))
+    fs.writeFileSync(path.join(fx, 'test', 'slow.test.ts'),
+      "import { test } from 'vitest'\ntest('waits', async () => { await new Promise((r) => setTimeout(r, 2500)) })\n")
+    fs.symlinkSync(path.join(CORE_ROOT, 'node_modules'), path.join(fx, 'node_modules'))
+    const py = `
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+fx = sys.argv[2]
+env, d = m._track_trace_env(fx)
+env["CLAUDECODE"] = "1"; env["AI_AGENT"] = "claude-code"
+r = subprocess.run(["node", os.path.join(sys.argv[3], "node_modules/vitest/vitest.mjs"), "run"], cwd=fx, env=env,
+                   capture_output=True, text=True)
+out = []
+m._track_slow_report([r.stdout + r.stderr], 1.0, say=out.append, trace_dir=d)
+import shutil; shutil.rmtree(d, ignore_errors=True)
+print(json.dumps({"rc": r.returncode, "text_rows": m._track_slow_files(r.stdout + r.stderr), "report": out}))
+`
+    const r = spawnSync('python3', ['-I', '-c', py, path.join(CORE_ROOT, 'scripts', 'prdt'), fx, CORE_ROOT], {
+      encoding: 'utf8', timeout: subprocessTimeout('quick'),
+    })
+    expect(r.status, r.stderr).toBe(0)
+    const j = JSON.parse(r.stdout)
+    expect(j.rc).toBe(0)
+    expect(j.text_rows).toEqual([])                       // the agent reporter printed no per-file line
+    const rows = j.report as string[]
+    expect(rows.length).toBeGreaterThanOrEqual(3)         // header, the file, the warning past 1 s
+    expect(rows[1]).toContain('test/slow.test.ts')
+    expect(Number(/(\d+\.\d)/.exec(rows[1])![1])).toBeGreaterThanOrEqual(2)
+  })
 })

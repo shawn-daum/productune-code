@@ -183,6 +183,24 @@ describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — agent stubs (T-578)', () => {
     for (const s of STUBS) expect(fs.statSync(installed(s)).size).toBeLessThanOrEqual(CAP_BYTES)
   })
 
+  // QA d-v117-t1636-qa1: the subset tests below name each check's family themselves, so a stub check moved to
+  // another family (or out of the roster) in doctor.py would pass them. The whole doctor is the one place the
+  // roster's own family and registration show: drift + duplicates must count in `violations=` (de family),
+  // the advisory budget must print and count 0.
+  test('roster wiring: whole doctor prints all three stub checks, drift and duplicates counted as violations, the budget not', () => {
+    const base = wholeDoctor()
+    expect(base.stubLines).toEqual([])
+    fs.appendFileSync(installed('prdt-qa.md'), '\nInstalled-only edit.\n')                       // drift
+    editBoth('prdt-designer.md', (t) => t + '\nLong-term memory is `memory_notes[]` ONLY!\n')    // duplicate
+    editBoth('prdt-developer.md', (t) => t + '\n\nGrown: ' + 'x'.repeat(CAP_BYTES) + '\n')       // budget
+    const r = wholeDoctor()
+    expect(r.stubLines).toHaveLength(3)
+    expect(r.stubLines.some((l) => l.includes('AHEAD OF / HAND-EDITED') && l.includes('prdt-qa.md'))).toBe(true)
+    expect(r.stubLines.some((l) => l.includes('discipline/contracts.md'))).toBe(true)
+    expect(r.stubLines.some((l) => /is [\d,]+ B \(budget/.test(l))).toBe(true)
+    expect(r.violations).toBe(base.violations + 2)
+  })
+
   describe('size budget — ADVISORY (⚠ line, violations unchanged)', () => {
     test(`positive control: one stub grown past ${CAP_BYTES} B fires exactly one line and moves violations by 0`, () => {
       const base = doctor().violations
