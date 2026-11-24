@@ -51,7 +51,7 @@ function wholeDoctor(): string {
       cwd: projectDir,
       // pin the discipline scope to the repo checkout so the caps this test does
       // NOT assert about stay deterministic
-      env: { ...process.env, PRDT_HOME: machineHome, PRDT_DISCIPLINE: REPO_DISCIPLINE },
+      env: { ...process.env, PRDT_LANG: 'en', PRDT_HOME: machineHome, PRDT_DISCIPLINE: REPO_DISCIPLINE },
       encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
     })
   } catch (e: any) {
@@ -93,7 +93,7 @@ const tpl = fileTemplate('prdt-override-caps-', (r) => {
   projectDir = path.join(sandbox, 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
-    cwd: projectDir, env: { ...process.env, PRDT_HOME: machineHome },
+    cwd: projectDir, env: { ...process.env, PRDT_LANG: 'en', PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
 })
@@ -186,7 +186,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — machine wiki page budget (T-446)', ()
     writeMachinePages(2)
     expect(doctor()).toMatch(/machine wiki: index\.md missing — run `prdt wiki reindex`/)
     execFileSync('python3', [PRDT_CLI, 'wiki', 'reindex'], {
-      cwd: projectDir, env: { ...process.env, PRDT_HOME: machineHome },
+      cwd: projectDir, env: { ...process.env, PRDT_LANG: 'en', PRDT_HOME: machineHome },
       encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
     })
     expect(doctor()).not.toMatch(/machine wiki: index\.md/)

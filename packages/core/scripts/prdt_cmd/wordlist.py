@@ -1106,6 +1106,7 @@ def cmd_wordlist(args):
     if args.action == "hook":
         _wordlist_hook(os.getcwd())
         return
+    mt = load_messages()  # T-1521: human lines; the match lines (`path:line:col: label → replace`) stay as-is
     try:
         if args.action == "export":
             lang = args.lang or "ko"
@@ -1115,7 +1116,8 @@ def cmd_wordlist(args):
                     raise WordlistError(f"prdt wordlist: entry {one_line(e['word'])!r} ({e['_src']}) has `avoid` items with different `flags`; "
                                         "export carries one `flags` per entry")
             if not entries:
-                print(f"prdt wordlist: no list for {lang!r} (have: {one_line(', '.join(wordlist_langs(root))) or 'none'})", file=sys.stderr)
+                have = one_line(", ".join(wordlist_langs(root))) or msg(mt, "wordlist.langs.none")
+                print(msg(mt, "wordlist.error.no_list", lang=repr(lang), have=have), file=sys.stderr)
                 sys.exit(3)
             if args.format == "lines":
                 for e in entries:
@@ -1125,7 +1127,7 @@ def cmd_wordlist(args):
                 print(json.dumps({"lang": lang, "schema": 1, "entries": clean}, ensure_ascii=False, indent=2))
             return
         if not args.paths:
-            print("prdt wordlist check: give one or more files, or `-` for stdin", file=sys.stderr)
+            print(msg(mt, "wordlist.error.no_paths"), file=sys.stderr)
             sys.exit(3)
         report = []
         for name in args.paths:
@@ -1135,7 +1137,7 @@ def cmd_wordlist(args):
                 try:
                     text, shown = Path(name).read_text(encoding="utf-8"), name
                 except (OSError, UnicodeDecodeError) as e:
-                    print(f"prdt wordlist check: cannot read {name}: {e}", file=sys.stderr)
+                    print(msg(mt, "wordlist.error.cannot_read", name=name, err=e), file=sys.stderr)
                     sys.exit(3)
             warns = []
             lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
@@ -1156,5 +1158,5 @@ def cmd_wordlist(args):
         # T-1080 C3: hits and files checked are two counts — a clean run of one
         # file reads '0 hits · 1 file checked', never '0 hits in 0 files'.
         files = len(report)
-        print(f"wordlist: {total} hits · {files} file{'s' if files != 1 else ''} checked ({langs})")
+        print(msg(mt, "wordlist.summary.one" if files == 1 else "wordlist.summary.many", total=total, files=files, langs=langs))
     sys.exit(1 if total else 0)

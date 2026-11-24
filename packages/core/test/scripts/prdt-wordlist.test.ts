@@ -55,7 +55,7 @@ beforeAll(() => {
 afterAll(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  return { ...process.env, HOME: home, PRDT_HOME: prdtHome, CI: '1', PRDT_DISCIPLINE: '', ...extra }
+  return { ...process.env, HOME: home, PRDT_HOME: prdtHome, CI: '1', PRDT_DISCIPLINE: '', PRDT_LANG: 'en', ...extra }
 }
 
 function cli(args: string[], opts: { cwd?: string; input?: string } = {}): { out: string; err: string; code: number } {

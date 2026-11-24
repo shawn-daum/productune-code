@@ -121,7 +121,7 @@ describe('T-674 slice 2b — P1 (prd form) + E4 (prd_item edge)', () => {
     sandbox = tmpDir('prdt-prd-item-')
     const home = path.join(sandbox, 'home')
     fs.mkdirSync(home, { recursive: true })
-    env = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'),
+    env = { ...process.env, PRDT_LANG: 'en', HOME: home, PRDT_HOME: path.join(home, '.prdt'),
              PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline') }
     projectRoot = path.join(sandbox, 'proj')
     fs.mkdirSync(path.join(projectRoot, '.prdt'), { recursive: true })

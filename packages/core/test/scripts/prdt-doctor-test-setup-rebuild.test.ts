@@ -50,7 +50,7 @@ function makeFixture(): void {
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),

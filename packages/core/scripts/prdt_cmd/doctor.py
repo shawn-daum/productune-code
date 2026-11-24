@@ -6,6 +6,7 @@
 
 def cmd_doctor(_args):
     root = require_root()
+    mt = load_messages()  # T-1521: the verdict lines
     st = read_json(root / ".prdt" / "po-state.json")
     con, tviol, _pages, _mpages = rebuild_index(root)
     # ROWS first, id-keyed map second (T-549). The map is what the deps/staleness
@@ -249,7 +250,7 @@ def cmd_doctor(_args):
         print(line)
     iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
     if iph_line:
-        print("doctor: " + iph_line)   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
+        print(msg(mt, "doctor.line", line=iph_line))   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
-    print(("doctor: clean" if not warns else f"doctor: {len(warns)} warning(s)") + " (non-blocking)")
+    print(msg(mt, "doctor.verdict.clean") if not warns else msg(mt, "doctor.verdict.warnings", n=len(warns)))

@@ -34,7 +34,7 @@ const CATALOG = JSON.parse(fs.readFileSync(path.join(SCRIPTS, 'prdt-messages.jso
 
 /** Parts whose every human line is catalogued — they may carry no bypass and no allowlist entry. */
 const CATALOGUED = ['init', 'init_prompt', 'settings', 'update', 'viewer', 'po', 'menus', 'index', 'preflight',
-  'prd_layout', 'prdt_cli', 'tickets', 'tickets_cmd', 'tickets_prior', 'decisions']
+  'prd_layout', 'prdt_cli', 'tickets', 'tickets_cmd', 'tickets_prior', 'decisions', 'track', 'doctor', 'wordlist']
 
 /** Literals the scan reaches that are machine tokens, not human sentences — the same in every
  *  language, so never catalogued. Each entry is one occurrence; an entry the code no longer has fails. */
@@ -49,6 +49,9 @@ const MACHINE: Record<string, string[]> = {
   // `prdt tickets new`: the `[T-NNN](file://…)` link prdt-auto-open.sh and the prior-tickets hook parse;
   // `prdt tickets fmt --check`: `<id>: ok`, the pass line beside the finding lines the worktree guard relays
   tickets: ['[{}](file://{})', '{}: ok'],
+  // `prdt track`: `prdt track: ` prefix over a message built from the catalog; git arguments (`diff`, `--stat`)
+  // and the build command (`pnpm run build`) that a print wrapper receives
+  track: ['prdt track: {}', 'diff', 'diff', 'diff', '--stat', 'pnpm run build'],
 }
 
 const SCAN = String.raw`
