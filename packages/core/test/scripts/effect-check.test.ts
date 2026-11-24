@@ -592,3 +592,129 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
     expect(second).toBe('[prdt effect check] T-22: replay case `다른 사례` is not a string from problem; copy it from there.')
   }, T)
 })
+
+// ── T-1634: the close watch — a Bash write of a ticket gets the Edit path's close checks ─────────────────────
+
+/** The PostToolUse event of a Bash call that already ran, through the same hook file. */
+function post(command: string, who: Who = 'main', stdout = ''): string {
+  const ev: Record<string, unknown> = { session_id: 's', transcript_path: path.join(sb, 's.jsonl'), cwd: root,
+    hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' }, tool_use_id: 't' }
+  if (who === 'main') ev.agent_type = 'prdt-po'
+  else { ev.agent_type = who; ev.agent_id = 'agent-x' }
+  const e: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_BIN: CLI, PRDT_EFFECT_TODAY: '2026-11-20' }
+  delete e.PRDT_HOME
+  delete e.CLAUDE_PROJECT_DIR
+  const r = spawnSync('bash', [GUARD], { cwd: root, input: JSON.stringify(ev), encoding: 'utf8', env: e, timeout: subprocessTimeout('cli') * 2 })
+  expect(r.status).toBe(0)
+  return r.stdout
+}
+/** Run a real shell command in the project root (the Bash call itself), then its PostToolUse event. */
+function bashThenPost(command: string, who: Who = 'main', stdout = ''): string {
+  execFileSync('bash', ['-c', command], { cwd: root, env: { ...process.env, HOME: home }, timeout: subprocessTimeout('quick') })
+  return post(command, who, stdout)
+}
+function blockOf(out: string): string {
+  expect(out, 'expected a block').not.toBe('')
+  const j = JSON.parse(out)
+  expect(j.decision).toBe('block')
+  return j.reason as string
+}
+const statusOf = (id: string) => /^status: (.*)$/m.exec(fs.readFileSync(tpath(id), 'utf8'))?.[1]
+const rel = (id: string) => path.join('docs', 'tickets', 'v1.0', `${id}.md`)
+const E2_T20 = () => `[prdt effect check] close of T-20 refused: it edits discipline (${hash['T-20']}) ${E2_TAIL}`
+const reverted = (id: string, old = 'open') =>
+  ` [prdt close watch] A Bash call set ${id} to \`status: done\` past these checks; the hook put \`status: ${old}\` back in ${rel(id)}.`
+const OUTCOME_DENY = (id: string) =>
+  `[prdt close check] close of ${id} refused: \`outcome\` is empty. Next: write what the work changed into \`outcome\`; then close again.`
+
+describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolUse · Bash', () => {
+  /** Open tickets on disk, and the watch's snapshot taken of them (the settle call judges nothing). */
+  function setup(...ids: Array<[string, Tk?]>): void {
+    for (const [id, o] of ids) ticket(id, { ...(o ?? {}), status: 'open' })
+    expect(post('true')).toBe('')
+  }
+
+  test('sed -i · python · heredoc closes are refused with the Edit path text and put back to open', () => {
+    setup(['T-20'])
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`)))
+      .toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+    // the Edit path gives the same refusal for the same close
+    expect(denyOf(guard('Edit', { file_path: tpath('T-20'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' }))).toBe(E2_T20())
+
+    const py = `python3 -c "import re;p='${rel('T-20')}';t=open(p).read();open(p,'w').write(t.replace('status: open','status: \\"done\\"'))"`
+    expect(blockOf(bashThenPost(py))).toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+
+    const done = text('T-20', { status: 'done' })
+    expect(blockOf(bashThenPost(`cat > ${rel('T-20')} <<'X'\n${done}X`))).toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+  }, T)
+
+  test('mv / cp over the ticket are judged the same; a worker gets the worker wording', () => {
+    setup(['T-20'])
+    const tmp = path.join(sb, 'T-20.done.md')
+    fs.writeFileSync(tmp, text('T-20', { status: 'done' }))
+    expect(blockOf(bashThenPost(`mv ${tmp} ${rel('T-20')}`))).toBe(E2_T20() + reverted('T-20'))
+    fs.writeFileSync(tmp, text('T-20', { status: 'done' }))
+    expect(blockOf(bashThenPost(`cp -p ${tmp} ${rel('T-20')}`, 'prdt-developer')))
+      .toContain('close of T-20 refused: it edits discipline')
+    expect(statusOf('T-20')).toBe('open')
+  }, T)
+
+  test('a Bash close that passes the checks stays done; a non-close Bash edit is untouched', () => {
+    setup(['T-20', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` }], ['T-81'])
+    expect(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`)).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+    const before = fs.readFileSync(tpath('T-81'), 'utf8')
+    expect(bashThenPost(`printf -- '- y\\n' >> ${rel('T-81')}`)).toBe('')
+    expect(fs.readFileSync(tpath('T-81'), 'utf8')).toBe(before + '- y\n')
+    // an edit of a ticket already done is not a close (T-20 stays done, its body changes)
+    expect(bashThenPost(`printf -- '- z\\n' >> ${rel('T-20')}`)).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+  }, T)
+
+  test('outcome present: an empty outcome refuses the close on the Bash path and the Edit path alike', () => {
+    setup(['T-82', { extra: '' }])   // no commit names T-82: out of effect scope, only the outcome check applies
+    expect(denyOf(guard('Edit', { file_path: tpath('T-82'), ...closeEdit }))).toBe(OUTCOME_DENY('T-82'))
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-82')} && rm ${rel('T-82')}.bak`)))
+      .toBe(OUTCOME_DENY('T-82') + reverted('T-82'))
+    expect(statusOf('T-82')).toBe('open')
+    // a decision's bare outcome scaffold is not an outcome
+    ticket('T-82', { status: 'open', type: 'decision', extra: '### why\n\n### how\n' })
+    expect(denyOf(guard('Edit', { file_path: tpath('T-82'), ...closeEdit }))).toBe(OUTCOME_DENY('T-82'))
+    // both checks fail → both refusals, outcome first
+    ticket('T-20', { status: 'open', extra: '' })
+    expect(denyOf(guard('Edit', { file_path: tpath('T-20'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' })))
+      .toBe(`${OUTCOME_DENY('T-20')} ${E2_T20()}`)
+  }, T)
+
+  test('a move of a done ticket keeps its status (judged by id), and a large Bash output still reaches the watch', () => {
+    fs.mkdirSync(path.join(root, 'docs', 'tickets', 'v1.1'), { recursive: true })
+    ticket('T-83', { status: 'done', closed: '2026-11-12' })
+    expect(post('true')).toBe('')
+    // the same call empties its outcome and moves it: a done ticket already known by id is no close
+    expect(bashThenPost(`sed -i.bak 's/^끝$//' ${rel('T-83')} && rm ${rel('T-83')}.bak && mv ${rel('T-83')} docs/tickets/v1.1/T-83.md`)).toBe('')
+    expect(fs.readFileSync(path.join(root, 'docs', 'tickets', 'v1.1', 'T-83.md'), 'utf8')).toContain('status: done')
+    fs.rmSync(path.join(root, 'docs', 'tickets', 'v1.1'), { recursive: true })
+
+    setup(['T-20'])
+    const big = 'x'.repeat(2_000_000)
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`, 'main', big)))
+      .toBe(E2_T20() + reverted('T-20'))
+  }, T)
+
+  test('no ticket changed since the snapshot → no python, no output; first run is a baseline only', () => {
+    setup(['T-20'])
+    expect(post('ls')).toBe('')
+    const snapDir = path.join(prdtHome, 'run', 'close-watch')
+    const snaps = fs.readdirSync(snapDir).filter((f) => f.endsWith('.json'))
+    expect(snaps).toEqual([`${root.split('/').join('%')}.json`])
+    // a fresh machine: the first Bash call builds the baseline and judges nothing
+    fs.rmSync(snapDir, { recursive: true })
+    execFileSync('bash', ['-c', `sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`], { cwd: root })
+    expect(post('sed …')).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+    expect(fs.existsSync(path.join(snapDir, snaps[0]))).toBe(true)
+  }, T)
+})
