@@ -555,7 +555,12 @@ _K3_BODY_H3 = ("본문", "body")
 _K3_STEPS_H3 = ("단계", "steps")
 _K3_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 _K3_STATE_RE = re.compile(r"commit|커밋", re.I)
-_K3_DOC_SECTION_RE = re.compile(r"artifacts/[^\s)\]`]+\.(?:md|html)[^\n]*§|§[^\n]*artifacts/")
+# K3-c: a § link into an artifact, or into any docs/** design · features doc (design/x.md · design.md · features/x.md).
+_K3_DOC_PATH = r"(?:artifacts/[^\s)\]`]+|docs/[^\s)\]`]*(?:design|features)[^\s)\]`]*)\.(?:md|html)"
+_K3_DOC_SECTION_RE = re.compile(_K3_DOC_PATH + r"[^\n]*§|§[^\n]*" + _K3_DOC_PATH)
+# K3-a · b · d bind only a ticket created or closed on/after the day K3 landed; an older one
+# gets the same lines as advisories, so its `fmt --check` exit code stays as it was.
+K3_LANDING_DATE = "2026-11-24"   # the day T-1424 K3 landed
 _K3_PATH_RE = re.compile(r"docs/[\w./-]+|https?://\S+|~/\.prdt/\S+|artifacts/\S+")
 
 
@@ -611,7 +616,19 @@ def ticket_context_report(root, fm, body, ticket_path):
             adv.append("advisory: no `### 단계` under `problem` and no design-doc § link (K3-c)")
     if status == "done" and run_ops and fm.get("assignee") != "user" and not _K3_PATH_RE.search((steps or "") + sec("outcome")):
         viol.append("ops done with no result path or URL in `### 단계` or `outcome` (K3-d)")
+    if not k3_due(fm):
+        return [], ["advisory: " + v for v in viol] + adv
     return viol, adv
+
+
+def k3_due(fm):
+    """K3-a · b · d bind a ticket created or closed on/after K3_LANDING_DATE. A missing or
+    malformed `created` is checked (never read as old, T-715)."""
+    created, closed = fm.get("created"), fm.get("closed")
+    for d in (created, closed):
+        if isinstance(d, str) and TICKET_CREATED_DATE_RE.match(d) and d >= K3_LANDING_DATE:
+            return True
+    return not (isinstance(created, str) and TICKET_CREATED_DATE_RE.match(created))
 
 
 # T-1299: optional frontmatter key `request: R-NNN` — the external request

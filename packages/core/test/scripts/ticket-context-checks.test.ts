@@ -109,6 +109,25 @@ describe.skipIf(!PY)('T-1424 K2 — an artifact shown beside a decision ticket m
     putTicket('T-905', simple('T-905', 'impl', '\n## options\n\n| a | recommend |\n'))
     expect(qcStop('초안: artifacts/v1.17/draft.md\n\n결정은 T-905 에서요.').logged).toEqual([expect.stringMatching(/k2=notify T-905:draft\.md$/)])
   })
+
+  test('ticket ids of every type count: a paragraph naming a non-eligible ticket is silent, the fallback needs one id in the whole reply (QA repro)', () => {
+    putTicket('T-93', simple('T-93', 'impl'))
+    putTicket('T-91', simple('T-91', 'decision', '\n## options\n\n| a | recommend |\n'))
+    expect(qcStop('T-93 결과: docs/p/artifacts/v1.17/m.html\n\nT-91 대기').logged).toEqual([])
+    expect(qcStop('T-93 결과: docs/p/artifacts/v1.17/m.html · T-91 대기').logged).toEqual([])
+    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-93 · T-91 대기').logged).toEqual([])
+    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-91 대기').logged).toEqual([expect.stringMatching(/k2=notify T-91:m\.html$/)])
+  })
+
+  test('file pattern: nested dirs, no version dir, %20 names; a whole-name match only', () => {
+    putTicket('T-94', simple('T-94', 'decision', '\n## evidence\n\n- [old-m.html](docs/p/artifacts/v1.17/old-m.html)\n- [a b.png](<docs/p/artifacts/v1.17/a b.png>)\n'))
+    expect(qcStop('T-94: docs/p/artifacts/v1.14/x/approved.png').logged).toEqual([expect.stringMatching(/k2=notify T-94:approved\.png$/)])
+    expect(qcStop('T-94: docs/p/artifacts/plain.html').logged).toEqual([expect.stringMatching(/k2=notify T-94:plain\.html$/)])
+    expect(qcStop('T-94: [c](file:///r/docs/p/artifacts/v1.17/c%20d.html)').logged).toEqual([expect.stringMatching(/k2=notify T-94:c%20d\.html$/)])
+    expect(qcStop('T-94: [a](file:///r/docs/p/artifacts/v1.17/a%20b.png)').logged).toEqual([])
+    expect(qcStop('T-94: docs/p/artifacts/v1.17/m.html').logged).toEqual([expect.stringMatching(/k2=notify T-94:m\.html$/)])
+    expect(qcStop('T-94: docs/p/artifacts/v1.17/old-m.html').logged).toEqual([])
+  })
 })
 
 // ── K1 ──────────────────────────────────────────────────────────────────────
@@ -160,6 +179,28 @@ describe.skipIf(!PY)('T-1424 K1 — a designer artifact absent from its ticket r
     expect(handback('k1f', worker('k1f', { slug: 's', ticket: 'T-912' }), dev, 'prdt-developer')).toBe('')
   })
 
+  test('one refusal per return overall: an envelope refusal then K1 → passes; a K1 refusal then an envelope violation → passes', () => {
+    putTicket('T-914', simple('T-914', 'decision'))
+    const bad = JSON.stringify({ persona: 'designer', task: 't', summary: 's', files_written: [ART] })   // no confidence
+    const p1 = worker('k1h', { slug: 's', ticket: 'T-914' })
+    expect(JSON.parse(handback('k1h', p1, bad)).hookSpecificOutput.permissionDecisionReason).toContain('confidence')
+    expect(handback('k1h', p1, designerEnv([ART]))).toBe('')
+    const p2 = worker('k1i', { slug: 's', ticket: 'T-914' })
+    expect(JSON.parse(handback('k1i', p2, designerEnv([ART]))).hookSpecificOutput.permissionDecisionReason).toContain('mock-a.html')
+    expect(handback('k1i', p2, bad)).toBe('')
+  })
+
+  test('whole file name only; silent on refused or needs_info returns', () => {
+    putTicket('T-915', simple('T-915', 'decision', '\n## evidence\n\n### 시안\n\n- [old](docs/p/artifacts/v1.17/old-qa-probe-mock.html)\n'))
+    const probe = 'docs/p/artifacts/v1.17/qa-probe-mock.html'
+    const out = handback('k1j', worker('k1j', { slug: 's', ticket: 'T-915' }), designerEnv([probe]))
+    expect(JSON.parse(out).hookSpecificOutput.permissionDecisionReason).toContain('qa-probe-mock.html')
+    const env = (extra: Record<string, unknown>) => JSON.stringify({ persona: 'designer', task: 't', summary: 's', confidence: 0.5, files_written: [probe], ...extra })
+    expect(handback('k1k', worker('k1k', { slug: 's', ticket: 'T-915' }), env({ refused: true }))).toBe('')
+    expect(handback('k1l', worker('k1l', { slug: 's', ticket: 'T-915' }), env({ needs_info: true, next_question: 'q?' }))).toBe('')
+    expect(handback('k1m', worker('k1m', { slug: 's', ticket: 'T-915' }), designerEnv(['docs/p/artifacts/v1.17/old-qa-probe-mock.html']))).toBe('')
+  })
+
   test('a return that did not hand back: SubagentStop blocks once, the re-fire passes', () => {
     putTicket('T-913', simple('T-913', 'decision'))
     const parent = worker('k1g', { slug: 's', ticket: 'T-913' })
@@ -186,7 +227,7 @@ print(json.dumps(out))
 `
   return JSON.parse(execFileSync('python3', ['-c', py], { cwd: SCRATCH_CWD, input: JSON.stringify(cases), encoding: 'utf8', timeout: 30_000 }))
 }
-const tk = (fm: string, body: string) => `---\nid: T-1\n${fm}\ncreated: 2026-11-20\n---\n\n${body}`
+const tk = (fm: string, body: string, created = '2026-11-24') => `---\nid: T-1\n${fm}\ncreated: ${created}\n---\n\n${body}`
 
 describe.skipIf(!PY)('T-1424 K3 — exact-visible ticket context rules', () => {
   test('each rule fires on its case and stays silent on the compliant twin', () => {
@@ -203,6 +244,9 @@ describe.skipIf(!PY)('T-1424 K3 — exact-visible ticket context rules', () => {
       dBad: tk('type: ops\nstatus: done\nassignee: po', '## problem\n\nx\n\n## outcome\n\ndone\n'),
       dOk: tk('type: ops\nstatus: done\nassignee: po', '## problem\n\n### 단계\n\n1. run\n2. → 결과: docs/p/run.md\n\n## outcome\n\ndone\n'),
       dropped: tk('type: impl\nstatus: dropped', '## problem\n\n### 본문\n\nx\n'),
+      cOkDesign: tk('type: impl\nstatus: open\nassignee: developer', '## problem\n\nsee [x](docs/productune/design/x.md) §3\n'),
+      cOkFeature: tk('type: impl\nstatus: open\nassignee: developer', '## related\n\n§1 of docs/_shared/features/x.md\n'),
+      cNoSection: tk('type: impl\nstatus: open\nassignee: developer', '## problem\n\nsee docs/productune/design/x.md\n'),
     }, ['docs/p/artifacts/v1/here.html', 'docs/p/artifacts/v1/d.md'])
     expect(r.aBad[0].join('|')).toMatch(/no file link.*\|.*no state/)
     expect(r.aOk).toEqual([[], []])
@@ -211,5 +255,21 @@ describe.skipIf(!PY)('T-1424 K3 — exact-visible ticket context rules', () => {
     expect(r.cBad).toEqual([[], [expect.stringMatching(/^advisory: .*K3-c/)]])
     for (const k of ['cOkSteps', 'cOkDoc', 'cGate', 'cUser', 'dOk', 'dropped']) expect(r[k], k).toEqual([[], []])
     expect(r.dBad[0]).toEqual([expect.stringContaining('K3-d')])
+    for (const k of ['cOkDesign', 'cOkFeature']) expect(r[k], k).toEqual([[], []])
+    expect(r.cNoSection[1]).toEqual([expect.stringContaining('K3-c')])
+  })
+
+  test('K3-a · b · d bind tickets created or closed on/after K3_LANDING_DATE; older ones get advisories only', () => {
+    const r = k3({
+      aOld: tk('type: decision\nstatus: open', '## problem\n\nx\n\n## evidence\n\n### 본문\n\n**1. a**\n', '2026-11-20'),
+      bOld: tk('type: decision\nstatus: done\nclosed: 2026-11-21', '## options\n\n| A | [m](docs/p/artifacts/v1/gone.html) |\n\n## outcome\n\nA\n', '2026-11-20'),
+      dOld: tk('type: ops\nstatus: done\nassignee: po\nclosed: 2026-11-23', '## problem\n\nx\n\n## outcome\n\ndone\n', '2026-11-20'),
+      dOldClosedNew: tk('type: ops\nstatus: done\nassignee: po\nclosed: 2026-11-24', '## problem\n\nx\n\n## outcome\n\ndone\n', '2026-11-20'),
+    })
+    expect(r.aOld[0]).toEqual([])
+    expect(r.aOld[1]).toEqual([expect.stringMatching(/^advisory: .*K3-a/), expect.stringMatching(/^advisory: .*K3-a/)])
+    expect(r.bOld).toEqual([[], [expect.stringMatching(/^advisory: .*gone\.html.*K3-b/)]])
+    expect(r.dOld).toEqual([[], [expect.stringMatching(/^advisory: .*K3-d/)]])
+    expect(r.dOldClosedNew[0]).toEqual([expect.stringContaining('K3-d')])
   })
 })

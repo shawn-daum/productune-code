@@ -871,9 +871,12 @@ def queue_return(verdict, agent_id, codes=None):
 # png · svg · jpg · jpeg · webp file whose NAME is nowhere in its ticket outside `## log`
 # is refused once; the reason names the files and the place. Ticket = the dispatch's
 # `[ctx].ticket`, else `-t<NNNN>-` in `[ctx].dispatch_id`. Silent: ticket unknown or
-# unreadable, no such file, or this return already refused once (key `k1:<agent_id>`,
-# consumed by the next return of the same agent). The file names are the worker's own
-# output, sent back to that worker only, held to a plain-name shape.
+# unreadable, no such file, a `refused: true` or `needs_info: true` return, or this
+# return already refused once — for K1 or an envelope violation: both share the one
+# `hb:<agent_id>` entry, so a return is refused at most once overall. A name counts as
+# present only as a whole name (`qa-probe-mock.html` is not in `old-qa-probe-mock.html`).
+# The file names are the worker's own output, sent back to that worker only, held to a
+# plain-name shape.
 K1_ART_RE = re.compile(r"(?:^|/)docs/[^/]+/artifacts/(?:[^/]+/)*([\w.-]{1,120}\.(?:html|png|svg|jpe?g|webp))\Z", re.I)
 K1_TICKET_RE = re.compile(r"\A(?:T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d{1,6})\Z")
 K1_DISPATCH_RE = re.compile(r"-t(\d{1,6})-")
@@ -919,7 +922,9 @@ def k1_missing(text, agent_id):
         env = json.loads(text.strip())
     except Exception:
         return None
-    fw = env.get("files_written") if isinstance(env, dict) else None
+    if not isinstance(env, dict) or env.get("refused") is True or env.get("needs_info") is True:
+        return None
+    fw = env.get("files_written")
     names = []
     for f in fw if isinstance(fw, list) else []:
         m = K1_ART_RE.search(f.replace("\\", "/")) if isinstance(f, str) else None
@@ -944,8 +949,14 @@ def k1_missing(text, agent_id):
     if lg:
         nxt = re.search(r"^##[ \t]", body[lg.end():], re.M)
         body = body[:lg.start()] + (body[lg.end() + nxt.start():] if nxt else "")
-    miss = [n for n in names if n not in body]
+    miss = [n for n in names if not name_in_text(n, body)]
     return (tid, miss) if miss else None
+
+
+def name_in_text(name, text):
+    """`name` appears in `text` as a whole file name: no name character right before it,
+    none right after (a sentence's closing `.` still ends it)."""
+    return re.search(r"(?<![\w.%-])" + re.escape(name) + r"(?![\w%-]|\.[\w])", text) is not None
 
 
 def k1_reason(hit):
@@ -994,28 +1005,27 @@ try:
         except Exception:
             pass
         if not violations:
+            k1 = k1_missing(text, agent_id) if persona == "designer" else None
             if already is not None:
+                # This call is the retry of a refused return (envelope or K1): it goes through.
                 try:
-                    log_gate("repaired", already, agent_id, "handback")
+                    env_codes = [c for c in already if c != K1_CODE]
+                    if env_codes:
+                        log_gate("repaired", env_codes, agent_id, "handback")
+                    if K1_CODE in already:
+                        log_gate("failed" if k1 else "repaired", [K1_CODE], agent_id, "handback")
                 except Exception:
                     pass
-            k1 = k1_missing(text, agent_id) if persona == "designer" else None
-            k1_prior = recall_block(agent_id, "k1:") if persona == "designer" else None
-            if k1 and k1_prior is None:
-                # T-1424 K1: refuse once; the next handback of this agent passes either way.
+            elif k1:
+                # T-1424 K1: refuse once; the shared `hb:` entry lets the next handback through.
                 sys.stdout.write(json.dumps(deny_reason_envelope(k1_reason(k1))) + "\n")
                 sys.stdout.flush()
                 try:
-                    remember_block(agent_id, [K1_CODE], "k1:")
+                    remember_block(agent_id, [K1_CODE], "hb:")
                     log_gate("blocked", [K1_CODE], agent_id, "handback")
                 except Exception:
                     pass
                 sys.exit(0)
-            if k1_prior is not None:
-                try:
-                    log_gate("failed" if k1 else "repaired", [K1_CODE], agent_id, "handback")
-                except Exception:
-                    pass
             append_inbox(text, agent_id)
             sys.exit(0)
         codes = [c for c, _d in violations]

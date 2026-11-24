@@ -1127,7 +1127,8 @@ def batch_check(lines, asks, tickets):
 # to run/question-check.log and never blocks (the draft notice still prints); "block" = a
 # Stop hit joins the block reasons like every other finding.
 K2_MODE = "notify"
-K2_ART_RE = re.compile(r"artifacts/v[0-9][0-9.]*/([\w.-]+\.(?:html|png|svg|jpe?g|webp|md))(?![\w.-])", re.I)
+# Any depth under `artifacts/` (a version dir, none, or nested dirs); `%20`-encoded names count.
+K2_ART_RE = re.compile(r"artifacts/(?:[\w.%-]+/)*([\w.%-]+\.(?:html|png|svg|jpe?g|webp|md))(?![\w.%-])", re.I)
 K2_PARA_RE = re.compile(r"\n[ \t]*\n")
 K2_LOG_RE = re.compile(r"^##[ \t]+log[ \t]*$", re.M | re.I)
 K2_OPTIONS_RE = re.compile(r"^##[ \t]+options[ \t]*$", re.M | re.I)
@@ -1163,11 +1164,21 @@ def ticket_text_outside_log(path):
     return (m.group(1) if m else None), text, has_opts
 
 
+def k2_name_in(name, text):
+    """`name` (or its `%`-decoded form) appears in `text` as a whole file name."""
+    import urllib.parse
+    for n in {name, urllib.parse.unquote(name)}:
+        if re.search(r"(?<![\w.%-])" + re.escape(n) + r"(?![\w%-]|\.[\w])", text):
+            return True
+    return False
+
+
 def artifact_link_hits(reply, tickets, paths):
     """T-1424 K2: [(ticket id, file name)] — a reply paragraph holding exactly one
-    `artifacts/<version>/<file>` path and exactly one decision · options ticket id
-    (none in the paragraph → the one such ticket of the whole reply, if exactly one),
-    whose ticket names that file nowhere outside `## log`. [] otherwise."""
+    `artifacts/…/<file>` path and exactly one known ticket id of any type (none in the
+    paragraph → the reply's one known ticket id, if exactly one), that ticket a decision
+    or one with `## options`, and it names that file nowhere outside `## log`. A paragraph
+    naming a non-eligible ticket is silent. [] otherwise."""
     if "artifacts/" not in reply:
         return []
     cache = {}
@@ -1182,19 +1193,21 @@ def artifact_link_hits(reply, tickets, paths):
         t = ticket(tid)
         return bool(t) and (t[0] == "decision" or t[2])
 
-    whole = sorted({m.group(1) for m in TICKET_ID_RE.finditer(reply) if m.group(1) in tickets and eligible(m.group(1))})
+    whole = sorted({m.group(1) for m in TICKET_ID_RE.finditer(reply) if m.group(1) in tickets})
     hits = []
     for para in K2_PARA_RE.split(reply):
         files = {m.group(1) for m in K2_ART_RE.finditer(para)}
         if len(files) != 1:
             continue
-        ids = {m.group(1) for m in TICKET_ID_RE.finditer(para) if m.group(1) in tickets and eligible(m.group(1))}
+        ids = {m.group(1) for m in TICKET_ID_RE.finditer(para) if m.group(1) in tickets}
         if not ids and len(whole) == 1:
             ids = set(whole)
         if len(ids) != 1:
             continue
         tid, fname = ids.pop(), files.pop()
-        if fname not in ticket(tid)[1] and (tid, fname) not in hits:
+        if not eligible(tid):
+            continue
+        if not k2_name_in(fname, ticket(tid)[1]) and (tid, fname) not in hits:
             hits.append((tid, fname))
     return hits
 
