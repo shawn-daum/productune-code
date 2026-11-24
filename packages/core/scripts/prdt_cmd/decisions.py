@@ -285,12 +285,13 @@ def _dec_line(rec, quote_label="원문"):
 def cmd_decisions(args):
     """`prdt decisions find <words…> [--feature F] [--module [KIND]]` (T-1257)."""
     root = require_root()
+    mt = load_messages()  # T-1521: human lines; the match lines' field labels stay as-is (T-1291)
     if args.action != "find":
-        sys.exit("prdt decisions: only `find` exists")
+        sys.exit(msg(mt, "decisions.error.only_find"))
     words = args.words or []
     module = args.module
     if not words and module is None:
-        sys.exit("prdt decisions find: give at least one word (or --module [KIND])")
+        sys.exit(msg(mt, "decisions.error.no_words"))
     recs = decisions_collect(root, words, args.feature)
     if getattr(args, "json", False):
         # T-1285: the machine form the question-check hook reads — every match, no limit
@@ -310,29 +311,31 @@ def cmd_decisions(args):
                 for k in _dec_kinds(it["module"]):
                     counts[k] = counts.get(k, 0) + 1
             if not counts:
-                print("no module kinds recorded")
+                print(msg(mt, "decisions.module.none_recorded"))
                 return
             for k, n in sorted(counts.items()):
-                print(f"module: {k} · {n} item{'s' if n != 1 else ''}")
+                print(msg(mt, "decisions.module.count_one" if n == 1 else "decisions.module.count_many", kind=k, n=n))
             return
         want = module.strip().lower()
         hit = sorted([(r, it) for r, it in keyed if want in [k.lower() for k in _dec_kinds(it["module"])]],
                      key=lambda ri: _dec_sort_key(ri[0]))
         if not hit:
-            print(f"no recorded decision for module: {module}")
+            print(msg(mt, "decisions.module.no_decision", module=module))
             return
         r0, i0 = hit[0]
-        print(f"module: {module} · principle: {i0.get('how') or 'none'} · set by {r0['id']} · {r0['date'] or '-'}")
+        how = i0.get("how") or msg(mt, "decisions.module.none")
+        print(msg(mt, "decisions.module.principle", module=module, how=how, id=r0["id"], date=r0["date"] or "-"))
         for r, it in hit[1:] + ([hit[0]] if False else []):
-            print(f"  followed: {r['id']} · {r['date'] or '-'} · {r['status']} · what: {it.get('what') or _dec_clip(r['slug'])}")
+            print(msg(mt, "decisions.module.followed", id=r["id"], date=r["date"] or "-", status=r["status"],
+                      what=it.get("what") or _dec_clip(r["slug"])))
         if len(hit) == 1:
-            print("  followed: none")
+            print(msg(mt, "decisions.module.followed_none"))
         return
     recs.sort(key=_dec_sort_key, reverse=True)
-    quote_label = msg(load_messages(), "decisions.quote.label")
+    quote_label = msg(mt, "decisions.quote.label")
     lines = [_dec_line(r, quote_label) for r in recs[:_DEC_LIMIT]]
     lines += [r["line"] for r in _dec_term_records(root, _dec_matcher(words))]
     if not lines:
-        print("no recorded decision")
+        print(msg(mt, "decisions.none"))
         return
     print("\n".join(lines))
