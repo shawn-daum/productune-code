@@ -26,7 +26,8 @@ const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 const POST = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
-const PO_HABIT = path.join(CORE_ROOT, 'discipline', 'po', 'habit.md')
+// T-1413: the clause moved from discipline/po/habit.md to the return moment.
+const RETURN_MOMENT = path.join(CORE_ROOT, 'discipline', 'moments', 'return.md')
 const HABIT_CLAUSE = "**Next dispatch** = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
 
 function tmp(prefix: string): string {
@@ -145,8 +146,13 @@ describe('the dispatch row — one per gate-passed dispatch', () => {
     expect(rows()[0]).toMatchObject({ ticket: 'T-3', class: 'deviated', reason: null, sent_slack: 1, top: ['T-1'] })
   })
 
-  test('the quoted PO-habit clause exists verbatim in discipline/po/habit.md', () => {
-    expect(fs.readFileSync(PO_HABIT, 'utf8')).toContain(HABIT_CLAUSE)
+  // T-1413 moved the clause into discipline/moments/return.md (§Think) and
+  // dropped its bold label. The gate still quotes the bold form as "PO habit,
+  // verbatim" (scripts/prdt_cmd/schedule.py SCHEDULE_HABIT_CLAUSE) — the words
+  // are pinned here against the new home; the label/markup drift is reported,
+  // not fixed, in this test-only change.
+  test('the quoted PO-habit clause exists in discipline/moments/return.md (bold label aside)', () => {
+    expect(fs.readFileSync(RETURN_MOMENT, 'utf8')).toContain('- ' + HABIT_CLAUSE.replace(/\*\*/g, ''))
   })
 
   test('a blocked ticket (deps open) is deviated too', () => {

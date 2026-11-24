@@ -323,7 +323,8 @@ describe('discipline text — repo policy and the product default stay separate'
       "whether that merge lands locally or through a pull request is the REPOSITORY's policy")
     expect(gitAnnex).toContain('`prdt doctor` reads off the repo')
     // the hot bullet keeps the pointer that makes the annex reachable at promotion time
-    expect(contracts).toContain('promotion path · version boundary · patch rolls · remote default branch · isolation triggers: `contracts/git.md`')
+    // (T-1413: §Git rewrite starts the pointer a sentence, so the capital P)
+    expect(contracts).toContain('Promotion path · version boundary · patch rolls · remote default branch · isolation triggers: `contracts/git.md`')
     // the superseded claim is gone from the binding text
     expect(binding).not.toContain('a plain merge')
   })
