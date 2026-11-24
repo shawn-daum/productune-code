@@ -175,7 +175,7 @@ describe.skipIf(!PYTHON3)('T-749 · prdt update — nothing installs before the 
     const before = git(clone, 'rev-parse', 'HEAD').trim()
     const out = runCmdUpdate(clone, { tty: false })
     expect(out.trim()).toBe(
-      '업데이트 가능: v1.5 → v1.6 — 묻지 않아요(비대화형 실행). 설치하려면 `prdt update` 를 직접 실행하세요.',
+      '업데이트 가능: v1.5 → v1.6. 묻지 않아요(비대화형 실행). 설치하려면 `prdt update` 를 직접 실행하세요.',
     )
     expect(git(clone, 'rev-parse', 'HEAD').trim()).toBe(before)
     expect(fs.existsSync(path.join(clone, '.install-ran'))).toBe(false)

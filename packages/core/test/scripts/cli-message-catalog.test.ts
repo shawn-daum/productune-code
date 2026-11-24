@@ -187,6 +187,12 @@ describe('prdt CLI human lines come from prdt-messages.json (T-1521)', () => {
     }
   })
 
+  test('no catalog value carries an em dash (user decision, T-1521)', () => {
+    const hits = (['ko', 'en'] as const).flatMap((l) =>
+      Object.entries(CATALOG[l] as Record<string, string>).filter(([, v]) => v.includes('\u2014')).map(([k]) => `${l}.${k}`))
+    expect(hits).toEqual([])
+  })
+
   test('every catalog key the code looks up has a ko and an en line; both tables hold the same keys', () => {
     expect(Object.keys(CATALOG.ko).sort()).toEqual(Object.keys(CATALOG.en).sort())
     const missing = keys.filter((k) => typeof CATALOG.ko[k] !== 'string' || typeof CATALOG.en[k] !== 'string')
@@ -258,21 +264,21 @@ describe('prdt init speaks the CLI language (T-1521)', () => {
     for (const line of lines) expect(line, line).not.toMatch(HANGUL)
     expect(lines.filter((l) => !l.startsWith('chat language for PO replies'))).toEqual([
       'project slug [proj]: ',
-      'first version — v0.1: validating an idea, build first, ship date TBD (default)',
-      '                v1:   shipping a solid idea with a launch plan',
+      'first version v0.1: validating an idea, build first, ship date TBD (default)',
+      '              v1:   shipping a solid idea with a launch plan',
       'first version',
-      'v0.1 — validate an idea (default)',
-      'v1 — ship a solid idea with a launch plan',
-      'other — type a version manually',
+      'v0.1: validate an idea (default)',
+      'v1: ship a solid idea with a launch plan',
+      'other: type a version manually',
       'first version (v0.1 / v1, or type your own) [v0.1]: ',
       'initialized proj · v0.1 · define at <proj>/.prdt',
-      'prdt init: meta repository (.prdt/meta.git) not set up — no git',
+      'prdt init: meta repository (.prdt/meta.git) not set up: no git',
     ])
   })
 
   test('a refusal speaks the CLI language too', () => {
     expect(runInit('en', 'symlink')).toEqual(
-      ['prdt init: <proj>/.prdt is a symlink — not followed. Remove the link, then run `prdt init` again.'])
+      ['prdt init: <proj>/.prdt is a symlink, not followed. Remove the link, then run `prdt init` again.'])
     const ko = runInit(null, 'symlink')
     expect(ko).toHaveLength(1)
     expect(ko[0]).toMatch(HANGUL)
