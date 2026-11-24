@@ -9,6 +9,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -42,7 +43,7 @@ function ticket(id: string, type: string, created: string, extra: { outcome?: st
 }
 
 beforeAll(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dec-find-'))
+  projectDir = tmpDir('prdt-dec-find-')
   fs.mkdirSync(`${projectDir}/docs/prd`, { recursive: true })
   runPrdt(['init', '--json', '--slug', 'proj', '--yes'])
   // keyed decision (design D6 headings), module set
@@ -96,7 +97,7 @@ describe('prdt decisions find', () => {
   })
 
   test('the register address is a user marker; another address is not (T-1291)', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dec-home-'))
+    const home = tmpDir('prdt-dec-home-')
     const T = 'docs/tickets/v1.0/T-19.md'
     write(T, ['---', 'id: T-19', 'slug: fixture-t-19', 'type: decision', 'status: done', 'assignee: user', 'created: 2026-10-20', '---', '',
       '## problem', '', '- Frobnicator', '', '## acceptance', '', '- x', '', '## outcome', '', '- 션님 (원문): *"x"*', ''].join('\n'))

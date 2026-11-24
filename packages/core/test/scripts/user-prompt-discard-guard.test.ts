@@ -39,6 +39,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { execFileSync, spawn } from 'child_process'
 import { test, expect, describe, beforeAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-user-prompt.sh')
 const HOOK_DIR = path.dirname(HOOK)
@@ -48,7 +49,7 @@ const BUILD_STATE = { schema_version: 1, stage: 'build', version: 'v1', current_
 
 /** Throwaway project + its own sandbox PRDT_HOME (never the real ~/.prdt). */
 function makeSandbox() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t627-'))
+  const root = tmpDir('prdt-t627-')
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify(BUILD_STATE))
@@ -372,7 +373,7 @@ describe('the guard never costs the PO the state line it exists to protect', () 
 
   test('a non-prdt directory is still a silent no-op (no marker, no output)', () => {
     const sb = makeSandbox()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t627-bare-'))
+    const bare = tmpDir('prdt-t627-bare-')
     const out = execFileSync('bash', [HOOK], {
       input: event(bare, 'sess-bare'), encoding: 'utf8',
       env: { ...process.env, PRDT_HOME: sb.prdtHome },

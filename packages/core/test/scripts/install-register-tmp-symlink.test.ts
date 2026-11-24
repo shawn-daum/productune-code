@@ -33,6 +33,7 @@ import fs from 'fs'
 import { execFileSync } from 'child_process'
 import { describe, test, expect } from 'vitest'
 import { makeSandbox, hasJq, CORE_ROOT, INSTALL_SH, type InstallSandbox } from '../helpers/install-fixture'
+import { copyPrdtParts } from '../helpers/copy-prdt'
 
 const PRE_FIX = path.join(CORE_ROOT, 'test', 'fixtures', 'pre-t656-install.sh')
 const VICTIM_BODY = 'VICTIM — must survive\n'
@@ -79,6 +80,7 @@ function run(script: string, sb: InstallSandbox): void {
   // T-1170: likewise the CLI body the `prdt` launcher loads
   fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_cli.py'), path.join(bin, 'prdt_cli.py'))
   fs.copyFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_safe_fs.py'), path.join(bin, 'prdt_safe_fs.py')) // T-1134: prdt_cli imports it
+  copyPrdtParts(path.join(CORE_ROOT, 'scripts'), bin) // T-1585: the body's per-command parts
   execFileSync('bash', [script], { env: sb.env, stdio: 'ignore' })
 }
 

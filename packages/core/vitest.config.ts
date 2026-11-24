@@ -42,6 +42,12 @@ armTripwire('packages/core vitest.config.ts module scope')
 // T-703 slice 2: armed here too, same module scope — earlier than any test file
 // or globalSetup mutation, same reasoning as the home tripwire's own arm site.
 armCwdTripwire('packages/core vitest.config.ts module scope')
+// T-1632: point TMPDIR at a per-run scratch dir AFTER both tripwires are
+// required (their baseline dirs are resolved from the real TMPDIR at require
+// time) and before the worker pool forks, so workers and their subprocesses
+// inherit it. scripts/vitest-tmpdir-verdict.ts fails the run on a leftover.
+const runTmpdir = cjs('../../scripts/vitest-run-tmpdir.cjs') as { arm: () => unknown }
+runTmpdir.arm()
 
 // T-649: resolve the run's timeout scale ONCE, here, and pin it into the
 // environment — every worker fork and every `subprocessTimeout()` call inside
@@ -88,7 +94,7 @@ export default defineConfig({
     reporters: ['default', new TimeoutTallyReporter(timeouts)],
     // T-450 THE FLOOR: the run's verdict. A config field, so `--reporter` cannot
     // remove it — which is exactly how S4 removed the R1 floor.
-    globalSetup: ['../../scripts/vitest-real-home-verdict.ts', '../../scripts/vitest-cwd-verdict.ts', '../../scripts/vitest-claude-trust-verdict.ts'],
+    globalSetup: ['../../scripts/vitest-real-home-verdict.ts', '../../scripts/vitest-cwd-verdict.ts', '../../scripts/vitest-claude-trust-verdict.ts', '../../scripts/vitest-tmpdir-verdict.ts'],
     // T-442: repoint HOME at a per-worker temp dir before any test module
     // loads. Several tests here shell out to the real `prdt` CLI (which
     // rewrites ~/.claude.json) or call `getDefault()` (which auto-creates

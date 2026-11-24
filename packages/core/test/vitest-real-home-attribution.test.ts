@@ -18,6 +18,7 @@ import os from 'os'
 import path from 'path'
 import { spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from './helpers/tmp-dir'
 
 const TESTS_DIR = path.resolve(__dirname, '../../gui/tests')
 const TRIPWIRE = path.join(TESTS_DIR, 'real-home-tripwire.cjs')
@@ -139,7 +140,7 @@ async function fixtureRun(inside: Writer[], during: () => void = () => {}) {
 }
 
 beforeEach(() => {
-  const tmp = (p: string) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)))
+  const tmp = (p: string) => fs.realpathSync(tmpDir(p))
   decoy = tmp('prdt-attrib-decoy-')
   sandbox = tmp('prdt-attrib-sandbox-')
   project = tmp('prdt-attrib-project-')

@@ -48,6 +48,7 @@ import os from 'os'
 import { spawnSync, execFileSync } from 'child_process'
 import { test, expect, describe, vi } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 
 
@@ -70,7 +71,7 @@ const READY = hasBin('python3')
 
 /** A project dir carrying the `.prdt/po-state.json` marker every hook up-walks for. */
 function makeProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t490s3-'))
+  const root = tmpDir('prdt-t490s3-')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(
     path.join(root, '.prdt', 'po-state.json'),
@@ -641,7 +642,7 @@ describe.skipIf(!READY)('the existing prdt-post-dispatch.sh responsibilities are
   })
 
   test('outside a prdt project: silent, and nothing is written anywhere', () => {
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t490s3-bare-'))
+    const bare = tmpDir('prdt-t490s3-bare-')
     const ev = {
       cwd: bare, agent_type: 'prdt-developer', agent_id: 'a1',
       hook_event_name: 'SubagentStop', last_assistant_message: 'prose, not an envelope',

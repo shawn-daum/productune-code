@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
@@ -40,6 +41,10 @@ if [ "$1 $2" = "repo view" ]; then
   [ "\${GH_STUB_AUTODEL:-false}" = unreadable ] && { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
   echo "{\\"deleteBranchOnMerge\\":\${GH_STUB_AUTODEL:-false}}"; exit 0
 fi
+if [ "$1 $2" = "pr view" ]; then
+  [ -n "\${GH_STUB_VIEW_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }
+  echo "{\\"baseRefName\\":\\"\${GH_STUB_RETARGET:-main}\\"}"; exit 0
+fi
 if [ "$1 $2" = "pr merge" ]; then
   [ -n "\${GH_STUB_FAIL:-}" ] && { echo "GraphQL: Pull request is not mergeable" >&2; exit 1; }
   head=$(git --git-dir="$GH_STUB_BARE" rev-parse refs/heads/dev)
@@ -47,9 +52,10 @@ if [ "$1 $2" = "pr merge" ]; then
   w="$GH_STUB_TMP/merge-work"
   git clone -q "$GH_STUB_BARE" "$w" || exit 1
   cd "$w" || exit 1
-  git checkout -q main && git merge -q --no-ff -m "Merge pull request #$3" origin/dev || exit 1
+  base="\${GH_STUB_RETARGET:-main}"
+  git checkout -q -B "$base" origin/main && git merge -q --no-ff -m "Merge pull request #$3" origin/dev || exit 1
   if [ -n "\${GH_STUB_EXTRA:-}" ]; then echo extra > extra.txt; git add extra.txt; git commit -q -m extra; fi
-  git push -q origin main || exit 1
+  git push -q origin "$base" || exit 1
   [ -n "\${GH_STUB_BREAK:-}" ] && touch "$GH_STUB_REPOS/broken"
   exit 0
 fi
@@ -88,7 +94,7 @@ done
 // A project whose root is the code repo (tickets, .prdt and docs/_shared ignored, so no ticket changes the tree):
 // main = base, dev = base + RELEASES.md `## v1.2` (the target), both pushed to a scratch bare `origin`.
 function setup(stage = 'ship', version = 'v1.2', rel = 'v1.2') {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1563-')))
+  const tmp = fs.realpathSync(tmpDir('prdt-t1563-'))
   const root = path.join(tmp, 'proj')
   const put = (rel: string, body: string) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body) }
   put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
@@ -179,6 +185,16 @@ describe('prdt deploy push (T-1563)', () => {
     const r = cli(p, ['deploy', 'push', 'T-9'])
     expect(r.code).toBe(0)
     expect(remoteRef(p, 'refs/heads/main')).toBe(p.dev)
+  }, T)
+
+  test('A9: a decoy ref whose path merely ends in refs/tags/v1.2 is not read as the deploy tag being present', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    git(p.root, ['push', '-q', p.bare, `${p.base}:refs/tags/x/refs/tags/v1.2`])
+    const r = cli(p, ['deploy', 'push', 'T-9'])
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBe(p.dev)
   }, T)
 
   test('refuses a non-fast-forward main, sending nothing', () => {
@@ -277,6 +293,23 @@ describe('prdt deploy merge (T-1563)', () => {
     expect(fs.readFileSync(p.ghLog, 'utf8')).toContain(`pr merge 7 --merge --match-head-commit ${p.dev}`)
     expect(remoteRefs(p).split('\n').map(l => l.split(' ')[0]).sort())
       .toEqual(['refs/heads/dev', 'refs/heads/main', 'refs/tags/v1.2'])
+  }, T)
+
+  test('C4: the PR was retargeted to another base before the merge — the failure line names that base, never main', () => {
+    const p = setup()
+    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev))
+    const r = cli(p, ['deploy', 'merge', 'T-9'], { GH_STUB_RETARGET: 'staging' })
+    expect(r.code).not.toBe(0)
+    expect(r.err).toContain('PR #7 merged into staging (already on origin)')
+    expect(r.err).not.toContain('merged into main')
+    expect(remoteRef(p, 'refs/tags/v1.2')).toBeNull()
+    // gh could not say the base: the line states it was not read instead of guessing main
+    const q = setup()
+    q.put('docs/home/tickets/v1.2/T-9.md', dec(q.dev))
+    const u = cli(q, ['deploy', 'merge', 'T-9'], { GH_STUB_RETARGET: 'staging', GH_STUB_VIEW_FAIL: '1' })
+    expect(u.code).not.toBe(0)
+    expect(u.err).toContain('PR #7 merged (base branch not read')
+    expect(u.err).not.toContain('merged into main')
   }, T)
 
   test('origin/dev not at the target refuses before gh runs — a forged local origin/dev does not count', () => {
@@ -501,12 +534,12 @@ describe('prdt deploy QA round 2 (T-1563)', () => {
       }
       fs.writeFileSync(path.join(p.root, '.git', 'config'), cfg)
     }
-    // the same repository for all three: gh's --repo, the URL git pushed to, and the bare repo that moved
+    // the same repository for all four gh calls: gh's --repo, the URL git pushed to, and the bare repo that moved
     const ok = cli(p, ['deploy', 'merge', 'T-9'])
     expect(ok.err).toBe('')
     expect(ok.code).toBe(0)
     const gh = fs.readFileSync(p.ghLog, 'utf8').trim().split('\n')
-    expect(gh.length).toBe(3)
+    expect(gh.length).toBe(4) // repo view, pr list, pr merge, pr view (T-1603 C4)
     for (const l of gh) expect(l).toMatch(/(--repo=| view )github\.com\/acme\/home( |$)/)
     expect(pushedUrls(p)).toEqual(['testgh://github.com/acme/home.git'])
     const main = remoteRef(p, 'refs/heads/main')!
@@ -706,7 +739,8 @@ describe('prdt deploy remote, product tag, own main push (T-1581)', () => {
     p.put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, deploy: { remote: 'legacy' },
       products: [{ name: 'home2', deploy: { remote: 'nope' } }] }) + '\n')
     p.put('docs/home2/prd/PRD.md', '# PRD\n')
-    p.put('docs/home/tickets/v1.2/T-9.md', dec(p.dev, { id: 'T-8' }))   // move the decision away from T-9
+    fs.rmSync(path.join(p.root, 'docs/home/tickets/v1.2/T-9.md'))   // move the decision away from T-9 (T-1529: one id, one file)
+    p.put('docs/home/tickets/v1.2/T-8.md', dec(p.dev, { id: 'T-8' }))
     p.put('docs/home2/tickets/v1.2/T-9.md', dec(p.dev))
     p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: home2/v1.2 readiness N/A-skip\n')
     const r = cli(p, ['deploy', 'push', 'T-9'])

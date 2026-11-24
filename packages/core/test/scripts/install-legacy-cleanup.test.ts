@@ -18,6 +18,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -49,7 +50,7 @@ const LEGACY_SETTINGS = {
 
 /** Run install.sh in a throwaway sandbox seeded with `settings`; return the result. */
 function runInstall(settings: unknown): any {
-  const sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-c3a-')))
+  const sb = fs.realpathSync(tmpDir('core-install-c3a-'))
   const home = path.join(sb, 'home')
   const prdtHome = path.join(sb, 'prdt')
   const claudeDir = path.join(sb, 'claude')

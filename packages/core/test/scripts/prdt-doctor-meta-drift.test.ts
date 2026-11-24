@@ -28,6 +28,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -52,7 +53,7 @@ let binDir: string
  * `prdt-doctor-resident-resources.test.ts`'s FAKE_LOAD, applied here just to
  * keep this file's actual subject (meta drift) machine-independent. */
 function fakeUptimeBinDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-meta-drift-bin-'))
+  const dir = tmpDir('prdt-meta-drift-bin-')
   fs.writeFileSync(path.join(dir, 'uptime'),
     '#!/bin/sh\necho "12:00  up 1 day, 2 users, load averages: 1.00 1.00 1.00"\n')
   fs.chmodSync(path.join(dir, 'uptime'), 0o755)
@@ -103,7 +104,7 @@ function metaGit(args: string[], env: Record<string, string> = {}): string {
 }
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-meta-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-doctor-meta-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   binDir = fakeUptimeBinDir()
 })
@@ -123,7 +124,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
 
   test('remote configured but never pushed', () => {
     runInit()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bare-'))
+    const bare = tmpDir('prdt-doctor-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     const out = doctor()
@@ -133,7 +134,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
 
   test('healthy: pushed, low unpushed count, fresh → silent', () => {
     runInit()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bare-'))
+    const bare = tmpDir('prdt-doctor-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     metaGit(['push', 'backup', 'main'])
@@ -154,7 +155,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
 
   test('unpushed COMMIT COUNT past threshold warns (even same-day)', () => {
     runInit()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bare-'))
+    const bare = tmpDir('prdt-doctor-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     metaGit(['push', 'backup', 'main'])
@@ -171,7 +172,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
 
   test('stale last-push AGE past threshold warns even with zero new commits', () => {
     runInit()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bare-'))
+    const bare = tmpDir('prdt-doctor-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     const old = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()
@@ -194,7 +195,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
   // detached tick, and drives the real `prdt doctor` over it.
   test('T-699: remote-missing FAILED latch (only remote is origin, meta.backup_remote unset) names both fixes, never the push', () => {
     runInit()
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-bare-'))
+    const bare = tmpDir('prdt-doctor-bare-')
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'origin', networkAlias(bare)])
     fs.writeFileSync(path.join(projectDir, '.prdt', 'meta.git', 'prdt-backup-state.json'), JSON.stringify({
@@ -318,7 +319,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — allowlist fixed-path parity vs core (
    * relative path (`../src/git-workflow/meta-git.ts`) the real repo has — lets
    * us flip the TS-side default without ever touching the real repo file. */
   function cliWithTsAllowlist(entries: string[]): string {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-copy-'))
+    const tmp = tmpDir('prdt-cli-copy-')
     fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
     const cli = path.join(tmp, 'scripts', 'prdt')
     copyPrdtCli(PRDT_CLI, cli)
@@ -355,7 +356,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — allowlist fixed-path parity vs core (
 
   test('installed mirror (no TS sibling at all) skips the check silently — never raises', () => {
     runInit()
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-noTS-'))
+    const tmp = tmpDir('prdt-cli-noTS-')
     fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
     const cli = path.join(tmp, 'scripts', 'prdt')
     copyPrdtCli(PRDT_CLI, cli)
@@ -385,7 +386,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — exclude-list fixed-path parity vs cor
   /** Same throwaway-copy trick as cliWithTsAllowlist above, but for the
    * exclude list, so the real repo file is never touched. */
   function cliWithTsExclude(entries: string[]): string {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-copy-excl-'))
+    const tmp = tmpDir('prdt-cli-copy-excl-')
     fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
     const cli = path.join(tmp, 'scripts', 'prdt')
     copyPrdtCli(PRDT_CLI, cli)
@@ -443,7 +444,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — exclude-list fixed-path parity vs cor
 
   test('installed mirror (no TS sibling at all) skips the check silently — never raises', () => {
     runInit()
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cli-noTS-excl-'))
+    const tmp = tmpDir('prdt-cli-noTS-excl-')
     fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
     const cli = path.join(tmp, 'scripts', 'prdt')
     copyPrdtCli(PRDT_CLI, cli)

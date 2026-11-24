@@ -14,6 +14,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE, 'scripts')
@@ -68,7 +69,7 @@ function plan() {
 }
 
 beforeEach(() => {
-  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1567-')))
+  tmpRoot = fs.realpathSync(tmpDir('prdt-t1567-'))
   root = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
@@ -100,10 +101,10 @@ describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
     expect(ready[0].early).toBe('v0.0.1')
     expect(s.rows.find((r: any) => r.id === 'T-005')).not.toHaveProperty('early')
     // the lane queue is the schedule order, so the slice leads it too
-    const lane = s.lanes.find((l: any) => l.name === '묶음 1 one')
+    const lane = s.lanes.find((l: any) => l.name === '기본')
     expect(lane.next).toEqual(['T-003', 'T-004', 'T-005'])
     expect(lane.early).toEqual({ 'T-002': 'v0.0.1', 'T-003': 'v0.0.1', 'T-004': 'v0.0.1' })
-    expect(sched().cells['묶음 1 one']).toBe('먼저 배포 v0.0.1: T-002 · T-003 · T-004')
+    expect(sched().cells['기본']).toBe('먼저 배포 v0.0.1: T-002 · T-003 · T-004')
   })
 
   test('without a slice record the order and shapes are as before (no `early` key anywhere)', () => {
@@ -129,7 +130,7 @@ describe.skipIf(!PYTHON3)('「먼저」 slice row (T-1567)', () => {
     expect(s.early[0]).toMatchObject({ ticket: 'T-010', version: 'v0.0.1', done: 3, total: 3, deployed: '2026-11-13', decision: 'T-011' })
     expect(s.early[0].deps.map((d: any) => d.id)).toEqual(['T-002', 'T-003', 'T-004'])
     expect(lines).toEqual(['먼저 배포 v0.0.1 · 배포 2026-11-13 · T-010 완료 기준 측정 시작'])
-    const lane = s.lanes.find((l: any) => l.name === '묶음 1 one')
+    const lane = s.lanes.find((l: any) => l.name === '기본')
     expect(lane.early).toEqual({ 'T-002': 'v0.0.1', 'T-003': 'v0.0.1', 'T-004': 'v0.0.1' })
   })
 

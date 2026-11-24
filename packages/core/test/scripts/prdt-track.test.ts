@@ -22,6 +22,7 @@ import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -29,7 +30,7 @@ const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 const POST = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 // An under-every-cap machine for the gate (same shim as dispatch-gate-hook.test.ts).
@@ -57,8 +58,12 @@ let code: string
 let home: string
 let userHome: string
 
+// T-1632: `track land --test` runs a nested vitest, which makes `<nanoid>/ssr` under its
+// os.tmpdir() and leaves it when its close is cut short; this dir is removed with the file.
+const childTmp = tmpDir('prdt-track-child-')
+
 function env(): NodeJS.ProcessEnv {
-  return { ...process.env, HOME: userHome, PATH: `${BIN}:${process.env.PATH}`, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC', SHIM_LOG: path.join(userHome, 'vitest-shim.log') }
+  return { ...process.env, TMPDIR: childTmp, HOME: userHome, PATH: `${BIN}:${process.env.PATH}`, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', TZ: 'UTC', SHIM_LOG: path.join(userHome, 'vitest-shim.log') }
 }
 
 function git(cwd: string, ...args: string[]): string {
@@ -319,6 +324,11 @@ describe('prdt track land', () => {
     expect(fs.existsSync(wt())).toBe(false)
     expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/track/T-1'], { cwd: code }).status).not.toBe(0)
     expect(remoteRefs()).toBe('')
+    // T-1596: the merge row — the merged change's function names per file, read by `prdt schedule`'s tidy-first
+    const rows = fs.readFileSync(path.join(proj, '.prdt', 'schedule.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const m = rows.filter((x: any) => x.kind === 'merge')
+    expect(m.map((x: any) => [x.ticket, x.base, x.new === git(code, 'rev-parse', 'dev'), x.funcs])).toEqual([
+      ['T-1', 'dev', true, { 'c.txt': [''] }]])
   })
 
   test('green with dev not checked out anywhere: the ref is fast-forwarded in place', () => {
@@ -1110,7 +1120,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     editA()
     const r = cli('track', 'land', 'T-1')
     expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('whole suite: closes lane A): pnpm test')
+    expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
     expect(ran()).toBe('')
     expect(r.out).toContain('dev fast-forwarded')
   })
@@ -1126,7 +1136,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     editA()
     const r = cli('track', 'land', 'T-1')
     expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('whole suite: closes lane A): pnpm test')
+    expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
   })
 
   test('a land that leaves another open impl ticket in the lane is not lane-closing', () => {
@@ -1140,9 +1150,9 @@ describe('T-1268: land runs the relevant test set by default', () => {
     expect(ran().trim()).toBe('test/a.test.ts')
   })
 
-  // T-1514: 기본 레인 and the 자투리 record lane are never gate lanes — landing their last open impl ticket closes no lane.
+  // T-1514: 기본 and the 자투리 record lane are never gate lanes — landing their last open impl ticket closes no lane.
   for (const jat of [false, true]) {
-    test(`T-1514: the last open impl ticket of ${jat ? 'the 자투리 record lane' : 'the 기본 레인'} is not lane-closing`, () => {
+    test(`T-1514: the last open impl ticket of ${jat ? 'the 자투리 record lane' : 'the 기본'} is not lane-closing`, () => {
       ticket('T-5', { gate: 'docs/artifacts/g.md' }) // gate lane A, open, holds only T-5
       ticket('T-1')
       if (jat) {

@@ -15,6 +15,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 // PRDT_T905_CLI points the suite at another script (the pre-fix control run).
@@ -39,7 +40,7 @@ let outDir: string
 let env: NodeJS.ProcessEnv
 
 beforeEach(() => {
-  W = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t905-')))
+  W = fs.realpathSync(tmpDir('prdt-t905-'))
   P = path.join(W, 'proj')
   victim = path.join(W, 'victim.txt')
   outDir = path.join(W, 'outside')

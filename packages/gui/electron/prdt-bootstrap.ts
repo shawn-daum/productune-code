@@ -132,6 +132,26 @@ function pythonUsable(): boolean {
 
 // ── Decision ──────────────────────────────────────────────────────────────────
 
+/** T-1585: every part the CLI body at `bodyDir/prdt_cli.py` declares in `CLI_PARTS` is a file in
+ *  `bodyDir/prdt_cmd/` — the body execs each one at load, so an empty or partial parts dir is a broken CLI.
+ *  Fails closed: a body that never names CLI_PARTS is pre-split (needs none); one that names it must hold
+ *  exactly one top-level `CLI_PARTS = ("a", "b", …)` assignment of plain name literals (one line or
+ *  several, no comment inside) — any other shape, a second assignment or an unreadable body is incomplete. */
+export function cliPartsPresent(bodyDir: string): boolean {
+  let src: string
+  try { src = fs.readFileSync(path.join(bodyDir, 'prdt_cli.py'), 'utf-8') } catch { return false }
+  if (!/\bCLI_PARTS\b/.test(src)) return true
+  const assigns = src.split('\n').filter((l) => /^\s*CLI_PARTS\s*(?::[^=]*)?[-+*|]?=/.test(l))
+  if (assigns.length !== 1) return false
+  const lit = String.raw`(?:"[A-Za-z0-9_]+"|'[A-Za-z0-9_]+')`
+  const m = new RegExp(String.raw`^CLI_PARTS = \(\s*((?:${lit}\s*,\s*)*(?:${lit}\s*,?\s*)?)\)[ \t]*$`, 'm').exec(src)
+  if (!m) return false
+  const names = [...m[1].matchAll(/["']([A-Za-z0-9_]+)["']/g)].map((x) => x[1])
+  return names.every((n) => {
+    try { return fs.statSync(path.join(bodyDir, 'prdt_cmd', `${n}.py`)).isFile() } catch { return false }
+  })
+}
+
 function mirrorComplete(homeDir: string): boolean {
   const prdt = path.join(homeDir, '.prdt')
   const required = [
@@ -140,13 +160,14 @@ function mirrorComplete(homeDir: string): boolean {
     path.join(prdt, 'bin', 'prdt_safe_fs.py'),
     path.join(prdt, 'bin', 'prdt_lanes.py'),
     path.join(prdt, 'bin', 'prdt_cli.py'),
+    path.join(prdt, 'bin', 'prdt_cmd'),  // T-1585: the CLI body's per-command parts
     path.join(prdt, 'doctrine.md'),
     path.join(prdt, 'discipline'),
     ...HOOK_BASENAMES.map((b) => path.join(prdt, 'hooks', b)),
   ]
   return required.every((p) => {
     try { return fs.existsSync(p) } catch { return false }
-  })
+  }) && cliPartsPresent(path.join(prdt, 'bin'))
 }
 
 export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
@@ -173,10 +194,10 @@ export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
 // ── Provision ─────────────────────────────────────────────────────────────────
 
 function payloadValid(payloadRoot: string): boolean {
-  return ['scripts/prdt', 'scripts/prdt-messages.json', 'scripts/statusline-prdt.sh', 'scripts/prdt_safe_fs.py', 'scripts/prdt_lanes.py', 'scripts/prdt_cli.py', 'doctrine.md', 'discipline']
+  return ['scripts/prdt', 'scripts/prdt-messages.json', 'scripts/statusline-prdt.sh', 'scripts/prdt_safe_fs.py', 'scripts/prdt_lanes.py', 'scripts/prdt_cli.py', 'scripts/prdt_cmd', 'doctrine.md', 'discipline']
     .every((rel) => {
       try { return fs.existsSync(path.join(payloadRoot, rel)) } catch { return false }
-    })
+    }) && cliPartsPresent(path.join(payloadRoot, 'scripts'))
 }
 
 /** Unconditional provision — the install.sh-equivalent steps. Synchronous by
@@ -226,6 +247,11 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
     // `prdt` + the statusline import; T-1170: the CLI body bin/prdt (a launcher) loads (install.sh parity)
     for (const m of ['prdt_safe_fs.py', 'prdt_lanes.py', 'prdt_cli.py']) {
       fs.copyFileSync(path.join(payloadRoot, 'scripts', m), path.join(prdtHome, 'bin', m))
+    }
+    // T-1585: the per-command parts the CLI body executes (install.sh parity: *.py into bin/prdt_cmd/)
+    fs.mkdirSync(path.join(prdtHome, 'bin', 'prdt_cmd'), { recursive: true })
+    for (const f of fs.readdirSync(path.join(payloadRoot, 'scripts', 'prdt_cmd')).filter((n) => n.endsWith('.py'))) {
+      fs.copyFileSync(path.join(payloadRoot, 'scripts', 'prdt_cmd', f), path.join(prdtHome, 'bin', 'prdt_cmd', f))
     }
 
     // T-1191: prdt:// URL scheme (install.sh §1a parity) — best-effort: a payload without it, a

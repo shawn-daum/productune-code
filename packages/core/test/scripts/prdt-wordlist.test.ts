@@ -10,12 +10,13 @@
  */
 
 import path from 'path'
-import { copyPrdtCli } from '../helpers/copy-prdt'
+import { copyPrdtCli, prdtSource } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -28,7 +29,7 @@ let prdtHome: string
 let project: string
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t977-'))
+  sandbox = tmpDir('prdt-t977-')
   home = path.join(sandbox, 'home')
   prdtHome = path.join(home, '.prdt')
   // An installed-mirror shape: discipline/wordlist + bin/prdt, the layout the
@@ -908,7 +909,7 @@ describe('T-1557 — one parser, one claim, dev-identical without a moment file'
     const want = ent.sections.map((x: string[]) => x.join('\n').trimEnd()).join('\n\n')
     const out = JSON.parse(run(ev(write('docs/wiki/p1.md', 'ok\n'), 's-plan'))).hookSpecificOutput.additionalContext
     expect(out).toBe(`[prdt moment docs-write]\n${want}`)
-    const src = fs.readFileSync(PRDT_CLI.replace(/prdt$/, 'prdt_cli.py'), 'utf-8')
+    const src = prdtSource(PRDT_CLI)  // T-1585: the body with its prdt_cmd parts inlined
     expect(src).not.toContain('def moment_file_sections')
   })
 

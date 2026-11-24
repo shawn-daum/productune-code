@@ -15,6 +15,7 @@ Default, never a judgment call; stages = `rider.stages` of `[prdt state]`, absen
 - Every dispatch goes out in the background; its return re-runs Fill. A `(po)` row is your own act, done now: a long run (merge · full suite · `prdt doctor`) → Bash `run_in_background`, fill, then wait — never a foreground merge.
 - Full test suite = one machine slot (`suites_max`, developer/qa only), held by a merge: designer rows and impl rows on related tests (`contracts/definition-of-done.md`) go out beside it; full suite only at merge.
 - Each fill: `change_meta.files` (from `touches` when recorded) overlaps no live dispatch's `files` — same path, or a `/`-dir holding it; overlap → skip to the next row; empty `files` → not filled.
+- A row you skip or `deps` behind an open track on a file both edit → same turn `prdt schedule hold <T-NNN>… --on <file> --behind <T-track>`. Its `tidy-first <file>: open` line → one refactor ticket (`type: impl` · `assignee: developer` · `deps: [<T-track>]` · acceptance: only the functions the held tickets edit leave `<file>`), added to each held ticket's `deps`; `no` · `unmeasured` → the deps stand.
 - Dispatch gate's first deny (cap · memory · load) → stop filling, not `dispatch-failure`; Bash `prdt dispatch wait` with `run_in_background`, one running at a time — its exit re-runs Fill, never a wait for a return.
 - One reply line names what went out, a reply on another topic included; no user confirm.
 

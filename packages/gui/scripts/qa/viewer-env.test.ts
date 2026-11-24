@@ -94,9 +94,13 @@ describe('envKeyStatus — Unicode whitespace parity with Python str.strip() (T-
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-env-parity-'))
     try {
       for (const [label, bytes] of WS_CASES) {
-        const f = path.join(dir, '.env.case')
-        fs.writeFileSync(f, bytes)
-        const out = execFileSync(py!, [PRDT_CLI, 'env', 'check', f]).toString()
+        // T-1349 D: env check reads a fixed name in a project's code folder
+        fs.mkdirSync(path.join(dir, '.prdt'), { recursive: true })
+        fs.mkdirSync(path.join(dir, 'code'), { recursive: true })
+        fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), PO_STATE())
+        fs.writeFileSync(path.join(dir, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+        fs.writeFileSync(path.join(dir, 'code', '.env.local'), bytes)
+        const out = execFileSync(py!, [PRDT_CLI, 'env', 'check', '.env.local'], { cwd: dir }).toString()
         const want = out.trim().split('\n').filter(Boolean).map((l) => { const [name, st] = l.split(/\s+/); return { name, set: st === 'set' } })
         const got = envKeyStatus(bytes).slice().sort((x: { name: string }, y: { name: string }) => (x.name < y.name ? -1 : 1))
         expect(got, label).toEqual(want)
@@ -118,7 +122,7 @@ describe('collectEnv', () => {
   })
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }))
 
-  it('lists .env / .env.* files (real first, sample last); a sample-only key counts as empty in the real file', () => {
+  it('T-1349 D + T-1629: reads .env.dev · .env.local · .env and the .env.example sample (real first, sample last; a sample-only key counts as empty in the real file); .envrc is neither read nor listed', () => {
     const env = collectEnv(dir, 'code')
     expect(env.dir).toBe('code')
     expect(env.files.map((f: { name: string; sample: boolean }) => [f.name, f.sample])).toEqual([['.env.local', false], ['.env.example', true]])
@@ -282,7 +286,7 @@ describe('env item — single-line project', () => {
 
   it('the generated files (page · data files · build file) carry no sentinel value', async () => {
     write(root, 'code/.env.local', `DATABASE_URL=${SENTINEL}\nSTRIPE_SECRET_KEY="${SENTINEL}"\n`)
-    fs.writeFileSync(path.join(root, 'code/.env.test'), WS_CASES[0][1])
+    fs.writeFileSync(path.join(root, 'code/.env'), WS_CASES[0][1])
     write(root, 'docs/tickets/v2.1/T-1.md', '---\nid: T-1\nslug: s\ntype: impl\nstatus: done\nassignee: developer\n---\nbody\n')
     const { html, dataFiles, buildFile } = await generate({ repoRoot: root, outputPath: path.join(root, 'out/viewer.html'), disciplineRoot: root })
     expect(html).toContain('<code>STRIPE_SECRET_KEY</code>')

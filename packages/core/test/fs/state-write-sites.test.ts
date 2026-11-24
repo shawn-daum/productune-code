@@ -8,14 +8,15 @@ import path from 'path'
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import { appendPendingPromotion, listPendingPromotions } from '../../src/state/pending-promotions'
 import { StateWriteRefused } from '../../src/fs/state-write'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let proj: string
 let outside: string
 const cand = { persona: 'developer', turn_id: 't1', scope: 'project' as const, kind: 'habit' as const, target: 'docs/x.md', delta: 'd', rationale: 'r' }
 
 beforeEach(() => {
-  proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sws-proj-')))
-  outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sws-out-')))
+  proj = fs.realpathSync(tmpDir('sws-proj-'))
+  outside = fs.realpathSync(tmpDir('sws-out-'))
   fs.mkdirSync(path.join(proj, '.prdt'))
 })
 afterEach(() => {

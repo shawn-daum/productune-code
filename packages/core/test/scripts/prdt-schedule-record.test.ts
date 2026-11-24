@@ -20,6 +20,7 @@ import os from 'os'
 import { spawnSync, execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const GATE = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
@@ -29,7 +30,7 @@ const PO_HABIT = path.join(CORE_ROOT, 'discipline', 'po', 'habit.md')
 const HABIT_CLAUSE = "**Next dispatch** = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 // An under-every-cap machine (same shape as dispatch-gate-hook.test.ts's shim).
@@ -166,16 +167,23 @@ describe('the dispatch row — one per gate-passed dispatch', () => {
     expect(rows()[1].persona).toBe('qa')
   })
 
-  test('no ticket resolved, or one outside the graph, is off-graph and silent', () => {
+  // T-1599: a slug no ticket carries ('retro-round', 'unmatched') is denied by
+  // the gate before spawn now, so it records nothing; `[ctx].ticket` wins.
+  test('a ticket outside the graph is off-graph and silent; a slug no ticket carries is denied and never recorded', () => {
     writeTicket('T-9', { status: 'done' })
-    expect(gate(ctx({ slug: 'retro-round', goal: 'Run the retro.', dispatch_id: 'd-r' }))).toBeNull()
+    expect(gate(ctx({ slug: 'retro-round', goal: 'Run the retro.', dispatch_id: 'd-r' }))).not.toBeNull()
     expect(gate(ctx({ slug: 's-t-9', dispatch_id: 'd-9' }), 'toolu_9')).toBeNull()
-    expect(rows().map((r) => [r.ticket, r.ticket_source, r.class])).toEqual([[null, null, 'off-graph'], ['T-9', 'slug', 'off-graph']])
+    expect(rows().map((r) => [r.ticket, r.ticket_source, r.class])).toEqual([['T-9', 'slug', 'off-graph']])
   })
 
-  test('with no slug match the T-NNN token in dispatch_id still resolves the ticket', () => {
-    gate(ctx({ slug: 'unmatched', dispatch_id: 'd-T1-a' }))
-    expect(rows()[0]).toMatchObject({ ticket: 'T-1', ticket_source: 'token', class: 'followed' })
+  test('T-1599: `[ctx].ticket` decides the row\'s ticket over a slug that disagrees and over a dispatch_id token', () => {
+    gate(ctx({ ticket: 'T-1', slug: 's-t-3', dispatch_id: 'd-T3-a' }))
+    expect(rows()[0]).toMatchObject({ ticket: 'T-1', ticket_source: 'ticket', class: 'followed' })
+  })
+
+  test('T-1599: `[ctx].ticket` "none" is recorded as `none` (ticket_source ticket), not guessed from tokens', () => {
+    gate(ctx({ ticket: 'none', slug: 's-t-3', dispatch_id: 'd-T3-a' }))
+    expect(rows()[0]).toMatchObject({ ticket: 'none', ticket_source: 'ticket' })
   })
 
   test('a denied dispatch records nothing', () => {

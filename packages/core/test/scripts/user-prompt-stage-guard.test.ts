@@ -19,6 +19,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-user-prompt.sh')
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -26,7 +27,7 @@ const REGISTER_DIR = path.join(CORE_ROOT, 'discipline', 'register')
 
 /** Make a throwaway project dir; state=null → no .prdt/po-state.json (non-prdt dir). */
 function makeProject(state: object | null): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t336-'))
+  const dir = tmpDir('prdt-t336-')
   if (state !== null) {
     fs.mkdirSync(path.join(dir, '.prdt'), { recursive: true })
     fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), JSON.stringify(state))
@@ -150,7 +151,7 @@ describe('register binding (T-586) — the per-turn channel has ONE assembly poi
   // in, the way audience-inject-hook.test.ts sources them for the resolver itself —
   // never hand-copy body text here, it drifts the moment a body is renamed.
   function prdtHome(register: string | null, withBodies = false): string {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t586-home-'))
+    const home = tmpDir('prdt-t586-home-')
     fs.mkdirSync(path.join(home, 'discipline', 'register'), { recursive: true })
     if (withBodies) fs.cpSync(REGISTER_DIR, path.join(home, 'discipline', 'register'), { recursive: true })
     if (register !== null) fs.writeFileSync(path.join(home, 'register'), register)
@@ -223,7 +224,7 @@ describe('register binding (T-586) — the per-turn channel has ONE assembly poi
 
   test('a mirror holding this hook but no resolver (half-updated install) degrades to today\'s output', () => {
     // the hook looks for the resolver NEXT TO ITSELF — copy it alone into an empty dir
-    const lone = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t586-lone-'))
+    const lone = tmpDir('prdt-t586-lone-')
     fs.copyFileSync(HOOK, path.join(lone, 'prdt-user-prompt.sh'))
     const event = { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: makeProject(BUILD_STATE), prompt: 'hello' }
     const out = execFileSync('bash', [path.join(lone, 'prdt-user-prompt.sh')], {

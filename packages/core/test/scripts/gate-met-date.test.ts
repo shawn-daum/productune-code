@@ -14,6 +14,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, beforeEach, afterEach, afterAll } from 'vitest'
 import { cloneTree } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -66,7 +67,7 @@ const lanesDone = (out: string) => (out.match(/^lanes done: .*$/m) ?? [''])[0]
 
 beforeAll(() => {
   if (!PYTHON3) return
-  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-gate-date-tpl-'))
+  templateRoot = tmpDir('prdt-gate-date-tpl-')
   projectDir = path.join(templateRoot, 'proj')
   prdtHome = path.join(templateRoot, 'home')
   fs.mkdirSync(path.join(projectDir, 'docs', 'prd'), { recursive: true })
@@ -76,7 +77,7 @@ beforeAll(() => {
 })
 afterAll(() => { if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true }) })
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-gate-date-'))
+  tmpRoot = tmpDir('prdt-gate-date-')
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   if (PYTHON3) cloneTree(templateRoot, tmpRoot)
@@ -117,7 +118,7 @@ describe.skipIf(!PYTHON3)('gate-met date from the bundle records (T-1544)', () =
     bundle('T-010', 'B1', '[T-001]', 'done', '2026-10-21')
     bundle('T-011', 'B2', '[T-002]', 'done')
     bundle('T-012', 'B3', '[T-003]', 'open')
-    expect(lanesDone(run(['schedule']))).toBe('lanes done: B1 2/2 2026-10-21 · B2 2/2 ?')
+    expect(lanesDone(run(['schedule']))).toBe('lanes done: 레인1 2/2 2026-10-21 · 레인2 2/2 ?')
   })
 
   test('schedule, lane records: a finished lane shows the latest `closed:` of its bundles', () => {
@@ -127,13 +128,13 @@ describe.skipIf(!PYTHON3)('gate-met date from the bundle records (T-1544)', () =
     bundle('T-012', 'B3', '[T-003]', 'done')
     laneRec('T-020', '[T-010, T-011]')
     laneRec('T-021', '[T-012]')
-    expect(lanesDone(run(['schedule']))).toBe('lanes done: lane 1 4/4 2026-10-22 · lane 2 2/2 ?')
+    expect(lanesDone(run(['schedule']))).toBe('lanes done: 레인1 4/4 2026-10-22 · 레인2 2/2 ?')
   })
 
   test('§5: schedule over 합격선 table lanes keeps `lanes done:` without a date', () => {
     const gate = 'docs/artifacts/v0.1/a.md'
     writePrd([`| **합격선** | **레인 A · \`${gate}\` 가 있다** |`])
     ticket('T-001', { status: 'done', body: `Produces \`${gate}\`.` })
-    expect(lanesDone(run(['schedule']))).toBe('lanes done: A 1/1')
+    expect(lanesDone(run(['schedule']))).toBe('lanes done: 기본 1/1') // T-1608: one lane is 기본, the PRD row's name is not shown
   })
 })

@@ -10,18 +10,19 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
 
 function project() {
-  const root = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1497-'))), 'proj')
+  const root = path.join(fs.realpathSync(tmpDir('prdt-t1497-')), 'proj')
   const put = (rel: string, body: string) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body) }
   put('.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {} }) + '\n')
   put('.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.2', current_task: null }) + '\n')
   put('docs/_shared/.keep', '')
   put('docs/home/prd/PRD.md', '# PRD\n')
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1497-home-')))
+  const home = fs.realpathSync(tmpDir('prdt-t1497-home-'))
   return { root, home, put }
 }
 function cli(p: { root: string; home: string }, args: string[]) {
@@ -93,6 +94,8 @@ describe('prdt tickets --place (T-1497)', () => {
     p.put('docs/arc/prd/PRD.md', '# PRD\n')
     p.put('docs/arc/tickets/v1.6/T-8.md', '---\nid: T-8\nslug: dep\ntype: decision\nstatus: done\nassignee: user\nplace: deploy\ncreated: 2026-11-13\n---\n\n## outcome\n\n사용자 「배포해」\nNotes: arc/docs/RELEASES.md#v1.6\n')
     p.put('code/docs/RELEASES.md', '# Releases\n\n## v1.6 — x\n')
+    fs.mkdirSync(path.join(p.root, 'arc'), { recursive: true })
+    expect(spawnSync('git', ['init', '-q', path.join(p.root, 'arc')]).status).toBe(0)   // T-1529: code.dir = its own repo's toplevel
     const miss = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json'])
     expect(miss.code).toBe(1)
     expect(JSON.parse(miss.out)).toMatchObject({ ok: false, missing: 'no-section', ticket: 'T-8', dir: 'docs/arc/tickets/v1.6',
@@ -104,6 +107,20 @@ describe('prdt tickets --place (T-1497)', () => {
     // an added product without its own code.dir shares the project code repo
     p.put('.prdt/config.json', JSON.stringify({ slug: 'home', code: { dir: 'code' }, products: [{ name: 'arc' }] }) + '\n')
     expect(cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json']).code).toBe(0)
+  }, T)
+
+  test('T-1529: an added product whose code.dir is rejected is refused, never read from the first product\'s repo', () => {
+    const p = project()
+    p.put('docs/arc/prd/PRD.md', '# PRD\n')
+    p.put('docs/arc/tickets/v1.6/T-8.md', '---\nid: T-8\nslug: dep\ntype: decision\nstatus: done\nassignee: user\nplace: deploy\ncreated: 2026-11-13\n---\n\n## outcome\n\n사용자 「배포해」\nNotes: RELEASES.md#v1.6\n')
+    p.put('code/docs/RELEASES.md', '# Releases\n\n## v1.6 — x\n')   // the first product's repo holds a `## v1.6`
+    for (const code of [{ dir: '../arc' }, { dir: '/abs/arc' }, { dir: '' }, 'arc']) {
+      p.put('.prdt/config.json', JSON.stringify({ slug: 'home', code: { dir: 'code' }, products: [{ name: 'arc', code }] }) + '\n')
+      const r = cli(p, ['tickets', 'check-place', '--place', 'deploy', '--version', 'arc/v1.6', '--json'])
+      expect(r.code, JSON.stringify(code)).toBe(1)
+      expect(JSON.parse(r.out), JSON.stringify(code)).toMatchObject({ ok: false, missing: 'code-dir' })
+      expect(JSON.parse(r.out).fact, JSON.stringify(code)).toContain('.prdt/config.json `products[arc]`')
+    }
   }, T)
 })
 

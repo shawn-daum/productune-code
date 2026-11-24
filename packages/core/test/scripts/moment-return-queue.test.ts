@@ -17,6 +17,7 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -29,7 +30,7 @@ const SID = 'sess-0001-abcd'
 let sb: string, root: string, home: string, parent: string
 
 function mk(withMoment: boolean): void {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rq-')))
+  sb = fs.realpathSync(tmpDir('rq-'))
   root = path.join(sb, 'proj')
   home = path.join(sb, 'home')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })

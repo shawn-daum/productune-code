@@ -15,6 +15,7 @@ export function buildLaneGraph({ lanes = [], schedule = {} } = {}) {
     lane_no: Number.isInteger(l.lane_no) ? l.lane_no : null,
     lane_pos: Number.isInteger(l.lane_pos) ? l.lane_pos : null,
     lane_record: l.lane_record || null,
+    lane_name: typeof l.lane_name === 'string' && l.lane_name ? l.lane_name : null,
     gate: typeof l.gate_ticket === 'string' && l.gate_ticket ? l.gate_ticket : null,
     current: l.current === true,
     finished: l.finished === true,
@@ -33,7 +34,7 @@ export function buildLaneGraph({ lanes = [], schedule = {} } = {}) {
       else byLane.set(`b:${n.name}`, { no: null, record: null, bundles: [n] })
       continue
     }
-    if (!byLane.has(n.lane_no)) byLane.set(n.lane_no, { no: n.lane_no, record: n.lane_record, bundles: [] })
+    if (!byLane.has(n.lane_no)) byLane.set(n.lane_no, { no: n.lane_no, record: n.lane_record, name: n.lane_name, bundles: [] })
     byLane.get(n.lane_no).bundles.push(n)
   }
   const laneList = [...byLane.values()]

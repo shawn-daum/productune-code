@@ -83,6 +83,32 @@ lines = src.split("\n")
 lines.insert(6, "X = other()")
 out["import_time_call"] = reach("\n".join(lines).replace("    return 2", "    return 1"), "\n".join(lines).replace("    return 1", "    return 2"), [6], [6])
 out["syntax"] = reach(src, src + "def (:\n", [], [21])
+# T-1585: cmd_alpha moved into a per-command part the body executes at its _cli_part call
+part = "def cmd_alpha(args):\n    return helper()\n"
+body = src.replace("def cmd_alpha(args):\n    return helper()", '_cli_part("alpha_part")')
+def reach_p(old, new, ol, nl, parts):
+    c, names, every = m._track_cli_reach(old, new, set(ol), set(nl), parts)
+    return {"commands": None if c is None else sorted(c), "names": sorted(names)}
+out["part"] = reach_p(body, body.replace("    return LIMIT", "    return LIMIT + 1"), [4], [4], {"alpha_part": part})
+out["part_missing"] = reach_p(body, body.replace("    return LIMIT", "    return LIMIT + 1"), [4], [4], {})
+out["part_broken"] = reach_p(body, body.replace("    return LIMIT", "    return LIMIT + 1"), [4], [4], {"alpha_part": "def (:\n"})
+lines = body.split("\n")
+lines.insert(2, "def _cli_part(name):\n    return name")
+loader = "\n".join(lines)
+out["part_loader"] = reach_p(loader, loader.replace("    return name", "    return name + 1"), [4], [4], {"alpha_part": part})
+out["part_same_as_inline"] = reach_p(body, body.replace("    return other()", "    pass"), [9], [9], {"alpha_part": part})
+# T-1585 QA d-v117-t1585-qa6: only a literal, top-level _cli_part("x") is inlined; any other call shape hides
+# the part's code from the reach graph, so it reaches every command
+helper_fix = lambda b: b.replace("    return LIMIT", "    return LIMIT + 1")
+shapes = {
+    "loop": body.replace('_cli_part("alpha_part")', 'for _n in ("alpha_part",):\n    _cli_part(_n)'),
+    "under_if": body.replace('_cli_part("alpha_part")', 'if True:\n    _cli_part("alpha_part")'),
+    "variable": body.replace('_cli_part("alpha_part")', 'PART = "alpha_part"\n_cli_part(PART)'),
+    "in_function": body.replace('_cli_part("alpha_part")', 'def _load():\n    _cli_part("alpha_part")\n_load()'),
+}
+out["part_shapes"] = {k: reach_p(v, helper_fix(v), [4], [4], {"alpha_part": part})["commands"] for k, v in shapes.items()}
+out["part_shapes"]["nested_in_part"] = reach_p(body, helper_fix(body), [4], [4],
+    {"alpha_part": part + '_cli_part("inner")\n', "inner": "def inner():\n    return 1\n"})["commands"]
 out["stems"] = {p: m._track_stem_re(p) is not None for p in
     ["packages/core/test/fixtures/moments-m1/return.md", "lib/widget_tool.py", "docs/definition-of-done.md",
      "src/config.ts", "src/projectTemplate.ts", "a/x-y.md"]}
@@ -143,6 +169,18 @@ describe('T-1584: a CLI-body change selects tests by the commands it reaches', (
     expect(out.prelude.commands).toBeNull()
     expect(out.import_time_call.commands).toBeNull()
     expect(out.syntax.commands).toBeNull()
+  })
+
+  test('T-1585: a helper change reaches a command whose code sits in a part, as it did inline; an unreadable part reaches every command', () => {
+    expect(out.part).toEqual({ commands: ['alpha'], names: ['cmd_alpha', 'helper'] })
+    expect(out.part_same_as_inline.commands).toEqual(['beta'])
+    expect(out.part_loader.commands).toBeNull()
+    expect(out.part_missing.commands).toBeNull()
+    expect(out.part_broken.commands).toBeNull()
+  })
+
+  test('T-1585: a _cli_part call that is not a literal top-level statement of the body (loop, if, variable, function, inside a part) reaches every command', () => {
+    expect(out.part_shapes).toEqual({ loop: null, under_if: null, variable: null, in_function: null, nested_in_part: null })
   })
 
   test('a one-word stem (return, config) is no name; a compound stem still is', () => {

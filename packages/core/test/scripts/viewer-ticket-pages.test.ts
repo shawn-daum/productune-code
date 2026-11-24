@@ -12,6 +12,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const VIEWER_CLI = path.join(CORE_ROOT, '..', 'viewer', 'cli.mjs')
@@ -25,7 +26,7 @@ const depsReady = fs.existsSync(path.join(CORE_ROOT, '..', 'viewer', 'node_modul
 const RUN = has('node') && has('python3') && depsReady
 
 function project(): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t995-')))
+  const root = fs.realpathSync(tmpDir('prdt-t995-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0', current_task: null }))
   fs.mkdirSync(path.join(root, 'docs', 'tickets', 'v1.0'), { recursive: true })
@@ -61,7 +62,7 @@ describe.skipIf(!RUN)('T-995 — at/T-NNN.html for every ticket', () => {
 
   test('a symlinked at/ is never followed: nothing written or removed through it', () => {
     const root = project()
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t995-out-'))
+    const outside = tmpDir('prdt-t995-out-')
     fs.writeFileSync(path.join(outside, 'T-999.html'), 'keep me')
     fs.mkdirSync(path.join(root, '.prdt', 'scratch', 'viewer'), { recursive: true })
     fs.symlinkSync(outside, path.join(root, '.prdt', 'scratch', 'viewer', 'at'))
@@ -71,7 +72,7 @@ describe.skipIf(!RUN)('T-995 — at/T-NNN.html for every ticket', () => {
 
   test('`prdt tickets new` prints the viewer link and its at/ page exists', () => {
     const root = project()
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t995-home-'))
+    const home = tmpDir('prdt-t995-home-')
     genViewer(root) // an existing viewer is what `tickets new` keeps fresh
     const out = execFileSync('python3', [PRDT_CLI, 'tickets', 'new', '--type', 'impl', '--slug', 'fresh-one'], {
       cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0' }, timeout: subprocessTimeout('cli'),
@@ -86,7 +87,7 @@ describe.skipIf(!RUN)('T-995 — at/T-NNN.html for every ticket', () => {
 
 describe.skipIf(!(has('jq') && has('python3')))('T-995 — Bash-written docs trigger the regen', () => {
   function sandbox() {
-    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t995-hook-')))
+    const dir = fs.realpathSync(tmpDir('prdt-t995-hook-'))
     const stub = path.join(dir, 'prdt-stub')
     fs.writeFileSync(stub, ['#!/usr/bin/env bash',
       'if [ "${1:-}" = "viewer" ] && [ "${2:-}" = "--no-open" ]; then printf x >> "$PRDT_TEST_COUNT"; touch "$(pwd)/.prdt/scratch/viewer/viewer.html"; exit 0; fi',

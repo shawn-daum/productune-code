@@ -19,6 +19,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { DEFAULT_META_ALLOWLIST } from '../../src/git-workflow/meta-git'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 // The `.gitignore` managed block was retired in PRD history §v1.3 설계 결정 2 (TS side:
 // T-376, python side: T-377). These markers are kept ONLY for negative assertions
@@ -65,7 +66,7 @@ function metaIgnores(p: string): boolean {
 }
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-init-meta-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-init-meta-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
 })
 

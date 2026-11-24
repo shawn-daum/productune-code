@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -29,7 +30,7 @@ function ticket(root: string, dir: string, id: string, o: { type?: string; featu
 }
 
 function project(): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-item-cov-')))
+  const root = fs.realpathSync(tmpDir('prdt-item-cov-'))
   put(root, '.prdt/config.json', JSON.stringify({ slug: 'shop', surfaces: {},
     lines: [{ name: 'android', code: { dir: '../android' } }] }))
   put(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0',

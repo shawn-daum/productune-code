@@ -34,6 +34,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOKS = path.resolve(__dirname, '..', '..', 'scripts', 'hooks')
 const PROMPT_HOOK = path.join(HOOKS, 'prdt-user-prompt.sh')
@@ -50,7 +51,7 @@ function hasJq(): boolean {
 // ---------------------------------------------------------------------------
 
 function makeProject(state: object): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t471-proj-'))
+  const dir = tmpDir('prdt-t471-proj-')
   fs.mkdirSync(path.join(dir, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), JSON.stringify(state))
   return dir
@@ -270,7 +271,7 @@ describe('T-849: dec / req on the [prdt state] line', () => {
 // ---------------------------------------------------------------------------
 
 function makePrdtHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t471-home-'))
+  const home = tmpDir('prdt-t471-home-')
   fs.writeFileSync(path.join(home, 'doctrine.md'), '# doctrine\n- ship small\n')
   fs.mkdirSync(path.join(home, 'discipline'), { recursive: true })
   fs.writeFileSync(path.join(home, 'discipline', 'contracts.md'), '# contracts\n## Overrides\n- the floor is absolute\n')

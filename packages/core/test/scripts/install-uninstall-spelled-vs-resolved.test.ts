@@ -32,6 +32,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -60,7 +61,7 @@ interface Sandbox {
  *  the same physical target through the link — the exact shape a dotfiles
  *  repo produces. */
 function makeSymlinkedSandbox(prefix: string): Sandbox {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  const root = fs.realpathSync(tmpDir(prefix))
   const home = path.join(root, 'home')
   const claudeDir = path.join(root, 'claude')
   const prdtHomeResolved = path.join(root, 'actual-prdt') // never created directly — install.sh mkdir -p's it

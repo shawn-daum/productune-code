@@ -23,6 +23,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const STATUSLINE = path.join(CORE_ROOT, 'scripts', 'statusline-prdt.sh')
@@ -38,7 +39,7 @@ const ANY_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/
 const CTRL = /\p{Cc}|\p{Cf}|\p{Zl}|\p{Zp}/u
 
 /** Line row + the always-present `dec … · req …` row (T-988 = A). */
-const ROWS = 3   // product row · the default 기본 레인 row (T-1330 / T-1513) · dec/req row
+const ROWS = 3   // product row · the default 기본 row (T-1330 / T-1513) · dec/req row
 
 let root: string
 
@@ -77,7 +78,7 @@ function unsanitizedCopy(): string {
     expect(weak, `the production line must exist to be undone: ${from.slice(0, 40)}`).toContain(from)
     weak = weak.replace(from, to)
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-sl-prefix-'))
+  const dir = tmpDir('prdt-t493-sl-prefix-')
   const p = path.join(dir, 'statusline-prdt.sh')
   fs.writeFileSync(p, weak, { mode: 0o755 })
   // T-1015: labels come from the sibling catalog.
@@ -95,7 +96,7 @@ const run = (script = STATUSLINE) =>
   })
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t493-sl-')))
+  root = fs.realpathSync(tmpDir('prdt-t493-sl-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   seed({ slug: 'realproj' }, GOOD_STATE)
 })
@@ -172,6 +173,6 @@ describe.skipIf(!READY)('the statusline cannot be made to misrepresent by file c
 
   test('a legitimate project renders exactly as before (nothing traded away)', () => {
     seed({ slug: 'realproj' }, GOOD_STATE)
-    expect(run().replace(/\n$/, '')).toBe('realproj v1.6 | stage: build 0/0\nlane: 기본 레인  0/0 | working 0\ndecision 0 | request 0')
+    expect(run().replace(/\n$/, '')).toBe('realproj v1.6 | stage: build 0/0\nlane: 기본  0/0 | working 0\ndecision 0 | request 0')
   })
 })

@@ -16,7 +16,8 @@
 #   lane: <name>  d/t | working <ids|0> | next <id> | blockers …   (T-1147; T-1330: every stage, the
 #     only home of in-flight work — no `working` cell on the product row)
 #   T-1019: empty = `0` (never `—`), a stage without a count = `0/0`; no bar follows Hangul.
-#   dec <ids|0> | req <ids|0>
+#   dec <ids|0> | req <ids|0>[ | prdt <v> available · prdt update]   (T-1615: from ~/.prdt/update-state.json,
+#     or `prdt update check unavailable · <reason>`; nothing when up to date — see `update_segment`)
 #   T-1015: every label (branch · stage · ticket · working · persona · dec · req ·
 #   `+N lines`) reads in the CLI language — the same rule as `cli_lang()` in
 #   scripts/prdt (PRDT_LANG en*/ko* wins, else the device token `cli-lang`,
@@ -38,9 +39,10 @@
 #   - <vdone>/<vtotal> is ONE version-wide count over every ticket (open+done)
 #     in the line's current version dir, every type included (T-755).
 #   - `dec` = every open `type: decision` ticket, `req` = every open
-#     `assignee: user` ticket that is not a decision, across EVERY version
-#     directory of every line (backlog excluded) — the same rule as the
-#     viewer Home (`waitLists`, packages/viewer/lib/home-graph.mjs, T-881).
+#     `assignee: user` ticket that is not a decision and whose deps are all
+#     closed, across EVERY version directory of every line (backlog excluded) —
+#     `prdt_lanes.waits_on_user_now`, the lane `request` blocker's and the viewer
+#     Home's rule too (`waitLists`, packages/viewer/lib/home-graph.mjs, T-881, T-1583).
 #   - T-965: lane `working` ids carry their persona abbreviated (`T-959(des)`,
 #     `T-700(dev+qa)`); a working id sits under the product whose folder holds
 #     its ticket; `>` successors list ONLY tickets in that line's current
@@ -534,23 +536,15 @@ row_by_line = {r["line"]: r for r in rows}
 # T-849 `dec` / `req`: open `type: decision` tickets, and open `assignee: user`
 # tickets that are not decisions, over EVERY version directory of EVERY line
 # (backlog excluded) — the same rule as the viewer Home (`waitLists`). T-1491: `req` also
-# holds a design|impl|qa ticket whose `## options` waits on the user (prdt_lanes rule).
+# holds a design|impl|qa ticket whose `## options` waits on the user; T-1583: whether a candidate
+# is listed is `prdt_lanes.waits_on_user_now` (every dep closed).
 dec = []
-req = []
-req_deps = {}   # req candidate id -> its `deps` ids
+req_cand = {}   # req candidate id -> (type, assignee, deps, file path); judged by prdt_lanes.waits_on_user_now
 tid_status = {}  # every scanned ticket id -> status (any status)
 tid_line = {}  # ticket id -> the line whose folder holds it (None = home)
 # T-1104: product layout — `ticket_prods[0]` = first product; only the index.db path prefix below uses it
 # (no ticket directory is walked from here: the file set is LISTING).
 ticket_prods = project_products(root)
-
-
-def _fm_deps(head):
-    """`deps` ids of a ticket's frontmatter: inline list, bare id, or `- T-n` block."""
-    fm = re.match(r"---\n(.*?)\n---", head, re.S)
-    block = fm.group(1) if fm else head
-    m = re.search(r"^deps:[ \t]*(.*(?:\n[ \t]+-[^\n]*)*)", block, re.M)
-    return re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", m.group(1)) if m else []
 
 
 def scan(row):
@@ -590,20 +584,8 @@ def scan(row):
         tassignee = ma.group(1) if ma else ""
         if ttype == "decision":
             dec.append(tid)
-        elif tassignee == "user":
-            req.append(tid)
-            req_deps[tid] = _fm_deps(head)
-        elif _pl is not None and ttype in ("design", "impl", "qa"):
-            # T-1491: a work ticket with a filled `## options` row and no user quote in
-            # that section waits on the user — `prdt_lanes`' one rule (the schedule's).
-            # A module that lacks the rule (or throws) never costs the statusline: not counted.
-            try:
-                _wait = _pl.work_ticket_waits_on_options(ttype, os.path.join(dpath, fn))
-            except Exception:
-                _wait = False
-            if _wait:
-                req.append(tid)
-                req_deps[tid] = _fm_deps(head)
+        elif tassignee == "user" or ttype in ("design", "impl", "qa"):
+            req_cand.setdefault(tid, (ttype, tassignee, _pl.ticket_head_deps(head), os.path.join(dpath, fn)))
 
 
 for r in rows:
@@ -618,9 +600,24 @@ def _tid_key(t):
 
 
 dec = sorted(set(dec), key=_tid_key)
-# `req` lists only what the user can do NOW: a ticket whose `deps` still name an
-# open ticket is blocked and hidden (same rule as the viewer Home `waitLists`).
-req = sorted((t for t in set(req) if not any(tid_status.get(d) == "open" for d in req_deps.get(t, []))), key=_tid_key)
+
+
+def _options_wait(ttype, p):
+    """T-1491: a work ticket with a filled `## options` row and no user quote in that section
+    waits on the user — `prdt_lanes`' one rule; throwing never costs the statusline: not counted."""
+    def wait():
+        try:
+            return _pl.work_ticket_waits_on_options(ttype, p)
+        except Exception:
+            return False
+    return wait
+
+
+# T-1583: `req` = `prdt_lanes.waits_on_user_now` — the lane `request` blocker's, the per-turn hook's
+# and the viewer 요청사항 list's one rule: a ticket whose `deps` still name an open ticket is not listed.
+req = sorted((t for t, (ty, a, deps, p) in req_cand.items()
+              if _pl.waits_on_user_now(ty, a, deps, lambda d: tid_status.get(d) == "open", _options_wait(ty, p))),
+             key=_tid_key)
 
 
 def line_of(tid):
@@ -914,7 +911,7 @@ links = {}  # ticket_id -> resolved viewer link target (T-805), filled in as seg
 # import keeps python's bytecode cache (spawning the 20k-line `prdt` recompiled it on
 # every render). Read-only: nothing is written. A missing/stale module or any failure =
 # no lane rows (degrade silently). T-1330: read in every stage; a version with no gate
-# lane gets the module's own default 기본 레인 (T-1513) — no second computation here.
+# lane gets the module's own default 기본 (T-1513) — no second computation here.
 
 
 def read_lanes():
@@ -935,12 +932,16 @@ def read_lanes():
             sched = prdt_lanes.compute_schedule(root, tickets=tickets, line=ln)
             lanes = [x for x in (sched.get("lanes") if isinstance(sched.get("lanes"), list) else [])
                      if isinstance(x, dict)]
+            un = [t for t in (sched.get("unassigned") if isinstance(sched.get("unassigned"), list) else [])
+                  if isinstance(t, str) and TICKET_RE.match(t)]
         except Exception:
             continue
         out[ln] = lanes
+        unassigned_data[ln] = un
     return out
 
 
+unassigned_data = {}  # T-1608: {line: [open ticket ids in no lane]} — the 레인 미배정 row
 lane_data = read_lanes()
 
 
@@ -983,23 +984,89 @@ def action_seg(wait_lim, succ_lim):
                        L("request") + " " + (fmt_group(req, wait_lim, succ_lim) if req else "0")])
 
 
+# ── T-1615: the `prdt` update segment (design table ① P1, artifacts/v1.17/update-nudge-c.html)
+# Read from the T-1614 cache `~/.prdt/update-state.json` (UPDATE_STATE_SHAPE in
+# prdt_cli.py — HOME, never PRDT_HOME, the path `_update_state_path` writes). One
+# small JSON read per tick: no network, no git, no import of prdt_cli. The decision
+# below is a copy of `update_notice` in prdt_cli.py, called without `installed`
+# (reading the clone's RELEASES.md would be a second file per tick); KEEP IN
+# LOCKSTEP — parity test: test/scripts/statusline-update-segment.test.ts.
+# >>> T-1615 update_notice mirror
+_UPD_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+UPDATE_CHECK_STALE_DAYS = 3
+
+
+def update_notice(state, today=None):
+    if not isinstance(state, dict):
+        return None
+    result = state.get("last_result")
+    if result == "norepo":
+        return {"kind": "norepo"}
+    known = state.get("known_update")
+    new = known.get("new") if isinstance(known, dict) else None
+    if isinstance(new, str) and new:
+        return {"kind": "new", "new": _UPD_CTRL_RE.sub("", new)}
+    if result != "failed":
+        return None
+    ok_at = state.get("last_ok_at")
+    last_ok = ok_at[:10] if isinstance(ok_at, str) and ok_at else None
+    if last_ok is None and isinstance(state.get("last_check"), str):
+        last_ok = state["last_check"]
+    try:
+        age = (datetime.strptime(today or datetime.now().strftime("%Y-%m-%d"), "%Y-%m-%d")
+               - datetime.strptime(last_ok, "%Y-%m-%d")).days if last_ok else None
+    except ValueError:
+        age, last_ok = None, None
+    if age is not None and age <= UPDATE_CHECK_STALE_DAYS:
+        return None
+    return {"kind": "failed", "last_ok": last_ok}
+# <<< T-1615 update_notice mirror
+
+
+def update_segment():
+    """The segment text, or "" for nothing (up to date · no cache · unreadable cache)."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".prdt", "update-state.json"), encoding="utf-8") as f:
+            n = update_notice(json.load(f))
+    except Exception:
+        return ""
+    if not n:
+        return ""
+    if n["kind"] == "new":
+        seg = L("update.new", new=clean(n["new"], cap=24))
+    elif n["kind"] == "norepo":
+        seg = L("update.norepo")
+    elif n.get("last_ok"):
+        seg = L("update.failed", day=n["last_ok"][5:])
+    else:
+        seg = L("update.failed.never")
+    return clean(seg, cap=60)
+
+
+UPDATE_SEG = update_segment()
+
+
 def action_row():
     """T-1044: the action row is its own row, so it has its own width budget —
     it lists every open id that fits (successors tier 2/1/0 before an id is
     dropped), `+N` only on overflow. Width = `$COLUMNS` when a positive integer
-    (capped at LINE_CAP), else LINE_CAP; the belt-clean at the end stays."""
+    (capped at LINE_CAP), else LINE_CAP; the belt-clean at the end stays.
+    T-1615: the `prdt` update segment, when there is one, is reserved at the
+    row's end (like `fit`'s tail) — the dec/req ids collapse to make room."""
     try:
         cols = int(os.environ.get("COLUMNS", ""))
     except ValueError:
         cols = 0
     cap = min(cols, LINE_CAP) if cols > 0 else LINE_CAP
+    tail = " | " + UPDATE_SEG if UPDATE_SEG else ""
+    cap = max(cap - dw(tail), 1)
     candidate = ""
     for lim in range(max(len(dec), len(req), 1), 0, -1):
         for succ in (2, 1, 0):
             candidate = action_seg(lim, succ)
             if dw(candidate) <= cap:
-                return clean(candidate, cap=cap, bar=True)
-    return clean(candidate, cap=cap, bar=True)
+                return clean(candidate, cap=cap, bar=True) + tail
+    return clean(candidate, cap=cap, bar=True) + tail
 
 
 def fit(build, tail=""):
@@ -1020,8 +1087,10 @@ def fit(build, tail=""):
 
 def lane_name(lane):
     """R11: the 합격선 name whole (words included); the 자투리 lane's fixed label."""
-    if lane.get("_group") is True:   # T-1545: a lane record's row
-        return L("lane.no", n=lane["lane_no"])
+    if lane.get("_group") is True:   # T-1545: a lane record's row (T-1608: its computed name, 기본 or 레인N)
+        return lane.get("lane_name") or L("lane.no", n=lane["lane_no"])
+    if lane.get("unassigned") is True:   # T-1608
+        return L("lane.unassigned", n=int(lane.get("count") or 0))
     if lane.get("default") is True:
         return L("lane.default")
     return L("lane.besteffort") if lane.get("besteffort") is True else (clean(lane.get("name"), cap=10**6) or "?")
@@ -1033,6 +1102,17 @@ def lane_text(lane, cap):
     beside `working`), then blockers. `lane: NAME  d/t` is never cut; to fit
     `cap` the working ids fold 3 → 2 → 1 + `+N` → persona off → ids as `+N` →
     one blocker id + `+N` (kind kept) → `…` cut."""
+    if lane.get("unassigned") is True:   # T-1608: 레인 미배정 N | working … | ids (never a lane's d/t)
+        un_ids, work = _ids(lane.get("ids")), _ids(lane.get("working"))
+        bits = [lane_name(lane)]
+        if work:
+            bits.append(L("lane.work") + " " + " ".join(work))
+        shown, extra = collapse(un_ids, 3)
+        if shown:
+            bits.append(" ".join(shown) + (f" +{extra}" if extra else ""))
+        for t in work + shown:
+            links.setdefault(t, ticket_link_target(idx, t))
+        return clean(" | ".join(bits), cap=cap, bar=True)
     group = lane.get("_group") is True
     head = lane["_head"] if group else L("lane", name=lane_name(lane)) + "  "
     if not lane.get("linked"):
@@ -1081,7 +1161,15 @@ def lane_text(lane, cap):
         cand = cells(lim, persona, blk)
         if dw(cand) <= cap:
             return cand
-    if (group and dw(head) >= cap) or dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
+    if group:
+        # T-1580: a lane-record row is never cut — a cut at a mid width hid `다음` that a narrower
+        # (wrapped) row showed. Past the cell folds the head drops every bundle but the current one;
+        # each step shows a subset of the one before, so a wider row never shows less. Too wide still → wraps.
+        if lane.get("_head_short"):
+            head = lane["_head_short"]
+            cand = cells(*steps[-1])
+        return cand
+    if dw(lane_name(lane)) > 40:   # T-1184 F2b: a long name is never cut, nor are the cells beside it — the row wraps
         return cand
     return head + cut_cols(cand[len(head):], max(cap - dw(head), 1))
 
@@ -1130,15 +1218,18 @@ def group_lane_records(lanes):
                 parts.append(f"{nm} {cnt}")
             else:
                 parts.append(f"{short_bundle(nm)} {cnt}")
-        g["_head"] = L("lane.no", n=n) + " : " + " → ".join(parts)
+        g["lane_name"] = next((b.get("lane_name") for b in bs if isinstance(b.get("lane_name"), str) and b.get("lane_name")), None)
+        g["_head"] = lane_name(g) + " : " + " → ".join(parts)
+        cur_part = next((p for b, p in zip(bs, parts) if b is cur), None)
+        g["_head_short"] = lane_name(g) + " : " + cur_part if cur_part and len(parts) > 1 else None   # T-1580
     return out
 
 
 def lane_block(lanes, cap):
     """([finished entries], [(lane, text)]) for one product: T-1202 = B — every
-    finished gate lane (never 자투리 · 기본 레인) is an `NAME d/t` entry the product's FIRST
+    finished gate lane (never 자투리 · 기본) is an `NAME d/t` entry the product's FIRST
     row carries as `done lanes: …`, table order; then one row per other lane,
-    자투리 then 기본 레인 last (T-1514). The row cap (MAX_ROWS) counts these rows too (T-1330)."""
+    자투리 then 기본 last (T-1514). The row cap (MAX_ROWS) counts these rows too (T-1330)."""
     lanes = group_lane_records(lanes)
     done = [x for x in lanes if x.get("finished") is True and x.get("besteffort") is not True]
     ents = [clean(f"{lane_name(x)} {int(x.get('done') or 0)}/{int(x.get('total') or 0)}", cap=10**6) for x in done]
@@ -1191,24 +1282,29 @@ out_rows = []
 running_rows = set()  # T-1442: indexes of out_rows holding a running dispatch id
 
 
-def lanes_with_running(lanes, r):
+def lanes_with_running(lanes, r, un_ids=()):
     """T-1330: the product row has no `working` cell — every running dispatch of the
     product sits on a lane row. One no lane row holds (another version's ticket, a
-    finished lane, a lane read that failed) joins the 기본 레인 (T-1514: nobody placed
+    finished lane, a lane read that failed) joins the 기본 (T-1514: nobody placed
     it — never the user's 자투리), made when absent; a failed lane read leaves one
-    default 기본 레인 over the version's counts."""
+    default 기본 over the version's counts."""
     lanes = [dict(x) for x in lanes]
     if not lanes:
         lanes = [{"besteffort": True, "default": True, "linked": True, "done": r["vdone"], "total": r["vtotal"], "working": []}]
+    gated = any(x.get("besteffort") is not True for x in lanes)   # T-1608: with a gate lane there is no 기본 bucket
     held = {t for x in lanes if x.get("linked") and not (x.get("finished") is True and x.get("besteffort") is not True)
             for t in _ids(x.get("working"))}
     extra = [tid for tid, _ in running if line_of(tid) == r["line"] and tid not in held]
     if extra:
         be = next((x for x in lanes if x.get("default") is True), None)
-        if be is None:
+        if be is None and not gated:
             be = {"besteffort": True, "default": True, "linked": True, "done": 0, "total": 0, "working": []}
             lanes.append(be)
-        be["working"] = _ids(be.get("working")) + extra
+        if be is not None:
+            be["working"] = _ids(be.get("working")) + extra
+    if gated and (un_ids or extra):   # T-1608: 레인 미배정 row — a warning, never a lane's count
+        lanes.append({"besteffort": True, "unassigned": True, "linked": True, "ids": list(un_ids),
+                      "count": len(set(un_ids) | set(extra)), "working": extra})
     return lanes
 
 
@@ -1220,7 +1316,7 @@ for r in rows:
         lane_parts.append(([], []))
         continue
     try:
-        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r), lane_cap()))
+        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r, unassigned_data.get(r["line"], ())), lane_cap()))
     except Exception:
         lane_parts.append(lane_block(lanes_with_running([], r), lane_cap()))
 
@@ -1253,6 +1349,8 @@ if len(out_rows) >= MAX_ROWS:
     out_rows = kept + [(None, L("lines", n=len(out_rows) - len(kept)))]
 if LISTING is not None:   # T-1561: no enumeration → no `decision 0 | request 0` (absent, never a zero)
     out_rows.append((None, action_row()))
+elif UPDATE_SEG:          # T-1615: the update segment still shows, as the last row on its own
+    out_rows.append((None, UPDATE_SEG))
 
 
 def wrap_links(text, link_map):

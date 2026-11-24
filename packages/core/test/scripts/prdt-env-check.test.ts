@@ -1,5 +1,7 @@
 /**
- * `prdt env check <file> [KEY ...]` (T-677 S1) — a value-free credential
+ * `prdt env check <name> [KEY ...]` (T-677 S1; T-1349 D: `<name>` is one of
+ * `.env.dev` · `.env.local` · `.env`, read from the project's code folder —
+ * every fixture here is `<sandbox>/code/.env.local`) — a value-free credential
  * presence probe. Sole reason it exists: "did the key get in?" was answered,
  * before this, by printing the raw line — the incident quoted in T-677
  * (CONFLUENCE_API_TOKEN's first 80 chars hit the screen and this session's
@@ -16,6 +18,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -40,10 +43,11 @@ function run(args: string[]): { out: string; code: number } {
   }
 }
 
-function writeFixture(name: string, content: string): string {
-  const p = path.join(sandbox, name)
-  fs.writeFileSync(p, content, 'utf-8')
-  return p
+/** T-1349 D: the sandbox is a prdt project (code folder `code`); every fixture is its `.env.local`, checked by that name. */
+const ENV_LOCAL = () => path.join(sandbox, 'code', '.env.local')
+function writeFixture(_name: string, content: string): string {
+  fs.writeFileSync(ENV_LOCAL(), content, 'utf-8')
+  return '.env.local'
 }
 
 /** Every fixture secret value ANY test in this file writes to disk. A 4-char
@@ -77,7 +81,11 @@ function assertNoValueLeak(output: string) {
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-env-check-'))
+  sandbox = tmpDir('prdt-env-check-')
+  fs.mkdirSync(path.join(sandbox, '.prdt'))
+  fs.writeFileSync(path.join(sandbox, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.17', current_task: null }))
+  fs.writeFileSync(path.join(sandbox, '.prdt', 'config.json'), JSON.stringify({ code: { dir: 'code' } }))
+  fs.mkdirSync(path.join(sandbox, 'code'))
 })
 
 afterEach(() => {
@@ -126,8 +134,8 @@ describe.skipIf(!PYTHON3)('prdt env check (T-677 S1)', () => {
   })
 
   test('CRLF line endings parse the same as LF', () => {
-    const file = path.join(sandbox, '.env.crlf')
-    fs.writeFileSync(file, `CRLF_KEY=${CRLF_VALUE}\r\nOTHER=x\r\n`, 'utf-8')
+    const file = '.env.local'
+    fs.writeFileSync(ENV_LOCAL(), `CRLF_KEY=${CRLF_VALUE}\r\nOTHER=x\r\n`, 'utf-8')
     const { out, code } = run(['env', 'check', file, 'CRLF_KEY'])
     expect(code).toBe(0)
     expect(out).toContain(`CRLF_KEY  set  len=${CRLF_VALUE.length}`)
@@ -223,8 +231,7 @@ describe.skipIf(!PYTHON3)('prdt env check (T-677 S1)', () => {
   })
 
   test('a nonexistent file prints a message and exits 3, without ever reading a value', () => {
-    const file = path.join(sandbox, 'does-not-exist.env')
-    const { out, code } = run(['env', 'check', file, 'ANY'])
+    const { out, code } = run(['env', 'check', '.env.local', 'ANY'])
     expect(code).toBe(3)
     expect(out.length).toBeGreaterThan(0)
     assertNoValueLeak(out)
@@ -311,8 +318,8 @@ describe.skipIf(!PYTHON3)('prdt env check (T-677 S1)', () => {
     'a value containing a %s is never split into a new KEY= line — only literal `\\n` (and CRLF) end a line',
     (name, sep) => {
       const leakKey = `LEAKSEP_${name.replace(/[^A-Za-z0-9]/g, '').toUpperCase()}`
-      const file = path.join(sandbox, '.env.sep')
-      fs.writeFileSync(file, `K_HOLDER=headPartAB1${sep}${leakKey}=tailPartCD2\n`, 'utf-8')
+      const file = '.env.local'
+      fs.writeFileSync(ENV_LOCAL(), `K_HOLDER=headPartAB1${sep}${leakKey}=tailPartCD2\n`, 'utf-8')
       const { out, code } = run(['env', 'check', file])
       expect(code).toBe(0)
       expect(out).toContain('K_HOLDER  set  len=')
@@ -342,12 +349,12 @@ describe.skipIf(!PYTHON3)('prdt env check (T-677 S1)', () => {
     assertNoValueLeak(out)
   })
 
-  test('a file-read error never echoes the given path text either', () => {
+  test('a path argument is refused (T-1349 D) and its text never echoed', () => {
     const distinctiveDirName = 'sHouldNotAppearInOutput9fK2'
     const file = path.join(sandbox, distinctiveDirName, 'does-not-exist.env')
     const { out, code } = run(['env', 'check', file, 'ANY'])
-    expect(code).toBe(3)
-    expect(out).toContain('cannot read the given file')
+    expect(code).toBe(2)
+    expect(out).toContain('.env.dev · .env.local · .env')
     expect(out).not.toContain(distinctiveDirName)
     expect(out).not.toContain(file)
   })
@@ -378,8 +385,8 @@ describe.skipIf(!PYTHON3)('prdt env check (T-677 S1)', () => {
   // ── QA grill S4: a UTF-8 BOM must not hide the first key ─────────────────
 
   test('a UTF-8 BOM at the start of the file does not hide the first key', () => {
-    const file = path.join(sandbox, '.env.bom')
-    fs.writeFileSync(file, Buffer.concat([
+    const file = '.env.local'
+    fs.writeFileSync(ENV_LOCAL(), Buffer.concat([
       Buffer.from([0xef, 0xbb, 0xbf]),
       Buffer.from(`BOM_KEY=${BOM_VALUE}\n`, 'utf-8'),
     ]))

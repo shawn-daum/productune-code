@@ -32,6 +32,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -67,7 +68,7 @@ function makeSplitLayout(opts: { plant?: boolean; plantDeep?: boolean } = {}): L
   // realpath (T-493): every resolver now resolves symlinks before walking, and macOS
   // $TMPDIR is one (/var/… → /private/var/…), so a fixture path that gets compared
   // against a hook's rendered path must be the physical path.
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t484-')))
+  const root = fs.realpathSync(tmpDir('prdt-t484-'))
   const codeRoot = path.join(root, 'code')
   const deep = path.join(codeRoot, 'src', 'deep')
   fs.mkdirSync(deep, { recursive: true })
@@ -85,7 +86,7 @@ function makeSplitLayout(opts: { plant?: boolean; plantDeep?: boolean } = {}): L
 }
 
 function makePrdtHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t484-home-'))
+  const home = tmpDir('prdt-t484-home-')
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
   fs.writeFileSync(home + '/doctrine.md', '# doctrine\n')
   fs.mkdirSync(path.join(home, 'discipline', 'developer', 'playbooks'), { recursive: true })
@@ -149,7 +150,7 @@ describe('legitimate layouts resolve exactly as before (one marker → outermost
   })
 
   test.skipIf(!hasJq())('legacy layout (repo root holds .prdt) still resolves at depth 0', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t484-legacy-')))
+    const root = fs.realpathSync(tmpDir('prdt-t484-legacy-'))
     fs.mkdirSync(path.join(root, '.prdt', 'overrides'), { recursive: true })
     fs.mkdirSync(path.join(root, 'src'), { recursive: true })
     fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify(LEGIT_STATE))
@@ -159,7 +160,7 @@ describe('legitimate layouts resolve exactly as before (one marker → outermost
   })
 
   test.skipIf(!hasJq())('cwd outside any prdt project → still byte-identical silence', () => {
-    const loose = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t484-loose-')))
+    const loose = fs.realpathSync(tmpDir('prdt-t484-loose-'))
     expect(execFileSync('bash', [PROJECT_HOOK], {
       input: JSON.stringify({ agent_type: 'prdt-developer', cwd: loose }),
       encoding: 'utf8',
@@ -223,7 +224,7 @@ describe('positive control: the pre-T-484 nearest-wins rule hands the planted la
     const accumulate = '[ -f "$d/.prdt/po-state.json" ] && hit="$d"'
     expect(src, 'the outermost accumulate line must exist to be weakened').toContain(accumulate)
     const weak = src.replace(accumulate, '[ -f "$d/.prdt/po-state.json" ] && { printf \'%s\' "$d"; return 0; }')
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t484-weak-'))
+    const dir = tmpDir('prdt-t484-weak-')
     const weakHook = path.join(dir, 'hook.sh')
     fs.writeFileSync(weakHook, weak, { mode: 0o755 })
 

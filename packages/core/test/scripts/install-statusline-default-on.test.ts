@@ -17,6 +17,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -27,7 +28,7 @@ function hasJq(): boolean {
 
 /** Run install.sh in a throwaway sandbox, optionally seeding settings.json and passing args. */
 function runInstall(settings: unknown | undefined, args: string[] = []): any {
-  const sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-t330-')))
+  const sb = fs.realpathSync(tmpDir('core-install-t330-'))
   const home = path.join(sb, 'home')
   const prdtHome = path.join(sb, 'prdt')
   const claudeDir = path.join(sb, 'claude')

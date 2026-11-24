@@ -25,6 +25,7 @@ import {
   runBootstrap,
   ensurePrdtProvisioned,
   guiMarkerPath,
+  cliPartsPresent,
 } from './prdt-bootstrap'
 import hookManifest from '../../core/scripts/hook-manifest.json'
 
@@ -68,7 +69,9 @@ function seedCompleteMirror(homeDir: string): void {
   fs.writeFileSync(path.join(prdt, 'bin', 'statusline-prdt.sh'), '#!/bin/bash\n', { mode: 0o755 })
   fs.writeFileSync(path.join(prdt, 'bin', 'prdt_safe_fs.py'), '# helper\n')
   fs.writeFileSync(path.join(prdt, 'bin', 'prdt_lanes.py'), '# lanes\n')
-  fs.writeFileSync(path.join(prdt, 'bin', 'prdt_cli.py'), '# cli body\n')
+  fs.writeFileSync(path.join(prdt, 'bin', 'prdt_cli.py'), '# cli body\nCLI_PARTS = ("usage",)\n')
+  fs.mkdirSync(path.join(prdt, 'bin', 'prdt_cmd'), { recursive: true })
+  fs.writeFileSync(path.join(prdt, 'bin', 'prdt_cmd', 'usage.py'), '# part\n')
   for (const b of hookManifest.basenames) {
     fs.writeFileSync(path.join(prdt, 'hooks', b), '#!/bin/bash\n', { mode: 0o755 })
   }
@@ -105,6 +108,78 @@ test('T-1170: bin/prdt_cli.py (the CLI body the bin/prdt launcher loads) missing
   expect(decideBootstrap(paths())).toEqual({ action: 'provision', reason: 'incomplete-mirror' })
   expect(runBootstrap({ ...paths() }).ok).toBe(true)
   expect(fs.existsSync(path.join(home, '.prdt', 'bin', 'prdt_cli.py'))).toBe(true)
+})
+
+test('T-1585: a listed CLI part missing (empty bin/prdt_cmd/) → provision incomplete-mirror; provisioning restores every part the payload body lists', () => {
+  seedCompleteMirror(home)
+  fs.writeFileSync(guiMarkerPath(home), JSON.stringify({ app_version: APP_V }))
+  fs.rmSync(path.join(home, '.prdt', 'bin', 'prdt_cmd', 'usage.py'))
+  expect(fs.readdirSync(path.join(home, '.prdt', 'bin', 'prdt_cmd'))).toEqual([])
+  expect(decideBootstrap(paths())).toEqual({ action: 'provision', reason: 'incomplete-mirror' })
+  expect(runBootstrap({ ...paths() }).ok).toBe(true)
+  expect(cliPartsPresent(path.join(home, '.prdt', 'bin'))).toBe(true)
+  expect(fs.existsSync(path.join(home, '.prdt', 'bin', 'prdt_cmd', 'usage.py'))).toBe(true)
+  expect(decideBootstrap(paths())).toEqual({ action: 'skip', reason: 'current' })
+})
+
+test('T-1585: a payload whose body lists a part its prdt_cmd/ lacks is not a valid payload', () => {
+  const pay = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1585-pay-'))
+  try {
+    fs.mkdirSync(path.join(pay, 'prdt_cmd'))
+    fs.writeFileSync(path.join(pay, 'prdt_cli.py'), 'CLI_PARTS = (\n    "usage",\n    "preflight",\n)\n')
+    fs.writeFileSync(path.join(pay, 'prdt_cmd', 'usage.py'), '# part\n')
+    expect(cliPartsPresent(pay)).toBe(false)
+    fs.writeFileSync(path.join(pay, 'prdt_cmd', 'preflight.py'), '# part\n')
+    expect(cliPartsPresent(pay)).toBe(true)
+  } finally {
+    fs.rmSync(pay, { recursive: true, force: true })
+  }
+})
+
+test('T-1585: CLI_PARTS shapes other than the one literal tuple fail closed (reprovision); a body without CLI_PARTS is pre-split', () => {
+  const pay = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1585-shape-'))
+  try {
+    fs.mkdirSync(path.join(pay, 'prdt_cmd'))
+    fs.writeFileSync(path.join(pay, 'prdt_cmd', 'usage.py'), '# part\n')   // preflight.py absent throughout
+    const shapes = [
+      'CLI_PARTS = ["usage", "preflight"]\n',
+      'CLI_PARTS: tuple = ("usage", "preflight")\n',
+      'CLI_PARTS = tuple(["usage", "preflight"])\n',
+      'CLI_PARTS = "usage", "preflight"\n',
+      'CLI_PARTS = ("usage",) + ("preflight",)\n',
+      'if True:\n    CLI_PARTS = ("usage", "preflight")\n',
+      'CLI_PARTS = ("usage", "pre-flight")\n',
+      'CLI_PARTS = ("usage",  # a ) here\n             "preflight")\n',
+      'CLI_PARTS = ("usage",)\nCLI_PARTS += ("preflight",)\n',
+    ]
+    for (const body of shapes) {
+      fs.writeFileSync(path.join(pay, 'prdt_cli.py'), body)
+      expect(cliPartsPresent(pay), body).toBe(false)
+    }
+    fs.writeFileSync(path.join(pay, 'prdt_cli.py'), '# pre-split body\n')
+    expect(cliPartsPresent(pay)).toBe(true)
+  } finally {
+    fs.rmSync(pay, { recursive: true, force: true })
+  }
+})
+
+test('T-1585: the REAL core body — complete with every part, incomplete with any one part removed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1585-real-'))
+  try {
+    const scripts = path.join(PAYLOAD, 'scripts')
+    fs.copyFileSync(path.join(scripts, 'prdt_cli.py'), path.join(dir, 'prdt_cli.py'))
+    fs.cpSync(path.join(scripts, 'prdt_cmd'), path.join(dir, 'prdt_cmd'), { recursive: true })
+    expect(cliPartsPresent(dir)).toBe(true)
+    const parts = fs.readdirSync(path.join(dir, 'prdt_cmd')).filter((f) => f.endsWith('.py'))
+    expect(parts.length).toBeGreaterThan(1)
+    for (const f of parts) {
+      fs.renameSync(path.join(dir, 'prdt_cmd', f), path.join(dir, f + '.off'))
+      expect(cliPartsPresent(dir), f).toBe(false)
+      fs.renameSync(path.join(dir, f + '.off'), path.join(dir, 'prdt_cmd', f))
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('T-431: complete mirror WITHOUT gui marker (repo install) → skip, never touched', () => {

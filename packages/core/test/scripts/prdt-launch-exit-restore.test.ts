@@ -23,6 +23,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -38,9 +39,9 @@ let fakeHome: string
 let shimDir: string
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t957-'))
-  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t957-home-'))
-  shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t957-shim-'))
+  projectDir = tmpDir('prdt-t957-')
+  fakeHome = tmpDir('prdt-t957-home-')
+  shimDir = tmpDir('prdt-t957-shim-')
   execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj'], {
     cwd: projectDir, stdio: 'ignore', timeout: subprocessTimeout('cli'),
     env: { ...process.env, HOME: fakeHome },

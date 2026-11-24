@@ -17,6 +17,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -24,7 +25,7 @@ const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-inbox-inject.sh')
 const MANIFEST = path.join(CORE_ROOT, 'scripts', 'hook-manifest.json')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 let home: string

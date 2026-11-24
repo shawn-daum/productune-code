@@ -827,9 +827,156 @@ def post_tool_main():
     mctx = moment_ctx("PostToolUse")
     if mctx:
         ctx += "\n" + mctx
+    sa = stage_act_line()
+    if sa:
+        ctx += "\n" + sa
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
+
+
+# ── T-1618: the stage-act line ───────────────────────────────────────────────
+# After a PO tool call that starts work of another stage or version than po-state
+# records for that product, ONE line names both — never a block. Acts: a new
+# `## v<N>.<m>` PRD heading (define of it), a ticket opened in a version folder
+# (Write, or the path `prdt tickets new` printed), retro material (`wiki/retro--v…`
+# or the PRD close into `prd/versions/v….md`). Patch versions (x.y.z) on either
+# side are exempt. Said once per session per (record, act): run/stage-act/<sid>.
+# Any failure → "" (the rest of the output stands).
+SA_TAG = "[prdt stage-act]"
+SA_PRD_HEAD = re.compile(r"^##[ \t]+(v[0-9]{1,4}\.[0-9]{1,4})(?![0-9.])", re.M)
+SA_TICKET_NEW = re.compile(r"\bprdt\s+tickets\s+new\b")
+SA_TICKET_OUT = re.compile(r"(?:file://)?([^\s()\[\]]*docs/(?:[^/\s()]+/)?tickets/v[0-9.]+/T-[A-Z0-9-]+\.md)")
+
+
+def _sa_ver(v):
+    """(N, m) of a non-patch version id, None for a patch or a non-version."""
+    if not (isinstance(v, str) and re.match(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z", v)):
+        return None
+    parts = [int(x) for x in v[1:].split(".")]
+    if len(parts) == 3 and parts[2] != 0:
+        return None
+    return tuple((parts + [0])[:2])
+
+
+def _sa_acts(root):
+    """[(product|None, kind, version)] this tool call starts; kind ∈ define · ticket · retro."""
+    tool = ev.get("tool_name")
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    paths = []
+    if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str):
+        paths.append(("write", ti["file_path"]))
+    elif tool == "Bash" and isinstance(ti.get("command"), str) and SA_TICKET_NEW.search(ti["command"]) \
+            and "--dry-run" not in ti["command"]:
+        for m in SA_TICKET_OUT.finditer(_moment_tool_text(ev)):
+            from urllib.parse import unquote
+            paths.append(("new", unquote(m.group(1))))
+    acts = []
+    for how, p in paths:
+        ap = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
+        rel = os.path.relpath(ap, root)
+        if rel.startswith(".."):
+            continue
+        parts = rel.split(os.sep)
+        if len(parts) < 3 or parts[0] != "docs":
+            continue
+        prod, rest = (None, parts[1:]) if parts[1] in ("prd", "tickets", "wiki") else (parts[1], parts[2:])
+        if prod is not None and prod.startswith("_"):
+            continue
+        if rest[:2] == ["prd", "PRD.md"] and how == "write":
+            if tool == "Write":
+                new, old = ti.get("content") or "", ""
+            elif tool == "Edit":
+                new, old = ti.get("new_string") or "", ti.get("old_string") or ""
+            else:
+                eds = ti.get("edits") if isinstance(ti.get("edits"), list) else []
+                new = "\n".join(e.get("new_string") or "" for e in eds if isinstance(e, dict))
+                old = "\n".join(e.get("old_string") or "" for e in eds if isinstance(e, dict))
+            had = set(SA_PRD_HEAD.findall(old if isinstance(old, str) else ""))
+            for v in SA_PRD_HEAD.findall(new if isinstance(new, str) else ""):
+                if v not in had:
+                    acts.append((prod, "define", v))
+        elif len(rest) == 3 and rest[0] == "prd" and rest[1] == "versions" and rest[2].endswith(".md"):
+            acts.append((prod, "retro", rest[2][:-3]))
+        elif len(rest) == 2 and rest[0] == "wiki" and rest[1].startswith("retro--") and rest[1].endswith(".md"):
+            acts.append((prod, "retro", rest[1][7:-3]))
+        elif len(rest) == 3 and rest[0] == "tickets" and rest[2].endswith(".md") \
+                and (tool == "Write" or how == "new"):
+            acts.append((prod, "ticket", rest[1]))
+    return acts
+
+
+def _sa_mismatch(stage, rec, kind, ver):
+    """The line's tail for (record, act), or None when they fit."""
+    r, a = _sa_ver(rec), _sa_ver(ver)
+    if r is None or a is None or stage not in MOMENT_STAGES:
+        return None
+    if kind in ("define", "ticket"):
+        if a <= r or stage not in ("define", "build", "ship"):
+            return None
+        hint = {"build": " %s ship · 회고 먼저." % rec, "ship": " %s 회고 먼저." % rec}.get(stage, "")
+        return "이 일은 %s define 일.%s" % (ver, hint)
+    if a < r or (a == r and stage in ("retro", "idle")):
+        return None
+    return "이 일은 %s retro 일." % ver
+
+
+def stage_act_line():
+    try:
+        root = os.path.dirname(os.path.dirname(state_path))
+        acts = _sa_acts(root)
+        if not acts:
+            return ""
+        with open(state_path) as f:
+            st_ = json.load(f)
+        if not isinstance(st_, dict):
+            return ""
+        prods = project_products(root)   # first = the config slug's product, at po-state's top level
+        pk = "products" if "products" in st_ or "lines" not in st_ else "lines"
+        ps = st_.get(pk) if isinstance(st_.get(pk), dict) else {}
+        for prod, kind, ver in acts:
+            if prods and prod not in prods:
+                continue
+            src = ps.get(prod) if prods and prod != prods[0] else st_
+            if not isinstance(src, dict):
+                continue
+            stage, rec = src.get("stage"), src.get("version")
+            tail = _sa_mismatch(stage, rec, kind, ver)
+            if not tail:
+                continue
+            label = ("%s %s" % (prod, rec)) if len(prods) > 1 else rec
+            line = "%s 기록은 %s %s. %s" % (SA_TAG, label, stage, tail)
+            sid = ev.get("session_id")
+            if isinstance(sid, str) and MOMENT_SID_RE.match(sid) and _sa_seen(sid, line):
+                return ""
+            return line
+    except Exception:
+        return ""
+    return ""
+
+
+def _sa_seen(sid, line):
+    """True when this session already carried `line`; records it otherwise (best effort)."""
+    key = hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
+    p = os.path.join(_moment_home(), "run", "stage-act", sid)
+    try:
+        with open(p, encoding="utf-8") as f:
+            seen = f.read().split()
+    except OSError:
+        seen = []
+    if key in seen:
+        return True
+    try:
+        sfs = _moment_safe_fs()
+        if sfs is not None:
+            dfd = sfs.open_dir(_moment_home(), ("run", "stage-act"), create=True)
+            try:
+                sfs.write_atomic(dfd, sid, ("\n".join((seen + [key])[-64:]) + "\n").encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
+        pass
+    return False
 
 
 # ── T-1553 (T-1207 M3): the situation moments ─────────────────────────────────
@@ -1633,8 +1780,10 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = open `assignee: user` tickets that
-# are not decisions; every version directory, `backlog` and any non-version-shaped
+# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
+# the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
+# every version directory, `backlog` and any non-version-shaped
 # directory skipped. Ids match TICKET_RE (an off-shape file name is dropped, the
 # same shape check the po-state tokens get), sorted NUMERICALLY, at most 5 then
 # `+N`. Empty → `none`; a failed walk → `?` (so "nothing waiting" and "could not
@@ -1655,7 +1804,7 @@ def waiting_lists(root):
         _pl = _load_lanes()
     except Exception:
         _pl = None
-    dec, req = set(), set()
+    dec, cand, tid_status = set(), {}, {}
     dpaths = []
     for _prod, tickets_root in tickets_homes(root):   # T-1104: docs/tickets or every product's
         try:
@@ -1670,27 +1819,34 @@ def waiting_lists(root):
                 continue
             try:
                 with open(os.path.join(dpath, fn), errors="replace") as f:
-                    head = f.read(600)
+                    head = f.read(2000)
             except OSError:
                 continue
             ms = re.search(r"^status:\s*(\S+)", head, re.M)
+            tid_status.setdefault(tid, ms.group(1) if ms else "")
             if not ms or ms.group(1) != "open":
                 continue
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
                 dec.add(tid)
-            elif ma and ma.group(1) == "user":
-                req.add(tid)
-            elif _pl is not None and re.search(r"^type:\s*(design|impl|qa)\s*$", head, re.M):
-                # T-1491: a work ticket whose `## options` waits on the user — the statusline's
-                # rule (`prdt_lanes`); the module missing or throwing never costs the list.
-                try:
-                    if _pl.work_ticket_waits_on_options(re.search(r"^type:\s*(\S+)", head, re.M).group(1), os.path.join(dpath, fn)):
-                        req.add(tid)
-                except Exception:
-                    pass
+            elif _pl is not None and tid not in cand:
+                mw = re.search(r"^type:\s*(\S+)", head, re.M)
+                cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
+                             _pl.ticket_head_deps(head), os.path.join(dpath, fn))
     key = lambda t: (t.rpartition("-")[0], int(t.rpartition("-")[2]))   # T-1298: T-NNN, then T-<PREFIX>-<n>
+    if _pl is None:
+        return sorted(dec, key=key), None
+
+    def options_wait(ttype, p):
+        def wait():   # T-1491: a work ticket whose `## options` waits on the user; throwing → not counted
+            try:
+                return _pl.work_ticket_waits_on_options(ttype, p)
+            except Exception:
+                return False
+        return wait
+    req = [t for t, (ty, a, deps, p) in cand.items()
+           if _pl.waits_on_user_now(ty, a, deps, lambda d: tid_status.get(d) == "open", options_wait(ty, p))]
     return sorted(dec, key=key), sorted(req, key=key)
 
 

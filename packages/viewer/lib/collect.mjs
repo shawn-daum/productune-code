@@ -163,7 +163,8 @@ function withTicketId(doc) {
 
 function ticketLite(doc) {
   const fm = doc.frontmatter
-  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created } }
+  // T-1583: `deps` rides too — the 요청사항 rule (`waitsOnUserNow`) hides a user ticket of ANY version whose deps are open.
+  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created, deps: fm.deps } }
 }
 
 /**
@@ -698,7 +699,7 @@ export const INSTALL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
  * re-derived in JS. Any failure (or a dependency cycle) is `{critical_path: [], cp_length: 0, rows: []}`.
  */
 export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
-  const none = { critical_path: [], cp_length: 0, rows: [] }
+  const none = { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
   if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return none
   const code = 'import sys,json\nsys.path.insert(0,sys.argv[3])\nimport prdt_lanes as m\nprint(json.dumps(m.compute_schedule(sys.argv[1], line=sys.argv[2] or None), ensure_ascii=False))'
   try {
@@ -712,11 +713,12 @@ export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(
 
 /** The schedule JSON → the fields the viewer keeps (pure; exported for the test). */
 export function scheduleFacts(s) {
-  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, rows: [] }
+  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
   const strs = (a) => (Array.isArray(a) ? a.map(String) : [])
   return {
     critical_path: strs(s.critical_path),
     cp_length: Number(s.cp_length) || 0,
+    unassigned: strs(s.unassigned), // T-1608: open tickets in no lane (레인 미배정), the one computation's ids
     rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
   }
 }
@@ -739,6 +741,7 @@ export function laneRecordFields(l) {
   if (Number.isInteger(l.lane_pos)) out.lane_pos = l.lane_pos
   if (typeof l.lane_record === 'string' && l.lane_record) out.lane_record = l.lane_record
   else if ('lane_record' in l && Number.isInteger(l.lane_no)) out.lane_record = null
+  if (typeof l.lane_name === 'string' && l.lane_name) out.lane_name = l.lane_name   // T-1608: 기본 · 레인N, computed once
   if (typeof l.current === 'boolean') out.current = l.current
   if (typeof l.finished === 'boolean') out.finished = l.finished
   return out
@@ -1003,6 +1006,9 @@ export function collectDeployed(layout) {
 }
 
 /** Everything the generator needs, gathered once. */
+import { collectVersionMeta } from './version-archive.mjs'
+import { homeEnvDir as homeCodeDir, lineEnvDir as lineCodeDir } from './env-status.mjs'
+
 export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
   const poState = readPoState(repoRoot)
   const currentVersion = poState.version
@@ -1031,6 +1037,8 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
       deployed: collectDeployed(lineLayout),
       // T-958: key names + set/empty only (env-status.mjs).
       env: collectEnv(repoRoot, lineEnvDir(cfg, name)),
+      // T-1612: release notes + tag dates of this product's code folder (the 「지난 버전」 lines).
+      versionMeta: collectVersionMeta(repoRoot, lineCodeDir(cfg, name)),
     }
   })
   const homePrd = collectPrd(repoRoot, currentVersion, { lineNames, layout })
@@ -1057,6 +1065,8 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     featureTaxonomy: collectFeatureTaxonomy(repoRoot),
     artifacts: collectAllArtifacts(repoRoot, layout, lineNames),
     releases: collectReleases(repoRoot),
+    // T-1612: the home product's release notes + tag dates (the 「지난 버전」 lines).
+    versionMeta: collectVersionMeta(repoRoot, homeCodeDir(repoRoot, cfg)),
     toolVersion: collectToolVersion(toolRoot),
     discipline: collectDiscipline(repoRoot, disciplineRoot === undefined ? undefined : { disciplineRoot }),
     // T-1050: the load diagram's facts (plan · annex when · menus · hook roster).

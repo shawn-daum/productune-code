@@ -29,6 +29,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
@@ -37,7 +38,7 @@ const BUILD_STATE = { schema_version: 1, stage: 'build', version: 'v1', current_
 
 /** Throwaway project + its own sandbox PRDT_HOME (never the real ~/.prdt). */
 function makeSandbox() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t627r-'))
+  const root = tmpDir('prdt-t627r-')
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify(BUILD_STATE))

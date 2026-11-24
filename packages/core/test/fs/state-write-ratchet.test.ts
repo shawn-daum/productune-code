@@ -103,6 +103,9 @@ function scanRepo(): Record<string, number> {
   const prdt = path.join(PKGS, 'core', 'scripts', 'prdt')
   // T-1170: the CLI body lives in prdt_cli.py; its sites stay keyed under the `prdt` name (the launcher has none)
   add(scanPython(rel(prdt), read(path.join(PKGS, 'core', 'scripts', 'prdt_cli.py'))))
+  // T-1585: the body's per-command parts (prdt_cmd/*.py) run in the body's namespace — keyed under `prdt` too
+  const parts = path.join(PKGS, 'core', 'scripts', 'prdt_cmd')
+  for (const f of fs.readdirSync(parts).filter((n) => n.endsWith('.py')).sort()) add(scanPython(rel(prdt), read(path.join(parts, f))))
   const scripts = path.join(PKGS, 'core', 'scripts')
   // hooks and the status line carry embedded Python — counted per file
   const shell = [...walk(path.join(scripts, 'hooks'), (f) => f.endsWith('.sh')), path.join(scripts, 'statusline-prdt.sh')]
@@ -147,6 +150,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::_lume_resident_resources': 1,
   'core/scripts/prdt::write_canary_latch': 1,
   'core/scripts/prdt::_machine_env_store': 1, // T-1109: ~/.prdt/env/.env (machine scope, 0600) — outside any project's .prdt/
+  'core/scripts/prdt::_env_dev_write': 2, // T-1349: `KEY=@machine` (a reference, no value) into the code folder's .env.dev through the pinned folder fd (temp O_EXCL|O_NOFOLLOW + rename) — outside .prdt/
   'core/scripts/prdt::_env_write_all': 1, // T-1119: os.write of masked child output to our stdout/stderr fd — no file
   'core/scripts/prdt::_env_run_masked': 1, // T-1119: os.write of relayed terminal input to the child's pty master — no file
   // a log file opened as the child's stdout fd (Popen), not a text write
@@ -206,7 +210,7 @@ const ALLOW: Record<string, number> = {
   'gui/electron/ipc/settings.ts': 1,
   'gui/electron/mechanical-write.ts': 1,
   'gui/electron/po-session-config.ts': 1,
-  'gui/electron/prdt-bootstrap.ts': 11, // +1 T-1191: prdt_open_url.py / prdt-url-scheme.sh copied into $PRDT_HOME/bin (home, not a project)
+  'gui/electron/prdt-bootstrap.ts': 12, // +1 T-1191: prdt_open_url.py / prdt-url-scheme.sh copied into $PRDT_HOME/bin (home, not a project); +1 T-1585: prdt_cmd/*.py parts into $PRDT_HOME/bin/prdt_cmd
   'gui/electron/toolchain.ts': 4,
   'viewer/cli.mjs': 3,
 }

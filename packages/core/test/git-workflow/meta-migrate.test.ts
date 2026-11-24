@@ -23,6 +23,7 @@ import {
   runMetaMigration,
 } from '../../src/git-workflow/meta-migrate'
 import { metaRepoExists, metaGitDir, initMetaRepo } from '../../src/git-workflow/meta-git'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 
@@ -40,7 +41,7 @@ function metaGit(args: string[], cwd = projectDir): string {
 
 /** A MIXED repo: code + meta all tracked and committed in the code git (the pre-v1.2 state). */
 function makeMixedProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-migrate-'))
+  const root = tmpDir('core-meta-migrate-')
   git(['init', '-q'], root)
   git(['config', 'user.email', 'code@test'], root)
   git(['config', 'user.name', 'code'], root)
@@ -87,7 +88,7 @@ test('plan: mixed repo → eligible, listing the tracked meta files', async () =
 })
 
 test('plan: no code git → no-git refusal', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-migrate-nogit-'))
+  const root = tmpDir('core-meta-migrate-nogit-')
   try {
     fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
     const plan = await planMetaMigration(root)
@@ -287,7 +288,7 @@ test('C1: after logical split the code repo IGNORES meta — status clean, add -
 // ── T-848 S4: the code repo's info/exclude write refuses links, keeps the mode ──
 
 test('T-848 S4: info/exclude planted as a link to a victim → victim byte-identical, migration still ok', async () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-victim-'))
+  const outside = tmpDir('mm-victim-')
   try {
     const victim = path.join(outside, 'precious')
     fs.writeFileSync(victim, 'precious\n')
@@ -304,7 +305,7 @@ test('T-848 S4: info/exclude planted as a link to a victim → victim byte-ident
 })
 
 test('T-848 S4: a link at .git/info (directory) is refused — nothing written through it', async () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-victim-'))
+  const outside = tmpDir('mm-victim-')
   try {
     fs.rmSync(path.join(projectDir, '.git', 'info'), { recursive: true, force: true })
     fs.symlinkSync(outside, path.join(projectDir, '.git', 'info'))

@@ -8,6 +8,7 @@ import os from 'os'
 import path from 'path'
 import { test, expect } from 'vitest'
 import { networkAlias } from './helpers/network-remote'
+import { tmpDir } from './helpers/tmp-dir'
 
 test('refuses the real home, writes a sandbox home', () => {
   const real = process.env.PRODUCTUNE_REAL_HOME || os.userInfo().homedir
@@ -17,7 +18,7 @@ test('refuses the real home, writes a sandbox home', () => {
   expect(() => networkAlias('/tmp/bare-x', os.userInfo().homedir)).toThrow(/real home/)
   expect(fs.existsSync(gc) ? fs.statSync(gc).mtimeMs : null).toBe(before)
 
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-netalias-'))
+  const home = tmpDir('prdt-netalias-')
   try {
     const url = networkAlias('/tmp/bare-x', home)
     expect(fs.readFileSync(path.join(home, '.gitconfig'), 'utf8')).toContain(url)

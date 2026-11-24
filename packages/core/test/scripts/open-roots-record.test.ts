@@ -5,10 +5,11 @@ import os from 'os'
 import { describe, test, expect } from 'vitest'
 // @ts-expect-error plain .mjs
 import { recordOpenRoot, openRootsPath } from '../../../viewer/lib/open-roots.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 describe('recordOpenRoot', () => {
   test('records the realpath once; refuses a non-project, a symlinked list', () => {
-    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'open-roots-')))
+    const base = fs.realpathSync(tmpDir('open-roots-'))
     try {
       const home = path.join(base, 'prdt')
       fs.mkdirSync(path.join(base, 'proj', '.prdt'), { recursive: true })

@@ -23,6 +23,11 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { casesFor, caseBytes } from '../fixtures/address-legality-cases'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const AUDIENCE_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-audience-inject.sh')
@@ -41,7 +46,7 @@ function hasJq(): boolean {
 
 /** Minimal ~/.prdt mirror with the REAL register bodies. */
 function makePrdtHome(opts: { register?: string; legacyMode?: string } = {}): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t586-'))
+  const home = tmpDir('prdt-t586-')
   const disc = path.join(home, 'discipline')
   fs.mkdirSync(path.join(disc, 'po', 'playbooks'), { recursive: true })
   fs.writeFileSync(path.join(home, 'doctrine.md'), '# doctrine\n')
@@ -55,7 +60,7 @@ function makePrdtHome(opts: { register?: string; legacyMode?: string } = {}): st
 }
 
 function runHook(script: string, prdtHome: string, agentType: string): string {
-  const event = { hook_event_name: 'SessionStart', agent_type: agentType, cwd: os.tmpdir() }
+  const event = { hook_event_name: 'SessionStart', agent_type: agentType, cwd: SCRATCH_CWD }
   return execFileSync('bash', [script], {
     input: JSON.stringify(event), encoding: 'utf8', env: { ...process.env, PRDT_HOME: prdtHome },
   })

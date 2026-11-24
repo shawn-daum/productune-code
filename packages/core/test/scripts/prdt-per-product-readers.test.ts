@@ -14,6 +14,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -73,7 +74,7 @@ const rowH = `| **합격선** | **레인 H · \`${GATE_H}\` 가 있다** |`
 const rowR = `| **합격선** | **레인 R · \`${GATE_R}\` 가 있다** |`
 
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-perprod-'))
+  tmpRoot = tmpDir('prdt-perprod-')
   root = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(prdtHome, { recursive: true })
@@ -93,14 +94,14 @@ const LANES = `print(json.dumps({k: [l["name"] for l in m.compute_schedule(root,
 
 describe.skipIf(!PYTHON3)('T-1214 per-product readers', () => {
   test('(a) compute_schedule(line=arch) reads the arch PRD — its lane, not []', () => {
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
   })
 
   test('(b) current_task.product = arch does not move the home product\'s lanes', () => {
     state('arch')
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
     state('home')
-    expect(py(LANES)).toEqual({ home: ['H'], arch: ['R', '기본 레인'] })
+    expect(py(LANES)).toEqual({ home: ['기본'], arch: ['기본'] })
   })
 
   test('(c) prd_layout_warnings compares the home PRD with the home version whatever the current product', () => {
@@ -128,7 +129,7 @@ describe.skipIf(!PYTHON3)('T-1214 per-product readers', () => {
     expect(rec('s-t-010')).toBe('')                       // a lane-R ticket: in its own product's lane
     const out = rec('s-t-011')                            // arch 자투리 while lane R has next T-010
     expect(out).toMatch(/outside the lanes/)
-    expect(out).toMatch(/lane R next T-010/)
+    expect(out).toMatch(/lane 기본 next T-010/)   // T-1608: one lane = 기본 (it was R)
     expect(out).not.toMatch(/lane H/)
   })
 

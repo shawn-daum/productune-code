@@ -22,6 +22,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -59,7 +60,7 @@ const projectPage = (n: string, t: string, b: string) => writePage(path.join(pro
 const machinePage = (n: string, t: string, b: string) => writePage(path.join(machineHome, 'wiki'), n, t, b)
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-wiki-refs-'))
+  sandbox = tmpDir('prdt-wiki-refs-')
   machineHome = path.join(sandbox, 'prdt-home')
   fs.mkdirSync(path.join(machineHome, 'wiki'), { recursive: true })
   proj = path.join(sandbox, 'proj')

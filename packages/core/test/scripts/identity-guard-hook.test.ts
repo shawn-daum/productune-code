@@ -35,6 +35,7 @@ import os from 'os'
 import path from 'path'
 import { beforeAll, describe, expect, test } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-identity-guard.sh')
 const HAS_JQ = spawnSync('jq', ['--version']).status === 0
@@ -47,7 +48,7 @@ const OTHER = 'someone.else@example.test'
 let sb: string, home: string, prdtHome: string, proj: string
 
 function sandbox(opts: { claudeEmail?: string; claudeName?: string; gitEmail?: string; gitName?: string }): string {
-  const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-home-')))
+  const h = fs.realpathSync(tmpDir('id-guard-home-'))
   if (opts.claudeEmail || opts.claudeName) {
     fs.writeFileSync(path.join(h, '.claude.json'), JSON.stringify({
       numStartups: 3,
@@ -63,7 +64,7 @@ function sandbox(opts: { claudeEmail?: string; claudeName?: string; gitEmail?: s
 }
 
 beforeAll(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-')))
+  sb = fs.realpathSync(tmpDir('id-guard-'))
   home = sandbox({ claudeEmail: EMAIL, claudeName: NAME, gitEmail: GIT_EMAIL, gitName: 'fixture' })
   prdtHome = path.join(sb, 'prdt')
   proj = path.join(sb, 'proj')
@@ -240,7 +241,7 @@ describe.skipIf(!HAS_JQ)('silence / fail-open', () => {
     expectAllow(event('Read', { file_path: path.join(proj, 'fetch.py') }))
   })
   test('no identity knowable (empty HOME) → silent', () => {
-    const empty = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-empty-')))
+    const empty = fs.realpathSync(tmpDir('id-guard-empty-'))
     expectAllow(bash(`curl -A "bot (${EMAIL})" https://x.test/`), empty)
   })
   test('identity from git config alone is enough', () => {
@@ -362,7 +363,7 @@ describe.skipIf(!HAS_JQ)('d-T976-fix — WebFetch / WebSearch decoded forms', ()
 
 describe.skipIf(!HAS_JQ)('d-T976-fix — identity read via a real JSON parser', () => {
   test('a nested object before emailAddress cannot hide it', () => {
-    const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-nested-')))
+    const h = fs.realpathSync(tmpDir('id-guard-nested-'))
     fs.writeFileSync(path.join(h, '.claude.json'), JSON.stringify({
       oauthAccount: { ccOnboardingFlags: { a: { b: 1 } }, accountUuid: 'u', emailAddress: EMAIL },
     }))
@@ -375,7 +376,7 @@ describe.skipIf(!HAS_JQ)('d-T976-fix — identity read via a real JSON parser', 
     expectAllow(bash(`curl -A "bot (${OTHER})" https://x.test/`), h)
   })
   test('a corrupt .claude.json and no git identity → silent allow, nothing on stderr', () => {
-    const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-corrupt-')))
+    const h = fs.realpathSync(tmpDir('id-guard-corrupt-'))
     fs.writeFileSync(path.join(h, '.claude.json'), '{not json')
     expectAllow(bash(`curl -A "bot (${EMAIL})" https://x.test/`), h)
   })
@@ -383,7 +384,7 @@ describe.skipIf(!HAS_JQ)('d-T976-fix — identity read via a real JSON parser', 
 
 describe.skipIf(!HAS_JQ)('d-T976-fix2 — the identity is read lazily, only for an outbound call', () => {
   function runShimmed(payload: unknown): string[] {
-    const shim = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'id-guard-shim-')))
+    const shim = fs.realpathSync(tmpDir('id-guard-shim-'))
     const log = path.join(shim, 'calls.log')
     for (const tool of ['git', 'jq']) {
       const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim()

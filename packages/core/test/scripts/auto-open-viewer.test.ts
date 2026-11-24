@@ -16,6 +16,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-auto-open.sh')
@@ -31,7 +32,7 @@ function hasJq(): boolean {
  *  LaunchServices plist maps public.html to that handler, so the warm-handler
  *  rule (T-571) lets a light open through. */
 function sandbox() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t746-'))
+  const dir = tmpDir('prdt-t746-')
   const bin = path.join(dir, 'bin')
   fs.mkdirSync(bin)
   const log = path.join(dir, 'open.log')
@@ -311,12 +312,12 @@ print(json.dumps(m.viewer_anchor(m.Path(${JSON.stringify(root)}), ${JSON.stringi
 `
     return JSON.parse(execFileSync('python3', ['-c', script], {
       encoding: 'utf-8', cwd: root,
-      env: { ...process.env, HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t785-6-home-')), PRDT_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t785-6-prdthome-')) },
+      env: { ...process.env, HOME: tmpDir('prdt-t785-6-home-'), PRDT_HOME: tmpDir('prdt-t785-6-prdthome-') },
     }))
   }
 
   test.skipIf(!PRDT_CLI_EXISTS)('an artifact registered in manifest.json gets its path as anchor', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t785-6-'))
+    const dir = tmpDir('prdt-t785-6-')
     const root = project(dir)
     const rel = 'docs/artifacts/v1.0/notes.md'
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
@@ -327,7 +328,7 @@ print(json.dumps(m.viewer_anchor(m.Path(${JSON.stringify(root)}), ${JSON.stringi
   })
 
   test.skipIf(!PRDT_CLI_EXISTS)('an artifact NOT (yet) in manifest.json has no anchor — caller falls back to the file itself', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t785-6-'))
+    const dir = tmpDir('prdt-t785-6-')
     const root = project(dir)
     const rel = 'docs/artifacts/v1.0/fresh.md'
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
@@ -337,7 +338,7 @@ print(json.dumps(m.viewer_anchor(m.Path(${JSON.stringify(root)}), ${JSON.stringi
   })
 
   test.skipIf(!PRDT_CLI_EXISTS)('no manifest.json at all (never synced) → still no anchor, not a crash', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t785-6-'))
+    const dir = tmpDir('prdt-t785-6-')
     const root = project(dir)
     const rel = 'docs/artifacts/v1.0/fresh.md'
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })

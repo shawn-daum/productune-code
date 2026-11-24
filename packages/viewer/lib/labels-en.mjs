@@ -29,6 +29,7 @@ const ENV = {
   copied: 'Path copied',
   sampleKeys: (n) => `sample · ${n} keys`,
   sampleNote: 'Sample files are not counted as set or unset.',
+  prodFile: 'Production file · not opened',
   homeNone: 'No env file in the code folder.',
   machineScope: 'Machine scope',
   machineNoKey: 'No keys',
@@ -65,13 +66,14 @@ const HOME = {
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
   early: { head: 'Early deploy', pending: 'Not deployed', shipped: (at) => (at ? `Deployed ${at}` : 'Deployed'), measuring: (t) => `Measuring ${t} acceptance`, depsLabel: (done, total) => `Prerequisites ${done}/${total} done`, done: 'done', open: 'open' },
-  laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
-  laneNo: (n) => `Lane ${n}`,
+  laneNo: (n) => `레인${n}`,
   laneEnd: 'Done ✓',
+  unassigned: (n) => `unassigned ${n}`, // T-1608: same words as the statusline `lane.unassigned`
+  unassignedHint: 'Put each in a lane record or the 자투리 record',
   jatturi: '자투리', // the lane name prdt_lanes.LANE_BESTEFFORT_NAME gives it (data, not translated)
   jatturiNote: 'Tickets that do not block the gate',
-  defaultNote: (done, total, open) => `기본 레인 ${done}/${total} · ${open} open ticket(s) in no lane record`,
   scopeSub: (n) => `${n} PRD items this version`,
   waitDec: 'Waiting for my decision',
   waitDecEmpty: 'No decision is waiting.',
@@ -81,7 +83,7 @@ const HOME = {
   // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: 'No open tickets.',
   depSub: (lanes, bundles) => (lanes > 0 ? `${lanes} ${lanes === 1 ? 'lane' : 'lanes'} · ${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits` : `${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits`),
-  depLane: (n) => `Lane ${n}`,
+  depLane: (n) => `레인${n}`,
   depAria: 'Lane and bundle order, and waits',
   depLegCp: 'Critical path',
   depLegOrder: 'Bundle order inside one lane',
@@ -265,7 +267,7 @@ const IDLE = {
   prdDetail: (lastClosed) => `${lastClosed ? `The finished ${lastClosed} is in the list on the left. ` : ''}An in-progress section appears once a new version starts.`,
   prdSideLabel: 'No section in progress',
   lastHead: (version) => `Finished version ${version} · progress at completion`,
-  lastLane: (name) => `Lane ${name}`,
+  lastLane: (name) => name, // T-1608: a lane name is data (기본 · 레인N · 자투리), not prefixed
   lastGatePass: 'Gate passed',
   lastGateOpen: 'Gate not passed',
   lastDetail: (backlog) => `${backlog > 0 ? `${backlog} backlog ticket${backlog === 1 ? ' is' : 's are'} waiting. ` : ''}Once a new version starts, this screen shows that version's progress.`,
@@ -365,8 +367,20 @@ const LINKS = {
   menuSuffix: ' menu',
 }
 
+const ARCHIVE = {
+  title: 'Past versions',
+  hint: 'version · summary · ship date',
+  noSection: 'no PRD section',
+  noSummary: 'no summary recorded',
+  noDate: 'no ship date recorded',
+  done: 'done',
+  unit: '',
+  fromReleases: 'RELEASES.md date',
+  fromTag: (v) => `date git tag ${v} was made`,
+}
+
 export default {
   STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
   GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
 }

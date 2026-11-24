@@ -9,6 +9,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { beforeEach, describe, expect, test } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-return-check.sh')
 const PY = spawnSync('python3', ['--version']).status === 0
@@ -16,7 +17,7 @@ const PY = spawnSync('python3', ['--version']).status === 0
 let sb: string, root: string, inbox: string, parent: string
 
 function mk(legacy = false): void {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-inbox-')))
+  sb = fs.realpathSync(tmpDir('rc-inbox-'))
   root = path.join(sb, 'proj')
   const wiki = legacy ? path.join(root, 'docs', 'wiki') : path.join(root, 'docs', '_shared', 'wiki')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })

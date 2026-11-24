@@ -23,6 +23,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -85,7 +86,7 @@ const GAP = /release-notes: tag\(s\) .* cut with no matching/
 const gapLine = (out: string) => out.split('\n').find((l) => GAP.test(l)) as string
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-releases-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-doctor-releases-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
 })
 

@@ -12,7 +12,7 @@
 # into the session transcript. contracts.md §Secrets bars any credential
 # VALUE, in any environment, `.env.local` included — the actual gap was that
 # there was no VALUE-FREE way to check "is the key set" until T-677 S1 landed
-# `prdt env check <file> [KEY]` (packages/core/scripts/prdt `cmd_env`, exit
+# `prdt env check <.env.dev|.env.local|.env> [KEY]` (packages/core/scripts/prdt `cmd_env`, exit
 # 0/1/2/3, never a character of the value). This hook is the enforcement half:
 # deny the print, name the probe.
 #
@@ -326,7 +326,7 @@ case "$TOOL_NAME" in
   *) exit 0 ;;
 esac
 
-DENY_MSG='[prdt secret guard] Denied: this call would print the contents of a credential file (.env / .env.* / *.pem / *.key / credentials.json / *.p12) onto the screen and into the session record (T-677). Check a key without seeing it: `prdt env check <file> [KEY]` — presence and length only. Load it for a command: `set -a; . <file>; set +a; <cmd>`. Writing, ls/stat/test -f, grep -q/-l/-c are never denied.'
+DENY_MSG='[prdt secret guard] Denied: this call would print the contents of a credential file (.env / .env.* / *.pem / *.key / credentials.json / *.p12) onto the screen and into the session record (T-677). Check a key without seeing it: `prdt env check <.env.dev|.env.local|.env> [KEY]` (name, not path) — presence and length only; machine store ~/.prdt/env/.env: `prdt env ls`. Load it for a command: `set -a; . <file>; set +a; <cmd>`. Writing, ls/stat/test -f, grep -q/-l/-c are never denied.'
 
 deny_and_exit() {
   jq -n --arg m "$DENY_MSG" \
@@ -1094,10 +1094,10 @@ sub judge_command {
       }
     }
 
-    # probe self-exemption (S2b): `prdt env check <file> [KEY]` (or a full
+    # probe self-exemption (S2b): `prdt env check <.env.dev|.env.local|.env> [KEY]` (or a full
     # path to `prdt`, basename-matched like everywhere else) is the value-free
     # replacement this whole hook points to in its own deny text — its own
-    # arguments (a target file, a bare KEY name) must never be judged. Not
+    # arguments (a fixed file name, a bare KEY name) must never be judged. Not
     # strictly load-bearing today (`prdt` is in neither command set) but kept
     # explicit, matching the ticket design, and future-proof against either
     # set ever growing to include a colliding name.

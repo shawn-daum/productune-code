@@ -45,29 +45,35 @@ describe('T-1415: scope block, one line per lane', () => {
   const root = project()
   const data = collectAll(root)
   const html = page(data)
+  it('T-1608: T-4 (open, in no lane) is the 레인 미배정 warning with a ticket button; the done T-6 is not named', () => {
+    const w = /<p class="e-note e-warn" data-lane-unassigned>([^]*?)<\/p>/.exec(html)?.[1] ?? ''
+    expect(w).toContain('레인 미배정 1')
+    expect(w).toContain('data-detail-kind="ticket" data-detail-id="T-4"')
+    expect(w).not.toContain('T-6')
+  })
   const scope = /<div class="sc-e">[\s\S]*?<\/div><\/div><\/div>/.exec(html)![0]
   const rows = [...scope.matchAll(/<div class="e-row"><span class="e-lab" title="([^"]*)">[^<]*<\/span><span class="e-sq">(.*?)<\/span><span class="mono e-n">(\d+\/\d+)<\/span><\/div>/g)].map((m) => ({ name: m[1], sq: [...m[2].matchAll(/data-detail-id="([^"]+)"/g)].map((x) => x[1]), n: m[3] }))
 
   it('collectLanes returns the prdt_lanes computation (no second copy)', () => {
     const lanes = collectLanes(root)
-    expect(lanes.map((l) => [l.name, l.linked, l.tickets])).toEqual([['A', true, ['T-1', 'T-2']], ['B', true, ['T-3', 'T-5']], ['기본 레인', true, ['T-4', 'T-6']]])
+    expect(lanes.map((l) => [l.name, l.linked, l.tickets])).toEqual([['레인1', true, ['T-1', 'T-2']], ['레인2', true, ['T-3', 'T-5']]]) // T-1608: 레인N by place; T-4 (open, in no lane) is 레인 미배정, T-6 (done) in none
   })
 
   it('one line per lane, in lane order, with the lane\'s own n/m (= prdt schedule lane numbers)', () => {
     const lanes = collectLanes(root)
     expect(rows.map((r) => r.name)).toEqual(lanes.map((l) => l.name))
     expect(rows.map((r) => r.n)).toEqual(lanes.map((l) => `${l.done}/${l.total}`))
-    expect(rows.map((r) => r.n)).toEqual(['1/2', '0/2', '1/2'])
+    expect(rows.map((r) => r.n)).toEqual(['1/2', '0/2'])
   })
 
   it('squares are the lane\'s tickets, done first; every square is a ticket button', () => {
-    expect(rows.map((r) => r.sq)).toEqual([['T-1', 'T-2'], ['T-3', 'T-5'], ['T-6', 'T-4']])
+    expect(rows.map((r) => r.sq)).toEqual([['T-1', 'T-2'], ['T-3', 'T-5']])
     expect(scope).toMatch(/<span class="stage-sq sc-btn sq-done" data-detail-kind="ticket" data-detail-id="T-1" role="button" tabindex="0"/)
   })
 
   it('no item rows, no out-of-item row, no notes, no second number per line', () => {
     for (const gone of ['첫째 항목의 아주 긴 이름', 'PRD 항목 밖 티켓', '결정 ', '레인 숫자 =', '항목별 숫자', '레인에 묶이지 않은 항목', 'sc-grp', 'sc-why', 'sc-sep']) expect(scope).not.toContain(gone)
-    expect([...scope.matchAll(/class="mono e-n"/g)]).toHaveLength(3)
+    expect([...scope.matchAll(/class="mono e-n"/g)]).toHaveLength(2)
   })
 
   it('only the lane line is loud: lane name bold primary; block title small and quiet; names never clipped', () => {

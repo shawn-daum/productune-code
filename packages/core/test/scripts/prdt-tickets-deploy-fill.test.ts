@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
@@ -21,7 +22,7 @@ const git = (cwd: string, args: string[]) => {
   if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
   return r.stdout.trim()
 }
-function tmp(prefix: string) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))) }
+function tmp(prefix: string) { return fs.realpathSync(tmpDir(prefix)) }
 
 // Legacy code layout (the project root is the code repo). Tickets and .prdt are git-ignored.
 // main: base, tag v1.1. dev: 4 non-merge commits after v1.1 — T-005 (filed in v1.2), T-077 (an ops

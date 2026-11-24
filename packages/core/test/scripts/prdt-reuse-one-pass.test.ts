@@ -13,6 +13,7 @@ import path from 'path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { prdtSource } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE, 'scripts')
@@ -39,7 +40,7 @@ const ticket = (id: string, fm: Record<string, string> = {}) =>
     ...(fm.deps ? [`deps: ${fm.deps}`] : []), 'created: 2026-09-28', '---', '', '## problem', '', 'x', '',
     '## acceptance', '', '- x', ''].join('\n')
 
-beforeAll(() => { sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'reuse-1526-'))); fs.mkdirSync(path.join(sb, 'home')) })
+beforeAll(() => { sb = fs.realpathSync(tmpDir('reuse-1526-')); fs.mkdirSync(path.join(sb, 'home')) })
 afterAll(() => fs.rmSync(sb, { recursive: true, force: true }))
 
 test('R1: no second writer of the prior-tickets record', () => {

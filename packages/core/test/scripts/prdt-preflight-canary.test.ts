@@ -25,6 +25,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -126,7 +127,7 @@ function latchFile(model: string, session = 'sess-aaaaaaaa'): string {
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-preflight-'))
+  sandbox = tmpDir('prdt-preflight-')
   prdtHome = path.join(sandbox, 'prdt-home')
   shim = path.join(sandbox, 'fake-claude')
   fs.writeFileSync(shim, SHIM, { mode: 0o755 })

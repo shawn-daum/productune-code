@@ -30,6 +30,11 @@ import path from 'path'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { pin, pinAbsent } from '../helpers/pin'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const DISC = path.join(CORE_ROOT, 'discipline')
@@ -351,7 +356,7 @@ const READY = hasBin('jq', ['--version']) && hasBin('python3', ['--version'])
 describe.skipIf(!READY)('delivery — the hook plan of THIS tree', () => {
   // Same shape as session-start-parts.test.ts: a temp home carrying this repo's
   // discipline tree, so the plan describes the split being shipped, not the mirror.
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t586-home-'))
+  const home = tmpDir('prdt-t586-home-')
   fs.cpSync(DISC, path.join(home, 'discipline'), { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   const plan = (persona: string) => JSON.parse(execFileSync('bash', [SESSION_HOOK, '--plan', persona], {
@@ -360,7 +365,7 @@ describe.skipIf(!READY)('delivery — the hook plan of THIS tree', () => {
 
   test('part 1 names the annexes as load-on-demand next to playbook bodies', () => {
     const out = execFileSync('bash', [SESSION_HOOK, '--part', '1'], {
-      input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: os.tmpdir() }),
+      input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'prdt-developer', cwd: SCRATCH_CWD }),
       encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
     })
     expect(JSON.parse(out).hookSpecificOutput.additionalContext).toContain('Playbook `<persona>/playbooks/<name>.md` · `contracts/*.md` annex: Read the absolute path under')

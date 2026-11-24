@@ -11,18 +11,19 @@
  */
 
 import path from 'path'
-import { prdtSource } from '../helpers/copy-prdt'
+import { copyPrdtParts } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const T = 120_000
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 function put(root: string, rel: string, body: string) {
@@ -189,8 +190,12 @@ describe('installed_prdt_version reads a checkout root only from packages/core/s
     const src = fs.readFileSync(PRDT_CLI, 'utf8')
     put(repo, 'a/b/c/prdt', src)
     put(repo, 'packages/core/scripts/prdt', src)
-    put(repo, 'a/b/c/prdt_cli.py', prdtSource(PRDT_CLI))
-    put(repo, 'packages/core/scripts/prdt_cli.py', prdtSource(PRDT_CLI))
+    // the body itself + its per-command parts beside it (T-1585) — what install.sh puts in ~/.prdt/bin
+    const cliBody = fs.readFileSync(path.join(path.dirname(PRDT_CLI), 'prdt_cli.py'), 'utf8')
+    put(repo, 'a/b/c/prdt_cli.py', cliBody)
+    put(repo, 'packages/core/scripts/prdt_cli.py', cliBody)
+    copyPrdtParts(path.dirname(PRDT_CLI), path.join(repo, 'a/b/c'))
+    copyPrdtParts(path.dirname(PRDT_CLI), path.join(repo, 'packages/core/scripts'))
     const lanes = fs.readFileSync(path.join(path.dirname(PRDT_CLI), 'prdt_lanes.py'), 'utf8')
     put(repo, 'a/b/c/prdt_lanes.py', lanes)
     put(repo, 'packages/core/scripts/prdt_lanes.py', lanes)

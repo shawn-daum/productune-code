@@ -16,9 +16,10 @@ import fs from 'fs'
 import os from 'os'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { getAudienceMode, setAudienceMode, DEFAULT_AUDIENCE_MODE } from '../../src/settings/audience-mode'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let home: string
-beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'audience-mode-')) })
+beforeEach(() => { home = tmpDir('audience-mode-') })
 afterEach(() => { fs.rmSync(home, { recursive: true, force: true }) })
 
 const registerFile = () => path.join(home, '.prdt', 'register')

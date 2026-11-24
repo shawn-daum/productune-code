@@ -6,13 +6,14 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { test, expect, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const viewerLib = path.resolve(__dirname, '../../../viewer/lib')
 let home: string
 let saved: string | undefined
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-viewer-lang-'))
+  home = tmpDir('prdt-viewer-lang-')
   saved = process.env.PRDT_HOME
   process.env.PRDT_HOME = home
 })

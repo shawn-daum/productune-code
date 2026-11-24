@@ -13,6 +13,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { buildHomeGraph, waitLists, ticketBodyWaitsOnOptions } from '../../../viewer/lib/home-graph.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -65,7 +66,7 @@ function writeTicket(id: string, o: { type?: string; assignee?: string; options?
 }
 
 beforeEach(() => {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-wt-options-'))
+  tmpRoot = tmpDir('prdt-wt-options-')
   projectDir = path.join(tmpRoot, 'proj')
   prdtHome = path.join(tmpRoot, 'home')
   fs.mkdirSync(projectDir, { recursive: true })
@@ -244,7 +245,7 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
     expect(l.blockers).toEqual([{ id: 'T-001', kind: 'request' }])
     const out = run(['schedule']).out
     expect(out).not.toMatch(/next T-001/)
-    expect(out).toMatch(/lane A 0\/2 \| working 0 \| blocker T-001 \(request\)/)
+    expect(out).toMatch(/^기본 0\/2 \| working 0 \| blocker T-001 \(request\)/m)
   })
 
   test('the same ticket answered inside options is lane-ready again; assignee:user keeps its blocker', () => {

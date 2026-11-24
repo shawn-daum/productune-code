@@ -14,6 +14,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SESSION_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-session-start.sh')
@@ -27,7 +28,7 @@ function hasBin(bin: string, args: string[]): boolean {
 const READY = hasBin('jq', ['--version']) && hasBin('python3', ['--version'])
 
 function realHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-home-'))
+  const home = tmpDir('prdt-t1105-home-')
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   return home
@@ -35,7 +36,7 @@ function realHome(): string {
 
 /** A bare project: `.prdt/` marker + config, the named docs entries (file = `name:`-suffixed). */
 function project(entries: string[], opts: { slug?: string } = {}): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-proj-'))
+  const root = tmpDir('prdt-t1105-proj-')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), '{"stage":"define","version":"v1.14"}\n')
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: opts.slug ?? 'proj' }) + '\n')
@@ -118,7 +119,7 @@ describe.skipIf(!READY)('layout proposal on PO session start', () => {
   })
 
   test('a CLI that predates the flag (or is absent) leaves the session start silent, not broken', () => {
-    const stub = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-stub-')), 'prdt')
+    const stub = path.join(tmpDir('prdt-t1105-stub-'), 'prdt')
     fs.writeFileSync(stub, '#!/bin/sh\necho "usage: prdt" >&2\nexit 2\n', { mode: 0o755 })
     const ctx = runHook(project(OLD), { env: { PRDT_BIN: stub } })
     expect(ctx).toContain('prdt discipline')
@@ -280,7 +281,7 @@ describe.skipIf(!READY || !hasBin('git', ['--version']))('killed --apply: the in
 
   test('a link planted at the marker path is read as the marker, never followed', () => {
     const root = project(['_shared/wiki/a.md', 'proj/tickets/v1/T-1.md'])
-    const bait = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-bait-')), 'x')
+    const bait = path.join(tmpDir('prdt-t1105-bait-'), 'x')
     fs.writeFileSync(bait, '{"count": 99}')
     fs.symlinkSync(bait, path.join(root, MARKER_REL))
     const ctx = runHook(root)
@@ -291,8 +292,8 @@ describe.skipIf(!READY || !hasBin('git', ['--version']))('killed --apply: the in
 
   /** A bare `prdt init` project, then a real --apply killed by the given hook. */
   function killedFromBareInit(kill: string): string {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-khome-'))
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1105-bare-'))
+    const home = tmpDir('prdt-t1105-khome-')
+    const root = tmpDir('prdt-t1105-bare-')
     fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
     const env = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), PRDT_LANG: 'en', NO_COLOR: '1' }
     execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], { cwd: root, env, stdio: 'pipe' })

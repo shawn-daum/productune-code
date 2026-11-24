@@ -172,6 +172,15 @@ case "$EVENT_JSON" in
 esac
 [ "${PRDT_QUESTION_CHECK:-on}" != "off" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
+# T-1445: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or the source
+# checkout one level up from hooks/). Empty when absent: the judge-answer cache is
+# then not written (never a raw fallback).
+PRDT_SAFE_DIR=""
+_hd="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)"
+for _d in "$_hd/../bin" "$_hd/.."; do
+  [ -f "$_d/prdt_safe_fs.py" ] && { PRDT_SAFE_DIR="$(cd -P -- "$_d" 2>/dev/null && pwd -P)"; break; }
+done
+export PRDT_SAFE_DIR
 printf '%s' "$EVENT_JSON" | python3 -I -c "$(sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d')"
 exit 0
 # The heredoc below is never executed (`exit 0` above): it only keeps the python
@@ -665,11 +674,36 @@ def judge_log(msg):
         pass
 
 
+# T-1451: secret-shaped strings are masked before the text leaves for the judge. The rules
+# are those of redact() in prdt-cloud-condense.mjs / prdt-cloud-test.sh (same order, same
+# masks), per line — a mask never adds or removes a newline, so the judge's line numbers
+# stay the reply's — plus a private-key header. Masked, never dropped.
+SECRET_MASKS = [
+    (re.compile(r"(://)[^/@\s]*@"), r"\1***@"),
+    (re.compile(r"(gh[opusr]_|github_pat_|glpat-)[A-Za-z0-9_]+"), r"\1***"),
+    (re.compile(r"(sk-ant-)[A-Za-z0-9_-]+"), r"\1***"),
+    (re.compile(r"(^|[^A-Za-z0-9_-])(sk-)[A-Za-z0-9_-]{8,}"), r"\1\2***"),
+    (re.compile(r"(AKIA)[0-9A-Z]{16}"), r"\1***"),
+    (re.compile(r"(xox[abpr]-)[A-Za-z0-9-]+"), r"\1***"),
+    (re.compile(r"(npm_)[A-Za-z0-9]{20,}"), r"\1***"),
+    (re.compile(r"([Aa]uthorization|AUTHORIZATION)([:=][ \t]*)[^\n]*"), r"\1\2***"),
+    (re.compile(r"([Bb]earer|[Bb]asic)[ \t]+[A-Za-z0-9._~+/=-]+"), r"\1 ***"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "-----BEGIN ***-----"),
+]
+
+
+def mask_secrets(text):
+    for rx, rep in SECRET_MASKS:
+        text = rx.sub(rep, text)
+    return text
+
+
 def judge_input(lines, briefs=None):
     """The reply as `N| text` lines; past JUDGE_HEAD_CHARS + JUDGE_TAIL_CHARS the
     middle is left out (one `…` line), every kept line keeps its own number.
-    T-1470: `briefs` ({id: (question, answer)}) follow the reply, unnumbered."""
-    return reply_input(lines) + decisions_input(briefs)
+    T-1470: `briefs` ({id: (question, answer)}) follow the reply, unnumbered.
+    T-1451: the whole text is secret-masked (mask_secrets)."""
+    return mask_secrets(reply_input(lines) + decisions_input(briefs))
 
 
 def decisions_input(briefs):
@@ -732,6 +766,64 @@ def _judge_once(cmd, env, text, timeout, cwd):
     return (nums, reasks), None, r.returncode
 
 
+JUDGE_CACHE_TTL_S = 86400
+
+
+JUDGE_CACHE_PARTS = ("run", "question-check", "judged")
+
+
+def _judge_cache_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def _judge_cache_dir():
+    return os.path.join(_judge_cache_home(), *JUDGE_CACHE_PARTS)
+
+
+def judge_cache_get(key):
+    """(nums, reasks) a judge call answered for this exact input within a day, else None."""
+    p = os.path.join(_judge_cache_dir(), key + ".json")
+    try:
+        if JUDGE_CACHE_TTL_S < time.time() - os.stat(p).st_mtime:
+            return None
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        nums = [n for n in d["nums"] if isinstance(n, int)]
+        reasks = [(n, k) for n, k in d["reasks"] if isinstance(n, int) and isinstance(k, str)]
+        return nums, reasks
+    except Exception:
+        return None
+
+
+def judge_cache_put(key, nums, reasks):
+    """Keep a successful answer through prdt_safe_fs (link-refusing walk, atomic
+    replace); drop cached answers older than the TTL. prdt_safe_fs absent -> no
+    cache write, never a raw fallback. Never raises."""
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return
+    try:
+        if sd not in sys.path:
+            sys.path.append(sd)
+        import prdt_safe_fs
+        dfd = prdt_safe_fs.open_dir(_judge_cache_home(), JUDGE_CACHE_PARTS, create=True, mode=0o700)
+        try:
+            now = time.time()
+            for name in os.listdir(dfd):
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if JUDGE_CACHE_TTL_S < now - st.st_mtime:
+                        os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+            data = json.dumps({"nums": list(nums), "reasks": [list(r) for r in reasks]})
+            prdt_safe_fs.write_atomic(dfd, key + ".json", data, 0o600)
+        finally:
+            os.close(dfd)
+    except Exception:
+        pass
+
+
 def judge_asks(lines, briefs=None):
     """(0-based indexes of the lines the model judges asks, [(0-based line, id)]
     of the asks it judges re-asks of a decision in `briefs`); None when the
@@ -751,6 +843,17 @@ def judge_asks(lines, briefs=None):
     text = judge_input(lines, briefs)
     t0 = time.monotonic()
     ms = lambda: int((time.monotonic() - t0) * 1000)
+    # T-1445 B1: the same numbered text + records + prompt got the same answer — a draft
+    # checked on PostToolUse and then sent unchanged is not judged again at Stop.
+    ckey = hashlib.sha256("\0".join((JUDGE_MODEL, JUDGE_SYSTEM_PROMPT, JUDGE_SCHEMA, text)).encode("utf-8")).hexdigest()[:32]
+    hit = judge_cache_get(ckey)
+    if hit is not None:
+        nums, reasks = hit
+        idx = sorted({n - 1 for n in nums if 1 <= n <= len(lines)})
+        briefs = briefs or {}
+        re_idx = sorted({(n - 1, k) for n, k in reasks if 1 <= n <= len(lines) and k in briefs})
+        judge_log("judge=cache asks=%d ms=%d" % (len(idx), ms()))
+        return idx, re_idx
     try:
         cwd = tempfile.mkdtemp(prefix="prdt-qc-judge-")
     except OSError as e:
@@ -771,6 +874,7 @@ def judge_asks(lines, briefs=None):
         judge_log("judge=fail reason=%s exit=%s tries=%d ms=%d" % (why, rc, tries, ms()))
         return None
     nums, reasks = got
+    judge_cache_put(ckey, nums, reasks)
     idx = sorted({n - 1 for n in nums if 1 <= n <= len(lines)})
     briefs = briefs or {}
     re_idx = sorted({(n - 1, k) for n, k in reasks if 1 <= n <= len(lines) and k in briefs})
@@ -1114,6 +1218,21 @@ def turn_key(ev):
     return None
 
 
+def prune_turn_files(d, keep_s=30 * 86400):
+    """T-1445 B3: drop per-session turn records not touched for 30 days (the inbox-seen rule). Never raises."""
+    try:
+        now = time.time()
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            try:
+                if os.path.isfile(fp) and keep_s < now - os.stat(fp).st_mtime:
+                    os.unlink(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def unreported(ev, keys):
     """T-1389: the keys not yet reported this turn, recorded as reported now.
     No turn known → every key (nothing to dedupe against)."""
@@ -1139,6 +1258,7 @@ def unreported(ev, keys):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"turn": turn, "sent": sent + new}, f)
             os.replace(tmp, p)
+            prune_turn_files(d)
         except OSError:
             pass
     return new

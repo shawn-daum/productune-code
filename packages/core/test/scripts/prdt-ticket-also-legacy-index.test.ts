@@ -9,6 +9,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, beforeAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 let home: string, legacy: string, product: string
@@ -31,7 +32,7 @@ function proj(name: string) {
 }
 
 beforeAll(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'also-'))
+  home = tmpDir('also-')
   legacy = proj('legacy')
   for (const [v, id] of [['v1.14', 'T-1'], ['v1.15', 'T-2'], ['backlog', 'T-3']]) tk(path.join(legacy, 'docs/tickets', v, `${id}.md`), id)
   product = proj('product')

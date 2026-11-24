@@ -23,12 +23,13 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 const DISPATCH_MD = `---
@@ -225,7 +226,7 @@ describe('T-1555 round 2: a moment file the registry reads with errors makes no 
     const home = makeHome({ 'dispatch.md': broken, 'rule-text.md': RULE_MD.replace('hook: prdt-user-prompt.sh · prdt-dispatch-gate.sh\n', '') })
     const proj = makeProject({ 'docs/productune/tickets/v1.17/T-9002.md':
       ['---', 'id: T-9002', 'slug: rt-broken', 'type: design', 'status: open', 'feature: discipline', '---', '', '## problem', '', '- x', ''].join('\n') })
-    const h = hso(run(home, { cwd: proj, sid: 's-r2', model: 'haiku', risk: ['x'] }))
+    const h = hso(run(home, { cwd: proj, sid: 's-r2', model: 'haiku', risk: ['x'], slug: 'rt-broken' }))
     expect(h.permissionDecision).toBeUndefined()
     expect(h.updatedInput).toBeUndefined()
     expect(fs.existsSync(path.join(home, 'run', 'moments', 's-r2', 'dispatch'))).toBe(false)

@@ -33,6 +33,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -58,7 +59,7 @@ function structureLines(payload: string): string[] {
 // ---- sandbox: a PRDT_HOME mirror + a project with a pending briefing flag ----
 
 function makePrdtHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t470-home-'))
+  const home = tmpDir('prdt-t470-home-')
   fs.writeFileSync(path.join(home, 'doctrine.md'), '# doctrine\n- ship small\n')
   fs.mkdirSync(path.join(home, 'discipline'), { recursive: true })
   fs.writeFileSync(path.join(home, 'discipline', 'contracts.md'), '# contracts\n## Overrides\n- the floor is absolute\n')
@@ -76,7 +77,7 @@ function makeProject(record?: string): string {
   // realpath (T-493): every resolver now resolves symlinks before walking, and macOS
   // $TMPDIR is one (/var/… → /private/var/…), so a fixture path that gets compared
   // against a hook's rendered path must be the physical path.
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t470-proj-')))
+  const root = fs.realpathSync(tmpDir('prdt-t470-proj-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(
     path.join(root, '.prdt', 'po-state.json'),
@@ -343,7 +344,7 @@ describe('the defense never fails OPEN at this call site either', () => {
   // old and the new answer keep the untrusted record out; the new one additionally
   // refuses to let a persona proceed believing it has its discipline.
   test.skipIf(!hasJq())('python3 missing → nothing is delivered and the session is told so, record never spliced raw', () => {
-    const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t470-nopy-'))
+    const stub = tmpDir('prdt-t470-nopy-')
     for (const bin of ['cat', 'dirname', 'rm', 'jq', 'awk']) {
       const real = execFileSync('command', ['-v', bin], { encoding: 'utf8', shell: '/bin/bash' }).trim()
       fs.symlinkSync(real, path.join(stub, bin))

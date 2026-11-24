@@ -10,11 +10,12 @@ import os from 'os'
 import path from 'path'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import { tempTrustKeys, newTempTrustKeys } from '../../../scripts/vitest-claude-trust-verdict'
+import { tmpDir } from './helpers/tmp-dir'
 
 let dir: string
 let file: string
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 't846-'))
+  dir = tmpDir('t846-')
   file = path.join(dir, 'claude.json')
 })
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }))

@@ -11,6 +11,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const VIEWER_CLI = path.resolve(__dirname, '..', '..', '..', 'viewer', 'cli.mjs')
 const HAS_DEPS = fs.existsSync(path.resolve(__dirname, '..', '..', '..', 'viewer', 'node_modules'))
@@ -21,7 +22,7 @@ function write(root: string, rel: string, text: string) {
 }
 
 function render(machineEnv: string | null): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1227-'))
+  const dir = tmpDir('prdt-t1227-')
   const root = path.join(dir, 'proj')
   write(root, '.prdt/config.json', JSON.stringify({ slug: 'ntfpm', code: { dir: 'code' }, products: [{ name: 'sidekick', code: { dir: 'archive-code' } }] }))
   write(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'ship', version: 'v2.2', current_task: null, products: { sidekick: { stage: 'idle', version: 'v1.1' } } }))

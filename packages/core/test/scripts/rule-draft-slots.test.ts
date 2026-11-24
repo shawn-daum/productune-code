@@ -20,6 +20,7 @@ import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -33,7 +34,7 @@ let hookPath: string
 let transcripts: string
 
 beforeAll(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1493-'))
+  sandbox = tmpDir('prdt-t1493-')
   home = path.join(sandbox, 'home')
   prdtHome = path.join(home, '.prdt')
   for (const d of ['bin', 'hooks', 'discipline']) fs.mkdirSync(path.join(prdtHome, d), { recursive: true })

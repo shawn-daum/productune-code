@@ -20,6 +20,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -60,21 +61,21 @@ m.atomic_write_text(${JSON.stringify(target)}, "echo hi\\n", mode=${mode})
 
 describe.skipIf(!PYTHON3)('atomic_write_text mode vs. umask (T-715 ②)', () => {
   test('an explicit mode=0o755 (executable hook shape) lands exactly 0o755 under umask 0o077', () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-atomic-mode-'))
+    dir = tmpDir('prdt-atomic-mode-')
     const target = path.join(dir, 'pre-push')
     writeUnderUmask('077', target, 0o755)
     expect(fs.statSync(target).mode & 0o777).toBe(0o755)
   })
 
   test('an explicit mode=0o600 (secret-bearing shape) lands exactly 0o600 under umask 0o077', () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-atomic-mode-'))
+    dir = tmpDir('prdt-atomic-mode-')
     const target = path.join(dir, 'config.json')
     writeUnderUmask('077', target, 0o600)
     expect(fs.statSync(target).mode & 0o777).toBe(0o600)
   })
 
   test('the default mode (0o644, no caller override) also lands exactly under umask 0o077', () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-atomic-mode-'))
+    dir = tmpDir('prdt-atomic-mode-')
     const target = path.join(dir, 'plain.json')
     writeUnderUmask('077', target, 0o644)
     expect(fs.statSync(target).mode & 0o777).toBe(0o644)

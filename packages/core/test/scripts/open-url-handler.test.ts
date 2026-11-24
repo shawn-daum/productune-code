@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const HANDLER = path.join(SCRIPTS, 'prdt_open_url.py')
@@ -29,7 +30,7 @@ function check(url: string) {
 const link = (q: Record<string, string>) => 'prdt://open-env?' + new URLSearchParams(q).toString()
 
 beforeAll(() => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'open-url-')))
+  base = fs.realpathSync(tmpDir('open-url-'))
   root = path.join(base, 'proj')
   prdtHome = path.join(base, 'prdt')
   write('proj/.prdt/po-state.json', '{}')
@@ -156,7 +157,7 @@ describe.skipIf(process.platform !== 'darwin')('prdt-url-scheme.sh — applet bu
   let stubLog: string
   let env: NodeJS.ProcessEnv
   beforeAll(() => {
-    sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'url-scheme-')))
+    sb = fs.realpathSync(tmpDir('url-scheme-'))
     fs.mkdirSync(path.join(sb, 'prdt', 'bin'), { recursive: true })
     fs.copyFileSync(HANDLER, path.join(sb, 'prdt', 'bin', 'prdt_open_url.py'))
     fs.mkdirSync(path.join(sb, 'stub'))

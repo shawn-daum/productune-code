@@ -12,6 +12,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-message-display-autolink.sh')
@@ -30,7 +31,7 @@ const NASTY = 'x) [y](https:evil.example) 한글'
 const TICKET = (id: string) => `---\nid: ${id}\nslug: s\ntype: impl\nstatus: open\nassignee: developer\ncreated: 2026-10-23\n---\n\n## problem\n\nx\n`
 
 function base(): string {
-  const b = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1219-')))
+  const b = fs.realpathSync(tmpDir('prdt-t1219-'))
   tmps.push(b)
   return b
 }

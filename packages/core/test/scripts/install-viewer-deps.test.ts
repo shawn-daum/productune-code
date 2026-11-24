@@ -19,6 +19,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
 import { CORE_ROOT } from '../helpers/install-fixture'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function hasJq(): boolean {
   try { execFileSync('jq', ['--version'], { stdio: 'ignore' }); return true } catch { return false }
@@ -49,7 +50,7 @@ if [ -n "$STUB_NOLINK" ]; then rm -rf "$PWD/packages/gui/node_modules/@productun
 let templateDir: string | undefined
 function template(): string {
   if (templateDir === undefined) {
-    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-viewer-tpl-')))
+    const dir = fs.realpathSync(tmpDir('core-install-viewer-tpl-'))
     const core = path.join(dir, 'code', 'packages', 'core')
     fs.mkdirSync(core, { recursive: true })
     for (const entry of ['discipline', 'agents', 'scripts', 'doctrine.md']) {
@@ -67,7 +68,7 @@ afterAll(() => { if (templateDir) fs.rmSync(templateDir, { recursive: true, forc
 interface Sb { root: string; code: string; viewer: string; env: NodeJS.ProcessEnv; log: string; prdtHome: string }
 
 function sandbox(opts: { viewerPkg?: boolean } = {}): Sb {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-viewer-')))
+  const root = fs.realpathSync(tmpDir('core-install-viewer-'))
   roots.push(root)
   fs.cpSync(template(), root, { recursive: true })
   const code = path.join(root, 'code')

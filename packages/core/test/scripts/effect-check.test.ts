@@ -19,8 +19,9 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { copyPrdtCli } from '../helpers/copy-prdt'
+import { copyPrdtCli, prdtSource } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const CLI = path.join(CORE, 'scripts', 'prdt')
@@ -68,7 +69,7 @@ function ticket(id: string, o: Tk = {}): string {
 }
 
 beforeAll(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'effect-1440-')))
+  sb = fs.realpathSync(tmpDir('effect-1440-'))
   root = path.join(sb, 'proj'); code = path.join(root, 'code'); home = path.join(sb, 'home'); prdtHome = path.join(home, '.prdt')
   for (const d of [code, path.join(root, 'docs', 'tickets', 'v1.0'), path.join(prdtHome, 'bin'), path.join(prdtHome, 'hooks')])
     fs.mkdirSync(d, { recursive: true })
@@ -98,6 +99,18 @@ beforeAll(() => {
   const base27 = '# moved\nX = "[prdt old tag] a"\nY = "[prdt new tag] b"\n'
   commit('T-1570', 'docs: comment only (T-1570)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return 1\n' })
   commit('T-1571', 'feat: printed string (T-1571)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return "[prdt printed] z"\n' })
+  // T-1585: a part in prdt_cmd/ is CLI source too — a string added there is hook text; one moved from the
+  // body into a part (the split) is not
+  const PART = (n: string) => `packages/core/scripts/prdt_cmd/${n}.py`
+  commit('T-1590', 'feat: part tag (T-1590)', { [PART('x')]: 'Z = "[prdt part] p"\n' })
+  commit('T-1591', 'chore: move into a part (T-1591)', { [CLI_PY]: base27, [PART('y')]: 'def f():\n    return "[prdt printed] z"\n' })
+  // an unchanged rename — of a part, or of the body itself into a part and back — moves text, adds none
+  const mv = (key: string, subject: string, from: string, to: string) => {
+    git(['mv', from, to]); git(['commit', '-q', '-m', subject]); hash[key] = git(['log', '-1', '--format=%h'])
+  }
+  mv('T-1592', 'chore: rename a part (T-1592)', PART('y'), PART('w'))
+  mv('T-1593', 'chore: body into a part (T-1593)', CLI_PY, PART('body'))
+  mv('T-1594', 'chore: body back (T-1594)', PART('body'), CLI_PY)
 
   // the meta repo: an override committed under T-30's close autosave
   git(['init', '-q', '--bare', path.join(root, '.prdt', 'meta.git')], root)
@@ -191,6 +204,10 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
   test('T-1525: comment or docstring lines naming `[prdt ` are not scope; an added printed string is', () => {
     expect(close('T-1570')).toBe('')
     expect(denyOf(close('T-1571'))).toContain(`it edits hook text (${hash['T-1571']})`)
+    // T-1585: prdt_cmd/*.py parts are judged with the body
+    expect(denyOf(close('T-1590'))).toContain(`it edits hook text (${hash['T-1590']})`)
+    expect(close('T-1591')).toBe('')
+    for (const id of ['T-1592', 'T-1593', 'T-1594']) expect(close(id), id).toBe('')
   }, T)
 
   test('E4 · E5 · E6 are denied with their draft text and next act', () => {
@@ -474,7 +491,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T)
 
   test('row 3: the close gate, fmt --check and doctor judge the same tickets by the one landing date', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const D = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)![1]
     const shift = (n: number) => new Date(Date.parse(`${D}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
     // five in-scope ids, each a way to sit on one side of the date
@@ -507,7 +524,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T * 2)
 
   test('contracts/tickets.md names the landing date the CLI uses', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const date = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)?.[1]
     expect(date).toBeTruthy()
     expect(fs.readFileSync(path.join(CORE, 'discipline', 'contracts', 'tickets.md'), 'utf8'))
@@ -548,6 +565,21 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
     } finally {
       git(['checkout', '--', 'packages/core/discipline/contracts.md'])
       fs.rmSync(path.join(code, 'packages/core/scripts/hooks/prdt-new.sh'))
+    }
+  }, T)
+
+  test('E1 (T-1585): an uncommitted new part with a printed `[prdt …]` string is hook text; a part file without one is not', () => {
+    const f = ticket('T-41', { status: 'done', closed: '2026-11-12' })
+    const part = 'packages/core/scripts/prdt_cmd/z.py'
+    put(part, 'def g():\n    return 1\n')
+    try {
+      expect(prior(f, closeEdit, 'sess-p1')).toBe('')
+      put(part, 'def g():\n    return "[prdt zz] q"\n')
+      expect(JSON.parse(prior(f, closeEdit, 'sess-p2')).hookSpecificOutput.additionalContext).toBe(
+        '[prdt effect check] T-41 closed while the code repo has uncommitted hook text changes and no commit names T-41: ' +
+        'if they are its work, reopen, commit with (T-41), close again.')
+    } finally {
+      fs.rmSync(path.join(code, part))
     }
   }, T)
 

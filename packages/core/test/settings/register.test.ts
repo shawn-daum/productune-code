@@ -24,6 +24,7 @@ import {
 } from '../../src/settings/register'
 import { getAudienceMode, setAudienceMode, DEFAULT_AUDIENCE_MODE } from '../../src/settings/audience-mode'
 import { casesFor } from '../fixtures/address-legality-cases'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-audience-inject.sh')
 function hasJq(): boolean {
@@ -31,7 +32,7 @@ function hasJq(): boolean {
 }
 
 let home: string
-beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'register-')) })
+beforeEach(() => { home = tmpDir('register-') })
 afterEach(() => { fs.rmSync(home, { recursive: true, force: true }) })
 const file = () => path.join(home, '.prdt', 'register')
 const write = (s: string) => { fs.mkdirSync(path.dirname(file()), { recursive: true }); fs.writeFileSync(file(), s) }

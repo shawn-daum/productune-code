@@ -20,6 +20,7 @@ import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { metaAutosaveTick, DEFAULT_META_EXCLUDE } from '../../src'
 import { metaBackupTick } from '../../src/git-workflow/meta-backup'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -112,7 +113,7 @@ function pyRun(root: string, body: string) {
 }
 
 beforeAll(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1103-'))
+  tmp = tmpDir('prdt-t1103-')
   home = path.join(tmp, 'home')
   fs.mkdirSync(home)
 }, 60_000)

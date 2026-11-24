@@ -18,6 +18,7 @@ import {
   tagVersion,
   versionToTag,
 } from '../../src/git-workflow/promote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function which(bin: string): string | null {
   try { return execFileSync('which', [bin], { encoding: 'utf8' }).trim() || null } catch { return null }
@@ -52,7 +53,7 @@ function commit(dir: string, content: string, msg: string): void {
 
 /** LEGACY project: git repo IS projectRoot; seed a `.prdt` marker so codeRoot resolves there. */
 function legacyProject(): string {
-  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'promote-')), 'proj')
+  const root = path.join(tmpDir('promote-'), 'proj')
   initRepo(root)
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'p' }))
@@ -65,7 +66,7 @@ function legacyProject(): string {
  * and must anchor at codeRoot, never the meta root (the T-377 defect class).
  */
 function splitProject(): { root: string; codeDir: string } {
-  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'promote-split-')), 'proj')
+  const root = path.join(tmpDir('promote-split-'), 'proj')
   fs.mkdirSync(root, { recursive: true })
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug: 'p', code: { dir: 'code' } }))
@@ -257,7 +258,7 @@ describe.skipIf(!GIT)('codeRoot anchoring (v1.3 split)', () => {
 
 describe.skipIf(!GIT)('ensureDevBranch — unborn HEAD (fresh repo, zero commits)', () => {
   test('establishes dev residence without crashing on an unborn HEAD', async () => {
-    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'promote-unborn-')), 'proj')
+    const root = path.join(tmpDir('promote-unborn-'), 'proj')
     fs.mkdirSync(root, { recursive: true })
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
     fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })

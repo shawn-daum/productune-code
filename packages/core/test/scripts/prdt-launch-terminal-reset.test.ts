@@ -32,6 +32,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -52,13 +53,13 @@ let shimDir: string
 
 /** A `claude` stub that proves execvp reached it, without a real session. */
 function writeClaudeShim(marker: string): void {
-  shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t799-shim-'))
+  shimDir = tmpDir('prdt-t799-shim-')
   fs.writeFileSync(path.join(shimDir, 'claude'), `#!/bin/sh\necho "${marker}"\nexit 0\n`, { mode: 0o755 })
 }
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t799-'))
-  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t799-home-'))
+  projectDir = tmpDir('prdt-t799-')
+  fakeHome = tmpDir('prdt-t799-home-')
   execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj'], {
     cwd: projectDir,
     stdio: ['ignore', 'ignore', 'ignore'],
@@ -116,7 +117,7 @@ describe.skipIf(!PYTHON3)('bare `prdt` launch — terminal mode reset (T-799)', 
   // pending input) and dumps what it reads. Verified against the pre-T-843
   // script: that version delivers these exact bytes to the stub.
   test('tty: event bytes queued before the launch never reach Claude Code', () => {
-    shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t843-shim-'))
+    shimDir = tmpDir('prdt-t843-shim-')
     const dump = path.join(shimDir, 'dump.txt')
     fs.writeFileSync(path.join(shimDir, 'claude'), [
       `#!${PYTHON3}`,
@@ -166,7 +167,7 @@ describe.skipIf(!PYTHON3)('bare `prdt` launch — terminal mode reset (T-799)', 
   // watcher waits with WUNTRACED: stopped is a failure, exit 0 + the stub
   // marker file is the pass.
   test('tty: background process group is not stopped and reaches claude', () => {
-    shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t843b-shim-'))
+    shimDir = tmpDir('prdt-t843b-shim-')
     const marker = path.join(shimDir, 'marker.txt')
     fs.writeFileSync(path.join(shimDir, 'claude'),
       `#!/bin/sh\necho reached > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 })

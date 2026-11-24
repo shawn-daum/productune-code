@@ -11,6 +11,7 @@ import { test, expect } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 // @ts-ignore — plain .mjs module
 import { findGateTicket } from '../../../viewer/lib/home-graph.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const GATE = 'docs/artifacts/v0.1/g.md'
@@ -42,7 +43,7 @@ const FIXTURES: Record<string, T[]> = {
 
 for (const [name, tickets] of Object.entries(FIXTURES)) {
   test(`gate ticket parity — ${name}`, () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-lanes-parity-'))
+    const tmp = tmpDir('prdt-lanes-parity-')
     try {
       const proj = path.join(tmp, 'proj'), home = path.join(tmp, 'home')
       fs.mkdirSync(path.join(proj, 'docs', 'prd'), { recursive: true })
