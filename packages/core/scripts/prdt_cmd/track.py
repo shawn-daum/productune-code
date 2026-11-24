@@ -102,6 +102,55 @@ def _track_run(cmd, cwd, label, env=None):
     return r.returncode
 
 
+TRACK_SLOW_TEST_S = 60      # T-1636: default threshold (seconds) for the slow-test-file warning
+TRACK_SLOW_TOP = 5
+_TRACK_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# vitest's default reporter file line: `✓ test/a.test.ts (3 tests) 1234ms` (turbo prefixes `pkg:test: `)
+_TRACK_FILE_LINE = re.compile(
+    r"^(?:\S+:test:\s+)?\s*[✓❯↓×✗]\s+(?:\|[^|]*\|\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?)\s+(?:\([^)]*\)\s+)?(\d+(?:\.\d+)?)(ms|s)\s*$")
+
+
+def _track_slow_files(text):
+    """T-1636: [(file, seconds)] slowest first, read from vitest's default-reporter file lines in `text`.
+    A file seen twice (a retry) keeps its longest time. No such line (non-vitest command) → []."""
+    best = {}
+    for line in _TRACK_ANSI.sub("", text or "").splitlines():
+        m = _TRACK_FILE_LINE.match(line.rstrip())
+        if m:
+            sec = float(m.group(2)) / (1000.0 if m.group(3) == "ms" else 1.0)
+            best[m.group(1)] = max(sec, best.get(m.group(1), 0.0))
+    return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _track_slow_limit(root):
+    v = _track_cfg(root).get("slow_test_s")
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else float(TRACK_SLOW_TEST_S)
+
+
+def _track_slow_report(texts, limit, say=print):
+    """Prints the top slowest test files and a warning past `limit` seconds. Information only: never raises,
+    never changes the merge verdict."""
+    try:
+        best = {}
+        for t in texts:
+            for f, sec in _track_slow_files(t):
+                best[f] = max(sec, best.get(f, 0.0))
+        rows = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
+        if not rows:
+            return
+        mt = load_messages()
+        top = rows[:TRACK_SLOW_TOP]
+        say(msg(mt, "track.slow.header", n=len(top)))
+        for f, sec in top:
+            say(msg(mt, "track.slow.row", sec=f"{sec:.1f}", file=f))
+        over = [f for f, sec in rows if sec > limit]
+        if over:
+            say(msg(mt, "track.slow.warn", files=", ".join(over[:TRACK_SLOW_TOP]) + (" …" if len(over) > TRACK_SLOW_TOP else ""),
+                    limit=f"{limit:g}"))
+    except Exception:
+        pass
+
+
 def _track_run_tee(cmd, cwd, label, env=None, timeout=None):
     """Same run as `_track_run` (pipefail, output to stderr) but also returns the output: (rc, text).
     Only the last 5000 lines are kept — the `[timeouts]` summary and vitest's own totals are at the end.
@@ -1590,6 +1639,12 @@ def cmd_track_merge(args):
                                + _track_setup_recovery(tid, branch, wt, setup, args.base))
         tenv, trace_dir = _track_trace_env(wt)
         merge_log = _track_merge_log_writer(code, tid)
+        slow_texts = []     # T-1636: each vitest run's output, read for the slowest-files notice
+
+        def teed(c, cwd, label, env=None, timeout=None):
+            r_, t_ = _track_run_tee(c, cwd, label, env, timeout=timeout)
+            slow_texts.append(t_)
+            return r_, t_
         ran_rel = []    # test files the relevant run ran (a whole run's set is whatever the trace shows)
         if whole:
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
@@ -1597,7 +1652,7 @@ def cmd_track_merge(args):
             # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
             rc = _track_run_retrying(test, wt, msg(load_messages(), "track.label.whole", why=why_whole), env=tenv,
                                      vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
-                                     whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log)
+                                     whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log, runner=teed)
             ran = msg(load_messages(), "track.ran.tests", test=test)
             ran_plain = False
         else:
@@ -1652,7 +1707,7 @@ def cmd_track_merge(args):
                     for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
                         # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
                         rc = (_track_run_retrying(cmd, pkg, msg(load_messages(), "track.label.relevant", label=label), env=tenv, vitests=[(pkg, vbin)],
-                                                  selected=named, log=merge_log)
+                                                  selected=named, log=merge_log, runner=teed)
                               if i < len(steps) else _track_run(cmd, pkg, msg(load_messages(), "track.label.relevant", label=label), env=tenv))
                         if rc != 0:
                             break
@@ -1660,6 +1715,7 @@ def cmd_track_merge(args):
                         break
                 ran = msg(load_messages(), "track.ran.relevant", n=n)
                 ran_plain = False
+        _track_slow_report(slow_texts, _track_slow_limit(root))
         if rc != 0:
             # T-835 (decision T-822 「C」): 141 = SIGPIPE — a later pipeline stage closed the pipe early.
             why = msg(load_messages(), "track.error.sigpipe") if rc == 141 else ""

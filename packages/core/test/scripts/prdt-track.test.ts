@@ -1732,3 +1732,78 @@ describe('T-780: no gate deny rests on a marker whose pairing is unconfirmed', (
     expect(denied(gate(ctx({ worktree: wt('T-2') })))).toContain('already has a live developer dispatch (T-702)')
   })
 })
+
+// T-1636 slice 2: the slowest-test-file notice, called as functions (one python spawn for every case).
+describe('track merge slowest-test notice (T-1636)', () => {
+  const PY = `
+import importlib.machinery, importlib.util, json, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+root, vitest_text = sys.argv[2], sys.argv[3]
+def run(texts, limit):
+    out = []
+    m._track_slow_report(texts, limit, say=out.append)
+    return out
+print(json.dumps({
+  "default": m._track_slow_limit(root),
+  "vitest": run([vitest_text], m._track_slow_limit(root)),
+  "plain": run(["pnpm test\\nall good\\n"], 60.0),
+  "none": run([None], 60.0),
+  "files": m._track_slow_files(vitest_text),
+}))
+`
+  const OUT = [
+    ' ✓ test/a.test.ts (3 tests) 1500ms',
+    ' ✓ test/b.test.ts (3 tests) 75000ms',
+    ' ✓ test/c.test.ts (1 test) 2s',
+    ' ❯ test/d.test.ts (2 tests | 1 failed) 900ms',
+    'core:test: ✓ |unit| test/e.test.ts (4 tests) 61000ms',
+    ' ✓ test/f.test.ts (1 test) 10ms',
+    ' ✓ test/g.test.ts (1 test) 20ms',
+    '     ✓ a single case inside b 80000ms',
+    ' Test Files  7 passed',
+  ].join('\n')
+
+  function call(cfg?: object) {
+    const root = tmp('prdt-t1636-')
+    if (cfg) {
+      fs.mkdirSync(path.join(root, '.prdt'))
+      fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify(cfg))
+    }
+    const r = spawnSync('python3', ['-I', '-c', PY, path.join(CORE_ROOT, 'scripts', 'prdt'), root, OUT], {
+      encoding: 'utf8', timeout: subprocessTimeout('quick'),
+    })
+    expect(r.status, r.stderr).toBe(0)
+    return JSON.parse(r.stdout)
+  }
+
+  test('vitest output: top 5 files with seconds, one warning naming the files past the 60 s default', () => {
+    const r = call()
+    expect(r.default).toBe(60)
+    expect(r.files[0]).toEqual(['test/b.test.ts', 75])
+    expect(r.files.map((f: [string, number]) => f[0])).not.toContain('a single case inside b')
+    const rows = r.vitest as string[]
+    expect(rows).toHaveLength(1 + 5 + 1)            // header, top 5, warning
+    expect(rows[1]).toContain('75.0')
+    expect(rows[1]).toContain('test/b.test.ts')
+    expect(rows[2]).toContain('test/e.test.ts')
+    expect(rows.join('\n')).not.toContain('test/g.test.ts')
+    expect(rows[6]).toContain('test/b.test.ts')
+    expect(rows[6]).toContain('test/e.test.ts')
+    expect(rows[6]).toContain('60')
+  })
+
+  test('.prdt/config.json track.slow_test_s overrides the threshold; a bad value falls back to 60', () => {
+    expect(call({ track: { slow_test_s: 80 } }).default).toBe(80)
+    expect(call({ track: { slow_test_s: 80 } }).vitest).toHaveLength(6)   // nothing past 80 s: no warning
+    expect(call({ track: { slow_test_s: 'x' } }).default).toBe(60)
+    expect(call({ track: { slow_test_s: -1 } }).default).toBe(60)
+  })
+
+  test('a non-vitest run (or no text) prints nothing and never raises', () => {
+    const r = call()
+    expect(r.plain).toEqual([])
+    expect(r.none).toEqual([])
+  })
+})
