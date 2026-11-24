@@ -542,6 +542,88 @@ def fmt_ticket_body(body, ttype, status):
     return new_body, violations
 
 
+# ── T-1424 K3: what `fmt --check` · `doctor` can see exactly (proposal §2 K3 table) ──
+_K3_H3_RE = re.compile(r"^###[ \t]+(.+?)[ \t]*$", re.M)
+_K3_BODY_H3 = ("본문", "body")
+_K3_STEPS_H3 = ("단계", "steps")
+_K3_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+_K3_STATE_RE = re.compile(r"commit|커밋", re.I)
+# K3-c: a § link into an artifact, or into any docs/** design · features doc (design/x.md · design.md · features/x.md).
+_K3_DOC_PATH = r"(?:artifacts/[^\s)\]`]+|docs/[^\s)\]`]*(?:design|features)[^\s)\]`]*)\.(?:md|html)"
+_K3_DOC_SECTION_RE = re.compile(_K3_DOC_PATH + r"[^\n]*§|§[^\n]*" + _K3_DOC_PATH)
+# K3-a · b · d bind only a ticket created or closed on/after the day K3 landed; an older one
+# gets the same lines as advisories, so its `fmt --check` exit code stays as it was.
+K3_LANDING_DATE = "2026-11-24"   # the day T-1424 K3 landed
+_K3_PATH_RE = re.compile(r"docs/[\w./-]+|https?://\S+|~/\.prdt/\S+|artifacts/\S+")
+
+
+def _k3_h3_block(body, labels):
+    """Text under the first `### <label>` (label = the heading's first word), to the next `##`/`###`; None when absent."""
+    for m in _K3_H3_RE.finditer(body):
+        head = m.group(1).strip().lower()
+        if any(head == l or head.startswith(l + " ") or head.startswith(l + "(") for l in labels):
+            rest = body[m.end():]
+            n = re.search(r"^#{2,3}[ \t]", rest, re.M)
+            return rest[:n.start()] if n else rest
+    return None
+
+
+def _k3_link_exists(root, ticket_path, target):
+    t = target.split("#", 1)[0].split("?", 1)[0]
+    if t.startswith("file://"):
+        t = t[len("file://"):]
+    if t.startswith(("http://", "https://")) or not t:
+        return True
+    cands = [Path(t)] if t.startswith("/") else [Path(root) / t, Path(ticket_path).parent / t]
+    if "docs/" in t and not t.startswith("/"):
+        cands.append(Path(root) / t[t.index("docs/"):])
+    return any(c.exists() for c in cands)
+
+
+def ticket_context_report(root, fm, body, ticket_path):
+    """(violations, advisories) of T-1424 K3 for one ticket (dropped → none).
+    K3-a `### 본문` without a file link or state · K3-b an `options`/`evidence` link into
+    `artifacts/` whose file is not on disk · K3-c (advisory) an open impl · design · ops
+    (not `gate:` · `bundles:` · `assignee: user`) with no `### 단계` and no design-doc §
+    link · K3-d an ops (run) `done` with no path · URL in `### 단계` or `outcome`."""
+    viol, adv = [], []
+    status, ttype = fm.get("status"), fm.get("type")
+    if status == "dropped":
+        return viol, adv
+    sec = lambda k: _dec_section(body, k)
+    b = _k3_h3_block(body, _K3_BODY_H3)
+    if b is not None:
+        if not _K3_LINK_RE.search(b) and not _K3_PATH_RE.search(b):
+            viol.append("`### 본문` has no file link (K3-a)")
+        if not _K3_STATE_RE.search(b):
+            viol.append("`### 본문` has no state: commit or uncommitted (K3-a)")
+    for k in ("options", "evidence"):
+        for m in _K3_LINK_RE.finditer(sec(k)):
+            if "artifacts/" in m.group(1) and not _k3_link_exists(root, ticket_path, m.group(1)):
+                viol.append(f"`{k}` links {m.group(1)} — no such file (K3-b)")
+    run_ops = ttype == "ops" and not fm.get("gate") and not fm.get("bundles")
+    steps = _k3_h3_block(body, _K3_STEPS_H3)
+    if status == "open" and (ttype in ("impl", "design") or run_ops) and fm.get("assignee") != "user":
+        pre = "".join(sec(k) for k in ("problem", "options", "related", "acceptance"))
+        if steps is None and not _K3_DOC_SECTION_RE.search(pre):
+            adv.append("advisory: no `### 단계` under `problem` and no design-doc § link (K3-c)")
+    if status == "done" and run_ops and fm.get("assignee") != "user" and not _K3_PATH_RE.search((steps or "") + sec("outcome")):
+        viol.append("ops done with no result path or URL in `### 단계` or `outcome` (K3-d)")
+    if not k3_due(fm):
+        return [], ["advisory: " + v for v in viol] + adv
+    return viol, adv
+
+
+def k3_due(fm):
+    """K3-a · b · d bind a ticket created or closed on/after K3_LANDING_DATE. A missing or
+    malformed `created` is checked (never read as old, T-715)."""
+    created, closed = fm.get("created"), fm.get("closed")
+    for d in (created, closed):
+        if isinstance(d, str) and TICKET_CREATED_DATE_RE.match(d) and d >= K3_LANDING_DATE:
+            return True
+    return not (isinstance(created, str) and TICKET_CREATED_DATE_RE.match(created))
+
+
 # T-1299: optional frontmatter key `request: R-NNN` — the external request
 # record a ticket serves (ntf-pm reports read request → work links from it).
 TICKET_REQUEST_RE = re.compile(r"^R-\d+$")
@@ -794,6 +876,10 @@ def cmd_tickets_fmt(args, root):
             effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:
+                print(f"{tid}: {v}")
+            k3_viol, k3_adv = ticket_context_report(root, fm, body, path)  # T-1424 K3
+            check_violations += k3_viol
+            for v in k3_adv:
                 print(f"{tid}: {v}")
             if check_violations:
                 any_violation = True

@@ -54,6 +54,8 @@ def cmd_doctor(_args):
         # T-1258: advisory — a decision closed after landing without outcome ### why/how/module/what.
         ("decision outcome keys", FAMILY_PROJECT, lambda: decision_outcome_key_warnings(root, trows)),
         ("decision place (T-1497)", FAMILY_PROJECT, lambda: decision_place_warnings(root, trows)),
+        # T-1424 K3: same `ticket_context_report` `tickets fmt --check` prints — advisory.
+        ("ticket context", FAMILY_PROJECT, lambda: ticket_context_warnings(root, trows)),
         # T-1566: what shipped (DEPLOY.md · origin/main) against the deploy decisions and po-state (design §3.1).
         ("shipped version", FAMILY_PROJECT, lambda: shipped_version_warnings(root, st)),
         # T-1440: same `effect_report` `tickets fmt --check` prints — advisory (the close refusal is the gate).
