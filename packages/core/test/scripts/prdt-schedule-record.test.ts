@@ -28,7 +28,7 @@ const POST = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 // T-1413: the clause moved from discipline/po/habit.md to the return moment.
 const RETURN_MOMENT = path.join(CORE_ROOT, 'discipline', 'moments', 'return.md')
-const HABIT_CLAUSE = "**Next dispatch** = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
+const HABIT_CLAUSE = "Next dispatch = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
 
 function tmp(prefix: string): string {
   return fs.realpathSync(tmpDir(prefix))
@@ -142,17 +142,15 @@ describe('the dispatch row — one per gate-passed dispatch', () => {
     expect(out.additionalContext).toContain('[prdt dispatch gate] off the critical path: this dispatch sends T-3')
     expect(out.additionalContext).toContain("`prdt schedule`'s top row (T-1; critical path T-1 → T-2)")
     expect(out.additionalContext).toContain('Warning only, this dispatch proceeds (T-765)')
-    expect(out.additionalContext).toContain(HABIT_CLAUSE)
+    expect(out.additionalContext).toContain(`discipline/moments/return.md, verbatim: "${HABIT_CLAUSE}"`)
     expect(rows()[0]).toMatchObject({ ticket: 'T-3', class: 'deviated', reason: null, sent_slack: 1, top: ['T-1'] })
   })
 
-  // T-1413 moved the clause into discipline/moments/return.md (§Think) and
-  // dropped its bold label. The gate still quotes the bold form as "PO habit,
-  // verbatim" (scripts/prdt_cmd/schedule.py SCHEDULE_HABIT_CLAUSE) — the words
-  // are pinned here against the new home; the label/markup drift is reported,
-  // not fixed, in this test-only change.
-  test('the quoted PO-habit clause exists in discipline/moments/return.md (bold label aside)', () => {
-    expect(fs.readFileSync(RETURN_MOMENT, 'utf8')).toContain('- ' + HABIT_CLAUSE.replace(/\*\*/g, ''))
+  // The gate quotes SCHEDULE_HABIT_CLAUSE (scripts/prdt_cmd/schedule.py) as
+  // "discipline/moments/return.md, verbatim" — pinned byte-for-byte as a whole
+  // line of that file, after its `- ` list marker.
+  test('the quoted clause is a line of discipline/moments/return.md, byte-identical', () => {
+    expect(fs.readFileSync(RETURN_MOMENT, 'utf8').split('\n')).toContain('- ' + HABIT_CLAUSE)
   })
 
   test('a blocked ticket (deps open) is deviated too', () => {

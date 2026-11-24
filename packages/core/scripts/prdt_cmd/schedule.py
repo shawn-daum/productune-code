@@ -694,9 +694,9 @@ SCHEDULE_TICKET_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])T(?:-([BCDFGHJKLMNPQRSTV
 SCHEDULE_ID_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
 SCHEDULE_REPORT_BEGIN = "<!-- prdt:schedule-report:begin — `prdt schedule report` 가 이 구간을 다시 쓴다. 손으로 고치지 않는다. -->"
 SCHEDULE_REPORT_END = "<!-- prdt:schedule-report:end -->"
-# The PO-habit clause the off-path warning quotes — a test pins it verbatim
-# against discipline/po/habit.md.
-SCHEDULE_HABIT_CLAUSE = "**Next dispatch** = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
+# The clause the off-path warning quotes — a test pins it as a whole line
+# (after its `- ` list marker) of discipline/moments/return.md.
+SCHEDULE_HABIT_CLAUSE = "Next dispatch = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`."
 
 
 def _ctx_from_prompt(prompt):
@@ -981,7 +981,7 @@ def schedule_record(ev, now=None):
         warning = (f"[prdt dispatch gate] off the critical path: this dispatch sends {sent}, not "
                    f"`prdt schedule`'s top row ({top_s}; critical path {cp}), and `[ctx].schedule_reason` "
                    f"is empty — recorded in .prdt/{SCHEDULE_LOG} with reason null. Warning only, this "
-                   f"dispatch proceeds (T-765). PO habit, verbatim: \"{SCHEDULE_HABIT_CLAUSE}\"")
+                   f"dispatch proceeds (T-765). discipline/moments/return.md, verbatim: \"{SCHEDULE_HABIT_CLAUSE}\"")
     return row, warning
 
 
