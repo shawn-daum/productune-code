@@ -259,7 +259,7 @@ describe.skipIf(!READY)('prdt settings — set / unset', () => {
     fs.writeFileSync(file('auto-open'), 'off\n')
     const r = prdt('ko', 'settings', 'set', 'viewer.auto-open', 'maybe')
     expect(r.status).toBe(1)
-    expect(r.err.trim()).toBe("prdt settings: 'viewer.auto-open' 는 on 또는 off 만 돼요 — 'maybe' 는 거부했어요. (현재 값 그대로: off)")
+    expect(r.err.trim()).toBe("prdt settings: 'viewer.auto-open' 는 on 또는 off 만 돼요. 'maybe' 는 거부했어요. (현재 값 그대로: off)")
     expect(read('auto-open')).toBe('off\n')
     const p = prdt('en', 'settings', 'set', 'plan.tier', 'pro')
     expect(p.status).toBe(1)
@@ -278,9 +278,9 @@ describe.skipIf(!READY)('prdt settings — set / unset', () => {
   test('bad key: refused naming every key (en + ko screen lines)', () => {
     const r = prdt('en', 'settings', 'set', 'viewer.auto-pen', 'on')
     expect(r.status).toBe(1)
-    expect(r.err.trim()).toBe(`prdt settings: 'viewer.auto-pen' isn't a setting — it must be one of ${KEYS.join(', ')}.`)
+    expect(r.err.trim()).toBe(`prdt settings: 'viewer.auto-pen' isn't a setting. It must be one of ${KEYS.join(', ')}.`)
     expect(prdt('ko', 'settings', 'set', 'viewer.auto-pen', 'on').err.trim())
-      .toBe(`prdt settings: 'viewer.auto-pen' 은 없는 설정이에요 — ${KEYS.join(', ')} 중 하나여야 해요.`)
+      .toBe(`prdt settings: 'viewer.auto-pen' 은 없는 설정이에요. ${KEYS.join(', ')} 중 하나여야 해요.`)
     expect(fs.readdirSync(prdtHome)).toEqual([])
   })
   test('usage error on missing arguments', () => {

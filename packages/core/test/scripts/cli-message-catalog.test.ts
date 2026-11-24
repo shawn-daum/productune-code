@@ -13,7 +13,8 @@
  *      (its literal is a key); a literal used as a str-method argument or a subscript ("x".join,
  *      res["root"]); argparse help= / description= text (not a print sink — `prdt --help` stays
  *      English, outside this ticket's scope).
- *   2. CATALOGUED — parts that must carry ZERO bypasses: CATALOGUED below.
+ *   2. CATALOGUED — parts that must carry ZERO bypasses: CATALOGUED below. A catalogued part may
+ *      still print a literal listed in MACHINE below — a machine token, not a sentence.
  *   3. PENDING — the bypasses that existed when this test landed, grouped by part, in
  *      test/fixtures/cli-message-bypass-allowlist.json. Later slices move a part's lines into the
  *      catalog and delete that part's entry. The test fails on any literal not listed there (a NEW
@@ -32,7 +33,20 @@ const ALLOWLIST = path.resolve(__dirname, '..', 'fixtures', 'cli-message-bypass-
 const CATALOG = JSON.parse(fs.readFileSync(path.join(SCRIPTS, 'prdt-messages.json'), 'utf8'))
 
 /** Parts whose every human line is catalogued — they may carry no bypass and no allowlist entry. */
-const CATALOGUED = ['init', 'init_prompt']
+const CATALOGUED = ['init', 'init_prompt', 'settings', 'update', 'viewer', 'po', 'menus', 'index', 'preflight',
+  'prd_layout', 'prdt_cli']
+
+/** Literals the scan reaches that are machine tokens, not human sentences — the same in every
+ *  language, so never catalogued. Each entry is one occurrence; an entry the code no longer has fails. */
+const MACHINE: Record<string, string[]> = {
+  // `prdt register` show: field labels of the resolver's answer (`governs` · `binding` · `warnings`),
+  // the same column as the register key names, and `none` = an unset value, as `--json` writes it
+  settings: ['  binding    {}', '  governs    {}', '  warning    {}', 'none'],
+  // the `[viewer](file://…)` link prdt-auto-open.sh parses; `prdt viewer: ` prefix over a message built elsewhere
+  viewer: ['[viewer](file://{})', 'prdt viewer: {}'],
+  // `prdt --version` output (`prdt v1.17`); `prdt: ` prefix over a StateLinkError's own text
+  prdt_cli: ['prdt {}', 'prdt: {}'],
+}
 
 const SCAN = String.raw`
 import ast, json, os, sys
@@ -116,10 +130,18 @@ for part, tree in trees.items():
 print(json.dumps({"bypass": {k: v for k, v in res.items() if v}, "keys": sorted(keys)}, ensure_ascii=False))
 `
 
-function scan(): { bypass: Record<string, string[]>; keys: string[] } {
+function scan(): { bypass: Record<string, string[]>; keys: string[]; machineGone: string[] } {
   const r = spawnSync('python3', ['-c', SCAN, SCRIPTS], { encoding: 'utf8', timeout: subprocessTimeout('cli') })
   expect(r.status, r.stderr).toBe(0)
-  return JSON.parse(r.stdout)
+  const out = JSON.parse(r.stdout) as { bypass: Record<string, string[]>; keys: string[] }
+  const machineGone: string[] = []
+  for (const [part, lits] of Object.entries(MACHINE)) {
+    const { added, gone } = diff(out.bypass[part] ?? [], lits)
+    for (const s of gone) machineGone.push(`${part}: ${JSON.stringify(s)}`)
+    if (added.length) out.bypass[part] = added
+    else delete out.bypass[part]
+  }
+  return { ...out, machineGone }
 }
 
 function diff(have: string[], want: string[]): { added: string[]; gone: string[] } {
@@ -134,7 +156,11 @@ function diff(have: string[], want: string[]): { added: string[]; gone: string[]
 }
 
 describe('prdt CLI human lines come from prdt-messages.json (T-1521)', () => {
-  const { bypass, keys } = scan()
+  const { bypass, keys, machineGone } = scan()
+
+  test('every MACHINE exclusion is still in the code', () => {
+    expect(machineGone).toEqual([])
+  })
 
   test('no part prints a literal outside the catalog except the listed pending ones', () => {
     if (process.env.CLI_BYPASS_ALLOWLIST_WRITE === '1') {
@@ -154,10 +180,17 @@ describe('prdt CLI human lines come from prdt-messages.json (T-1521)', () => {
   test('catalogued parts carry no bypass and no allowlist entry', () => {
     const pending = JSON.parse(fs.readFileSync(ALLOWLIST, 'utf8')).pending
     for (const part of CATALOGUED) {
-      expect(fs.existsSync(path.join(SCRIPTS, 'prdt_cmd', `${part}.py`)), part).toBe(true)
+      const file = part === 'prdt_cli' ? path.join(SCRIPTS, 'prdt_cli.py') : path.join(SCRIPTS, 'prdt_cmd', `${part}.py`)
+      expect(fs.existsSync(file), part).toBe(true)
       expect(bypass[part] ?? [], part).toEqual([])
       expect(pending[part], part).toBeUndefined()
     }
+  })
+
+  test('no catalog value carries an em dash (user decision, T-1521)', () => {
+    const hits = (['ko', 'en'] as const).flatMap((l) =>
+      Object.entries(CATALOG[l] as Record<string, string>).filter(([, v]) => v.includes('\u2014')).map(([k]) => `${l}.${k}`))
+    expect(hits).toEqual([])
   })
 
   test('every catalog key the code looks up has a ko and an en line; both tables hold the same keys', () => {
@@ -231,21 +264,21 @@ describe('prdt init speaks the CLI language (T-1521)', () => {
     for (const line of lines) expect(line, line).not.toMatch(HANGUL)
     expect(lines.filter((l) => !l.startsWith('chat language for PO replies'))).toEqual([
       'project slug [proj]: ',
-      'first version — v0.1: validating an idea, build first, ship date TBD (default)',
-      '                v1:   shipping a solid idea with a launch plan',
+      'first version v0.1: validating an idea, build first, ship date TBD (default)',
+      '              v1:   shipping a solid idea with a launch plan',
       'first version',
-      'v0.1 — validate an idea (default)',
-      'v1 — ship a solid idea with a launch plan',
-      'other — type a version manually',
+      'v0.1: validate an idea (default)',
+      'v1: ship a solid idea with a launch plan',
+      'other: type a version manually',
       'first version (v0.1 / v1, or type your own) [v0.1]: ',
       'initialized proj · v0.1 · define at <proj>/.prdt',
-      'prdt init: meta repository (.prdt/meta.git) not set up — no git',
+      'prdt init: meta repository (.prdt/meta.git) not set up: no git',
     ])
   })
 
   test('a refusal speaks the CLI language too', () => {
     expect(runInit('en', 'symlink')).toEqual(
-      ['prdt init: <proj>/.prdt is a symlink — not followed. Remove the link, then run `prdt init` again.'])
+      ['prdt init: <proj>/.prdt is a symlink, not followed. Remove the link, then run `prdt init` again.'])
     const ko = runInit(null, 'symlink')
     expect(ko).toHaveLength(1)
     expect(ko[0]).toMatch(HANGUL)

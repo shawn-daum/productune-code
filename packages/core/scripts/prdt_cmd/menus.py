@@ -23,9 +23,9 @@ def menu_content(persona_dir):
 def cmd_menus(_args):
     droot = discipline_root()
     if not droot:
-        sys.exit("prdt menus: no discipline root found")
+        sys.exit(msg(load_messages(), "menus.error.noroot"))
     for persona in ("po", "designer", "developer", "qa"):
         pdir = droot / persona
         if (pdir / "playbooks").is_dir():
             (pdir / "playbooks" / "_index.md").write_text(menu_content(pdir), encoding="utf-8")
-            print(f"wrote {persona}/playbooks/_index.md")
+            print(msg(load_messages(), "menus.wrote", persona=persona))

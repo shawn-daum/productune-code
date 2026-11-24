@@ -566,9 +566,8 @@ def register_failure_reason():
 
 def _register_not_found_exit():
     if register_failure_reason() == "timeout":
-        sys.exit(f"prdt register: resolver (prdt-audience-inject.sh) did not answer within "
-                 f"{_resolver_timeout_s():g} s — the file is there; retry when the machine is less busy")
-    sys.exit("prdt register: resolver not found (prdt-audience-inject.sh) — re-run install.sh")
+        sys.exit(msg(load_messages(), "register.error.resolver_timeout", seconds=f"{_resolver_timeout_s():g}"))
+    sys.exit(msg(load_messages(), "register.error.resolver"))
 
 
 def register_query(mode, droot=None):
@@ -705,14 +704,15 @@ def cmd_register(args):
         if args.json:
             print(json.dumps(dom, ensure_ascii=False))
             return
-        print(f"register file: {dom['file']}   bodies: {dom['bodies_dir']}")
-        print("key        domain                       default    bodies")
+        m = load_messages()  # T-1521: human lines from prdt-messages.json; key names and values stay as-is
+        print(msg(m, "register.list.file", file=dom["file"], bodies=dom["bodies_dir"]))
+        print(msg(m, "register.list.header"))
         for k in dom["keys"]:
             if k["kind"] == "enum":
                 bodies = " ".join(f"{v}{'✓' if k['bodies'].get(v) else '·'}" for v in k["domain"])
                 print(f"{k['key']:<10} {' | '.join(k['domain']):<28} {k['default']:<10} {bodies}")
             else:
-                print(f"{k['key']:<10} {k['shape']:<28} (none)")
+                print(msg(m, "register.list.shape_row", key=k["key"], shape=k["shape"]))
         return
     action = args.action or "show"
     if action == "show":
@@ -722,22 +722,24 @@ def cmd_register(args):
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
             return
-        print(f"register file: {res['file']} ({'present' if res['present'] else 'absent — every default'})")
+        m = load_messages()
+        print(msg(m, "register.show.file", file=res["file"],
+                  state=msg(m, "register.show.present" if res["present"] else "register.show.absent")))
         for k, v in res["values"].items():
             d = res["defaults"][k]
             tag = "" if v == d else "   (set)"
             print(f"  {k:<10} {v if v is not None else 'none'}{tag}")
         print(f"  governs    {res['governs']}")
-        print(f"  binding    {res['binding'] or '(silent — every key at its default)'}")
+        print(f"  binding    {res['binding'] or msg(m, 'register.show.silent')}")
         for w in res.get("warnings") or []:
             print(f"  warning    {w}")
         return
     if action in ("set", "unset"):
         rest = list(args.rest or [])
         if action == "set" and len(rest) != 2:
-            sys.exit("usage: prdt register set <key> <value>")
+            sys.exit(msg(load_messages(), "register.usage.set"))
         if action == "unset" and len(rest) != 1:
-            sys.exit("usage: prdt register unset <key>")
+            sys.exit(msg(load_messages(), "register.usage.unset"))
         key = rest[0]
         value = _ascii_strip(rest[1]) if action == "set" else ""
         # T-586 item 4 (pinned decision): an empty or whitespace-only `set` value
@@ -745,27 +747,29 @@ def cmd_register(args):
         # key on an empty/unset variable is a footgun for any caller. Removal has
         # its own explicit verb.
         if action == "set" and not value:
-            sys.exit(f"prdt register: set refuses an empty value for `{key}` — use `prdt register unset {key}` to remove it")
+            sys.exit(msg(load_messages(), "register.error.empty", key=key))
         dom = register_query("--list", droot)
         if dom is None:
             _register_not_found_exit()
         spec = next((k for k in dom["keys"] if k["key"] == key), None)
         if spec is None:
-            sys.exit(f"prdt register: unknown key `{key}` — keys: "
-                     + ", ".join(k["key"] for k in dom["keys"]))
+            sys.exit(msg(load_messages(), "register.error.badkey", key=key,
+                         keys=", ".join(k["key"] for k in dom["keys"])))
         if value:
             bad = register_value_error(spec, value)
             if bad == "domain":
-                sys.exit(f"prdt register: {key}={value} is outside its domain ({' | '.join(spec['domain'])})")
+                sys.exit(msg(load_messages(), "register.error.baddomain", key=key, value=value,
+                             domain=" | ".join(spec["domain"])))
             if bad == "shape":
-                sys.exit(f"prdt register: address fails its shape ({spec['shape']})")
+                sys.exit(msg(load_messages(), "register.error.badshape", shape=spec["shape"]))
         path = register_write(dom, key, value)
         # confirm through the resolver — the write is only as good as what it reads back
         res = register_query("--resolve", droot) or {}
         shown = (res.get("values") or {}).get(key)
-        print(f"register: {key}={shown if shown is not None else 'none'} → {path}")
+        print(msg(load_messages(), "register.set.done", key=key,
+                  value=shown if shown is not None else "none", path=path))
         return
-    sys.exit(f"prdt register: unknown action `{action}`")
+    sys.exit(msg(load_messages(), "register.error.action", action=action))
 
 
 # ── settings (T-750) — every machine setting behind one command ─────────────

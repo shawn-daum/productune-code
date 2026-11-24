@@ -240,7 +240,7 @@ def _resource_line(root):
             if prods:
                 _tp, tperr = ticket_product(root, tid)   # T-1610: an id under two products is refused, never guessed
                 if tperr:
-                    sys.exit(f"prdt resource: {tperr} — no marker written")
+                    sys.exit(msg(load_messages(), "resource.error.ticket", error=tperr))
                 for prod, tdir in product_docs_dirs(root, "tickets"):
                     if prod is not None and (any(tdir.glob(f"*/{tid}.md")) or (tdir / f"{tid}.md").exists()):
                         return slug if prod == prods[0] else prod

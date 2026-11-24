@@ -14,7 +14,7 @@ def _resolve_prdt_repo():
             if line.startswith("PRDT_REPO="):
                 repo = line.split("=", 1)[1].strip()
     if not repo or not Path(repo).is_dir():
-        sys.exit("prdt update: PRDT_REPO를 찾을 수 없어요 — ~/.prdt/prdt.env 확인 (재설치: packages/core/scripts/install.sh)")
+        sys.exit(msg(load_messages(), "update.error.norepo"))
     return repo
 
 
@@ -48,26 +48,26 @@ def _run_pull_install(repo, *, pull=True, target_sha=None):
     dirty = [l for l in _git_repo(repo, "status", "--porcelain").stdout.splitlines()
              if l and not l.startswith("??")]
     if dirty:
-        sys.exit(f"prdt update: repo에 커밋 안 된 변경이 있어 중단 — 정리 후 재시도: git -C {repo} status")
+        sys.exit(msg(load_messages(), "update.error.dirty", repo=repo))
     if pull:
         if not target_sha:
-            sys.exit("prdt update: 보여준 버전의 커밋을 다시 확인하지 못해 중단 — 재시도하세요")
+            sys.exit(msg(load_messages(), "update.error.nosha"))
         branch = _git_repo(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if not branch or branch == "HEAD":
-            sys.exit("prdt update: 현재 브랜치를 확인할 수 없어 중단")
+            sys.exit(msg(load_messages(), "update.error.nobranch"))
         f = _git_repo(repo, "fetch", "origin", branch)
         if f.returncode:
             tail = (f.stderr or f.stdout).strip().splitlines()[-1:] or ["?"]
-            sys.exit(f"prdt update: fetch 실패({tail[0]}) — repo에서 수동 해결 후 재시도")
+            sys.exit(msg(load_messages(), "update.error.fetch", detail=tail[0]))
         p = _git_repo(repo, "merge", "--ff-only", target_sha)
         if p.returncode:
             tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["?"]
-            sys.exit(f"prdt update: pull 실패({tail[0]}) — repo에서 수동 해결 후 재시도")
+            sys.exit(msg(load_messages(), "update.error.pull", detail=tail[0]))
         head = _git_repo(repo, "rev-parse", "HEAD").stdout.strip()
         if head != target_sha:
-            sys.exit("prdt update: 안내한 버전과 받아온 커밋이 달라 설치를 건너뜀 — 다시 시도하세요")
+            sys.exit(msg(load_messages(), "update.error.mismatch"))
     if subprocess.run(["bash", str(Path(repo) / "scripts" / "install.sh")]).returncode:
-        sys.exit("prdt update: install 실패 — 위 출력 확인")
+        sys.exit(msg(load_messages(), "update.error.install"))
     _viewer_after_update()
 
 
@@ -86,13 +86,13 @@ def _viewer_after_update():
                            env={**os.environ, "PRDT_VIEWER_NO_INSTALL": "1"},
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=900)
     except (subprocess.TimeoutExpired, OSError) as e:
-        print(f"prdt update: 뷰어를 만들지 못했어요 — {e}. 다음 PO 세션 시작에 다시 시도해요")
+        print(msg(load_messages(), "update.viewer.retry", error=e))
         return
     if r.returncode:
-        first = next((l for l in (r.stderr or r.stdout or "").splitlines() if l.strip()), "원인 출력 없음")
+        first = next((l for l in (r.stderr or r.stdout or "").splitlines() if l.strip()), msg(load_messages(), "update.viewer.no-output"))
         if VIEWER_INSTALL_CMD in first:
             return  # a dependency-install failure: install.sh §1c just said it (one line) — never twice
-        print(f"prdt update: 뷰어를 만들지 못했어요 — {first.replace('prdt viewer: ', '', 1)}")
+        print(msg(load_messages(), "update.viewer.failed", detail=first.replace("prdt viewer: ", "", 1)))
 
 
 def _git_repo(repo, *a):
@@ -165,7 +165,7 @@ def cmd_update(_args):
     repo = _resolve_prdt_repo()
     code_root = git_toplevel(repo)
     if code_root is None:
-        sys.exit("prdt update: repo 루트를 찾지 못했어요 — git 저장소인지 확인하세요.")
+        sys.exit(msg(m, "update.error.noroot"))
     installed, _ = releases_local(code_root)
     ahead = remote_ahead(code_root)
     if ahead is None:

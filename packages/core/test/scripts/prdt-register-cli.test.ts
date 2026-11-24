@@ -56,7 +56,7 @@ afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 function prdt(...args: string[]) {
   const r = spawnSync('python3', [PRDT_CLI, ...args], {
     cwd: projectDir, encoding: 'utf8', timeout: subprocessTimeout('cli'),
-    env: { ...process.env, PRDT_HOME: prdtHome, PRDT_DISCIPLINE: disciplineDir },
+    env: { ...process.env, PRDT_HOME: prdtHome, PRDT_DISCIPLINE: disciplineDir, PRDT_LANG: 'en' },
   })
   return { status: r.status, out: r.stdout, err: r.stderr }
 }
@@ -124,8 +124,8 @@ describe.skipIf(!READY)('prdt register set / unset / show', () => {
   test('show on a machine with no file: every default, silent binding, no warning', () => {
     const r = prdt('register', 'show')
     expect(r.status).toBe(0)
-    expect(r.out).toContain('absent — every default')
-    expect(r.out).toContain('(silent — every key at its default)')
+    expect(r.out).toContain('absent, every default')
+    expect(r.out).toContain('(silent: every key at its default)')
     expect(r.out).not.toContain('warning')
   })
   test('show names an ignored line by number', () => {

@@ -1092,7 +1092,7 @@ def reindex_wiki(root, con):
         before = _prior_text(idx)
         state_write(root, idx, text)   # T-1079: a link at docs/, docs/wiki/ or index.md is refused
     except StateLinkError as e:
-        print(f"warning: {e.strerror} — docs/wiki/index.md not regenerated", file=sys.stderr)
+        print(msg(load_messages(), "cli.warn.wiki-index", error=e.strerror), file=sys.stderr)
         return pages
     note_docs_write(idx, before, text)
     return pages
@@ -1638,7 +1638,7 @@ _cli_part("wiki_refs")  # T-1585: wiki refs (T-448) → prdt_cmd/wiki_refs.py
 def require_root():
     root = find_project_root()
     if not root:
-        sys.exit("no .prdt/ found — run `prdt init` at the project root first")
+        sys.exit(msg(load_messages(), "cli.error.noproject"))
     return root
 
 
@@ -1654,8 +1654,7 @@ def write_machine_index(mpages):
             state_write(mdir, mdir / "index.md", render_wiki_index(mpages, MACHINE_INDEX_HEADER),
                         create_dirs=False)
         except StateLinkError as e:
-            print(f"warning: machine wiki {e.strerror} — machine index.md not regenerated",
-                  file=sys.stderr)
+            print(msg(load_messages(), "cli.warn.machine-index", error=e.strerror), file=sys.stderr)
 
 
 _cli_part("wiki")  # T-1585: wiki · wiki promote (T-477) · inbox (T-479) · feedback (T-534) → prdt_cmd/wiki.py
@@ -3072,7 +3071,7 @@ def main():
     if args.show_version and not args.cmd:
         v = installed_prdt_version()
         if not v:
-            sys.exit("prdt: version unknown — no docs/RELEASES.md beside this script or at PRDT_REPO (~/.prdt/prdt.env)")
+            sys.exit(msg(load_messages(), "cli.error.version-unknown"))
         print(f"prdt {v}")
         return
     # T-773: `schedule record` is the dispatch gate's (a per-turn hook's) call —

@@ -138,6 +138,7 @@ beforeEach(() => {
   const binDir = fakeUptimeBinDir(sandbox)
   env = {
     ...process.env,
+    PRDT_LANG: 'en', // T-1521: the `index rebuild` line below is pinned in English
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: disciplineDir,
