@@ -5,7 +5,9 @@
  *
  * K2 replay fixtures (test/fixtures/ticket-context/): the six T-1418 PO replies of
  * 2026-11-04 (transcript 80e1a0fa), the ticket before its `### 시안 링크` existed (as it
- * stood 05:45–06:16, file names in `## log` only) and after (07:16 on).
+ * stood 05:45–06:16, file names in `## log` only) and after (07:16 on). The replies also
+ * name T-1354 · T-1359 · T-1360 · T-1361 (impl) and T-1415 (design); the replay holds them
+ * as known non-eligible tickets, as the real project does.
  */
 
 import { execFileSync, spawnSync } from 'child_process'
@@ -73,6 +75,8 @@ function qcDraft(reply: string): string {
 
 describe.skipIf(!PY)('T-1424 K2 — an artifact shown beside a decision ticket must be linked in it (notify first)', () => {
   test('T-1418 replay (§3.3): the five replies before the link are caught 5/5, logged, never blocked; after the link 0', () => {
+    for (const id of ['T-1354', 'T-1359', 'T-1360', 'T-1361']) putTicket(id, simple(id, 'impl'))
+    putTicket('T-1415', simple('T-1415', 'design'))
     putTicket('T-1418', fs.readFileSync(path.join(FIX, 'T-1418-before.md'), 'utf8'))
     const before = REPLIES.filter(r => r.ts < '2026-11-04T07:16')
     expect(before).toHaveLength(5)
@@ -110,13 +114,19 @@ describe.skipIf(!PY)('T-1424 K2 — an artifact shown beside a decision ticket m
     expect(qcStop('초안: artifacts/v1.17/draft.md\n\n결정은 T-905 에서요.').logged).toEqual([expect.stringMatching(/k2=notify T-905:draft\.md$/)])
   })
 
-  test('ticket ids of every type count: a paragraph naming a non-eligible ticket is silent, the fallback needs one id in the whole reply (QA repro)', () => {
+  test('in a paragraph ids of every type count (a non-eligible one silences it); with none, the fallback takes the reply\'s one eligible id (QA repro)', () => {
     putTicket('T-93', simple('T-93', 'impl'))
     putTicket('T-91', simple('T-91', 'decision', '\n## options\n\n| a | recommend |\n'))
+    putTicket('T-92', simple('T-92', 'decision', '\n## options\n\n| a | recommend |\n'))
+    // the wrong-pairing shapes stay silent: the file's paragraph names a non-eligible ticket
     expect(qcStop('T-93 결과: docs/p/artifacts/v1.17/m.html\n\nT-91 대기').logged).toEqual([])
-    expect(qcStop('T-93 결과: docs/p/artifacts/v1.17/m.html · T-91 대기').logged).toEqual([])
-    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-93 · T-91 대기').logged).toEqual([])
+    expect(qcStop('T-93(impl) 결과: docs/p/artifacts/v1.17/m.html · T-91 대기').logged).toEqual([])
+    expect(qcStop('T-93 결과: docs/p/artifacts/v1.17/m.html\n\nT-91 · T-92 대기').logged).toEqual([])
+    // no id in the paragraph: non-eligible ids elsewhere do not count, eligible ones do
+    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-93 · T-91 대기').logged).toEqual([expect.stringMatching(/k2=notify T-91:m\.html$/)])
     expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-91 대기').logged).toEqual([expect.stringMatching(/k2=notify T-91:m\.html$/)])
+    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-91 · T-92 대기').logged).toEqual([])
+    expect(qcStop('결과: docs/p/artifacts/v1.17/m.html\n\nT-93 대기').logged).toEqual([])
   })
 
   test('file pattern: nested dirs, no version dir, %20 names; a whole-name match only', () => {
@@ -188,6 +198,23 @@ describe.skipIf(!PY)('T-1424 K1 — a designer artifact absent from its ticket r
     const p2 = worker('k1i', { slug: 's', ticket: 'T-914' })
     expect(JSON.parse(handback('k1i', p2, designerEnv([ART]))).hookSpecificOutput.permissionDecisionReason).toContain('mock-a.html')
     expect(handback('k1i', p2, bad)).toBe('')
+  })
+
+  test('a retry after an envelope refusal that still misses a link passes and is logged as a K1 miss', () => {
+    putTicket('T-916', simple('T-916', 'decision'))
+    const rows = (aid: string) => fs.readFileSync(path.join(proj, '.prdt', '.return-gate.jsonl'), 'utf8').trim().split('\n')
+      .map(l => JSON.parse(l)).filter(r => r.agent_id === aid).map(r => [r.outcome, r.codes.join(',')])
+    const bad = JSON.stringify({ persona: 'designer', task: 't', summary: 's', files_written: [ART] })   // no confidence
+    const p = worker('k1n', { slug: 's', ticket: 'T-916' })
+    expect(JSON.parse(handback('k1n', p, bad)).hookSpecificOutput.permissionDecisionReason).toContain('confidence')
+    expect(handback('k1n', p, designerEnv([ART]))).toBe('')
+    expect(rows('k1n')).toEqual([['blocked', 'missing-key:confidence'], ['repaired', 'missing-key:confidence'], ['missed', 'artifact-not-in-ticket']])
+    // the retry links the file → no miss row
+    const q = worker('k1o', { slug: 's', ticket: 'T-916' })
+    handback('k1o', q, bad)
+    putTicket('T-916', simple('T-916', 'decision', '\n## evidence\n\n### 시안\n\n- [mock-a.html](docs/p/artifacts/v1.17/mock-a.html)\n'))
+    expect(handback('k1o', q, designerEnv([ART]))).toBe('')
+    expect(rows('k1o').map(r => r[0])).toEqual(['blocked', 'repaired'])
   })
 
   test('whole file name only; silent on refused or needs_info returns', () => {

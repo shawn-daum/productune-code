@@ -515,7 +515,8 @@ def note_schema_boundary():
 
 def log_gate(outcome, codes, agent_id=None, via="stop"):
     """Evidence the gate fired at all: `.prdt/.return-gate.jsonl`, one line per
-    gate event (blocked · repaired · failed) — the re-ask rate T-553 §3 reads
+    gate event (blocked · repaired · failed; T-1424 adds `missed` = a K1 hit on a
+    retry already refused for its envelope, never paired with a `blocked`) — the re-ask rate T-553 §3 reads
     after a round (>30 % re-asks is the trigger for the `prdt return` CLI).
     Codes only, never payload. Never rendered.
 
@@ -1014,6 +1015,10 @@ try:
                         log_gate("repaired", env_codes, agent_id, "handback")
                     if K1_CODE in already:
                         log_gate("failed" if k1 else "repaired", [K1_CODE], agent_id, "handback")
+                    elif k1:
+                        # Retry after an envelope refusal still misses a link: never refused
+                        # twice, logged as a K1 miss (`missed` stays out of blocked/repaired/failed).
+                        log_gate("missed", [K1_CODE], agent_id, "handback")
                 except Exception:
                     pass
             elif k1:

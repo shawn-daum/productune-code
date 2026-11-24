@@ -1176,9 +1176,10 @@ def k2_name_in(name, text):
 def artifact_link_hits(reply, tickets, paths):
     """T-1424 K2: [(ticket id, file name)] — a reply paragraph holding exactly one
     `artifacts/…/<file>` path and exactly one known ticket id of any type (none in the
-    paragraph → the reply's one known ticket id, if exactly one), that ticket a decision
-    or one with `## options`, and it names that file nowhere outside `## log`. A paragraph
-    naming a non-eligible ticket is silent. [] otherwise."""
+    paragraph → the reply's one ELIGIBLE ticket id, if exactly one; non-eligible ids
+    elsewhere in the reply do not count), that ticket a decision or one with `## options`,
+    and it names that file nowhere outside `## log`. A paragraph naming a non-eligible
+    ticket is silent. [] otherwise."""
     if "artifacts/" not in reply:
         return []
     cache = {}
@@ -1193,15 +1194,19 @@ def artifact_link_hits(reply, tickets, paths):
         t = ticket(tid)
         return bool(t) and (t[0] == "decision" or t[2])
 
-    whole = sorted({m.group(1) for m in TICKET_ID_RE.finditer(reply) if m.group(1) in tickets})
+    whole = None  # the reply's eligible ids, computed only when a paragraph needs the fallback
     hits = []
     for para in K2_PARA_RE.split(reply):
         files = {m.group(1) for m in K2_ART_RE.finditer(para)}
         if len(files) != 1:
             continue
         ids = {m.group(1) for m in TICKET_ID_RE.finditer(para) if m.group(1) in tickets}
-        if not ids and len(whole) == 1:
-            ids = set(whole)
+        if not ids:
+            if whole is None:
+                whole = sorted({m.group(1) for m in TICKET_ID_RE.finditer(reply)
+                                if m.group(1) in tickets and eligible(m.group(1))})
+            if len(whole) == 1:
+                ids = set(whole)
         if len(ids) != 1:
             continue
         tid, fname = ids.pop(), files.pop()
