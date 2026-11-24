@@ -754,7 +754,7 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
     expect(blockOf(bashThenPost(`sed -i.bak -e 's/^status: open$/status: done/' -e 's/^- x$/- y/' ${rel('T-44')} && rm ${rel('T-44')}.bak`)))
       .toBe(OUTCOME_DENY('T-44') + reverted('T-44'))
     expect(statusOf('T-44')).toBe('open')
-    metaGit(['checkout', '--', rel('T-44')])
+    expect(bashThenPost(`${META} checkout -- ${rel('T-44')}`)).toBe('')
   }, T)
 
   test('legacy layout (docs/ in the code repo): `git merge feat` closing a ticket leaves it untouched', () => {
@@ -797,6 +797,58 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
     expect(blockOf(bashThenPost(close, 'main', '', { env: { PRDT_BIN: wrap } })))
       .toBe(OUTCOME_DENY('T-84') + reverted('T-84'))
     expect(fs.readFileSync(tpath('T-84'), 'utf8')).toBe(before + '- other session\n')
+  }, T)
+
+  // ── QA d-v117-t1634-qa2: the git exemption needs a git command; symlinked docs/ and version dirs are watched ──
+  test('a hand reopen then re-close back to the committed bytes is judged; a git command restoring the same bytes is not', () => {
+    ticket('T-87', { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-87')])
+    metaGit(['commit', '-q', '-m', 'T-87 done'])
+    expect(post('true')).toBe('')
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-87')} && rm ${rel('T-87')}.bak`)).toBe('')
+    expect(statusOf('T-87')).toBe('open')
+    // the re-close leaves the file byte-equal to HEAD, but no git ran: judged, refused, put back
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-87')} && rm ${rel('T-87')}.bak`)))
+      .toBe(OUTCOME_DENY('T-87') + reverted('T-87'))
+    expect(statusOf('T-87')).toBe('open')
+    // the same bytes written back by git: untouched, tree clean
+    expect(bashThenPost(`${META} restore -- ${rel('T-87')}`)).toBe('')
+    expect(statusOf('T-87')).toBe('done')
+    metaClean('T-87')
+  }, T)
+
+  test('a symlinked version dir and a symlinked docs/ are watched; a symlink loop does not hang the scan', () => {
+    const ext = path.join(sb, 'ext-v12')
+    fs.mkdirSync(ext, { recursive: true })
+    fs.writeFileSync(path.join(ext, 'T-88.md'), text('T-88', { status: 'open', extra: '' }))
+    fs.symlinkSync('..', path.join(ext, 'loop'))
+    const link = path.join(root, 'docs', 'tickets', 'v1.2')
+    fs.symlinkSync(ext, link)
+    try {
+      expect(post('true')).toBe('')
+      const r88 = path.join('docs', 'tickets', 'v1.2', 'T-88.md')
+      const out = blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${r88} && rm ${r88}.bak`))
+      expect(out).toBe(OUTCOME_DENY('T-88') +
+        ` [prdt close watch] A Bash call set T-88 to \`status: done\` past these checks; the hook put \`status: open\` back in ${r88}.`)
+      expect(/^status: (.*)$/m.exec(fs.readFileSync(path.join(ext, 'T-88.md'), 'utf8'))?.[1]).toBe('open')
+    } finally {
+      fs.unlinkSync(link)
+    }
+
+    // a project whose whole docs/ is a symlink
+    const sroot = path.join(sb, 'symdocs')
+    const sdocs = path.join(sb, 'symdocs-real')
+    put('.prdt/po-state.json', '{}\n', sroot)
+    put('.prdt/config.json', '{"slug":"s"}\n', sroot)
+    put(path.join('tickets', 'v1.0', 'T-89.md'), text('T-89', { status: 'open', extra: '' }), sdocs)
+    fs.symlinkSync(sdocs, path.join(sroot, 'docs'))
+    const o = { cwd: sroot }
+    expect(post('true', 'main', '', o)).toBe('')
+    expect(post('ls', 'main', '', o)).toBe('')
+    const r89 = path.join('docs', 'tickets', 'v1.0', 'T-89.md')
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${r89} && rm ${r89}.bak`, 'main', '', o)))
+      .toContain(OUTCOME_DENY('T-89'))
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(path.join(sdocs, 'tickets', 'v1.0', 'T-89.md'), 'utf8'))?.[1]).toBe('open')
   }, T)
 
   test('no prdt CLI: the snapshot is still written, a Bash close goes unjudged with one notice per session', () => {

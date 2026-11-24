@@ -212,8 +212,11 @@
 #   only its `status:` line is put back to its last-known value (a `closed:` line the same call added goes too;
 #   a line another session appended meanwhile stays) and the call is answered with `decision: block` carrying
 #   the Edit path's refusal text. Never judged (a git operation, not a hand close): a file the snapshot never
-#   knew (neither path nor id — a merge or checkout bringing it in, recorded only) and a file whose bytes equal
-#   its blob in HEAD or the index of the repo holding it (meta repo, else the repo around docs/). No CLI → the
+#   knew (neither path nor id — a merge or checkout bringing it in, recorded only) and, when the Bash command
+#   runs git or `prdt meta` (a coarse word check: it only narrows the exemption), a file whose bytes equal its
+#   blob in HEAD or the index of the repo holding it (meta repo, else the repo around docs/) — a hand re-close
+#   back to the committed bytes runs no git and is judged (QA d-v117-t1634-qa2). Symlinked docs/ and version
+#   dirs are followed (find -L; os.walk followlinks, each real dir once, so a loop ends). No CLI → the
 #   snapshot is still written, a close goes unjudged with one notice per session. Last-known = the watch's own
 #   snapshot ($PRDT_HOME/run/close-watch/<root with / → %>.json, {status: {path: status}, closed: [paths with a
 #   `closed:` line]}; its mtime = the start of the scan that wrote it). Not git or index.db: docs/ is in no git work tree the hook can diff live (meta.git commits
@@ -260,7 +263,7 @@ case "$EV" in
     [ -n "$cw_root" ] && [ -d "$cw_root/docs" ] || exit 0
     CW_SNAP="${PRDT_HOME:-$HOME/.prdt}/run/close-watch/${cw_root//\//%}.json"
     if [ -f "$CW_SNAP" ]; then
-      cw_hit=$(find "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
+      cw_hit=$(find -L "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
       [ -n "$cw_hit" ] || exit 0
     fi
     ;;
@@ -1481,6 +1484,12 @@ def _revert_close(ap, back, drop_closed, cli):
     return True, None
 
 
+# a Bash command that runs git (a word: `git`, `/usr/bin/git`, `"git"`) or `prdt meta` — only such a call may
+# have written a ticket back to its HEAD / index bytes. Coarse on purpose: a false match only restores the
+# exemption the watch had before; it never widens a block.
+_GIT_CMD_RE = re.compile(r"(?:^|[\s;&|(`'\"/])(?:git|prdt\s+meta)(?=$|[\s;&|)`'\"])")
+
+
 def close_watch():
     """T-1634 (header: CLOSE WATCH): after a Bash call, every ticket file changed since the last snapshot that is
     now `done` and was not goes through the Edit path's close gate; a deny puts `status:` back and blocks.
@@ -1523,7 +1532,19 @@ def close_watch():
     t0 = time.time()
     denies, notices = [], []
     docs = os.path.join(root, "docs")
-    for dirpath, dirs, files in os.walk(docs):
+    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    git_cmd = _GIT_CMD_RE.search(cmd) is not None
+    seen = set()
+    for dirpath, dirs, files in os.walk(docs, followlinks=True):
+        try:
+            st = os.stat(dirpath)
+        except Exception:
+            dirs[:] = []
+            continue
+        if (st.st_dev, st.st_ino) in seen:   # a symlink loop or a second link to the same dir
+            dirs[:] = []
+            continue
+        seen.add((st.st_dev, st.st_ino))
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         rdir = os.path.relpath(dirpath, root)
         if "tickets" not in rdir.split(os.sep)[1:]:
@@ -1565,7 +1586,7 @@ def close_watch():
                     notices.append(EFFECT_NOT_CHECKED.format(tid=tid, why="no prdt CLI was found"))
                     noticed = (noticed + [sid])[-20:]
                 continue
-            if _matches_git(root, ap, data, cli):
+            if git_cmd and _matches_git(root, ap, data, cli):
                 continue
             res, why = effect_gate_call(cli, root, ap, text)
             if res is None:
