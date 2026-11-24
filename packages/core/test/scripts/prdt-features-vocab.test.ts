@@ -57,7 +57,7 @@ function makeFixture(): void {
   machineWiki = path.join(prdtHome, 'wiki')
   fs.mkdirSync(home, { recursive: true })
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: prdtHome,
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),

@@ -44,13 +44,13 @@ def _track_ctx(args):
     root = require_root()
     tid = args.ticket
     if not (isinstance(tid, str) and TRACK_ID_RE.match(tid)):
-        _track_die("the ticket id must look like T-NNN", 2)
+        _track_die(msg(load_messages(), "track.error.id_shape"), 2)
     code, err = ticket_code_root(root, tid)   # T-1529: the ticket's product repo
     if err:
-        _track_die(f"{err} — a track is cut from that product's code repo")
+        _track_die(msg(load_messages(), "track.error.product_repo", err=err))
     r = _tgit(["rev-parse", "--is-inside-work-tree"], code) if code.is_dir() else None
     if r is None or r.returncode != 0 or r.stdout.strip() != "true":
-        _track_die(f"the code checkout {code} is not a git work tree — a track is cut from the code repo")
+        _track_die(msg(load_messages(), "track.error.not_worktree", code=code))
     return root, code, tid, Path(root) / "tracks" / tid, f"track/{tid}"
 
 
@@ -452,7 +452,7 @@ def _track_record_remove(code, tid):
     except FileNotFoundError:
         pass
     except OSError as e:
-        print(f"track record not removed: {e}", file=sys.stderr)
+        print(msg(load_messages(), "track.warn.record_not_removed", err=e), file=sys.stderr)
     _track_setup_failed_clear(code, tid)
 
 
@@ -502,14 +502,14 @@ def _track_setup_failed_clear(code, tid):
     except FileNotFoundError:
         pass
     except OSError as e:
-        print(f"setup-failed marker not removed: {e}", file=sys.stderr)
+        print(msg(load_messages(), "track.warn.marker_not_removed", err=e), file=sys.stderr)
 
 
 def _track_require_open(code, wt, branch, tid):
     if not wt.is_dir():
-        _track_die(f"no track worktree at {wt} — `prdt track open {tid}` first")
+        _track_die(msg(load_messages(), "track.error.no_worktree", wt=wt, tid=tid))
     if _tgit(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], code).returncode != 0:
-        _track_die(f"branch {branch} does not exist in the code repo")
+        _track_die(msg(load_messages(), "track.error.no_branch", branch=branch))
 
 
 def _exclude_add(gd, root=None):
@@ -559,7 +559,7 @@ def _track_exclude(code, root):
     # project (is_dir follows links) — skip it, say so in one line.
     prob = meta_git_trust_problem(root)
     if prob:
-        print(f"meta exclude skipped: {prob}", file=sys.stderr)
+        print(msg(load_messages(), "track.warn.exclude_skipped", why=prob), file=sys.stderr)
     elif gd_meta.is_dir():
         _exclude_add(gd_meta, root)
     if Path(code).resolve() != Path(root).resolve():
@@ -576,32 +576,32 @@ def cmd_track_open(args):
     root, code, tid, wt, branch = _track_ctx(args)
     base = args.base or "dev"
     if base not in TRACK_BASES:
-        _track_die("--base takes dev or main", 2)
+        _track_die(msg(load_messages(), "track.error.base_values"), 2)
     if _tgit(["rev-parse", "--verify", "--quiet", f"refs/heads/{base}"], code).returncode != 0:
-        _track_die(f"base branch {base} does not exist in the code repo")
+        _track_die(msg(load_messages(), "track.error.no_base_branch", base=base))
     if wt.exists():
-        _track_die(f"{wt} already exists — this track is open (`prdt track review {tid}`)")
+        _track_die(msg(load_messages(), "track.error.already_open", wt=wt, tid=tid))
     if _tgit(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], code).returncode == 0:
-        _track_die(f"branch {branch} already exists with no worktree at {wt} — merge or drop it first")
+        _track_die(msg(load_messages(), "track.error.branch_exists", branch=branch, wt=wt))
     _track_exclude(code, root)
     wt.parent.mkdir(parents=True, exist_ok=True)
     r = _tgit(["worktree", "add", str(wt), "-b", branch, f"refs/heads/{base}"], code)
     if r.returncode != 0:
-        _track_die("git worktree add failed: " + (r.stderr.strip() or r.stdout.strip()))
+        _track_die(msg(load_messages(), "track.error.worktree_add", err=r.stderr.strip() or r.stdout.strip()))
     _tgit(["config", f"branch.{branch}.prdtbase", base], code)
     try:
         _track_record_write(code, tid, branch, base)
     except OSError as e:
         _tgit(["worktree", "remove", "--force", str(wt)], code)
         _tgit(["branch", "-D", branch], code)
-        _track_die(f"could not write the track record ({e}) — the track was not opened")
+        _track_die(msg(load_messages(), "track.error.record_write", err=e))
     setup = _track_setup_cmd(root, wt)
     if setup is None:
-        print("setup: none (no track.setup in .prdt/config.json, no lockfile)")
-    elif _track_run(setup, wt, "setup") != 0:
-        _track_die(f"the setup step failed in {wt} — the worktree stays; rerun `{setup}` there")
-    print(f"track {tid} open: {wt}  (branch {branch} from {base})")
-    print(f"dispatch into it with `[ctx].worktree` = {wt}")
+        print(msg(load_messages(), "track.open.setup_none"))
+    elif _track_run(setup, wt, msg(load_messages(), "track.label.setup")) != 0:
+        _track_die(msg(load_messages(), "track.error.setup_failed_open", wt=wt, setup=setup))
+    print(msg(load_messages(), "track.open.done", tid=tid, wt=wt, branch=branch, base=base))
+    print(msg(load_messages(), "track.open.dispatch", wt=wt))
 
 
 def _track_changed(wt, mb):
@@ -643,8 +643,7 @@ def cmd_track_review(args):
     else:
         base = _track_base(code, branch)
         if rec is TRACK_RECORD_BAD:
-            print(f"warning: the open record for {tid} ({_track_record_path(code, tid)}) is unreadable or does "
-                  f"not match this track — comparing against {base} from git config; a bare merge will refuse",
+            print(msg(load_messages(), "track.warn.record_bad", tid=tid, path=_track_record_path(code, tid), base=base),
                   file=sys.stderr)
     # T-915: every git argument names the branch by its full ref — a bare
     # `dev`/`main`/`track/T-NNN` resolves refs/tags/<name> before
@@ -652,63 +651,61 @@ def cmd_track_review(args):
     bref, tref = f"refs/heads/{base}", f"refs/heads/{branch}"
     mb = _tgit(["merge-base", bref, tref], code).stdout.strip()
     if not mb:
-        _track_die(f"{branch} shares no history with {base}")
+        _track_die(msg(load_messages(), "track.error.no_history", branch=branch, base=base))
     changed = _track_changed(wt, mb)
     ahead = _tgit(["rev-list", "--count", f"{bref}..{tref}"], code).stdout.strip() or "0"
     behind = _tgit(["rev-list", "--count", f"{tref}..{bref}"], code).stdout.strip() or "0"
     dirty = [p for p in changed if _tgit(["diff", "--quiet", "HEAD", "--", p], wt).returncode != 0 or changed[p] == "??"]
-    print(f"track {tid} review — {branch} vs {base} (merge-base {mb[:12]}): "
-          f"{ahead} commit(s) ahead, {base} {behind} commit(s) ahead, {len(dirty)} uncommitted file(s)")
+    mt = load_messages()
+    print(msg(mt, "track.review.header", tid=tid, branch=branch, base=base, mb=mb[:12], ahead=ahead, behind=behind, dirty=len(dirty)))
     # 1 scope
     recs = _track_records(root, tid)
     declared = {f for d, _s in recs for f in (d.get("files") or []) if isinstance(f, str)}
-    print(f"\n1. scope — {len(changed)} changed file(s)")
+    print(msg(mt, "track.review.scope", n=len(changed)))
     for p in sorted(changed):
-        print(f"   {changed[p]:<2} {p}{'  (uncommitted)' if p in dirty else ''}")
+        print(f"   {changed[p]:<2} {p}{msg(mt, 'track.review.uncommitted') if p in dirty else ''}")
     if not recs:
-        print(f"   no dispatch record for {tid} in .prdt/{SCHEDULE_LOG} — scope not checked against change_meta.files")
+        print(msg(mt, "track.review.no_dispatch", tid=tid, log=SCHEDULE_LOG))
     else:
         outside = sorted(p for p in changed if p not in declared)
-        print("   outside the dispatch record's change_meta.files: " + (", ".join(outside) if outside else "(none)"))
+        print(msg(mt, "track.review.outside", files=", ".join(outside) if outside else msg(mt, "track.none")))
     # 2 merge preview
     r = _tgit(["merge-tree", "--write-tree", "--name-only", "--no-messages", bref, tref], code)
     conflicts = r.stdout.splitlines()[1:] if r.returncode == 1 else []
     if r.returncode == 0:
-        verdict = "clean"
+        verdict = msg(mt, "track.review.verdict.clean")
     elif r.returncode == 1:
-        verdict = "CONFLICT in " + ", ".join(c for c in conflicts if c)
+        verdict = msg(mt, "track.review.verdict.conflict", files=", ".join(c for c in conflicts if c))
     else:
-        verdict = "unmeasured (git merge-tree failed: " + (r.stderr.strip() or "?") + ")"
-    print(f"\n2. merge {branch} into {base} (git merge-tree, committed work only): {verdict}")
+        verdict = msg(mt, "track.review.verdict.unmeasured", err=r.stderr.strip() or "?")
+    print(msg(mt, "track.review.merge", branch=branch, base=base, verdict=verdict))
     if dirty:
-        print(f"   {len(dirty)} uncommitted file(s) are not in this preview — commit on {branch} first")
+        print(msg(mt, "track.review.dirty_note", n=len(dirty), branch=branch))
     # 3 overlap
     base_changed = set(_tgit(["diff", "--name-only", "--no-renames", mb, bref], code).stdout.split("\n")) - {""}
     overlap = sorted(base_changed & set(changed))
-    print(f"\n3. overlap — files {base} changed since the merge-base that this track also changed: "
-          + (", ".join(overlap) if overlap else "(none)"))
+    print(msg(mt, "track.review.overlap", base=base, files=", ".join(overlap) if overlap else msg(mt, "track.none")))
     if overlap:
         print(_tgit(["diff", mb, bref, "--", *overlap], code).stdout.rstrip("\n"))
     # 4 verification
-    print(f"\n4. verification — dispatch records for {tid}:")
+    print(msg(mt, "track.review.verification", tid=tid))
     if not recs:
-        print("   (none)")
+        print(msg(mt, "track.review.none_indented"))
     for d, s in recs:
         print(f"   {safe_label(str(d.get('ts') or '-'))} {safe_label(str(d.get('persona') or '-'))} "
               f"{safe_label(str(d.get('dispatch_id') or '-'))} → "
-              f"{safe_label(str((s or {}).get('outcome') or 'no stop row'))}")
+              f"{safe_label(str((s or {}).get('outcome') or msg(mt, 'track.review.no_stop')))}")
     if recs and not any(d.get("persona") == "qa" for d, _s in recs):
-        print("   no qa dispatch recorded — a user_facing or risk_flags change needs a QA verdict before merge")
+        print(msg(mt, "track.review.no_qa"))
     # 5 discipline files
     disc = sorted(p for p in changed if p.startswith("packages/core/discipline/") or p.startswith("discipline/"))
-    print("\n5. discipline files: " + (", ".join(disc) + " — the DoD annex's discipline extra step applies"
-                                      if disc else "(none)"))
+    print(msg(mt, "track.review.disc_files", files=", ".join(disc)) if disc else msg(mt, "track.review.disc_none"))
     # the diff itself
-    print(f"\n── diff {mb[:12]}..worktree ──")
+    print(msg(mt, "track.review.diff_header", mb=mb[:12]))
     print(_tgit(["diff", "--stat", mb], wt).stdout.rstrip("\n"))
     print(_tgit(["diff", mb], wt).stdout.rstrip("\n"))
     for p in sorted(p for p in changed if changed[p] == "??"):
-        print(f"untracked: {p}")
+        print(msg(mt, "track.review.untracked", path=p))
 
 
 def _pid_alive(pid):
@@ -736,12 +733,12 @@ def _track_lock(code):
             except (OSError, ValueError):
                 pid = 0
             if pid and _pid_alive(pid):
-                _track_die(f"another `prdt track merge` is running (pid {pid}) — merge one track at a time")
+                _track_die(msg(load_messages(), "track.error.merge_running", pid=pid))
             try:
                 lock.unlink()           # its owner is gone: the lock is this tool's own leftover
             except OSError:
                 pass
-    _track_die(f"could not take the merge lock {lock}")
+    _track_die(msg(load_messages(), "track.error.merge_lock", lock=lock))
 
 
 def _lockfile_sig(wt):
@@ -798,12 +795,11 @@ def _track_vitest_list(vbin, pkg, extra):
                        capture_output=True, text=True, timeout=600)
     m = re.search(r"(?m)^\[", r.stdout)
     if r.returncode != 0 or not m:
-        _track_die(f"could not list tests in {pkg} (`vitest list` exit {r.returncode}) — "
-                   f"nothing was merged; {(r.stderr or r.stdout).strip()[-300:]}")
+        _track_die(msg(load_messages(), "track.error.vitest_list", pkg=pkg, rc=r.returncode, out=(r.stderr or r.stdout).strip()[-300:]))
     try:
         rows, _ = json.JSONDecoder().raw_decode(r.stdout[m.start():])
     except ValueError:
-        _track_die(f"could not read the test list of {pkg} — nothing was merged")
+        _track_die(msg(load_messages(), "track.error.vitest_list_read", pkg=pkg))
     return [x["file"] for x in rows if isinstance(x, dict) and isinstance(x.get("file"), str)]
 
 
@@ -1131,11 +1127,11 @@ def _track_scanner_list(wt):
     d = read_json(f)
     pk = d.get("packages") if isinstance(d, dict) else None
     if not isinstance(pk, dict):
-        _track_die(f"{TRACK_SCANNER_LIST} is unreadable (no `packages` object) — nothing was merged")
+        _track_die(msg(load_messages(), "track.error.scanner_unreadable", file=TRACK_SCANNER_LIST))
     out = {}
     for k, v in pk.items():
         if not (isinstance(v, dict) and isinstance(v.get("scans"), list) and isinstance(v.get("tests"), list)):
-            _track_die(f"{TRACK_SCANNER_LIST}: entry {k} needs `scans` and `tests` lists — nothing was merged")
+            _track_die(msg(load_messages(), "track.error.scanner_entry", file=TRACK_SCANNER_LIST, key=k))
         out[k] = {"scans": [str(x).strip("/") for x in v["scans"]], "tests": [str(x) for x in v["tests"]]}
     return out
 
@@ -1299,26 +1295,26 @@ def _track_test_map_read(code):
     exactly the import / name / list one."""
     p = _track_run_dir(code) / TRACK_TEST_MAP
     if not p.is_file():
-        return {}, "none yet — tests are chosen by import, name and the declared lists"
+        return {}, msg(load_messages(), "track.map.note_none")
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         tests = d["tests"] if isinstance(d, dict) and d.get("schema") == 1 else None
         if not isinstance(tests, dict):
             raise ValueError
     except (OSError, ValueError, KeyError):
-        return {}, "unreadable — tests are chosen by import, name and the declared lists"
+        return {}, msg(load_messages(), "track.map.note_unreadable")
     out = {}
     for t, e in tests.items():
         if isinstance(e, dict):
             vals = [e.get(k, []) for k in ("f", "d", "t")]
             if not all(isinstance(v, list) for v in vals):
-                return {}, "unreadable — tests are chosen by import, name and the declared lists"
+                return {}, msg(load_messages(), "track.map.note_unreadable")
             out[t] = {k: {x for x in v if isinstance(x, str)} for k, v in zip(("f", "d", "t"), vals)}
             # T-1584: the commands the test ran and its text's hash — absent or malformed = no record
             c, h = e.get("c"), e.get("h")
             out[t]["c"] = {x for x in c if isinstance(x, str)} if isinstance(c, list) else None
             out[t]["h"] = h if isinstance(h, str) else None
-    return out, f"{len(out)} test file(s), updated {d.get('updated', '?')}"
+    return out, msg(load_messages(), "track.map.note_ok", n=len(out), updated=d.get("updated", "?"))
 
 
 def _track_test_hash(p):
@@ -1353,7 +1349,7 @@ def _track_test_map_update(code, wt, trace_dir, ran):
                 if k in ("f", "d", "t", "c") and isinstance(t, str) and isinstance(p, str):
                     seen.setdefault(t, {"f": set(), "d": set(), "t": set(), "c": set()})[k].add(p)
         if not seen:
-            print("test-read map: no file reads recorded on this run — map unchanged")
+            print(msg(load_messages(), "track.map.no_reads"))
             return
         tests, _ = _track_test_map_read(code)
         for t in ran:
@@ -1375,9 +1371,9 @@ def _track_test_map_update(code, wt, trace_dir, ran):
             "schema": 1, "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tests": {t: row(e) for t, e in sorted(tests.items())},
         }, ensure_ascii=False) + "\n")
-        print(f"test-read map: {len(seen)} test file(s) recorded this run, {len(tests)} in the map")
+        print(msg(load_messages(), "track.map.recorded", seen=len(seen), total=len(tests)))
     except Exception as e:     # the tests are green; a map that could not be written must not stop the land
-        print(f"test-read map: not updated ({type(e).__name__}: {e})")
+        print(msg(load_messages(), "track.map.not_updated", kind=type(e).__name__, err=e))
 
 
 def _track_pkg_extra_steps(pkg):
@@ -1408,12 +1404,12 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
            if al.get("cli") and fnmatch.fnmatchcase(c, al["glob"])}
     tot["cli_skipped"] = 0
     for c, (_al, sc) in cli.items():
-        print(f"{c}: the change reaches " + ("every command (not attributable to one)" if sc[0] is None else
-              f"command(s) {', '.join(sorted(sc[0])) or '(none)'}"), flush=True)
+        print(msg(load_messages(), "track.relevant.reach", path=c, what=msg(load_messages(), "track.relevant.reach_all") if sc[0] is None else
+                  msg(load_messages(), "track.relevant.reach_cmds", cmds=", ".join(sorted(sc[0])) or msg(load_messages(), "track.none"))), flush=True)
     for pkg in pkgs:
         vbin = _track_vitest_bin(pkg, wt)
         if vbin is None:
-            _track_die(f"no vitest binary for {pkg} (node_modules missing) — run the setup step in {wt}")
+            _track_die(msg(load_messages(), "track.error.no_vitest", pkg=pkg, wt=wt))
         alltests = _track_vitest_list(vbin, pkg, [])
         changed_abs = {str((Path(wt) / c).resolve()) for c in changed}
         rel_hits = set(_track_vitest_list(vbin, pkg, ["--changed", base_sha]))
@@ -1485,8 +1481,7 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
             for t in sc["tests"]:
                 hit = [a for a in alltests if Path(a).resolve() == (pkg / t).resolve()]
                 if not hit:
-                    _track_die(f"{TRACK_SCANNER_LIST} lists {pkg_rel}/{t}, which is not a test of that package — "
-                               f"nothing was merged; fix the list on the track")
+                    _track_die(msg(load_messages(), "track.error.scanner_not_test", file=TRACK_SCANNER_LIST, pkg=pkg_rel, test=t))
                 always.add(hit[0])
         extras_due = any(under(c, pkg_rel) for c in changed)
         files = sorted(derived | always)
@@ -1544,17 +1539,14 @@ def cmd_track_merge(args):
     if not args.base:
         rec = _track_record_read(code, tid, branch)
         if rec == "main":
-            _track_die(f"this track was cut from main — pass --base main to merge it to main, "
-                       f"or --base dev to merge it to dev; nothing was merged")
+            _track_die(msg(load_messages(), "track.error.cut_from_main"))
         if rec is TRACK_RECORD_BAD:
-            _track_die(f"the open record for {tid} ({_track_record_path(code, tid)}) is unreadable or does "
-                       f"not match this track — pass --base main to merge it to main, or --base dev to "
-                       f"merge it to dev; nothing was merged")
+            _track_die(msg(load_messages(), "track.error.record_bad", tid=tid, path=_track_record_path(code, tid)))
     base = args.base or "dev"
     bref, tref = f"refs/heads/{base}", f"refs/heads/{branch}"   # T-915: never a bare name a tag can shadow
     st = _tgit(["status", "--porcelain"], wt)
     if st.returncode != 0 or st.stdout.strip():
-        _track_die(f"{wt} has uncommitted changes — commit them on {branch} (PO) or drop them, then merge")
+        _track_die(msg(load_messages(), "track.error.uncommitted_merge", wt=wt, branch=branch))
     explicit = bool((isinstance(args.test, str) and args.test.strip())
                     or isinstance(_track_cfg(root).get("test"), str) and _track_cfg(root).get("test").strip())
     test = _track_test_cmd(root, wt, args.test)
@@ -1564,38 +1556,37 @@ def cmd_track_merge(args):
     no_vitest = not (explicit or full or closes) and not _track_vitest_pkgs(wt)
     whole = explicit or full or closes or no_vitest
     if whole and test is None:
-        _track_die("no test command — pass --test <cmd>, set `track.test` in .prdt/config.json, "
-                   "or give package.json a test script")
+        _track_die(msg(load_messages(), "track.error.no_test_cmd"))
     if no_vitest:
-        lane_note = "no vitest package to derive the relevant tests from"
+        lane_note = msg(load_messages(), "track.lane.no_vitest")
     failed_setup = _track_setup_failed_read(code, tid)
     if failed_setup is not None:
         if getattr(args, "setup_done", False):
             _track_setup_failed_clear(code, tid)
         else:
-            cmd = failed_setup or _track_setup_cmd(root, wt) or "the setup command"
-            _track_die(f"the setup step failed on an earlier merge of {tid} — the tests were not run on this tree; "
+            cmd = failed_setup or _track_setup_cmd(root, wt) or msg(load_messages(), "track.setup_cmd_fallback")
+            _track_die(msg(load_messages(), "track.error.setup_earlier", tid=tid)
                        + _track_setup_recovery(tid, branch, wt, cmd, args.base))
     lock = _track_lock(code)
     trace_dir = None
     try:
         old = _tgit(["rev-parse", "--verify", "--quiet", bref], code).stdout.strip()
         if not old:
-            _track_die(f"base branch {base} does not exist in the code repo")
+            _track_die(msg(load_messages(), "track.error.no_base_branch", base=base))
         before = _lockfile_sig(wt)
         if _tgit(["merge-base", "--is-ancestor", old, tref], wt).returncode != 0:
             r = _tgit(["merge", "--no-edit", "--no-ff", bref], wt)
             if r.returncode != 0:
                 un = _tgit(["diff", "--name-only", "--diff-filter=U"], wt).stdout.split()
                 _tgit(["merge", "--abort"], wt)
-                _track_die(f"merging {base} into {branch} conflicts in: {', '.join(un) or '(see git output)'} — "
-                           f"{base} is unchanged; resolve on {branch} (re-dispatch its worker), then merge again")
-            print(f"merged {base} ({old[:12]}) into {branch}")
+                _track_die(msg(load_messages(), "track.error.merge_conflict", base=base, branch=branch,
+                               files=", ".join(un) or msg(load_messages(), "track.see_git")))
+            print(msg(load_messages(), "track.merge.base_in", base=base, old=old[:12], branch=branch))
             if _lockfile_sig(wt) != before:
                 setup = _track_setup_cmd(root, wt)
-                if setup and _track_run(setup, wt, "setup (lockfile changed)") != 0:
+                if setup and _track_run(setup, wt, msg(load_messages(), "track.label.setup_lock")) != 0:
                     _track_setup_failed_write(code, tid, setup)
-                    _track_die(f"the setup step failed on the merged tree — {base} is unchanged; "
+                    _track_die(msg(load_messages(), "track.error.setup_merged", base=base)
                                + _track_setup_recovery(tid, branch, wt, setup, args.base))
         tenv, trace_dir = _track_trace_env(wt)
         merge_log = _track_merge_log_writer(code, tid)
@@ -1604,35 +1595,35 @@ def cmd_track_merge(args):
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
                          "track.test" if explicit else "--full" if full else lane_note)
             # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
-            rc = _track_run_retrying(test, wt, f"tests on the merged tree (whole suite: {why_whole})", env=tenv,
+            rc = _track_run_retrying(test, wt, msg(load_messages(), "track.label.whole", why=why_whole), env=tenv,
                                      vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
                                      whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log)
-            ran = f"tests `{test}`"
+            ran = msg(load_messages(), "track.ran.tests", test=test)
+            ran_plain = False
         else:
             if lane_note:
                 print(lane_note)
             chg = [x for x in _tgit(["diff", "--name-only", old, "HEAD"], wt).stdout.splitlines() if x]
             tmap, tnote = _track_test_map_read(code)
-            print(f"test-read map: {tnote}")
+            print(msg(load_messages(), "track.map.note", note=tnote))
             plan, covered, tot, _, fallback = _track_relevant_set(wt, old, chg, tmap)
             n = sum(len(f) for _p, _v, f, _e in plan)
             if not plan:
-                print(f"relevant tests: none — {len(chg)} changed file(s) against {base}, no test imports "
-                      f"or names them and no package changed; merging without a test run")
-                rc, ran = 0, "no relevant tests"
+                print(msg(load_messages(), "track.relevant.none", n=len(chg), base=base))
+                rc, ran = 0, msg(load_messages(), "track.ran.none")
+                ran_plain = True
             else:
                 if n:
-                    print(f"relevant tests: {n} file(s) in {len(plan)} package(s) — {tot['changed_tests']} changed, "
-                          f"{tot['importers']} importing, {tot['naming']} naming a changed file"
-                          f"{', ' + str(tot['traced']) + ' by recorded file reads' if tot['traced'] else ''}"
-                          f"{', ' + str(tot['scanners']) + ' always-run directory scanner(s)' if tot['scanners'] else ''}; "
-                          f"{len(chg)} changed file(s) against {base}", flush=True)
+                    mt = load_messages()
+                    print(msg(mt, "track.relevant.some", n=n, pkgs=len(plan), changed=tot["changed_tests"],
+                              importers=tot["importers"], naming=tot["naming"],
+                              traced=msg(mt, "track.relevant.traced", n=tot["traced"]) if tot["traced"] else "",
+                              scanners=msg(mt, "track.relevant.scanners", n=tot["scanners"]) if tot["scanners"] else "",
+                              chg=len(chg), base=base), flush=True)
                 else:
-                    print(f"relevant tests: none by import or name — {len(chg)} changed file(s) against {base}; "
-                          f"the package's extra test steps still run", flush=True)
+                    print(msg(load_messages(), "track.relevant.none_by_name", n=len(chg), base=base), flush=True)
                 if tot.get("cli_skipped"):
-                    print(f"{tot['cli_skipped']} test file(s) that run the CLI through its wrapper skipped: "
-                          f"they run none of those commands", flush=True)
+                    print(msg(load_messages(), "track.relevant.cli_skipped", n=tot["cli_skipped"]), flush=True)
                 for pkg, _v, files, _e in plan:
                     for f in files:
                         print(f"  {pkg.relative_to(wt) if pkg != wt else '.'}: {Path(f).relative_to(pkg)}")
@@ -1640,9 +1631,8 @@ def cmd_track_merge(args):
                 for pkg, vbin, files, extras_due in plan:
                     label = pkg.relative_to(wt) if pkg != wt else "."
                     if pkg in fallback:
-                        print(f"whole package {label}: {', '.join(fallback[pkg][:3])}"
-                              f"{' …' if len(fallback[pkg]) > 3 else ''} sits in a directory a test reads "
-                              f"by listing, with no declared mapping — running the package's whole test command", flush=True)
+                        print(msg(load_messages(), "track.relevant.whole_pkg", label=label, files=", ".join(fallback[pkg][:3]),
+                                  more=" …" if len(fallback[pkg]) > 3 else ""), flush=True)
                         steps = [" ".join([shlex.quote(vbin), "run"])]
                     elif files:
                         steps = [" ".join([shlex.quote(vbin), "run", *(shlex.quote(str(Path(f).relative_to(pkg))) for f in files)])]
@@ -1654,38 +1644,34 @@ def cmd_track_merge(args):
                     prel = pkg.relative_to(wt).as_posix() if pkg != Path(wt) else ""
                     src_pre = (prel + "/" if prel else "") + "src/"
                     if has_build and any(c.startswith(src_pre) for c in chg):
-                        if _track_run("pnpm run build", pkg, f"build ({label}: src/ changed)") != 0:
-                            _track_die(f"the build of {label} failed on the merged tree — {base} is unchanged; "
-                                       f"{branch} keeps the merge, fix it there and merge again")
+                        if _track_run("pnpm run build", pkg, msg(load_messages(), "track.label.build", label=label)) != 0:
+                            _track_die(msg(load_messages(), "track.error.build_failed", label=label, base=base, branch=branch))
                     ran_rel += [Path(f).resolve().relative_to(Path(wt).resolve()).as_posix() for f in files]
                     # the whole-package fallback names no file: never a retry (whole-suite command)
                     named = [] if pkg in fallback else [Path(f).relative_to(pkg).as_posix() for f in files]
                     for i, cmd in enumerate(steps + (_track_pkg_extra_steps(pkg) if (extras_due or files or pkg in fallback) else [])):
                         # T-1577: only prdt's own `vitest run` step may retry; extra steps run as before
-                        rc = (_track_run_retrying(cmd, pkg, f"relevant tests ({label})", env=tenv, vitests=[(pkg, vbin)],
+                        rc = (_track_run_retrying(cmd, pkg, msg(load_messages(), "track.label.relevant", label=label), env=tenv, vitests=[(pkg, vbin)],
                                                   selected=named, log=merge_log)
-                              if i < len(steps) else _track_run(cmd, pkg, f"relevant tests ({label})", env=tenv))
+                              if i < len(steps) else _track_run(cmd, pkg, msg(load_messages(), "track.label.relevant", label=label), env=tenv))
                         if rc != 0:
                             break
                     if rc != 0:
                         break
-                ran = f"relevant tests ({n} file(s))"
+                ran = msg(load_messages(), "track.ran.relevant", n=n)
+                ran_plain = False
         if rc != 0:
             # T-835 (decision T-822 「C」): 141 = SIGPIPE — a later pipeline stage closed the pipe early.
-            why = ("\nexit 141: a later pipeline stage (such as `| head`) closed the pipe, so the run was cut short "
-                   "and its result is unknown — remove the `| head` or write the output to a file"
-                   if rc == 141 else "")
-            _track_die(f"tests failed on the merged tree — {base} is unchanged; {branch} keeps the merge, "
-                       f"fix it there and merge again{why}")
+            why = msg(load_messages(), "track.error.sigpipe") if rc == 141 else ""
+            _track_die(msg(load_messages(), "track.error.tests_failed", base=base, branch=branch, why=why))
         _track_test_map_update(code, wt, trace_dir, ran_rel)
         dirty = _tgit(["status", "--porcelain"], wt)
         if dirty.returncode != 0 or dirty.stdout.strip():
             left = [ln[3:] if len(ln) > 3 else ln for ln in dirty.stdout.splitlines() if ln]
-            _track_die(f"tests left the merged tree dirty ({', '.join(left) or '?'}) — {base} is unchanged; "
-                       f"{branch} keeps the merge, clean it up there and merge again")
+            _track_die(msg(load_messages(), "track.error.tests_dirty", files=", ".join(left) or "?", base=base, branch=branch))
         new = _tgit(["rev-parse", "--verify", "--quiet", tref], code).stdout.strip()
         if not new or _tgit(["merge-base", "--is-ancestor", bref, new], code).returncode != 0:
-            _track_die(f"{base} moved during the merge — merge again")
+            _track_die(msg(load_messages(), "track.error.base_moved", base=base))
         holder = None
         cur = None
         for line in _tgit(["worktree", "list", "--porcelain"], code).stdout.splitlines() + [""]:
@@ -1698,14 +1684,13 @@ def cmd_track_merge(args):
         else:
             r = _tgit(["update-ref", bref, new, old], code)
         if r.returncode != 0:
-            _track_die(f"fast-forwarding {base} failed: " + (r.stderr.strip() or r.stdout.strip())
-                       + f" — {base} is unchanged")
-        print(f"{base} fast-forwarded {old[:12]} → {new[:12]}")
+            _track_die(msg(load_messages(), "track.error.ff_failed", base=base, err=r.stderr.strip() or r.stdout.strip()))
+        print(msg(load_messages(), "track.merge.ff", base=base, old=old[:12], new=new[:12]))
         try:   # T-1596: the merged change's function names per file — `prdt schedule`'s tidy-first measure
             append_schedule_row(root, {"kind": "merge", "ts": now_iso(), "ticket": tid, "base": base,
                                        "old": old, "new": new, "funcs": merge_change_funcs(code, old, new)})
         except Exception as e:
-            print(f"note: the merge row was not written to .prdt/schedule.jsonl ({type(e).__name__})")
+            print(msg(load_messages(), "track.warn.merge_row", kind=type(e).__name__))
     finally:
         try:
             lock.unlink()
@@ -1715,13 +1700,13 @@ def cmd_track_merge(args):
             shutil.rmtree(trace_dir, ignore_errors=True)
     r = _tgit(["worktree", "remove", str(wt)], code)
     if r.returncode == 0:
-        print(f"worktree {wt} removed")
+        print(msg(load_messages(), "track.worktree.removed", wt=wt))
         # T-850: the record goes only once the worktree is gone — a worktree
         # left behind keeps its branch, and a later bare land must still read
         # "cut from main" instead of falling through to dev.
         _track_record_remove(code, tid)
     else:
-        print(f"worktree remove failed: {r.stderr.strip()} — the open record is kept")
+        print(msg(load_messages(), "track.worktree.remove_failed", err=r.stderr.strip()))
     # `git branch -d` checks mergedness against the CODE checkout's own HEAD,
     # not the land target — with `--base main` and `dev` checked out in `code`
     # (the common case) that refuses forever and leaves the branch behind
@@ -1730,10 +1715,10 @@ def cmd_track_merge(args):
     # accordingly, never against whatever `code` happens to have checked out.
     if _tgit(["merge-base", "--is-ancestor", tref, bref], code).returncode == 0:
         r = _tgit(["branch", "-D", branch], code)
-        print(f"branch {branch} deleted" if r.returncode == 0 else f"branch -D failed: {r.stderr.strip()}")
+        print(msg(load_messages(), "track.branch.deleted", branch=branch) if r.returncode == 0 else msg(load_messages(), "track.branch.delete_failed", err=r.stderr.strip()))
     else:
-        print(f"branch {branch} kept — not merged into {base} (unexpected after merge)")
-    print(f"merged {tid} — {ran}{'' if ran.startswith('no ') else ' green'}; nothing pushed")
+        print(msg(load_messages(), "track.branch.kept", branch=branch, base=base))
+    print(msg(load_messages(), "track.merge.done_plain" if ran_plain else "track.merge.done_green", tid=tid, ran=ran))
 
 
 def cmd_track_drop(args):
@@ -1745,22 +1730,20 @@ def cmd_track_drop(args):
         # silently discard it.
         st = _tgit(["status", "--porcelain"], wt)
         if st.returncode != 0 or st.stdout.strip():
-            _track_die(f"{wt} has uncommitted changes — commit them on {branch} (PO) or "
-                       f"`prdt track drop {tid} --force` to discard them")
+            _track_die(msg(load_messages(), "track.error.uncommitted_drop", wt=wt, branch=branch, tid=tid))
         tref = f"refs/heads/{branch}"   # T-915: a tag named like the branch never stands in for it
         on_dev = _tgit(["merge-base", "--is-ancestor", tref, "refs/heads/dev"], code).returncode == 0
         on_main = _tgit(["merge-base", "--is-ancestor", tref, "refs/heads/main"], code).returncode == 0
         if not (on_dev or on_main):
-            _track_die(f"branch {branch} holds commits not on dev or main — `prdt track drop {tid} --force` "
-                       f"to drop it anyway, or `prdt track merge {tid}` to keep them")
+            _track_die(msg(load_messages(), "track.error.unmerged_commits", branch=branch, tid=tid))
     r = _tgit(["worktree", "remove", "--force", str(wt)], code)
     if r.returncode != 0:
-        _track_die("git worktree remove failed: " + (r.stderr.strip() or r.stdout.strip()))
-    print(f"worktree {wt} removed")
+        _track_die(msg(load_messages(), "track.error.worktree_remove", err=r.stderr.strip() or r.stdout.strip()))
+    print(msg(load_messages(), "track.worktree.removed", wt=wt))
     r = _tgit(["branch", "-D", branch], code)
-    print(f"branch {branch} deleted" if r.returncode == 0 else f"branch -D failed: {r.stderr.strip()}")
+    print(msg(load_messages(), "track.branch.deleted", branch=branch) if r.returncode == 0 else msg(load_messages(), "track.branch.delete_failed", err=r.stderr.strip()))
     _track_record_remove(code, tid)
-    print(f"dropped {tid} — nothing merged, nothing pushed")
+    print(msg(load_messages(), "track.drop.done", tid=tid))
 
 
 def cmd_track(args):
@@ -1768,7 +1751,7 @@ def cmd_track(args):
     # --base main`), argparse would silently keep the last; refuse instead.
     if isinstance(args.base, list):
         if len(args.base) > 1:
-            _track_die("--base given more than once — pass it once (dev or main)", 2)
+            _track_die(msg(load_messages(), "track.error.base_twice"), 2)
         args.base = args.base[0]
     # T-1264: `land` = alias of `merge` through v1.16, removed in v1.17.
     {"open": cmd_track_open, "review": cmd_track_review, "merge": cmd_track_merge,

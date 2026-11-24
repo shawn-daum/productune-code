@@ -30,7 +30,7 @@ function makeFixture(): void {
     '#!/bin/sh\necho "12:00  up 1 day, 2 users, load averages: 1.00 1.00 1.00"\n')
   fs.chmodSync(path.join(binDir, 'uptime'), 0o755)
   env = {
-    ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'),
+    ...process.env, PRDT_LANG: 'en', HOME: home, PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),
     PATH: `${binDir}:${process.env.PATH}`, PRDT_BRIDGE_CHECK: '0', PRDT_META_BACKUP: '0',
   }

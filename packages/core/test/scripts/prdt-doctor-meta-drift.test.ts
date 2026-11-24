@@ -65,7 +65,7 @@ function runPrdt(cli: string, args: string[], env: Record<string, string> = {}):
     cwd: projectDir,
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PATH: `${binDir}:${process.env.PATH}`, ...env },
+    env: { ...process.env, PRDT_LANG: 'en', PATH: `${binDir}:${process.env.PATH}`, ...env },
     timeout: subprocessTimeout('cli'),
   })
 }
@@ -99,7 +99,7 @@ function metaGit(args: string[], env: Record<string, string> = {}): string {
   return execFileSync('git', [...metaGitArgs(), ...args], {
     cwd: projectDir,
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, PRDT_LANG: 'en', ...env },
   }).trim()
 }
 
