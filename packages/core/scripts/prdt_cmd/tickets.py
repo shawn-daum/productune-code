@@ -76,16 +76,15 @@ def ticket_prefix(root, product, names, persist=True):
     cfg_path = Path(root) / ".prdt" / "config.json"
     cfg = read_json(cfg_path)
     if not isinstance(cfg, dict):
-        sys.exit("prdt tickets new: .prdt/config.json is unreadable — no ticket written")
+        sys.exit(msg(load_messages(), "tickets.new.error.config_unreadable"))
     tp = cfg.get("ticket_prefixes")
     if tp is not None and not isinstance(tp, dict):
-        sys.exit("prdt tickets new: .prdt/config.json `ticket_prefixes` is not an object — no ticket written")
+        sys.exit(msg(load_messages(), "tickets.new.error.prefixes_not_object"))
     tp = tp or {}
     if product in tp:
         fixed = tp[product]
         if not (isinstance(fixed, str) and TICKET_PREFIX_RE.match(fixed)):
-            sys.exit(f"prdt tickets new: .prdt/config.json `ticket_prefixes.{safe_label(product)}` "
-                     f"is not 1–8 upper-case consonants — no ticket written")
+            sys.exit(msg(load_messages(), "tickets.new.error.prefix_shape", product=safe_label(product)))
         return fixed
     common = os.path.commonprefix(list(names)) if len(names) > 1 else ""
     common = common[:common.rfind("-") + 1]
@@ -94,10 +93,7 @@ def ticket_prefix(root, product, names, persist=True):
     pick = next((c for c in ("".join(cons[:n]) for n in range(min(3, len(cons)), min(len(cons), 8) + 1))
                  if c and c not in taken), None)
     if pick is None:
-        sys.exit(f"prdt tickets new: no free id prefix for product {safe_label(product)} — every consonant "
-                 f"prefix of its name is held by a project on this machine. Record one by hand in "
-                 f".prdt/config.json, e.g. \"ticket_prefixes\": {{\"{safe_label(product)}\": \"<1–8 upper-case "
-                 f"consonants no other project uses>\"}}, then re-run — no ticket written")
+        sys.exit(msg(load_messages(), "tickets.new.error.no_prefix", product=safe_label(product)))
     if persist:
         cfg["ticket_prefixes"] = {**tp, product: pick}
         state_write(root, cfg_path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
@@ -175,11 +171,12 @@ def _tickets_new_product_check(root, added, asked_product, line, explicit):
 
     pref, bare = split_line_id(explicit) if explicit else (None, None)
     owners = [n for k, n in prods if bare and bare != "backlog" and opens[k] == bare]
-    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}" for n in owners)
+    mt = load_messages()  # T-1521: human lines from prdt-messages.json
+    hint = "".join(msg(mt, "tickets.new.hint.open_version", version=bare, product=safe_label(n),
+                       flag=flag(safe_label(n), bare)) for n in owners)
     if asked_product is None:
-        listed = " · ".join(f"{safe_label(n)} {opens[k] or '(no open version)'}" for k, n in prods)
-        sys.exit(f"prdt tickets new: {len(prods)} products here ({listed}) — pass --product <name> "
-                 f"or --version <product>/vX.Y{hint}; no ticket written")
+        listed = " · ".join(f"{safe_label(n)} {opens[k] or msg(mt, 'tickets.new.no_open_version')}" for k, n in prods)
+        sys.exit(msg(mt, "tickets.new.error.multi_product", n=len(prods), listed=listed, hint=hint))
     if not explicit or pref is not None or bare == "backlog":
         return
     cur = opens.get(line)
@@ -193,10 +190,10 @@ def _tickets_new_product_check(root, added, asked_product, line, explicit):
         return
     name = home if line is None else line
     rel = tdir.relative_to(Path(root)) if tdir.is_relative_to(Path(root)) else tdir
-    hint = "".join(f"; {bare} is {safe_label(n)}'s open version — use {flag(safe_label(n), bare)}"
-                   for n in owners if n != name)
-    sys.exit(f"prdt tickets new: --version {bare} is not {safe_label(name)}'s open version ({cur}) "
-             f"nor a later one, and no {rel}/ exists{hint}; no ticket written")
+    hint = "".join(msg(mt, "tickets.new.hint.open_version", version=bare, product=safe_label(n),
+                       flag=flag(safe_label(n), bare)) for n in owners if n != name)
+    sys.exit(msg(mt, "tickets.new.error.version_not_open", version=bare, product=safe_label(name), open=cur,
+                 dir=rel, hint=hint))
 
 
 _DEPLOY_COMMIT_IDS_RE = re.compile(r"\(([^()]*)\)\s*$")
@@ -234,8 +231,7 @@ def _deploy_decision_fill(root, line, version):
     rc, out = _target_git(croot, ["rev-parse", "--verify", "-q", "refs/heads/dev^{commit}"], 10)
     oid = out.strip() if rc == 0 else ""
     if not TARGET_HASH_RE.fullmatch(oid) or len(oid) != 40:
-        print(f"hint — no `dev` branch to read in {croot}: `target:` and row A of `options` are not filled "
-              f"(deploy checks read `target:`)", file=sys.stderr)
+        print(msg(load_messages(), "tickets.new.hint.no_dev", root=croot), file=sys.stderr)
         return None, None
     # d-v117-t1568-qa1: a git call that fails or times out leaves its value unfilled (named on stderr),
     # never a confident 0 · 「직전 tag 없음」 · empty tree — k = 0 reads as 「patch」 to the user.
@@ -277,16 +273,14 @@ def _deploy_decision_fill(root, line, version):
     notes_cell = (f"RELEASES.md `## {bare}` 포함" if has_notes else f"RELEASES.md 에 `## {bare}` 없음")
     row_a = f"| A. 이대로 배포 | 대상: dev `{oid}` ({tree_cell}) · {counts} · {notes_cell} | | | |"
     if failed:
-        print(f"hint — git {' · git '.join(failed)} failed or timed out in {croot}: row A leaves that value "
-              f"unfilled; re-run, then fill it before asking", file=sys.stderr)
+        git_cmds = " · git ".join(failed)
+        print(msg(load_messages(), "tickets.new.hint.git_failed", cmds=git_cmds, root=croot), file=sys.stderr)
     table = ("| 선택지 | 결과 예 | pros | cons | recommend |\n"
              "|---|---|---|---|---|\n"
              f"{row_a}\n"
              "| B. 번호로 고침 | | | | |\n")
     if not has_notes:
-        print(f"hint — docs/RELEASES.md at dev {oid[:8]} has no `## {bare}`: commit the notes on dev first, "
-              f"then rewrite row A and `target:` with that commit (deploy checks read the notes there)",
-              file=sys.stderr)
+        print(msg(load_messages(), "tickets.new.hint.no_notes", oid=oid[:8], version=bare), file=sys.stderr)
     return oid, table
 
 
@@ -296,21 +290,22 @@ def cmd_tickets_new(args, root):
     so a worker/PO fills content instead of retyping structure. `options` is
     the one H2 key gated on `type` — required for `decision`, so `new` seeds it
     for that type only (TICKET_FRAME_REQUIRED, the one shared frame table)."""
+    mt = load_messages()  # T-1521: human lines from prdt-messages.json; the printed link stays as-is
     if not args.type:
-        sys.exit(f"prdt tickets new: --type is required ({'/'.join(TICKET_TYPES)})")
+        sys.exit(msg(mt, "tickets.new.error.type_required", types="/".join(TICKET_TYPES)))
     if not args.slug or not SLUG_RE.match(args.slug):
-        sys.exit("prdt tickets new: --slug is required and must be kebab-case (a-z0-9, hyphen-separated)")
+        sys.exit(msg(mt, "tickets.new.error.slug"))
     ttype = args.type
     # T-1497: `--place` names the fixed place a decision ticket answers (closed list).
     place = getattr(args, "place", None)
     if place is not None and ttype != "decision":
-        sys.exit("prdt tickets new: --place is for `--type decision` only — no ticket written")
+        sys.exit(msg(mt, "tickets.new.error.place_not_decision"))
     # T-1276: `title` is optional free text in the project's user_lang — any
     # language, never matched against a script or wordlist; only the
     # frontmatter's one-line shape is enforced.
     title = (getattr(args, "title", None) or "").strip() or None
     if title and any(c in title for c in "\r\n"):
-        sys.exit("prdt tickets new: --title must be a single line")
+        sys.exit(msg(mt, "tickets.new.error.title_one_line"))
     line = getattr(args, "line", None)
     # T-1084: an explicit placement. `--backlog` → backlog/; `--version [<product>/]vX.Y`
     # → that version's folder (created if absent). A product prefix on --version is
@@ -318,26 +313,24 @@ def cmd_tickets_new(args, root):
     explicit = getattr(args, "version", None)
     if getattr(args, "backlog", False):
         if explicit:
-            sys.exit("prdt tickets new: --backlog and --version are mutually exclusive")
+            sys.exit(msg(mt, "tickets.new.error.backlog_and_version"))
         explicit = "backlog"
     if explicit:
         pref, bare = split_line_id(explicit)
         if pref is not None:
             if line is not None and line != pref:
-                sys.exit(f"prdt tickets new: --version {safe_label(explicit)} names product "
-                         f"{safe_label(pref)} but --product is {safe_label(line)}")
+                sys.exit(msg(mt, "tickets.new.error.product_mismatch", version=safe_label(explicit),
+                             product=safe_label(pref), given=safe_label(line)))
             line = pref
         if not is_version_path_id(bare):
-            sys.exit(f"prdt tickets new: --version '{safe_label(str(explicit))}' is not a version id "
-                     f"(v<N>[.<m>[.<p>]] or backlog) — no ticket written")
+            sys.exit(msg(mt, "tickets.new.error.version_not_id", version=safe_label(str(explicit))))
     # T-1298: a product named by --product OR by --version's `<product>/` part.
     asked_product = line
     if line is not None and line not in project_line_names(root):
         if line == _resource_project_slug(root):
             line = None
         else:
-            sys.exit(f"prdt tickets new: --product {safe_label(line)} is not a product declared in "
-                     f".prdt/config.json `products`")
+            sys.exit(msg(mt, "tickets.new.error.product_unknown", product=safe_label(line)))
     added = project_line_names(root)
     if added:
         _tickets_new_product_check(root, added, asked_product, line, explicit)
@@ -356,7 +349,7 @@ def cmd_tickets_new(args, root):
         try:
             version = current_version_id(root, line)
         except ValueError as e:
-            sys.exit(f"prdt tickets new: {e} — no ticket written")
+            sys.exit(msg(mt, "tickets.new.error.version", error=e))
     # T-1384 (T-1385 = A): a ticket born in its product's open version records the stage
     # po-state holds now, so the stage counts (statusline · viewer, `ticket_stage`) place it
     # where it was made. Backlog, another version, or a retro · idle stage → no key.
@@ -405,11 +398,11 @@ def cmd_tickets_new(args, root):
     if getattr(args, "dry_run", False):
         # T-1084: nothing is written, no dir created, no reindex; the id is derived
         # from disk so none is consumed.
-        print(f"dry-run: would write {path}\n" + "\n".join(fm_lines))
+        print(msg(mt, "tickets.new.dry_run", path=path) + "\n" + "\n".join(fm_lines))
         return
     tdir.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        sys.exit(f"prdt tickets new: {path} already exists — id collision, re-run (next_ticket_id is derived, never cached)")
+        sys.exit(msg(mt, "tickets.new.error.collision", path=path))
     atomic_write_text(path, text)
     # T-1014: the derived index learns the new ticket before this command exits —
     # the statusline gates a ticket id's link on its index row, so a stale index
@@ -560,8 +553,9 @@ def cmd_tickets_options(args, root):
     already has an `options` key is left untouched."""
     con = open_db(root)
     reindex_tickets(root, con)
+    mt = load_messages()  # T-1521
     if not args.ids:
-        sys.exit("usage: prdt tickets options <id…>")
+        sys.exit(msg(mt, "tickets.options.usage"))
     hit = dict(con.execute(
         "SELECT id, path FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)),
         args.ids).fetchall())
@@ -569,7 +563,7 @@ def cmd_tickets_options(args, root):
     after = TICKET_FRAME_KEYS[TICKET_FRAME_KEYS.index("options") + 1:]
     for tid in args.ids:
         if tid not in hit:
-            print(f"{tid} (not found)")
+            print(msg(mt, "tickets.not_found", id=tid))
             failed = True
             continue
         path = root / hit[tid]
@@ -577,7 +571,7 @@ def cmd_tickets_options(args, root):
         header, body = split_ticket_header_body(text)
         spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
         if any(k == "options" for _, k in spans):
-            print(f"{tid}: already has options")
+            print(msg(mt, "tickets.options.exists", id=tid))
             continue
         frame = f"## options\n\n{TICKET_OPTIONS_TABLE_SCAFFOLD}\n"
         at = next((pos for pos, k in spans if k in after), None)
@@ -586,7 +580,7 @@ def cmd_tickets_options(args, root):
         else:
             new_body = body[:at] + frame + body[at:]
         state_write(root, path, header + new_body, create_dirs=False)
-        print(f"{tid}: options frame added")
+        print(msg(mt, "tickets.options.added", id=tid))
     if failed:
         sys.exit(1)
 
@@ -663,42 +657,41 @@ def cmd_tickets_carry(args, root):
     """`prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> [--ground <…>] [--note <text>]`
     (T-1547) — design §2. `--ground` names the §Gate met ground kind; `intake` writes none. The
     ground's own words (user quote · commit) go in `--note`, onto the `## log` line, never the key."""
+    mt = load_messages()  # T-1521: human lines from prdt-messages.json; the `## log` line written stays as-is
     if len(args.ids) != 1:
-        sys.exit("usage: prdt tickets carry T-NNN --when <intake|gate-met|ship-entry> "
-                 "[--ground <none|dependency|double-move|observation>] [--note <text>] [--dry-run]")
+        sys.exit(msg(mt, "tickets.carry.usage"))
     when = args.when
     if when not in CARRY_WHEN:
-        sys.exit(f"tickets carry: --when is one of {' | '.join(CARRY_WHEN)}")
+        sys.exit(msg(mt, "tickets.carry.error.when", choices=" | ".join(CARRY_WHEN)))
     ground = args.ground or ("none" if when == "intake" else None)
     if ground is None:
-        sys.exit(f"tickets carry: --when {when} takes --ground <{'|'.join(CARRY_GROUNDS)}>")
+        sys.exit(msg(mt, "tickets.carry.error.ground_needed", when=when, grounds="|".join(CARRY_GROUNDS)))
     if when == "intake" and ground != "none":
-        sys.exit("tickets carry: --when intake writes no ground (`none`) — drop --ground")
+        sys.exit(msg(mt, "tickets.carry.error.intake_ground"))
     tid = args.ids[0]
     # Over the scanned rows, not the id-keyed index: an id in two files is one index row.
     hit = [(r["path"], r["status"]) for r, _p, _x in (scan_tickets(root) or []) if r["id"] == tid]
     if not hit:
-        sys.exit(f"tickets carry: {tid} (not found)")
+        sys.exit(msg(mt, "tickets.carry.error.not_found", id=tid))
     if len(hit) > 1:
-        sys.exit(f"tickets carry: {tid} is in more than one file ({', '.join(sorted(h[0] for h in hit))})")
+        sys.exit(msg(mt, "tickets.carry.error.duplicate", id=tid, files=", ".join(sorted(h[0] for h in hit))))
     rel, status = hit[0]
     if status != "open":
-        sys.exit(f"tickets carry: {tid} is {status} — only an open ticket moves to the next version")
+        sys.exit(msg(mt, "tickets.carry.error.not_open", id=tid, status=status))
     src = root / rel
     m = _CARRY_VERSION_DIR_RE.match(src.parent.name)
     if not m:
-        sys.exit(f"tickets carry: {tid} is in {src.parent.name}/, not a version folder — "
-                 f"carry moves a version's ticket to the next version")
+        sys.exit(msg(mt, "tickets.carry.error.not_version_dir", id=tid, dir=src.parent.name))
     from_v, to_v = src.parent.name, f"v{m.group(1)}.{int(m.group(2)) + 1}"
     dst = src.parent.parent / to_v / src.name
     if os.path.lexists(dst):
-        sys.exit(f"tickets carry: {docs_rel(root, dst)} already exists")
+        sys.exit(msg(mt, "tickets.carry.error.exists", path=docs_rel(root, dst)))
     today = datetime.now().strftime("%Y-%m-%d")
     entry = f"{from_v} {when} {today} {ground}"
     text = src.read_text(encoding="utf-8")
     header, body = split_ticket_header_body(text)
     if not header:
-        sys.exit(f"tickets carry: {docs_rel(root, src)} has no frontmatter")
+        sys.exit(msg(mt, "tickets.carry.error.no_frontmatter", path=docs_rel(root, src)))
     fm = parse_frontmatter_text(text)[0]
     prior = fm.get("carried") if isinstance(fm.get("carried"), list) else []
     log_line = f"- {today} PO: carried {from_v} → {to_v} ({when}, ground: {ground})"
@@ -716,21 +709,21 @@ def cmd_tickets_carry(args, root):
             ph, pbody = split_ticket_header_body(ptext)
             holders.append((p, _fm_set_list(ph, "bundles", [b for b in pb if b != tid]) + pbody))
     if args.dry_run:
-        print(f"{tid}: would move {docs_rel(root, src)} → {docs_rel(root, dst)}")
-        print(f"  carried: + {entry}")
-        print(f"  log: {log_line}")
+        print(msg(mt, "tickets.carry.dry_move", id=tid, src=docs_rel(root, src), dst=docs_rel(root, dst)))
+        print(msg(mt, "tickets.carry.dry_carried", entry=entry))
+        print(msg(mt, "tickets.carry.dry_log", line=log_line))
         for p, _ in holders:
-            print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+            print(msg(mt, "tickets.carry.bundles_out", id=tid, path=docs_rel(root, p)))
         return
     how, err = _carry_move(root, src, dst)
     if err:
-        sys.exit(f"tickets carry: {how} failed — {err}")
+        sys.exit(msg(mt, "tickets.carry.error.move_failed", how=how, error=err))
     state_write(root, dst, new_text, create_dirs=False)
     for p, ptext in holders:
         state_write(root, p, ptext, create_dirs=False)
-    print(f"{tid}: carried {from_v} → {to_v} ({how}; carried: {entry})")
+    print(msg(mt, "tickets.carry.done", id=tid, src=from_v, dst=to_v, how=how, entry=entry))
     for p, _ in holders:
-        print(f"  bundles: {tid} out of {docs_rel(root, p)}")
+        print(msg(mt, "tickets.carry.bundles_out", id=tid, path=docs_rel(root, p)))
     reindex_tickets(root, open_db(root))
 
 
@@ -743,8 +736,9 @@ def cmd_tickets_fmt(args, root):
     reported as skipped and never touched, in every mode."""
     con = open_db(root)
     reindex_tickets(root, con)
+    mt = load_messages()  # T-1521: human lines; `<id>: ok` and the --check finding lines stay as-is
     if not args.ids:
-        sys.exit("usage: prdt tickets fmt <id…> [--check] [--dry-run]")
+        sys.exit(msg(mt, "tickets.fmt.usage"))
     hit = dict(con.execute(
         "SELECT id, path FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)),
         args.ids).fetchall())
@@ -761,7 +755,7 @@ def cmd_tickets_fmt(args, root):
         effect_scope_map = effect_scopes(root, due)
     for tid in args.ids:
         if tid not in hit:
-            print(f"{tid} (not found)")
+            print(msg(mt, "tickets.not_found", id=tid))
             any_violation = True
             continue
         path = root / hit[tid]
@@ -770,7 +764,7 @@ def cmd_tickets_fmt(args, root):
         created_raw = fm.get("created")
         created_valid = isinstance(created_raw, str) and bool(TICKET_CREATED_DATE_RE.match(created_raw))
         if created_valid and created_raw < TICKET_FRAME_LANDING_DATE:
-            print(f"{tid}: skipped (pre-frame ticket, created {created_raw})")
+            print(msg(mt, "tickets.fmt.skipped", id=tid, created=created_raw))
             continue
         # created_valid is False here for a missing/malformed `created` — that
         # ticket is NEVER silently skipped (T-715): fall through and check it
@@ -783,7 +777,7 @@ def cmd_tickets_fmt(args, root):
             diff = difflib.unified_diff(text.splitlines(keepends=True), new_text.splitlines(keepends=True),
                                          fromfile=f"{tid} (before)", tofile=f"{tid} (after)")
             out = "".join(diff)
-            print(out if out else f"{tid}: no change")
+            print(out if out else msg(mt, "tickets.fmt.no_change", id=tid))
             continue
         if args.check:
             check_violations = list(violations)
@@ -810,8 +804,8 @@ def cmd_tickets_fmt(args, root):
             continue
         if new_text != text:
             atomic_write_text(path, new_text)
-            print(f"{tid}: fmt'd ({len(violations)} change(s))")
+            print(msg(mt, "tickets.fmt.done", id=tid, n=len(violations)))
         else:
-            print(f"{tid}: already formatted")
+            print(msg(mt, "tickets.fmt.already", id=tid))
     if any_violation:
         sys.exit(1)

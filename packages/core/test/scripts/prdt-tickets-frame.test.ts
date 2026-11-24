@@ -34,6 +34,7 @@ function runPrdt(args: string[]): string {
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('cli'),
+    env: { ...process.env, PRDT_LANG: 'en' }, // T-1521: asserts the English lines
   })
 }
 
@@ -42,7 +43,7 @@ function runPrdtAllowFail(args: string[]): { out: string; status: number } {
   try {
     const out = execFileSync('python3', [PRDT_CLI, ...args], {
       cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: subprocessTimeout('cli'),
+      timeout: subprocessTimeout('cli'), env: { ...process.env, PRDT_LANG: 'en' }, // T-1521
     })
     return { out, status: 0 }
   } catch (e: any) {
@@ -58,7 +59,7 @@ function runPrdtEnv(args: string[], env: Record<string, string>): string {
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('cli'),
-    env: { ...process.env, ...env },
+    env: { ...process.env, PRDT_LANG: 'en', ...env }, // T-1521: English lines
   })
 }
 

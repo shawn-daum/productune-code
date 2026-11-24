@@ -278,6 +278,7 @@ function cliSandbox(opts: { fail?: boolean; sleep?: string; viewer?: boolean } =
     PRDT_BIN: stub,
     PRDT_TEST_COUNT: countFile,
     PRDT_META_BACKUP: '0',
+    PRDT_LANG: 'en', // T-1521: asserts the English `tickets fmt` lines
     CI: '1',
   }
   delete env.PRDT_GUI_SESSION

@@ -33,6 +33,7 @@ function runPrdt(args: string[]): string {
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('cli'),
+    env: { ...process.env, PRDT_LANG: 'en' }, // T-1521: asserts the English lines
   })
 }
 

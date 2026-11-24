@@ -390,15 +390,17 @@ def _prior_emit(lines):
 
 def cmd_tickets_prior(args, root):
     """`prdt tickets prior <ID>` — every row the hook would list, uncapped."""
+    mt = load_messages()  # T-1521
     if len(args.ids) != 1:
-        sys.exit("prdt tickets prior: give one ticket id")
+        sys.exit(msg(mt, "tickets.prior.error.one_id"))
     tid = args.ids[0]
     hit = next((p for row, p, _ in (scan_tickets(root) or []) if row["id"] == tid), None)
     if hit is None:
-        sys.exit(f"prdt tickets prior: {tid} not found")
+        sys.exit(msg(mt, "tickets.prior.error.not_found", id=tid))
     a, rows = prior_tickets(root, tid, hit.read_text(encoding="utf-8", errors="replace"))
-    print(f"{tid} names: {_prior_anchor_names(a) or 'nothing'}")
+    names = _prior_anchor_names(a) or msg(mt, "tickets.prior.nothing")
+    print(msg(mt, "tickets.prior.names", id=tid, names=names))
     for r in rows:
         print(_prior_row(r))
     if not rows:
-        print("(no prior tickets)")
+        print(msg(mt, "tickets.prior.none"))
