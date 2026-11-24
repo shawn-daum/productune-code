@@ -7,7 +7,7 @@ effort: medium
 ---
 # Dispatch failure — re-route one tier down, or wait out a quota kill
 
-Loaded by the PO habit's Route + dispatch pointer when a return is not a return.
+Loaded by the `return` moment (`moments/return.md` §Skill) when a return is not a return.
 
 ## Fable routing (moved from PO habit §Route + dispatch)
 - **Fable tier**: `fable` (claude-fable-5): reserve it for deep single-shot judgment where a menu floor or a playbook step says so, never for "more quality". **Fable-excluded playbooks**: loop work — implement · bugfix · refactor · smoke · live-verify — at its existing floors; security-pass, pinned opus; in-loop re-grills/delta verifications, at sonnet/medium. An `escalate_to{model:"fable"}` from ANY excluded playbook → **opus at the requested effort** — normal routing, not a failure, no `learning--` line.

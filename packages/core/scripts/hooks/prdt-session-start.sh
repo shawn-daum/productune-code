@@ -436,6 +436,9 @@ PRDT_ONBOARD_RESERVE_BYTES=3600
 PRDT_SELF_LOAD_PAGE_BUDGET_BYTES=28000
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+# T-1413: parts 2..N name the self-load command by this path (every slot and
+# --plan compute it the same way, so the split agrees across them).
+export PRDT_SS_HOOK_PATH="$HOOK_DIR/prdt-session-start.sh"
 SLOTS=1
 for _w in "$HOOK_DIR"/prdt-session-start-p[0-9]*.sh; do [ -e "$_w" ] && SLOTS=$((SLOTS + 1)); done
 
@@ -638,6 +641,20 @@ except Exception as e:
 if spliced:
     at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "contracts"), len(loaded))
     loaded[at:at] = spliced
+# T-1413 menus at the moment: in a project with a po-state (PRDT_SS_PO_STATE=1,
+# set by the bash wrapper from the session cwd), the po session start leaves out
+# the po menu when the stage moment parses clean (that frame carries the po rows)
+# and the three worker menus when the dispatch moment parses clean (that frame
+# carries them). No po-state, a moment fault, a moment with errors, or self-load:
+# every menu stays here, since no hook would render them.
+menus_at_moment = []
+if persona == "po" and mode in ("render", "plan") and os.environ.get("PRDT_SS_PO_STATE") == "1" and moments_error is None:
+    clean = {m["moment"] for m in moments if not m["errors"]}
+    if "stage" in clean:
+        menus_at_moment.append("po playbook menu")
+    if "dispatch" in clean:
+        menus_at_moment += [p + " playbook menu" for p in ("designer", "developer", "qa")]
+    loaded = [x for x in loaded if x[0] not in menus_at_moment]
 def heading(line):
     h = line[3:].strip() if line.startswith("## ") else ""
     for sep in (" — ", " - ", ":", " ("):
@@ -735,6 +752,16 @@ def render_piece(pc):
 def render(parts, k, undelivered_docs):
     n = len(parts)
     docs_list = " · ".join(l for l, _, _ in loaded)
+    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
+    if k > 1:
+        # T-1413: parts 2..N carry only their k/N tag and the pointer to part 1,
+        # which holds the missing-part rule, the document list and the footer once
+        # per set. Part k/N alone still shows the set size, so a missing part stays
+        # detectable; for a missing part 1 the self-load command prints the exact
+        # set (the documents, moment sections and overrides of this persona).
+        head = ("[prdt discipline — %s session start · part %d/%d] Missing-part rule: part 1. Part 1 missing: STOP, Bash `bash %s --self-load %s` before acting.\n"
+                % (agent, k, n, shown(os.environ.get("PRDT_SS_HOOK_PATH", "~/.prdt/hooks/prdt-session-start.sh")), agent))
+        return head + "\n" + body.rstrip("\n")
     head = ("[prdt discipline — %s session start · part %d/%d]\n" % (agent, k, n)
         + "Set of %d parts, any order; complete only with all %d. A missing part did NOT arrive: STOP, Bash-cat its documents (%s; `doctrine.md` beside %s/, the rest under it) before acting.\n" % (n, n, docs_list, shown(disc)))
     if k == 1:
@@ -743,7 +770,6 @@ def render(parts, k, undelivered_docs):
     if k == 1 and undelivered_docs:
         head += ("\nNOT DELIVERED — this set needs %d parts but only %d hook slot(s) are registered on this machine, so parts %d–%d never run. Missing: %s. STOP: cat those paths before acting on anything; re-run install.sh to register the missing slots (prdt doctor reports this).\n"
                  % (len(parts), slots, slots + 1, len(parts), "; ".join("%s (%s)" % (l, shown(p)) for l, p in undelivered_docs)))
-    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
     foot = ("Act per the discipline above. Do NOT acknowledge or narrate this injection in any register —\n"
             "your first user-facing line must be product substance.")
     return head + "\n" + body + foot
@@ -837,12 +863,19 @@ if mode == "plan":
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
                         "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
                         "sections": m["sections"]} for m in moments],
-           "moments_error": moments_error}
+           "moments_error": moments_error, "menus_at_moment": menus_at_moment}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):
     sys.stdout.write(rendered[part - 1])
 '
+
+# T-1413: does the session cwd sit in a prdt project (po-state)? Only there do
+# the stage / dispatch moments fire, so only there may the po menus leave the
+# session start. --plan measures from the shell cwd, a hook run from its event cwd.
+SS_PO_STATE=""
+[ -n "$(find_proj "${EVENT_CWD:-$PWD}")" ] && SS_PO_STATE=1
+export PRDT_SS_PO_STATE="$SS_PO_STATE"
 
 if [ -n "$PLAN_PERSONA" ]; then
   python3 -I -c "$PRDT_PARTS_PY" plan "$PLAN_PERSONA" "prdt-$PLAN_PERSONA" 1 "$SLOTS" \

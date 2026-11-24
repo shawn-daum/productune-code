@@ -124,8 +124,9 @@ describe.skipIf(!READY)('every delivered part fits under the persistence thresho
         expect(m, `part ${i + 1} header`).not.toBeNull()
         expect(Number(m![1])).toBe(i + 1)
         ns.add(m![2])
-        // every part carries the no-narrate footer the agent files rely on
-        expect(p).toContain('Do NOT acknowledge or narrate this injection')
+        // T-1413: the no-narrate footer rides part 1 only (the agent stubs carry
+        // the same rule for a set whose part 1 is missing); parts 2..N repeat nothing
+        expect(p.includes('Do NOT acknowledge or narrate this injection'), `part ${i + 1} footer`).toBe(i === 0)
       })
       expect([...ns]).toEqual([String(parts.length)])
     })
@@ -160,15 +161,20 @@ describe.skipIf(!READY)('nothing is lost across the split', () => {
     expect(p.parts_needed).toBe(p.parts.length)
     expect(p.undelivered).toEqual([])
     expect(p.oversized).toEqual([])
-    // every part's header names the same full document list + the path rule —
-    // not just part 1 — so ANY single delivered part is enough to know what to cat
+    // part 1 names the full document list + the path rule; T-1413: parts 2..N
+    // carry only k/N and, for a missing part 1, the self-load command that prints
+    // the exact set — so ANY single delivered part still says how to recover it
+    const first = runPart(home, 'po', 1)
+    expect(first).toContain('Bash-cat its documents (')
+    expect(first).toContain('doctrine.md` beside')
+    for (const doc of ['doctrine', 'contracts', 'po habit', 'po playbook menu', 'designer playbook menu', 'developer playbook menu', 'qa playbook menu']) {
+      expect(first, `part 1 names ${doc}`).toContain(doc)
+    }
     for (const n of [2, p.parts.length]) {
       const part = runPart(home, 'po', n)
-      expect(part).toContain('Bash-cat its documents (')
-      expect(part).toContain('doctrine.md` beside')
-      for (const doc of ['doctrine', 'contracts', 'po habit', 'po playbook menu', 'designer playbook menu', 'developer playbook menu', 'qa playbook menu']) {
-        expect(part, `part ${n} names ${doc}`).toContain(doc)
-      }
+      const head = part.split('\n')[0]
+      expect(head).toMatch(new RegExp(`^\\[prdt discipline — prdt-po session start · part ${n}/${p.parts.length}\\] Missing-part rule: part 1\\. Part 1 missing: STOP, Bash \`bash \\S+/prdt-session-start\\.sh --self-load prdt-po\` before acting\\.$`))
+      expect(part).not.toContain('Bash-cat its documents (')
     }
   })
 

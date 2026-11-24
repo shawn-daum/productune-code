@@ -29,6 +29,9 @@ const PRD_CLARITY = path.join(DISCIPLINE, 'designer', 'playbooks', 'prd-clarity.
 const PO_HABIT = path.join(DISCIPLINE, 'po', 'habit.md')
 const SCOPE_CHALLENGE = path.join(DISCIPLINE, 'designer', 'playbooks', 'scope-challenge.md')
 const FIXED_PATHS_ANNEX = path.join(DISCIPLINE, 'contracts', 'fixed-paths.md')
+// T-1413: hot contracts lines moved into moment files (rule kept, rewritten).
+const DOCS_WRITE_MOMENT = path.join(DISCIPLINE, 'moments', 'docs-write.md')
+const RETURN_MOMENT = path.join(DISCIPLINE, 'moments', 'return.md')
 const AUTO_OPEN_HOOK = path.join(DISCIPLINE, '..', 'scripts', 'hooks', 'prdt-auto-open.sh')
 
 const read = (p: string) => fs.readFileSync(p, 'utf-8')
@@ -110,9 +113,13 @@ describe('contracts.md — PRD split: working document + one file per closed ver
   // the one statement (`MOVES its section byte-identical` · `never a copy`,
   // both pinned above), so the pin on the move lives there and this bullet
   // keeps only the snapshot-copy ban.
+  // T-1413: the git-is-history bullet moved from contracts.md §Fixed paths into
+  // the docs-write moment's §Shared, reworded "no snapshot copies" →
+  // "snapshot copies stay unwritten".
   test('§Git still bans snapshot copies; the move fact is stated once, on the PRD row', () => {
-    const git = read(CONTRACTS).split('\n').find((l) => l.startsWith('- git is the version history'))!
-    expect(git).toContain('no snapshot copies')
+    const git = read(DOCS_WRITE_MOMENT).split('\n').find((l) => l.startsWith('- git = the version history'))!
+    expect(git).toBeDefined()
+    expect(git).toContain('snapshot copies stay unwritten')
     expect(git).not.toContain('is a move, not a copy')
     expect(row()).toContain('never a copy')
   })
@@ -258,11 +265,19 @@ describe('designer habit + prd-clarity playbook', () => {
   })
 })
 
-describe('contracts.md — risk_flags names only the risk the change CREATES', () => {
+describe('moments/return.md — risk_flags names only the risk the change CREATES', () => {
+  // T-1413: the tier rule moved from contracts.md §Dispatch into the return
+  // moment's §Shared and split into bullets; the defect-is-never-a-flag half is
+  // its own bullet there, reworded ("never a flag" → "stays out of
+  // `risk_flags`", "never raises the tier" → "leaves the tier as is").
   const tierRule = () =>
-    read(CONTRACTS)
+    read(RETURN_MOMENT)
       .split('\n')
       .find((l) => l.startsWith('- Impl return whose') && l.includes('auto-dispatches QA'))
+  const defectRule = () =>
+    read(RETURN_MOMENT)
+      .split('\n')
+      .find((l) => l.startsWith('- The defect being FIXED'))
 
   test('the dispatch tier rule exists', () => {
     expect(tierRule()).toBeDefined()
@@ -274,10 +289,11 @@ describe('contracts.md — risk_flags names only the risk the change CREATES', (
   // substrings, each load-bearing on its own: the ban, the literals people
   // actually typed as flags, and the consequence that makes the ban matter.
   test('the rule states the defect being fixed is never a flag', () => {
-    const r = tierRule()!
-    expect(r).toContain('The defect being FIXED is never a flag')
-    expect(r).toContain('`crash`, `data-loss`, `p0`')
-    expect(r).toContain('never raises the tier')
+    const r = defectRule()
+    expect(r).toBeDefined()
+    expect(r!).toContain('The defect being FIXED stays out of `risk_flags`')
+    expect(r!).toContain('`crash`, `data-loss`, `p0`')
+    expect(r!).toContain('leaves the tier as is')
   })
 })
 

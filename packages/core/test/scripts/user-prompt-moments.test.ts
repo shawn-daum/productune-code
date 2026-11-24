@@ -340,3 +340,45 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
     })
   }
 })
+
+// T-1413: the po session start leaves the playbook menus to the stage and dispatch
+// frames (prdt-session-start.sh). Real canonical moment files and menus: the PO
+// must see the rows at stage entry and at the moment it routes a dispatch.
+describe('T-1413 menus ride the stage and dispatch frames', () => {
+  const DISC = path.join(CORE_ROOT, 'discipline')
+  function setupCanonical() {
+    setup([])
+    for (const m of ['stage', 'dispatch']) fs.copyFileSync(path.join(DISC, 'moments', `${m}.md`), path.join(home, 'discipline', 'moments', `${m}.md`))
+    for (const p of ['po', 'designer', 'developer', 'qa']) {
+      fs.mkdirSync(path.join(home, 'discipline', p, 'playbooks'), { recursive: true })
+      fs.copyFileSync(path.join(DISC, p, 'playbooks', '_index.md'), path.join(home, 'discipline', p, 'playbooks', '_index.md'))
+    }
+  }
+  const rows = (p: string) => fs.readFileSync(path.join(DISC, p, 'playbooks', '_index.md'), 'utf8').split('\n').filter((l) => l.startsWith('|'))
+  beforeEach(() => setupCanonical())
+
+  test('stage entry: the first prompt carries the po menu rows', () => {
+    writeTicket('T-1', 'open')
+    const c = ups('hello')
+    expect(c).toContain('[prdt moment stage]')
+    expect(c).toContain('prdt-po playbook menu:\n' + rows('po').join('\n'))
+    expect(c).not.toContain('prdt-developer playbook menu')
+  })
+
+  test('dispatch routing: an all-hot dispatch file still renders its frame with the three worker menus, once', () => {
+    const c = bash('prdt tickets new --slug x')
+    expect(c).toContain('[prdt moment dispatch]')
+    for (const p of ['designer', 'developer', 'qa']) expect(c).toContain(`prdt-${p} playbook menu:\n` + rows(p).join('\n'))
+    expect(c).not.toContain('Tier ladder:')        // hot for po: already in its session start
+    expect(c).not.toContain('prdt-po playbook menu')
+    expect(marked('dispatch')).toBe(true)
+    expect(bash('prdt tickets new --slug y')).not.toContain('[prdt moment dispatch]')
+  })
+
+  test('an invalid dispatch file (moment key wrong) renders nothing and leaves no mark', () => {
+    const p = path.join(home, 'discipline', 'moments', 'dispatch.md')
+    fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace('moment: dispatch', 'moment: dispatcher'))
+    expect(bash('prdt tickets new --slug x')).not.toContain('[prdt moment dispatch]')
+    expect(marked('dispatch')).toBe(false)
+  })
+})

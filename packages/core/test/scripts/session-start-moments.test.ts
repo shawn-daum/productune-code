@@ -93,9 +93,13 @@ hot_for: {shared: [qa]}
 - SHARED-LINE dispatch
 `
 
+/** A PRDT_HOME with the repo's real discipline MINUS its canonical moments/ —
+ *  every test here installs the moment files it reasons about (fixtures), so the
+ *  "no moment file" baseline stays a baseline whatever the repo ships. */
 function mkHome(prefix: string): string {
   const home = tmpDir(prefix)
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
+  fs.rmSync(path.join(home, 'discipline', 'moments'), { recursive: true, force: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   return home
 }
@@ -308,6 +312,16 @@ describe.skipIf(!READY)('no moment file installed: session start is byte-identic
     })
   }
 
+  /** label → the document text, its pieces rejoined in order (T-1413: the split
+   *  points and the part frames may move; the documents may not). */
+  function docsOf(text: string): Record<string, string> {
+    const out: Record<string, string[]> = {}
+    for (const m of text.matchAll(/^----- BEGIN (.+?)(?: · piece \d+\/\d+)? -----\n([\s\S]*?)\n----- END \1(?: · piece \d+\/\d+)? -----$/gm)) {
+      (out[m[1]] ??= []).push(m[2])
+    }
+    return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.join('\n')]))
+  }
+
   let baseHooks: string | null = null
   beforeAll(() => {
     const r = spawnSync('git', ['show', `${BASE_REF}:packages/core/scripts/hooks/prdt-session-start.sh`], {
@@ -330,12 +344,19 @@ describe.skipIf(!READY)('no moment file installed: session start is byte-identic
     const oldHook = path.join(baseHooks!, 'prdt-session-start.sh')
     for (const persona of PERSONAS) {
       for (const ev of ['SubagentStart', 'SessionStart']) {
-        expect(allRaw(bare, persona, SESSION_HOOK, ev), `${persona} ${ev}`).toEqual(allRaw(bare, persona, oldHook, ev))
+        // T-1413 shortened the header of parts 2..N and dropped their footer, so
+        // the split points may move; the guard compares what T-1552 must not move:
+        // every document the set carries, reassembled from its pieces
+        expect(docsOf(allRaw(bare, persona, SESSION_HOOK, ev).map(context).join('\n')), `${persona} ${ev}`)
+          .toEqual(docsOf(allRaw(bare, persona, oldHook, ev).map(context).join('\n')))
       }
       expect(rawPart(bare, persona, 1, { hook: COMPACT_HOOK, event: 'SessionStart' }), `${persona} compact`)
         .toEqual(rawPart(bare, persona, 1, { hook: path.join(baseHooks!, 'prdt-post-compact.sh'), event: 'SessionStart' }))
-      expect(selfLoadAll(bare, persona), `${persona} self-load`)
-        .toEqual(selfLoadAll(bare, persona, oldHook).split(oldHook).join(SESSION_HOOK))
+      const sl = selfLoadAll(bare, persona), oldSl = selfLoadAll(bare, persona, oldHook).split(oldHook).join(SESSION_HOOK)
+      expect(docsOf(sl), `${persona} self-load`).toEqual(docsOf(oldSl))
+      // the last page footer is unchanged
+      const tail = (t: string) => t.slice(t.lastIndexOf('----- prdt self-load · page '))
+      expect(tail(sl), `${persona} self-load tail`).toEqual(tail(oldSl))
     }
     // and no moment means no mark directory either
     expect(fs.existsSync(path.join(bare, 'run', 'moments'))).toBe(false)
@@ -439,6 +460,7 @@ describe.skipIf(!READY)('doctor: moment hooks installed, never-fired moments (T-
     disciplineDir = path.join(sandbox, 'discipline')
     fs.cpSync(path.join(CORE_ROOT, 'discipline'), disciplineDir, { recursive: true })
     fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(sandbox, 'doctrine.md'))
+    fs.rmSync(path.join(disciplineDir, 'moments'), { recursive: true, force: true })   // fixtures only, never the repo's
     fs.mkdirSync(path.join(disciplineDir, 'moments'))
     fs.writeFileSync(path.join(disciplineDir, 'moments', 'ticket.md'), TICKET)
     fs.writeFileSync(path.join(disciplineDir, 'moments', 'dispatch.md'), DISPATCH)
@@ -479,5 +501,84 @@ describe.skipIf(!READY)('doctor: moment hooks installed, never-fired moments (T-
     expect(out).toMatch(/^doctor: moment `dispatch` has not fired in the last 2 session\(s\) .*informational/m)
     expect(out).not.toMatch(/moment `ticket` has not fired/)
     expect(out).not.toMatch(/⚠ doctor: moment/)
+  })
+})
+
+// T-1413: in a project with a po-state the po session start leaves the po menu to
+// the stage frame and the worker menus to the dispatch frame (prdt-user-prompt.sh
+// renders them there). No po-state, a broken moment, a moment fault or self-load:
+// every menu stays at session start.
+describe.skipIf(!READY)('T-1413 po menus move to the stage / dispatch moments', () => {
+  const MENUS = ['po', 'designer', 'developer', 'qa'].map((p) => `${p} playbook menu`)
+  let home: string
+  let proj: string
+  beforeAll(() => {
+    home = mkHome('prdt-t1413-')
+    fs.cpSync(path.join(CORE_ROOT, 'discipline', 'moments'), path.join(home, 'discipline', 'moments'), { recursive: true })
+    proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1413-proj-')))
+    fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.17' }))
+  })
+  afterAll(() => { for (const d of [home, proj]) fs.rmSync(d, { recursive: true, force: true }) })
+  const planIn = (cwd: string, persona: Persona, extra: Record<string, string> = {}) => JSON.parse(execFileSync('bash', [SESSION_HOOK, '--plan', persona], {
+    cwd, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, ...extra }, stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
+  }))
+  const labels = (p: any) => p.parts.flatMap((x: any) => x.pieces.map((pc: any) => pc.label))
+  const renderIn = (cwd: string) => {
+    let all = ''
+    for (let n = 1; n <= slotCount() + 1; n++) {
+      all += context(execFileSync('bash', [SESSION_HOOK, '--part', String(n)], {
+        input: JSON.stringify({ hook_event_name: 'SessionStart', agent_type: 'prdt-po', cwd, session_id: SID }),
+        encoding: 'utf8', env: { ...process.env, PRDT_HOME: home, PRDT_META_BACKUP: '0', PRDT_VIEWER_ENSURE: '0', PRDT_LAYOUT_PROPOSAL: '0' },
+        timeout: subprocessTimeout('hook'),
+      }))
+    }
+    return all
+  }
+
+  test('po in a po-state project: no menu in plan or parts; the plan names where they went', () => {
+    const p = planIn(proj, 'po')
+    expect(p.menus_at_moment).toEqual(MENUS)
+    for (const m of MENUS) expect(labels(p)).not.toContain(m)
+    const out = renderIn(proj)
+    expect(out).not.toMatch(/BEGIN (po|designer|developer|qa) playbook menu/)
+    expect(out).toContain('BEGIN po habit')
+  })
+
+  test('po with no po-state: every menu stays (no stage moment can fire there)', () => {
+    const p = planIn(os.tmpdir(), 'po')
+    expect(p.menus_at_moment).toEqual([])
+    for (const m of MENUS) expect(labels(p)).toContain(m)
+    expect(renderIn(os.tmpdir())).toContain('BEGIN po playbook menu')
+  })
+
+  test('a moment fault, or a stage file with errors, keeps the menus it would have moved', () => {
+    const f = planIn(proj, 'po', { PRDT_TEST_MOMENT_FAULT: '1' })
+    expect(f.menus_at_moment).toEqual([])
+    for (const m of MENUS) expect(labels(f)).toContain(m)
+    const stage = path.join(home, 'discipline', 'moments', 'stage.md')
+    const orig = fs.readFileSync(stage, 'utf8')
+    try {
+      fs.writeFileSync(stage, orig.replace('moment: stage', 'moment: stagex'))
+      const b = planIn(proj, 'po')
+      expect(b.menus_at_moment).toEqual(MENUS.slice(1))
+      expect(labels(b)).toContain('po playbook menu')
+    } finally { fs.writeFileSync(stage, orig) }
+  })
+
+  test('workers and the po self-load keep their menus', () => {
+    expect(labels(planIn(proj, 'developer'))).toContain('developer playbook menu')
+    const r = spawnSync('bash', [SESSION_HOOK, '--self-load', 'prdt-po'], {
+      cwd: proj, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
+    })
+    let all = r.stdout
+    for (let page = 2; page <= 6; page++) {
+      const q = spawnSync('bash', [SESSION_HOOK, '--self-load', 'prdt-po', '--page', String(page)], {
+        cwd: proj, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('hook'),
+      })
+      if (q.status !== 0) break
+      all += q.stdout
+    }
+    for (const p of ['po', 'designer', 'developer', 'qa']) expect(all).toContain(`BEGIN ${p} playbook menu`)
   })
 })
