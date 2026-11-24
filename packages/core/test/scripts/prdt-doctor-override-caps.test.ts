@@ -21,6 +21,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -35,7 +36,16 @@ let sandbox: string
 let machineHome: string
 let projectDir: string
 
+const ENV = { PRDT_HOME: '', PRDT_DISCIPLINE: REPO_DISCIPLINE }
+
+/** The override + machine-wiki checks `prdt doctor` runs, each by its own function, printed the way doctor prints
+ *  them (T-1636). The whole command is spawned only for the exit-code test (`wholeDoctor`). */
 function doctor(): string {
+  return doctorLines(prdtCall(projectDir, ['override_warnings(root)', 'machine_wiki_warnings()'],
+    { ...ENV, PRDT_HOME: machineHome })).join('\n')
+}
+
+function wholeDoctor(): string {
   try {
     return execFileSync('python3', [PRDT_CLI, 'doctor'], {
       cwd: projectDir,
@@ -118,7 +128,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — override cap ≤20 per layer (T-446)'
 
   test('over cap is a warning, never a failure — doctor still exits 0', () => {
     overrideOfLength(machineLayer(), 'po', 40)
-    const out = doctor() // execFileSync would have thrown on a non-zero exit
+    const out = wholeDoctor() // execFileSync would have thrown on a non-zero exit
     expect(out).toMatch(/override: machine po\.md is \d+ lines/)
     expect(out).toMatch(/warning\(s\)\) \(non-blocking\)|\(non-blocking\)/)
   })

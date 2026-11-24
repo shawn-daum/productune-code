@@ -16,6 +16,7 @@ import { test, expect, describe, beforeAll, beforeEach, afterEach, afterAll } fr
 import { cloneTree } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -33,6 +34,13 @@ function run(args: string[], tier: 'cli' | 'doctor' = 'cli', extraEnv: Record<st
   } catch (e: any) {
     return (e.stdout ?? '') + (e.stderr ?? '')
   }
+}
+
+/** The build/ship stage signals `prdt doctor` prints, from the check's own function with doctor's own arguments
+ *  (T-1636) — one python3 start, no roster, no index rebuild. `run(['doctor'])` is no longer spawned in this file. */
+function stageSignal(extraEnv: Record<string, string> = {}): string {
+  return doctorLines(prdtCall(projectDir, 'stage_signal_warnings(st, tickets, project_line_names(root), root)',
+    { PRDT_HOME: prdtHome, PRDT_LANG: 'en', PRDT_META_BACKUP: '0', ...extraEnv })).join('\n')
 }
 
 const GATE_A = 'docs/artifacts/v0.1/a.md'
@@ -110,7 +118,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-002', { status: 'done', gate: GATE_B })
     writeTicket('v0.1', 'T-003', {}) // 자투리, open
     setStage('build')
-    expect(run(['doctor'], 'doctor')).toMatch(SIGNAL)
+    expect(stageSignal()).toMatch(SIGNAL)
   })
 
   test('silent: one lane unfinished, even though the other lane and 자투리 are closed', () => {
@@ -119,14 +127,14 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-002', { gate: GATE_B })
     writeTicket('v0.1', 'T-003', { status: 'done' })
     setStage('build')
-    expect(run(['doctor'], 'doctor')).not.toMatch(SIGNAL)
+    expect(stageSignal()).not.toMatch(SIGNAL)
   })
 
   test('silent: gate not met with zero open tickets (an unlinked lane never finishes)', () => {
     writePrd([rowA])
     writeTicket('v0.1', 'T-001', { status: 'done' }) // no ticket names GATE_A: lane A not linked
     setStage('build')
-    expect(run(['doctor'], 'doctor')).not.toMatch(SIGNAL)
+    expect(stageSignal()).not.toMatch(SIGNAL)
   })
 
   test('no gate line: build-entry slice all done + an open 자투리 created after the build write → fires', () => {
@@ -136,7 +144,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-001', { status: 'done', created: '2026-10-15' })
     writeTicket('v0.1', 'T-002', { status: 'dropped', created: '2026-10-14' })
     writeTicket('v0.1', 'T-003', { status: 'open', created: '2026-10-16' }) // 자투리
-    const out = run(['doctor'], 'doctor')
+    const out = stageSignal()
     expect(out).toMatch(SIGNAL)
     expect(out).not.toMatch(FALLBACK_NOTE)
   })
@@ -147,7 +155,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     commitMeta('2026-10-15')
     writeTicket('v0.1', 'T-001', { status: 'open', created: '2026-10-15' })
     writeTicket('v0.1', 'T-002', { status: 'done', created: '2026-10-16' })
-    expect(run(['doctor'], 'doctor')).not.toMatch(SIGNAL)
+    expect(stageSignal()).not.toMatch(SIGNAL)
   })
 
   // T-1210 (a): a malformed `created` compared as a string fell outside the slice
@@ -158,7 +166,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     commitMeta('2026-10-15')
     writeTicket('v0.1', 'T-001', { status: 'done', created: '2026-10-15' })
     writeTicket('v0.1', 'T-002', { status: 'open', created: '2026-10-9' })
-    const out = run(['doctor'], 'doctor')
+    const out = stageSignal()
     expect(out).not.toMatch(SIGNAL)
     expect(out).toMatch(/stage: v0\.1 build-entry slice counts T-002 .*created/)
   })
@@ -171,7 +179,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     commitMeta('2026-10-14T15:30:00Z')
     writeTicket('v0.1', 'T-001', { status: 'done', created: '2026-10-14' })
     writeTicket('v0.1', 'T-002', { status: 'open', created: '2026-10-15' })
-    expect(run(['doctor'], 'doctor', { TZ: 'Asia/Seoul' })).not.toMatch(SIGNAL)
+    expect(stageSignal({ TZ: 'Asia/Seoul' })).not.toMatch(SIGNAL)
   })
 
   // T-1274: one `prdt doctor` per test — two in one test ran ~35 s under 7 concurrent
@@ -181,7 +189,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-001', { status: 'done' })
     writeTicket('v0.1', 'T-002', { status: 'open', created: '2026-10-16' })
     setStage('build') // po-state written, never snapshotted: meta history still reads define
-    const out = run(['doctor'], 'doctor')
+    const out = stageSignal()
     expect(out).not.toMatch(SIGNAL)
     expect(out).toMatch(FALLBACK_NOTE)
   })
@@ -191,7 +199,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-001', { status: 'done' })
     writeTicket('v0.1', 'T-002', { status: 'dropped' })
     setStage('build')
-    expect(run(['doctor'], 'doctor')).toMatch(SIGNAL)
+    expect(stageSignal()).toMatch(SIGNAL)
   })
 
   test('a lane-read failure is a named warning, never read as "no gate"', () => {
@@ -218,7 +226,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writePrd([rowA])
     writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })
     setStage('ship')
-    expect(run(['doctor'], 'doctor')).toMatch(/stage: v0\.1 has no open tickets at stage=ship — consider Retro entry/)
+    expect(stageSignal()).toMatch(/stage: v0\.1 has no open tickets at stage=ship — consider Retro entry/)
   })
 
   test('ship stage unchanged: an open one is silent', () => {
@@ -226,7 +234,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — build stage signal reads the gate (T-
     writeTicket('v0.1', 'T-001', { status: 'done', gate: GATE_A })
     writeTicket('v0.1', 'T-002', {})
     setStage('ship')
-    expect(run(['doctor'], 'doctor')).not.toMatch(/at stage=ship — consider Retro/)
+    expect(stageSignal()).not.toMatch(/at stage=ship — consider Retro/)
   })
 })
 
@@ -247,7 +255,7 @@ describe.skipIf(!PYTHON3)('build stage signal with a 자투리 record and the �
     writeTicket('v0.1', 'T-021', {})
     writeTicket('v0.1', 'T-030', {}) // 기본
     setStage('build')
-    expect(run(['doctor'], 'doctor')).toMatch(SIGNAL)
+    expect(stageSignal()).toMatch(SIGNAL)
   })
   test('silent: the gate record lane unfinished, while 자투리 and 기본 are all done', () => {
     writePrd([])
@@ -257,7 +265,7 @@ describe.skipIf(!PYTHON3)('build stage signal with a 자투리 record and the �
     writeTicket('v0.1', 'T-021', { status: 'done' })
     writeTicket('v0.1', 'T-030', { status: 'done' })
     setStage('build')
-    expect(run(['doctor'], 'doctor')).not.toMatch(SIGNAL)
+    expect(stageSignal()).not.toMatch(SIGNAL)
   })
   test('a 자투리 record alone is no gate: the no-gate slice reads the work tickets, never the open record', () => {
     writePrd([])
@@ -265,7 +273,7 @@ describe.skipIf(!PYTHON3)('build stage signal with a 자투리 record and the �
     writeTicket('v0.1', 'T-021', { status: 'done' })
     writeTicket('v0.1', 'T-030', { status: 'done' })
     setStage('build')
-    const out = run(['doctor'], 'doctor')
+    const out = stageSignal()
     expect(out).toMatch(SIGNAL) // the record T-020 is open: counted as work, this would stay silent
   })
 })
