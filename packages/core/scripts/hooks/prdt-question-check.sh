@@ -1119,6 +1119,90 @@ def batch_check(lines, asks, tickets):
     return BATCH_ASK_REASON % (len(ids), shown), ids
 
 
+# T-1424 K2 (decision 3 = notify first, block later): an artifact the PO shows the user
+# beside a decision · options ticket must be linked in that ticket outside `## log`
+# (docs/productune/artifacts/v1.17/ticket-context-proposal.md §2 K2). Self-contained:
+# `artifact_link_hits` reads the reply and the ticket files only, so another Stop check
+# (T-1598) can share this run. K2_MODE is the one switch: "notify" = a Stop hit is logged
+# to run/question-check.log and never blocks (the draft notice still prints); "block" = a
+# Stop hit joins the block reasons like every other finding.
+K2_MODE = "notify"
+K2_ART_RE = re.compile(r"artifacts/v[0-9][0-9.]*/([\w.-]+\.(?:html|png|svg|jpe?g|webp|md))(?![\w.-])", re.I)
+K2_PARA_RE = re.compile(r"\n[ \t]*\n")
+K2_LOG_RE = re.compile(r"^##[ \t]+log[ \t]*$", re.M | re.I)
+K2_OPTIONS_RE = re.compile(r"^##[ \t]+options[ \t]*$", re.M | re.I)
+K2_TICKET_READ_MAX = 512 * 1024
+# %s = file name, ticket id.
+K2_REASON = ("[prdt ticket link] %s is shown to the user but %s has no link to it outside `## log`. "
+             "Add it under `## evidence` → `### 시안`: link · one line on what it shows.")
+
+
+def ticket_text_outside_log(path):
+    """(frontmatter type, body text with the `## log` section cut, has a non-empty
+    `## options`) of a ticket file; None when it cannot be read as a regular file."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(K2_TICKET_READ_MAX)
+    except OSError:
+        return None
+    fm = text.split("\n---", 1)[0] if text.startswith("---") else ""
+    m = re.search(r"^type:\s*(\S+)", fm, re.M)
+    lg = K2_LOG_RE.search(text)
+    if lg:
+        nxt = re.search(r"^##[ \t]", text[lg.end():], re.M)
+        text = text[:lg.start()] + (text[lg.end() + nxt.start():] if nxt else "")
+    opts = K2_OPTIONS_RE.search(text)
+    has_opts = False
+    if opts:
+        rest = text[opts.end():]
+        nxt = re.search(r"^##[ \t]", rest, re.M)
+        has_opts = bool((rest[:nxt.start()] if nxt else rest).strip())
+    return (m.group(1) if m else None), text, has_opts
+
+
+def artifact_link_hits(reply, tickets, paths):
+    """T-1424 K2: [(ticket id, file name)] — a reply paragraph holding exactly one
+    `artifacts/<version>/<file>` path and exactly one decision · options ticket id
+    (none in the paragraph → the one such ticket of the whole reply, if exactly one),
+    whose ticket names that file nowhere outside `## log`. [] otherwise."""
+    if "artifacts/" not in reply:
+        return []
+    cache = {}
+
+    def ticket(tid):
+        if tid not in cache:
+            p = paths.get(tid)
+            cache[tid] = ticket_text_outside_log(p) if p else None
+        return cache[tid]
+
+    def eligible(tid):
+        t = ticket(tid)
+        return bool(t) and (t[0] == "decision" or t[2])
+
+    whole = sorted({m.group(1) for m in TICKET_ID_RE.finditer(reply) if m.group(1) in tickets and eligible(m.group(1))})
+    hits = []
+    for para in K2_PARA_RE.split(reply):
+        files = {m.group(1) for m in K2_ART_RE.finditer(para)}
+        if len(files) != 1:
+            continue
+        ids = {m.group(1) for m in TICKET_ID_RE.finditer(para) if m.group(1) in tickets and eligible(m.group(1))}
+        if not ids and len(whole) == 1:
+            ids = set(whole)
+        if len(ids) != 1:
+            continue
+        tid, fname = ids.pop(), files.pop()
+        if fname not in ticket(tid)[1] and (tid, fname) not in hits:
+            hits.append((tid, fname))
+    return hits
+
+
+def artifact_link_findings(reply, tickets, paths):
+    """[(key, reason)] of K2, key `k2:<id>:<file>`."""
+    return [("k2:%s:%s" % (tid, f), K2_REASON % (f, tid)) for tid, f in artifact_link_hits(reply, tickets, paths)]
+
+
 ASK_TOOL_DENY = ("[prdt ask] denied `AskUserQuestion`. Rule: no persona calls `AskUserQuestion`; a worker "
                  "returns `needs_info` + `next_question`, the PO asks as plain text.")
 
@@ -1167,6 +1251,7 @@ def findings(root, reply, turn_start):
     question = shape_check(lines, tickets, unknown, reasked)
     if question:
         out.append(("question", question))
+    out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
 
 
@@ -1280,8 +1365,10 @@ def post_tool_main(ev, root):
     new = set(unreported(ev, [k for k, _ in found]))
     reasons = [r for k, r in found if k in new]
     if reasons:
+        # T-1424: a K2 notice alone asks for a ticket edit, not a draft fix — no draft tail.
+        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") for k, _ in found if k in new) else ""
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(reasons) + "\n" + DRAFT_TAIL}}))
+            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(reasons) + tail}}))
 
 
 def main():
@@ -1316,7 +1403,12 @@ def main():
         return
     # Stop is the last resort (T-1389): the final reply is judged in full, and a
     # reply that complies gets no output whatever was reported on PostToolUse.
-    reasons = [r for _, r in findings(root, reply, turn_start)]
+    found = findings(root, reply, turn_start)
+    # T-1424 K2: every Stop hit leaves one log line; it blocks only when K2_MODE is "block".
+    for k, _r in found:
+        if k.startswith("k2:"):
+            judge_log("k2=%s %s" % (K2_MODE, k[3:]))
+    reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
     if reasons:
         block("\n\n".join(reasons) + "\n" + SENT_TAIL % lang_clause())
 

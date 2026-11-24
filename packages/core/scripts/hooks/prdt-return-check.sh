@@ -865,6 +865,95 @@ def queue_return(verdict, agent_id, codes=None):
         pass
 
 
+# ── T-1424 K1: a Designer's artifact must be linked in its ticket ─────────────
+# (docs/productune/artifacts/v1.17/ticket-context-proposal.md §2 K1, decision 3 = refuse once.)
+# A clean designer return whose `files_written[]` holds a `docs/*/artifacts/**` html ·
+# png · svg · jpg · jpeg · webp file whose NAME is nowhere in its ticket outside `## log`
+# is refused once; the reason names the files and the place. Ticket = the dispatch's
+# `[ctx].ticket`, else `-t<NNNN>-` in `[ctx].dispatch_id`. Silent: ticket unknown or
+# unreadable, no such file, or this return already refused once (key `k1:<agent_id>`,
+# consumed by the next return of the same agent). The file names are the worker's own
+# output, sent back to that worker only, held to a plain-name shape.
+K1_ART_RE = re.compile(r"(?:^|/)docs/[^/]+/artifacts/(?:[^/]+/)*([\w.-]{1,120}\.(?:html|png|svg|jpe?g|webp))\Z", re.I)
+K1_TICKET_RE = re.compile(r"\A(?:T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d{1,6})\Z")
+K1_DISPATCH_RE = re.compile(r"-t(\d{1,6})-")
+K1_CODE = "artifact-not-in-ticket"
+# %s = file names, ticket id.
+K1_REASON = ("[prdt return check] %s not linked in %s outside `## log`. Add each under `## evidence` → "
+             "`### 시안`: link · one line on what it shows. Then return again.")
+
+
+def _ctx(agent_id):
+    """The dispatch `[ctx]` object of this worker (first transcript record), {} when unreadable."""
+    try:
+        with open(worker_transcript_path(agent_id), encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+        content = rec["message"]["content"]
+        if isinstance(content, list):
+            content = next(b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        for line in content.split("\n"):
+            if line.startswith("[ctx] {"):
+                c = json.loads(line[len("[ctx] "):])
+                return c if isinstance(c, dict) else {}
+    except Exception:
+        return {}
+    return {}
+
+
+def _ticket_file(tid):
+    import glob
+    for base in sorted(glob.glob(os.path.join(root, "docs", "*", "tickets"))) + [os.path.join(root, "docs", "tickets")]:
+        if os.path.islink(base) or not os.path.isdir(base):
+            continue
+        for d, _dirs, files in os.walk(base):
+            if tid + ".md" in files:
+                return os.path.join(d, tid + ".md")
+    return None
+
+
+def k1_missing(text, agent_id):
+    """(ticket id, [file names]) the ticket lacks outside `## log`; None when silent."""
+    if persona != "designer":
+        return None
+    try:
+        env = json.loads(text.strip())
+    except Exception:
+        return None
+    fw = env.get("files_written") if isinstance(env, dict) else None
+    names = []
+    for f in fw if isinstance(fw, list) else []:
+        m = K1_ART_RE.search(f.replace("\\", "/")) if isinstance(f, str) else None
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+    if not names:
+        return None
+    c = _ctx(agent_id)
+    tid = c.get("ticket") if isinstance(c.get("ticket"), str) and K1_TICKET_RE.match(c.get("ticket")) else None
+    if tid is None:
+        m = K1_DISPATCH_RE.search(c.get("dispatch_id") or "") if isinstance(c.get("dispatch_id"), str) else None
+        tid = "T-" + m.group(1) if m else None
+    p = _ticket_file(tid) if tid else None
+    if not p:
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            body = f.read(1 << 20)
+    except OSError:
+        return None
+    lg = re.search(r"^##[ \t]+log[ \t]*$", body, re.M | re.I)
+    if lg:
+        nxt = re.search(r"^##[ \t]", body[lg.end():], re.M)
+        body = body[:lg.start()] + (body[lg.end() + nxt.start():] if nxt else "")
+    miss = [n for n in names if n not in body]
+    return (tid, miss) if miss else None
+
+
+def k1_reason(hit):
+    tid, miss = hit
+    shown = ", ".join(miss[:5]) + (", +%d more" % (len(miss) - 5) if len(miss) > 5 else "")
+    return K1_REASON % (shown, tid)
+
+
 # Fail OPEN on any surprise: a gate that misfires strands a dispatch, an advisory
 # that misses costs one notice. Nothing below may raise past this block.
 try:
@@ -910,6 +999,23 @@ try:
                     log_gate("repaired", already, agent_id, "handback")
                 except Exception:
                     pass
+            k1 = k1_missing(text, agent_id) if persona == "designer" else None
+            k1_prior = recall_block(agent_id, "k1:") if persona == "designer" else None
+            if k1 and k1_prior is None:
+                # T-1424 K1: refuse once; the next handback of this agent passes either way.
+                sys.stdout.write(json.dumps(deny_reason_envelope(k1_reason(k1))) + "\n")
+                sys.stdout.flush()
+                try:
+                    remember_block(agent_id, [K1_CODE], "k1:")
+                    log_gate("blocked", [K1_CODE], agent_id, "handback")
+                except Exception:
+                    pass
+                sys.exit(0)
+            if k1_prior is not None:
+                try:
+                    log_gate("failed" if k1 else "repaired", [K1_CODE], agent_id, "handback")
+                except Exception:
+                    pass
             append_inbox(text, agent_id)
             sys.exit(0)
         codes = [c for c, _d in violations]
@@ -951,6 +1057,18 @@ try:
         sys.exit(0)
     violations = [(c, d) for c, d in envelope_violations(last) if c in RETURN_FLAG_CODES]
     refire = ev.get("stop_hook_active") is True
+    if not violations and not refire and persona == "designer":
+        k1 = k1_missing(last, agent_id)
+        if k1:
+            # T-1424 K1 on a return that did not hand back: block once (stop_hook_active caps it).
+            sys.stdout.write(json.dumps({"decision": "block", "reason": k1_reason(k1)}) + "\n")
+            sys.stdout.flush()
+            try:
+                remember_block(agent_id, [K1_CODE])
+                log_gate("blocked", [K1_CODE], agent_id)
+            except Exception:
+                pass
+            sys.exit(0)
     if not violations:
         if refire:
             try:

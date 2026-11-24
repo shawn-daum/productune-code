@@ -293,6 +293,27 @@ def effect_check_warnings(root, tickets):
     return Advisory(warns)
 
 
+def ticket_context_warnings(root, tickets):
+    """T-1424 K3: advisory — the `ticket_context_report` lines `tickets fmt --check` prints,
+    for tickets the frame binds (created on/after `TICKET_FRAME_LANDING_DATE`)."""
+    warns = []
+    for r in sorted(tickets, key=lambda r: r["id"]):
+        created = r.get("created")
+        if isinstance(created, str) and TICKET_CREATED_DATE_RE.match(created) and created < TICKET_FRAME_LANDING_DATE:
+            continue
+        path = root / r["path"]
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fm, _ = parse_frontmatter_text(text)
+        _header, body = split_ticket_header_body(text)
+        viol, adv = ticket_context_report(root, fm, body, path)
+        for v in viol + adv:
+            warns.append(f"ticket context: {r['id']} ({r['path']}): {v}")
+    return Advisory(warns)
+
+
 def decision_place_warnings(root, tickets):
     """T-1497: advisory — a `type: decision` ticket whose `place:` is outside the closed list
     (`TICKET_PLACES`). A misspelt place would let the Build-entry or deploy gate miss the ticket."""
