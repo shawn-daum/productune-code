@@ -515,7 +515,8 @@ def note_schema_boundary():
 
 def log_gate(outcome, codes, agent_id=None, via="stop"):
     """Evidence the gate fired at all: `.prdt/.return-gate.jsonl`, one line per
-    gate event (blocked · repaired · failed) — the re-ask rate T-553 §3 reads
+    gate event (blocked · repaired · failed; T-1424 adds `missed` = a K1 hit on a
+    retry already refused for its envelope, never paired with a `blocked`) — the re-ask rate T-553 §3 reads
     after a round (>30 % re-asks is the trigger for the `prdt return` CLI).
     Codes only, never payload. Never rendered.
 
@@ -865,6 +866,106 @@ def queue_return(verdict, agent_id, codes=None):
         pass
 
 
+# ── T-1424 K1: a Designer's artifact must be linked in its ticket ─────────────
+# (docs/productune/artifacts/v1.17/ticket-context-proposal.md §2 K1, decision 3 = refuse once.)
+# A clean designer return whose `files_written[]` holds a `docs/*/artifacts/**` html ·
+# png · svg · jpg · jpeg · webp file whose NAME is nowhere in its ticket outside `## log`
+# is refused once; the reason names the files and the place. Ticket = the dispatch's
+# `[ctx].ticket`, else `-t<NNNN>-` in `[ctx].dispatch_id`. Silent: ticket unknown or
+# unreadable, no such file, a `refused: true` or `needs_info: true` return, or this
+# return already refused once — for K1 or an envelope violation: both share the one
+# `hb:<agent_id>` entry, so a return is refused at most once overall. A name counts as
+# present only as a whole name (`qa-probe-mock.html` is not in `old-qa-probe-mock.html`).
+# The file names are the worker's own output, sent back to that worker only, held to a
+# plain-name shape.
+K1_ART_RE = re.compile(r"(?:^|/)docs/[^/]+/artifacts/(?:[^/]+/)*([\w.-]{1,120}\.(?:html|png|svg|jpe?g|webp))\Z", re.I)
+K1_TICKET_RE = re.compile(r"\A(?:T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d{1,6})\Z")
+K1_DISPATCH_RE = re.compile(r"-t(\d{1,6})-")
+K1_CODE = "artifact-not-in-ticket"
+# %s = file names, ticket id.
+K1_REASON = ("[prdt return check] %s not linked in %s outside `## log`. In that ticket's `## evidence` → "
+             "`### 시안`, per file: its link + one line on what it shows. Then return again.")
+
+
+def _ctx(agent_id):
+    """The dispatch `[ctx]` object of this worker (first transcript record), {} when unreadable."""
+    try:
+        with open(worker_transcript_path(agent_id), encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+        content = rec["message"]["content"]
+        if isinstance(content, list):
+            content = next(b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        for line in content.split("\n"):
+            if line.startswith("[ctx] {"):
+                c = json.loads(line[len("[ctx] "):])
+                return c if isinstance(c, dict) else {}
+    except Exception:
+        return {}
+    return {}
+
+
+def _ticket_file(tid):
+    import glob
+    for base in sorted(glob.glob(os.path.join(root, "docs", "*", "tickets"))) + [os.path.join(root, "docs", "tickets")]:
+        if os.path.islink(base) or not os.path.isdir(base):
+            continue
+        for d, _dirs, files in os.walk(base):
+            if tid + ".md" in files:
+                return os.path.join(d, tid + ".md")
+    return None
+
+
+def k1_missing(text, agent_id):
+    """(ticket id, [file names]) the ticket lacks outside `## log`; None when silent."""
+    if persona != "designer":
+        return None
+    try:
+        env = json.loads(text.strip())
+    except Exception:
+        return None
+    if not isinstance(env, dict) or env.get("refused") is True or env.get("needs_info") is True:
+        return None
+    fw = env.get("files_written")
+    names = []
+    for f in fw if isinstance(fw, list) else []:
+        m = K1_ART_RE.search(f.replace("\\", "/")) if isinstance(f, str) else None
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+    if not names:
+        return None
+    c = _ctx(agent_id)
+    tid = c.get("ticket") if isinstance(c.get("ticket"), str) and K1_TICKET_RE.match(c.get("ticket")) else None
+    if tid is None:
+        m = K1_DISPATCH_RE.search(c.get("dispatch_id") or "") if isinstance(c.get("dispatch_id"), str) else None
+        tid = "T-" + m.group(1) if m else None
+    p = _ticket_file(tid) if tid else None
+    if not p:
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            body = f.read(1 << 20)
+    except OSError:
+        return None
+    lg = re.search(r"^##[ \t]+log[ \t]*$", body, re.M | re.I)
+    if lg:
+        nxt = re.search(r"^##[ \t]", body[lg.end():], re.M)
+        body = body[:lg.start()] + (body[lg.end() + nxt.start():] if nxt else "")
+    miss = [n for n in names if not name_in_text(n, body)]
+    return (tid, miss) if miss else None
+
+
+def name_in_text(name, text):
+    """`name` appears in `text` as a whole file name: no name character right before it,
+    none right after (a sentence's closing `.` still ends it)."""
+    return re.search(r"(?<![\w.%-])" + re.escape(name) + r"(?![\w%-]|\.[\w])", text) is not None
+
+
+def k1_reason(hit):
+    tid, miss = hit
+    shown = ", ".join(miss[:5]) + (", +%d more" % (len(miss) - 5) if len(miss) > 5 else "")
+    return K1_REASON % (shown, tid)
+
+
 # Fail OPEN on any surprise: a gate that misfires strands a dispatch, an advisory
 # that misses costs one notice. Nothing below may raise past this block.
 try:
@@ -905,11 +1006,31 @@ try:
         except Exception:
             pass
         if not violations:
+            k1 = k1_missing(text, agent_id) if persona == "designer" else None
             if already is not None:
+                # This call is the retry of a refused return (envelope or K1): it goes through.
                 try:
-                    log_gate("repaired", already, agent_id, "handback")
+                    env_codes = [c for c in already if c != K1_CODE]
+                    if env_codes:
+                        log_gate("repaired", env_codes, agent_id, "handback")
+                    if K1_CODE in already:
+                        log_gate("failed" if k1 else "repaired", [K1_CODE], agent_id, "handback")
+                    elif k1:
+                        # Retry after an envelope refusal still misses a link: never refused
+                        # twice, logged as a K1 miss (`missed` stays out of blocked/repaired/failed).
+                        log_gate("missed", [K1_CODE], agent_id, "handback")
                 except Exception:
                     pass
+            elif k1:
+                # T-1424 K1: refuse once; the shared `hb:` entry lets the next handback through.
+                sys.stdout.write(json.dumps(deny_reason_envelope(k1_reason(k1))) + "\n")
+                sys.stdout.flush()
+                try:
+                    remember_block(agent_id, [K1_CODE], "hb:")
+                    log_gate("blocked", [K1_CODE], agent_id, "handback")
+                except Exception:
+                    pass
+                sys.exit(0)
             append_inbox(text, agent_id)
             sys.exit(0)
         codes = [c for c, _d in violations]
@@ -951,6 +1072,18 @@ try:
         sys.exit(0)
     violations = [(c, d) for c, d in envelope_violations(last) if c in RETURN_FLAG_CODES]
     refire = ev.get("stop_hook_active") is True
+    if not violations and not refire and persona == "designer":
+        k1 = k1_missing(last, agent_id)
+        if k1:
+            # T-1424 K1 on a return that did not hand back: block once (stop_hook_active caps it).
+            sys.stdout.write(json.dumps({"decision": "block", "reason": k1_reason(k1)}) + "\n")
+            sys.stdout.flush()
+            try:
+                remember_block(agent_id, [K1_CODE])
+                log_gate("blocked", [K1_CODE], agent_id)
+            except Exception:
+                pass
+            sys.exit(0)
     if not violations:
         if refire:
             try:
