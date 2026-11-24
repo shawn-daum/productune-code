@@ -1134,7 +1134,8 @@ K2_OPTIONS_RE = re.compile(r"^##[ \t]+options[ \t]*$", re.M | re.I)
 K2_TICKET_READ_MAX = 512 * 1024
 # %s = file name, ticket id.
 K2_REASON = ("[prdt ticket link] %s is shown to the user but %s has no link to it outside `## log`. "
-             "Add it under `## evidence` → `### 시안`: link · one line on what it shows.")
+             "Link it in its option's To-Be cell or `## evidence` → `### 시안` (link + one line on what it "
+             "shows; a text body to confirm → `### 본문`).")
 
 
 def ticket_text_outside_log(path):

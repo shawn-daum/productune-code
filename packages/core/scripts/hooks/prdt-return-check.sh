@@ -879,8 +879,8 @@ K1_TICKET_RE = re.compile(r"\A(?:T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d{1,6})\Z"
 K1_DISPATCH_RE = re.compile(r"-t(\d{1,6})-")
 K1_CODE = "artifact-not-in-ticket"
 # %s = file names, ticket id.
-K1_REASON = ("[prdt return check] %s not linked in %s outside `## log`. Add each under `## evidence` → "
-             "`### 시안`: link · one line on what it shows. Then return again.")
+K1_REASON = ("[prdt return check] %s not linked in %s outside `## log`. In that ticket's `## evidence` → "
+             "`### 시안`, per file: its link + one line on what it shows. Then return again.")
 
 
 def _ctx(agent_id):
