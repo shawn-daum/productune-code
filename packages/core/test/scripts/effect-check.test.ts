@@ -596,22 +596,24 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
 // ── T-1634: the close watch — a Bash write of a ticket gets the Edit path's close checks ─────────────────────
 
 /** The PostToolUse event of a Bash call that already ran, through the same hook file. */
-function post(command: string, who: Who = 'main', stdout = ''): string {
-  const ev: Record<string, unknown> = { session_id: 's', transcript_path: path.join(sb, 's.jsonl'), cwd: root,
+interface PostOpt { cwd?: string; env?: Record<string, string> }
+function post(command: string, who: Who = 'main', stdout = '', o: PostOpt = {}): string {
+  const at = o.cwd ?? root
+  const ev: Record<string, unknown> = { session_id: 's', transcript_path: path.join(sb, 's.jsonl'), cwd: at,
     hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' }, tool_use_id: 't' }
   if (who === 'main') ev.agent_type = 'prdt-po'
   else { ev.agent_type = who; ev.agent_id = 'agent-x' }
-  const e: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_BIN: CLI, PRDT_EFFECT_TODAY: '2026-11-20' }
+  const e: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_BIN: CLI, PRDT_EFFECT_TODAY: '2026-11-20', ...o.env }
   delete e.PRDT_HOME
   delete e.CLAUDE_PROJECT_DIR
-  const r = spawnSync('bash', [GUARD], { cwd: root, input: JSON.stringify(ev), encoding: 'utf8', env: e, timeout: subprocessTimeout('cli') * 2 })
+  const r = spawnSync('bash', [GUARD], { cwd: at, input: JSON.stringify(ev), encoding: 'utf8', env: e, timeout: subprocessTimeout('cli') * 2 })
   expect(r.status).toBe(0)
   return r.stdout
 }
 /** Run a real shell command in the project root (the Bash call itself), then its PostToolUse event. */
-function bashThenPost(command: string, who: Who = 'main', stdout = ''): string {
-  execFileSync('bash', ['-c', command], { cwd: root, env: { ...process.env, HOME: home }, timeout: subprocessTimeout('quick') })
-  return post(command, who, stdout)
+function bashThenPost(command: string, who: Who = 'main', stdout = '', o: PostOpt = {}): string {
+  execFileSync('bash', ['-c', command], { cwd: o.cwd ?? root, env: GIT_ENV(), timeout: subprocessTimeout('quick') })
+  return post(command, who, stdout, o)
 }
 function blockOf(out: string): string {
   expect(out, 'expected a block').not.toBe('')
@@ -716,5 +718,100 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
     expect(post('sed …')).toBe('')
     expect(statusOf('T-20')).toBe('done')
     expect(fs.existsSync(path.join(snapDir, snaps[0]))).toBe(true)
+  }, T)
+
+  // ── a ticket that becomes done through a git operation is never judged (QA d-v117-t1634-qa1 repros) ──
+  const META = `git --git-dir .prdt/meta.git --work-tree .`
+  const metaClean = (...ids: string[]) => expect(metaGit(['status', '--porcelain', '--', ...ids.map(rel)])).toBe('')
+
+  test('meta `git merge --ff-only` bringing in a done ticket with an empty outcome leaves it untouched', () => {
+    ticket('T-51', { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-51')])
+    metaGit(['commit', '-q', '-m', 'side: T-51'])
+    metaGit(['branch', '-f', 'side'])
+    metaGit(['reset', '-q', '--hard', 'HEAD~1'])
+    expect(fs.existsSync(tpath('T-51'))).toBe(false)
+    expect(post('true')).toBe('')
+    expect(bashThenPost(`${META} merge -q --ff-only side`)).toBe('')
+    expect(statusOf('T-51')).toBe('done')
+    metaClean('T-51')
+  }, T)
+
+  test('meta `git reset --hard` and `git checkout -- <ticket>` undoing a reopen leave the done ticket untouched', () => {
+    for (const id of ['T-43', 'T-44']) ticket(id, { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-43'), rel('T-44')])
+    metaGit(['commit', '-q', '-m', 'T-43 T-44 done'])
+    // a reopen of each on disk, seen by the watch
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-43')} ${rel('T-44')} && rm ${rel('T-43')}.bak ${rel('T-44')}.bak`)).toBe('')
+    expect(statusOf('T-43')).toBe('open')
+    expect(bashThenPost(`${META} checkout -- ${rel('T-43')}`)).toBe('')
+    expect(statusOf('T-43')).toBe('done')
+    expect(bashThenPost(`${META} reset -q --hard`)).toBe('')
+    expect(statusOf('T-44')).toBe('done')
+    metaClean('T-43', 'T-44')
+    // the same close made by hand (not equal to HEAD / index) is still judged
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-44')} && rm ${rel('T-44')}.bak`)).toBe('')
+    expect(blockOf(bashThenPost(`sed -i.bak -e 's/^status: open$/status: done/' -e 's/^- x$/- y/' ${rel('T-44')} && rm ${rel('T-44')}.bak`)))
+      .toBe(OUTCOME_DENY('T-44') + reverted('T-44'))
+    expect(statusOf('T-44')).toBe('open')
+    metaGit(['checkout', '--', rel('T-44')])
+  }, T)
+
+  test('legacy layout (docs/ in the code repo): `git merge feat` closing a ticket leaves it untouched', () => {
+    const lroot = path.join(sb, 'legacy')
+    const lt = (id: string) => path.join(lroot, 'docs', 'tickets', 'v1.0', `${id}.md`)
+    put('.prdt/po-state.json', '{}\n', lroot)
+    put('.prdt/config.json', '{"slug":"l"}\n', lroot)
+    put('.gitignore', '.prdt/\n', lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-60.md'), text('T-60', { status: 'open', extra: '' }), lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-61.md'), text('T-61', { status: 'open', extra: '' }), lroot)
+    git(['init', '-q', '-b', 'dev'], lroot)
+    git(['add', '.gitignore', 'docs'], lroot)
+    git(['commit', '-q', '-m', 'base'], lroot)
+    git(['checkout', '-q', '-b', 'feat'], lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-60.md'), text('T-60', { status: 'done', closed: '2026-11-12', extra: '' }), lroot)
+    git(['commit', '-q', '-am', 'close T-60'], lroot)
+    git(['checkout', '-q', 'dev'], lroot)
+    put('other.txt', 'o\n', lroot)
+    git(['add', 'other.txt'], lroot)
+    git(['commit', '-q', '-m', 'other'], lroot)
+    const o = { cwd: lroot }
+    expect(post('true', 'main', '', o)).toBe('')
+    expect(bashThenPost('git merge -q --no-edit feat', 'main', '', o)).toBe('')
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(lt('T-60'), 'utf8'))?.[1]).toBe('done')
+    expect(git(['status', '--porcelain'], lroot)).toBe('')
+    // a hand close in the same project is still judged
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' docs/tickets/v1.0/T-61.md && rm docs/tickets/v1.0/T-61.md.bak`, 'main', '', o)))
+      .toContain(OUTCOME_DENY('T-61'))
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(lt('T-61'), 'utf8'))?.[1]).toBe('open')
+  }, T)
+
+  test('the revert re-reads the file: a line appended during the gate call survives; a `closed:` line the call added goes', () => {
+    setup(['T-84', { extra: '' }])
+    const before = fs.readFileSync(tpath('T-84'), 'utf8')
+    const wrap = path.join(sb, 'wrapbin', 'prdt')
+    fs.mkdirSync(path.dirname(wrap), { recursive: true })
+    fs.writeFileSync(wrap, `#!/bin/bash\nprintf -- '- other session\\n' >> '${tpath('T-84')}'\nexec '${CLI}' "$@"\n`)
+    fs.chmodSync(wrap, 0o755)
+    const close = `sed -i.bak 's/^status: open$/status: done\\nclosed: 2026-11-20/' ${rel('T-84')} && rm ${rel('T-84')}.bak`
+    expect(blockOf(bashThenPost(close, 'main', '', { env: { PRDT_BIN: wrap } })))
+      .toBe(OUTCOME_DENY('T-84') + reverted('T-84'))
+    expect(fs.readFileSync(tpath('T-84'), 'utf8')).toBe(before + '- other session\n')
+  }, T)
+
+  test('no prdt CLI: the snapshot is still written, a Bash close goes unjudged with one notice per session', () => {
+    const noCli = { env: { PRDT_BIN: path.join(sb, 'no-such-prdt') } }
+    const snapDir = path.join(prdtHome, 'run', 'close-watch')
+    fs.rmSync(snapDir, { recursive: true, force: true })
+    for (const id of ['T-85', 'T-86']) ticket(id, { status: 'open', extra: '' })
+    expect(post('true', 'main', '', noCli)).toBe('')
+    expect(fs.readdirSync(snapDir).filter((f) => f.endsWith('.json'))).toHaveLength(1)
+    expect(post('ls', 'main', '', noCli)).toBe('')
+    const out = bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-85')} && rm ${rel('T-85')}.bak`, 'main', '', noCli)
+    expect(JSON.parse(out).hookSpecificOutput.additionalContext).toBe(
+      '[prdt effect check] close of T-85 not checked (no prdt CLI was found); it goes through. Check it after: `prdt tickets fmt T-85 --check`.')
+    expect(statusOf('T-85')).toBe('done')
+    expect(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-86')} && rm ${rel('T-86')}.bak`, 'main', '', noCli)).toBe('')
+    expect(statusOf('T-86')).toBe('done')
   }, T)
 })

@@ -208,15 +208,20 @@
 #   cannot see python's or sed's intent, so the watch judges the FILES, not the command: after the call, each
 #   ticket file (`docs/**/tickets/**/<ID>.md` of the project) whose ctime is newer than the last snapshot is
 #   read; one whose status is now `done` and was not (snapshot by path, else by id — a move keeps its status)
-#   goes through the same `prdt tickets effect-check --gate` as an Edit close. A deny → the file's `status:`
-#   line is put back to its last-known value (`open` for an id never seen) and the call is answered with
-#   `decision: block` carrying the Edit path's refusal text. Last-known = the watch's own snapshot
-#   ($PRDT_HOME/run/close-watch/<root with / → %>.json, {path: status}; its mtime = the start of the scan
-#   that wrote it). Not git or index.db: docs/ is in no git work tree the hook can diff live (meta.git commits
+#   goes through the same `prdt tickets effect-check --gate` as an Edit close. A deny → the file is re-read and
+#   only its `status:` line is put back to its last-known value (a `closed:` line the same call added goes too;
+#   a line another session appended meanwhile stays) and the call is answered with `decision: block` carrying
+#   the Edit path's refusal text. Never judged (a git operation, not a hand close): a file the snapshot never
+#   knew (neither path nor id — a merge or checkout bringing it in, recorded only) and a file whose bytes equal
+#   its blob in HEAD or the index of the repo holding it (meta repo, else the repo around docs/). No CLI → the
+#   snapshot is still written, a close goes unjudged with one notice per session. Last-known = the watch's own
+#   snapshot ($PRDT_HOME/run/close-watch/<root with / → %>.json, {status: {path: status}, closed: [paths with a
+#   `closed:` line]}; its mtime = the start of the scan that wrote it). Not git or index.db: docs/ is in no git work tree the hook can diff live (meta.git commits
 #   at stage boundaries) and index.db changes only on `prdt index`, so both lag Edit closes and would re-judge
 #   or miss them. Fork-0 cost per Bash call: a bash walk to the project root + one `find -cnewer` (~13 ms on
 #   1.8k tickets); python only when a ticket changed. Accepted gaps: the very first Bash call of a project on
-#   a machine (no snapshot yet → it becomes the baseline, nothing judged); a Bash write outside the session's
+#   a machine (no snapshot yet → it becomes the baseline, nothing judged); a new ticket file written already
+#   done; a hand close staged or committed in the same Bash call (it then equals the index / HEAD); a Bash write outside the session's
 #   project root (CLAUDE_PROJECT_DIR / the hook's cwd); a file whose ctime was forced back.
 #
 # SHIPPED FOLDER (T-1566, deploy design §3.1 · I5): EVERY session. A version folder
@@ -1371,24 +1376,121 @@ CLOSE_WATCH_NOT_REVERTED = ("[prdt close watch] A Bash call set {tid} to `status
                             "could not put `status:` back in {rel} ({why}); set it to `{old}` yourself.")
 
 
-def _set_fm_status(text, value):
-    """`text` with its frontmatter `status:` line set to `value`, or None when there is no such line."""
+def _fm_span(text):
+    """(start, end) of the frontmatter body (after the opening `---\\n`, before the closing `\\n---`), else None."""
     if not text.startswith("---\n"):
         return None
     end = text.find("\n---", 3)
-    if end < 0:
+    return (4, end) if end >= 0 else None
+
+
+def _fm_has_closed(text):
+    sp = _fm_span(text) if isinstance(text, str) else None
+    return bool(sp and re.search(r"^closed:", text[sp[0]:sp[1]], re.M))
+
+
+def _set_fm_status(text, value, drop_closed=False):
+    """`text` with its frontmatter `status:` line set to `value` (and its `closed:` line removed when
+    `drop_closed`), or None when there is no `status:` line."""
+    sp = _fm_span(text)
+    if not sp:
         return None
-    fm, n = re.subn(r"^status:[^\n]*$", f"status: {value}", text[4:end], count=1, flags=re.M)
-    return text[:4] + fm + text[end:] if n else None
+    fm, n = re.subn(r"^status:[^\n]*$", f"status: {value}", text[sp[0]:sp[1]], count=1, flags=re.M)
+    if not n:
+        return None
+    if drop_closed:
+        fm = re.sub(r"^closed:[^\n]*(\n|$)", "", fm, count=1, flags=re.M)
+        if fm.endswith("\n") and not text[sp[0]:sp[1]].endswith("\n"):
+            fm = fm[:-1]
+    return text[:sp[0]] + fm + text[sp[1]:]
+
+
+def _git_repos_holding(root, ap, cli):
+    """git argv prefixes of the repos that may hold `ap`: the meta repo (`.prdt/meta.git`, work tree = root) when
+    present and trusted, then the repo whose work tree contains the file (legacy layout: docs/ in the code repo).
+    Every run pins the hook / fsmonitor knobs and drops inherited GIT_* (the CLI's META_GIT_HARDEN rule)."""
+    harden = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    out = []
+    gd = os.path.join(root, ".prdt", "meta.git")
+    if os.path.isfile(os.path.join(gd, "HEAD")) and _frontmatter_parser(cli) is not None:
+        trust = getattr(_LANES[0], "meta_git_trust_problem", None)
+        try:
+            ok = trust is not None and trust(root) is None
+        except Exception:
+            ok = False
+        if ok:
+            out.append((["git", *harden, "--git-dir", gd, "--work-tree", root], root))
+    try:
+        r = subprocess.run(["git", *harden, "-C", os.path.dirname(ap), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=5, env=env)
+        top = r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        top = ""
+    if top and not (out and os.path.realpath(top) == os.path.realpath(root)):
+        out.append((["git", *harden, "-C", top], top))
+    return out, env
+
+
+def _matches_git(root, ap, data, cli):
+    """True when the file's bytes equal its blob in HEAD or the index of the repo holding it — a git operation
+    (merge · reset · checkout · restore) wrote it, not a hand edit. False on any doubt."""
+    try:
+        repos, env = _git_repos_holding(root, ap, cli)
+    except Exception:
+        return False
+    for argv, top in repos:
+        rel = os.path.relpath(ap, top)
+        if rel.startswith(".."):
+            continue
+        try:
+            r = subprocess.run([*argv, "cat-file", "--batch-check"], input=f"HEAD:{rel}\n:{rel}\n",
+                               capture_output=True, text=True, timeout=5, env=env)
+        except Exception:
+            continue
+        for line in r.stdout.splitlines():
+            oid = line.split(" ", 1)[0]
+            algo = {40: "sha1", 64: "sha256"}.get(len(oid))
+            if not algo or " blob " not in line:
+                continue
+            if hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest() == oid:
+                return True
+    return False
+
+
+def _revert_close(ap, back, drop_closed, cli):
+    """Put `status:` back on the file as it is NOW (re-read right before the write, so a line another session
+    appended meanwhile survives). (True, None) written · (True, None) already not done · (False, why)."""
+    try:
+        with open(ap, encoding="utf-8") as f:
+            cur = f.read()
+    except Exception as e:
+        return False, e.__class__.__name__
+    if _fm_status(cur, cli) != "done":
+        return True, None
+    reverted = _set_fm_status(cur, back, drop_closed)
+    if reverted is None:
+        return False, "no frontmatter `status:` line"
+    if reverted == cur:
+        return True, None
+    try:
+        with open(ap, "w", encoding="utf-8") as f:
+            f.write(reverted)
+    except Exception as e:
+        return False, e.__class__.__name__
+    return True, None
 
 
 def close_watch():
     """T-1634 (header: CLOSE WATCH): after a Bash call, every ticket file changed since the last snapshot that is
-    now `done` and was not goes through the Edit path's close gate; a deny puts `status:` back and blocks."""
+    now `done` and was not goes through the Edit path's close gate; a deny puts `status:` back and blocks.
+    Not judged: a file new to the snapshot (rel and id), a file whose bytes equal its git HEAD / index blob (a
+    git operation wrote it), every close when no CLI resolves (one notice per session; the snapshot is still
+    written so the no-change path stays fork-free)."""
     import fcntl, time
     root = os.path.realpath(os.environ.get("PRDT_CW_ROOT", ""))
     cli = prdt_cli_bin()
-    if not cli or not os.path.isdir(os.path.join(root, ".prdt")):
+    if not os.path.isdir(os.path.join(root, ".prdt")):
         out_open()
     try:
         os.makedirs(os.path.dirname(CW_SNAP), exist_ok=True)
@@ -1396,19 +1498,28 @@ def close_watch():
         fcntl.flock(lock, fcntl.LOCK_EX)   # parallel Bash calls of one batch judge each change once
     except Exception:
         out_open()
-    prev, since = None, None
+    prev, since, snap = None, None, {}
     try:
         since = os.stat(CW_SNAP).st_mtime
         with open(CW_SNAP, encoding="utf-8") as f:
-            prev = json.load(f).get("status")
+            snap = json.load(f)
+        prev = snap.get("status")
         if not isinstance(prev, dict):
             prev = None
     except Exception:
         prev = None
+    if not isinstance(snap, dict):
+        snap = {}
     known = dict(prev or {})
+    closed_l = snap.get("closed") if prev is not None else None
+    closed_known = isinstance(closed_l, list)   # an older snapshot without it: a `closed:` line is never dropped
+    closed = set(c for c in closed_l if isinstance(c, str)) if closed_known else set()
+    noticed = [x for x in snap.get("nocli_noticed", []) if isinstance(x, str)] if isinstance(
+        snap.get("nocli_noticed"), list) else []
+    sid = ev.get("session_id") if isinstance(ev.get("session_id"), str) else ""
     by_id = {}
     for rel, st in known.items():
-        by_id.setdefault(os.path.basename(rel)[:-3], st)
+        by_id.setdefault(os.path.basename(rel)[:-3], (st, rel))
     t0 = time.time()
     denies, notices = [], []
     docs = os.path.join(root, "docs")
@@ -1427,18 +1538,34 @@ def close_watch():
                     continue
                 if prev is not None and rel in known and os.lstat(ap).st_ctime <= since:
                     continue
-                with open(ap, encoding="utf-8") as f:
-                    text = f.read()
+                with open(ap, "rb") as f:
+                    data = f.read()
+                text = data.decode("utf-8")
             except Exception:
                 continue
             now = _fm_status(text, cli)
-            if prev is None:   # no snapshot yet: this scan is the baseline, nothing is judged
-                known[rel] = now
-                continue
+            has_closed = _fm_has_closed(text)
             tid = fn[:-3]
-            old = known[rel] if rel in known else by_id.get(tid)
+            if prev is None or (rel not in known and tid not in by_id):
+                # baseline scan, or a file the snapshot never knew (a merge · checkout · new ticket): recorded only
+                known[rel] = now
+                (closed.add if has_closed else closed.discard)(rel)
+                continue
+            if rel in known:
+                old, old_rel = known[rel], rel
+            else:
+                old, old_rel = by_id[tid]
+            old_closed = old_rel in closed
             known[rel] = now
+            (closed.add if has_closed else closed.discard)(rel)
             if now != "done" or old == "done":
+                continue
+            if not cli:
+                if sid not in noticed:
+                    notices.append(EFFECT_NOT_CHECKED.format(tid=tid, why="no prdt CLI was found"))
+                    noticed = (noticed + [sid])[-20:]
+                continue
+            if _matches_git(root, ap, data, cli):
                 continue
             res, why = effect_gate_call(cli, root, ap, text)
             if res is None:
@@ -1449,22 +1576,20 @@ def close_watch():
             if not (isinstance(res.get("deny"), str) and res["deny"]):
                 continue
             back = old if isinstance(old, str) and old else "open"
-            reverted = _set_fm_status(text, back)
-            fail = None if reverted is not None else "no frontmatter `status:` line"
-            if reverted is not None:
-                try:
-                    with open(ap, "w", encoding="utf-8") as f:
-                        f.write(reverted)
-                    known[rel] = back
-                except Exception as e:
-                    fail = e.__class__.__name__
-            tail = (CLOSE_WATCH_REVERTED if fail is None else CLOSE_WATCH_NOT_REVERTED).format(
+            drop = closed_known and not old_closed and has_closed
+            ok, fail = _revert_close(ap, back, drop, cli)
+            if ok:
+                known[rel] = back
+                if drop:
+                    closed.discard(rel)
+            tail = (CLOSE_WATCH_REVERTED if ok else CLOSE_WATCH_NOT_REVERTED).format(
                 tid=tid, old=back, rel=rel, why=fail)
             denies.append(res["deny"] + " " + tail)
     try:
         tmp = f"{CW_SNAP}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"root": root, "status": known}, f, ensure_ascii=False)
+            json.dump({"root": root, "status": known, "closed": sorted(closed), "nocli_noticed": noticed},
+                      f, ensure_ascii=False)
         os.utime(tmp, (t0, t0))   # a write during this scan stays newer than the snapshot
         os.replace(tmp, CW_SNAP)
     except Exception:
