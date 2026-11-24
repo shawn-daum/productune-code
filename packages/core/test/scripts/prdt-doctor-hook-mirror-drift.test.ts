@@ -40,6 +40,7 @@ import { freshInstall, hasJq } from '../helpers/install-fixture'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { cloneTree } from '../helpers/project-template'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines as printed } from '../helpers/prdt-call'
 
 // T-1518: slow for a real reason: freshInstall() runs the real install.sh (~7 s alone), then init + doctor ×2 + the printed repair, all in one test; beforeAll builds a git history. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
 // test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `doctor` budget
@@ -80,12 +81,9 @@ function mirrorHook(basename: string, content: string) {
 /** Runs the COPIED cli (never the real one) so `Path(__file__)` inside it
  *  resolves to the throwaway checkout, not the real repo. */
 function doctor(env: Record<string, string> = {}): string[] {
-  const out = execFileSync('python3', [cliCopy, 'doctor'], {
-    cwd: projectDir,
-    env: { ...process.env, PRDT_HOME: machineHome, ...env },
-    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-  })
-  return out.split('\n').filter((l) => l.includes('hooks: mirror'))
+  // T-1636: the one check this file is about, by its own function — not the whole roster
+  return printed(prdtCall(projectDir, 'hook_mirror_drift_warnings()', { PRDT_HOME: machineHome, ...env }, cliCopy))
+    .filter((l) => l.includes('hooks: mirror'))
 }
 
 /** The empty shell every fixture starts from, under an arbitrary root: a
@@ -419,9 +417,8 @@ describe.skipIf(!PYTHON3 || !hasJq())('prdt doctor — hook mirror AHEAD orphan 
     execFileSync('python3', [REAL_PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
       cwd: projDir, env: sb.env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
     })
-    const doctorLines = () => execFileSync('python3', [REAL_PRDT_CLI, 'doctor'], {
-      cwd: projDir, env: sb.env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-    }).split('\n').filter((l) => l.includes('hooks: mirror'))
+    const doctorLines = () => printed(prdtCall(projDir, 'hook_mirror_drift_warnings()', sb.env))
+      .filter((l) => l.includes('hooks: mirror'))
 
     const before = doctorLines()
     expect(before.length).toBe(1)
@@ -461,12 +458,9 @@ describe.skipIf(!PYTHON3 || !hasJq())('prdt doctor — hook mirror AHEAD orphan 
  * between them is only worth something if a test reads both.
  */
 function disciplineDoctor(env: Record<string, string> = {}): string[] {
-  const out = execFileSync('python3', [cliCopy, 'doctor'], {
-    cwd: projectDir,
-    env: { ...process.env, PRDT_HOME: machineHome, PRDT_DISCIPLINE: '', ...env },
-    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-  })
-  return out.split('\n').filter((l) => l.includes('discipline: mirror'))
+  return printed(prdtCall(projectDir, 'discipline_mirror_drift_warnings(droot)',
+    { PRDT_HOME: machineHome, PRDT_DISCIPLINE: '', ...env }, cliCopy))
+    .filter((l) => l.includes('discipline: mirror'))
 }
 
 /** An identical discipline tree on both sides — repo checkout and mirror. */

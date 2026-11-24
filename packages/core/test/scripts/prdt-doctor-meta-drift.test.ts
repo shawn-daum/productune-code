@@ -29,6 +29,7 @@ import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { networkAlias } from '../helpers/network-remote'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -81,7 +82,7 @@ function runInit(): any {
 // hand-written prdt-backup-state.json fixture — same technique as
 // meta-backup-trigger.test.ts. Only doctor's LATCH-reading path is under
 // test here, never the tick itself.
-function doctor(cli = PRDT_CLI, env: Record<string, string> = { PRDT_META_BACKUP: '0' }): string {
+function wholeDoctor(cli = PRDT_CLI, env: Record<string, string> = { PRDT_META_BACKUP: '0' }): string {
   // doctor never fails the process (non-blocking) — but reindex/db work could
   // theoretically throw, so surface stderr on unexpected non-zero exit.
   try {
@@ -89,6 +90,18 @@ function doctor(cli = PRDT_CLI, env: Record<string, string> = { PRDT_META_BACKUP
   } catch (e: any) {
     throw new Error(`prdt doctor failed: ${e.stderr || e.message}`)
   }
+}
+
+/** The four meta checks `prdt doctor` runs (backup lag · drift · allowlist parity · exclude parity), each by its
+ *  own function in roster order, printed the way doctor prints them (T-1636). Whole-command runs stay where a test
+ *  reads the verdict tail or the roster wiring. */
+function doctor(cli = PRDT_CLI, env: Record<string, string> = { PRDT_META_BACKUP: '0' }): string {
+  return doctorLines(prdtCall(projectDir, [
+    'meta_backup_lag_warnings(root)',
+    'meta_drift_warnings(root)',
+    '[w for w in [meta_allowlist_parity_warning()] if w]',
+    '[w for w in [meta_exclude_parity_warning()] if w]',
+  ], { PATH: `${binDir}:${process.env.PATH}`, ...env }, cli)).join('\n')
 }
 
 function metaGitArgs(): string[] {
@@ -117,7 +130,7 @@ afterEach(() => {
 describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () => {
   test('no backup remote configured → one-line notice, not silence', () => {
     runInit()
-    const out = doctor()
+    const out = wholeDoctor()   // whole run: the lag check is registered in the roster and reaches the output
     expect(out).toContain('no backup remote configured')
     expect(out).toMatch(/prdt meta remote add/)
   })
@@ -138,7 +151,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — meta backup lag (T-428 item 1)', () =
     execFileSync('git', ['init', '--bare', '-q', bare])
     metaGit(['remote', 'add', 'backup', networkAlias(bare)])
     metaGit(['push', 'backup', 'main'])
-    const out = doctor()
+    const out = wholeDoctor()   // whole run: reads the verdict tail (`doctor: clean`, no-evidence=)
     expect(out).not.toContain('meta:')
     // "silent" here has always meant "no meta: line", and that is what this
     // asserts. T-564 made the promotion check state what it MEASURED, so this

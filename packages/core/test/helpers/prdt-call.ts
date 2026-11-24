@@ -26,20 +26,45 @@ ns["st"] = m.read_json(ns["root"] / ".prdt" / "po-state.json")
 ns["droot"] = m.discipline_root()
 ns["trows"] = [r for r, _, _ in (m.scan_tickets(ns["root"]) or [])]
 ns["tickets"] = {r["id"]: r for r in ns["trows"]}
-# the lines doctor prints for this result: Skipped · NoEvidence · Attested print none, Advisory its lines
-print(json.dumps([w for e in json.loads(sys.argv[3])
-                  for w in m.doctor_record("check", m.FAMILY_DE, eval(e, ns))["warnings"]]))
+spec_in = json.loads(sys.argv[3])
+if sys.argv[4] == "lines":
+    # the lines doctor prints for this result: Skipped · NoEvidence · Attested print none, Advisory its lines
+    print(json.dumps([w for e in spec_in
+                      for w in m.doctor_record("check", m.FAMILY_DE, eval(e, ns))["warnings"]]))
+else:
+    # doctor's own output shape for a SUBSET of the roster: the ⚠ lines, then the verdict lines
+    # (verdict tail, mismatch / could-not-look detail) computed over just these checks' records
+    fams = {"de": m.FAMILY_DE, "project": m.FAMILY_PROJECT}
+    recs = [m.doctor_record(n, fams[f], eval(e, ns)) for n, f, e in spec_in]
+    out = [w if w.startswith("✗ ") else "⚠ " + w for r in recs for w in r["warnings"]]
+    print(json.dumps(out + m.doctor_verdict_lines(recs)))
 `
 
-export function prdtCall(cwd: string, expr: string | string[], env: NodeJS.ProcessEnv = {}): string[] {
-  const r = spawnSync('python3', ['-c', LOADER, PRDT_CLI, cwd, JSON.stringify([expr].flat())], {
+/** `cli` = a copy of the CLI (a fixture's `cliCopy`, whose `Path(__file__)`-relative repo discovery must
+ *  resolve inside the sandbox); default is the real one. */
+export function prdtCall(cwd: string, expr: string | string[], env: NodeJS.ProcessEnv = {}, cli: string = PRDT_CLI): string[] {
+  return run(cli, cwd, [expr].flat(), 'lines', env, [expr].flat().join(' + '))
+}
+
+export type DoctorCheck = { name: string; expr: string; family?: 'de' | 'project' }
+
+/** `prdt doctor`'s output for a SUBSET of its roster, each check named as the roster names it (the verdict's
+ *  `could not look · <name>` / `mismatch · <name>` detail lines carry it): `⚠ ` lines first, then the
+ *  `doctor: ` verdict lines (tail `[verdict=… violations=N …]` counted over these checks only). Family
+ *  defaults to `de` (discipline↔execution), the one `violations=` counts. */
+export function prdtDoctorSubset(cwd: string, checks: DoctorCheck[], env: NodeJS.ProcessEnv = {}, cli: string = PRDT_CLI): string[] {
+  return run(cli, cwd, checks.map((c) => [c.name, c.family ?? 'de', c.expr]), 'doctor', env, checks.map((c) => c.name).join(' + '))
+}
+
+function run(cli: string, cwd: string, spec: unknown, mode: 'lines' | 'doctor', env: NodeJS.ProcessEnv, label: string): string[] {
+  const r = spawnSync('python3', ['-c', LOADER, cli, cwd, JSON.stringify(spec), mode], {
     cwd,
     encoding: 'utf8',
     // T-1074: the meta-cli bridge check judges the real checkout, not the sandbox.
     env: { ...process.env, PRDT_BRIDGE_CHECK: '0', ...env },
     timeout: subprocessTimeout('cli'),
   })
-  if (r.status !== 0) throw new Error(`prdt call failed (${[expr].flat().join(' + ')}): ${r.stderr || r.stdout}`)
+  if (r.status !== 0) throw new Error(`prdt call failed (${label}): ${r.stderr || r.stdout}`)
   return JSON.parse(r.stdout)
 }
 

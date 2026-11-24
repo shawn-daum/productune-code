@@ -29,6 +29,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtDoctorSubset } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const REAL_PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -110,13 +111,11 @@ function retargetMetaGit(root: string) {
 
 type Run = { stubLines: string[]; violations: number; skipped: string[]; raw: string }
 
-function doctor(): Run {
-  const raw = execFileSync('python3', [cliCopy, 'doctor'], {
-    cwd: projectDir,
-    // T-1074: PRDT_BRIDGE_CHECK=0 — the meta-cli bridge check judges a checkout, not the sandbox.
-    env: { ...process.env, PRDT_HOME: machineHome, CLAUDE_DIR: claudeDir, PRDT_DISCIPLINE: disciplineDir, PRDT_BRIDGE_CHECK: '0' },
-    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-  })
+const DOCTOR_ENV = () =>
+  // T-1074: PRDT_BRIDGE_CHECK=0 — the meta-cli bridge check judges a checkout, not the sandbox.
+  ({ ...process.env, PRDT_HOME: machineHome, CLAUDE_DIR: claudeDir, PRDT_DISCIPLINE: disciplineDir, PRDT_BRIDGE_CHECK: '0' })
+
+function parse(raw: string): Run {
   const lines = raw.split('\n')
   const verdict = lines.find((l) => l.includes('[verdict='))
   const m = verdict?.match(/violations=(\d+)/)
@@ -127,6 +126,26 @@ function doctor(): Run {
     stubLines: lines.filter((l) => l.startsWith('⚠ agent stub:')),
     skipped: lines.filter((l) => l.includes('could not look · agent stub')),
   }
+}
+
+/** Whole `prdt doctor` — kept once, for the roster wiring (the three stub checks are registered and reach the output). */
+function wholeDoctor(): Run {
+  return parse(execFileSync('python3', [cliCopy, 'doctor'], {
+    cwd: projectDir,
+    env: DOCTOR_ENV(),
+    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
+  }))
+}
+
+/** The three stub checks `prdt doctor` runs, each by its own function in roster order, with doctor's own
+ *  `⚠ ` lines and verdict lines computed over just those three (T-1636). Run against the sandbox CLI copy,
+ *  whose repo discovery resolves into the sandbox. */
+function doctor(): Run {
+  return parse(prdtDoctorSubset(projectDir, [
+    { name: 'agent stub mirror drift', expr: 'agent_stub_drift_warnings()' },
+    { name: 'agent stub size budget (editorial)', expr: 'agent_stub_budget_warnings()' },
+    { name: 'agent stub duplicates vs discipline', expr: 'agent_stub_duplicate_warnings(droot)' },
+  ], DOCTOR_ENV(), cliCopy).join('\n'))
 }
 
 const installed = (s: string) => path.join(claudeDir, 'agents', s)
@@ -158,7 +177,7 @@ afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
 describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — agent stubs (T-578)', () => {
   test('negative control: real stubs, synced, under budget, no sentence shared with the discipline tree → all three silent and all three RAN', () => {
-    const r = doctor()
+    const r = wholeDoctor()
     expect(r.stubLines).toEqual([])
     expect(r.skipped).toEqual([])
     for (const s of STUBS) expect(fs.statSync(installed(s)).size).toBeLessThanOrEqual(CAP_BYTES)
