@@ -12,7 +12,7 @@ Producer-side checklist: read the DS (`design.md`, both scopes), scan the BUILT 
 ## Items
 1. **Tokens** — color / spacing / typography values in the build match the DS; no off-spec magic numbers in critical layout.
 2. **Typography** — the specified family + scale actually load and render; no silent system-default fallback (check the rendered font, not the CSS declaration).
-3. **Color** — brand palette holds in critical UI; no framework-default colors leaking in.
+3. **Color** — brand palette holds in critical UI; no framework-default colors leaking in; WCAG contrast computed, never eyeballed, per text/background token pair light · dark: ≥4.5:1 text · ≥3:1 large text and non-text UI.
 4. **Components** — core components match the DS recipes (shape, radius, states); one-off variants flagged.
 5. **Assets** — logo present and referenced · favicon · og:image · title/description/OG meta tags.
 6. **Hi-fi match** — build matches the confirmed hi-fi where one exists (none produced → this item N/A, keep checking the rest).
