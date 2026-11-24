@@ -454,7 +454,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
     ticket('T-20', { status: 'done', closed: '2026-11-12' })
     ticket('T-21', { status: 'done', closed: '2026-11-13', evidence: `- replay: 다른 사례 · before 3/3 · after 0/3` })
     ticket('T-22', { status: 'done', closed: '2026-11-10' })           // closed before the landing date
-    ticket('T-25', { status: 'open' })
+    ticket('T-25', { status: 'open', problem: `${PROBLEM}\n\n### 단계\n\n- a` })  // `### 단계` keeps the K3-c advisory quiet
     ticket('T-28', { status: 'done', closed: '2026-11-12' })           // out of scope
     ticket('T-29', { status: 'done', created: '2026-11-12' })          // no `closed:` → created on/after landing → checked
     ticket('T-27', { status: 'done', created: '2026-11-06' })          // no `closed:`, created before landing → skipped
