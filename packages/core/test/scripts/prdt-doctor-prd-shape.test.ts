@@ -35,6 +35,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -69,6 +70,11 @@ function doctor(): string {
   } catch (e: any) {
     throw new Error(`prdt doctor failed: ${e.stderr || e.message}`)
   }
+}
+
+/** T-1636: the PRD layout check's own function — what `prdt doctor` prints for it, without the rest of the roster. */
+function prdFindings(): string {
+  return doctorLines(prdtCall(projectDir, 'prd_layout_warnings(root, st)')).join('\n')
 }
 
 function setVersion(version: string) {
@@ -134,14 +140,14 @@ afterEach(() => {
 describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed version (T-657)', () => {
   test('clean: head + one open section, closed rounds one file each, a stub for a tickets-only round, a roadmap dir', () => {
     cleanLayout()
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 
   // The pre-migration shape this ticket migrates away from: one history lump.
   test('fires on the history.md lump — every closed section it holds is named with its per-version home', () => {
     cleanLayout()
     write('docs/prd/history.md', '# history\n\n' + section('v1.1') + '\n' + section('v1.2'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/history\.md/.test(l) && /v1\.1/.test(l))).toBe(true)
     expect(lines.some((l) => /docs\/prd\/history\.md/.test(l) && /v1\.2/.test(l))).toBe(true)
   })
@@ -151,21 +157,21 @@ describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed versi
     cleanLayout()
     write('docs/prd/PRD.md', HEAD + section('v1.2') + '\n' + section('v1.3'))
     rm('docs/prd/versions/v1.2.md')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/PRD\.md/.test(l) && /ONE open/.test(l) && /v1\.2/.test(l))).toBe(true)
   })
 
   test('fires when a version file opens with another version\'s section', () => {
     cleanLayout()
     write('docs/prd/versions/v1.2.md', section('v1.1'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /v1\.1/.test(l))).toBe(true)
   })
 
   test('fires when a version file carries a second `## v` section below its own', () => {
     cleanLayout()
     write('docs/prd/versions/v1.2.md', section('v1.2') + '\n' + section('v1.1'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /v1\.1/.test(l))).toBe(true)
   })
 
@@ -174,7 +180,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed versi
   test('fires when a stub is more than one line', () => {
     cleanLayout()
     write('docs/prd/versions/v1.1.md', 'no PRD section — decision\n\nand then some prose that is not a section.\n')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/versions\/v1\.1\.md/.test(l) && /ONE line/.test(l))).toBe(true)
   })
 
@@ -182,7 +188,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed versi
     cleanLayout()
     write('docs/prd/versions/PRD.md', HEAD)
     write('docs/prd/versions/notes.md', 'x\n')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/versions\/PRD\.md/.test(l))).toBe(true)
     expect(lines.some((l) => /docs\/prd\/versions\/notes\.md/.test(l))).toBe(true)
   })
@@ -192,7 +198,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed versi
   test('fires when a closed round has a ticket dir and no version file; the open round and a roadmap dir stay silent', () => {
     cleanLayout()
     rm('docs/prd/versions/v1.1.md')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/tickets\/v1\.1\//.test(l) && /docs\/prd\/versions\/v1\.1\.md/.test(l))).toBe(true)
     expect(lines.some((l) => /v1\.3/.test(l))).toBe(false)
     expect(lines.some((l) => /v2\.0/.test(l))).toBe(false)
@@ -201,14 +207,14 @@ describe.skipIf(!PYTHON3)('prdt doctor — PRD layout: one file per closed versi
   test('a `## v` section in any other docs/prd file is reported with its per-version home', () => {
     cleanLayout()
     write('docs/prd/notes.md', '# notes\n\n' + section('v1.0'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/notes\.md/.test(l) && /v1\.0/.test(l))).toBe(true)
   })
 
   test('no PRD.md at all → the other scans still run, no crash, no false finding', () => {
     cleanLayout()
     rm('docs/prd/PRD.md')
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 })
 
@@ -227,7 +233,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/versions/v1.md', 'no PRD section — docs/wiki/decision--tickets-only.md\n')
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1', 'v1.2', 'v1.3']) ticketDir(v)
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 
   test('a `versions/v1.md` holding its own `## v1` section is legal', () => {
@@ -236,7 +242,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/versions/v1.md', section('v1'))
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1', 'v1.2', 'v1.3']) ticketDir(v)
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 
   test('a `v1` ticket dir with NO version file is reported — the direction that was silent', () => {
@@ -244,7 +250,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/PRD.md', HEAD + section('v1.3'))
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1', 'v1.2', 'v1.3']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/tickets\/v1\//.test(l) && /docs\/prd\/versions\/v1\.md/.test(l))).toBe(true)
   })
 
@@ -257,7 +263,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/versions/v1.md', section('v1.0.0'))
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1.0', 'v1.2', 'v1.3']) ticketDir(v)
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 
   test('zero-filled identity does not flatten distinct rounds: v1.0.1 is not v1', () => {
@@ -266,7 +272,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/versions/v1.md', section('v1'))
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1', 'v1.0.1', 'v1.2', 'v1.3']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/tickets\/v1\.0\.1\//.test(l))).toBe(true)
   })
 
@@ -278,7 +284,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     cleanLayout()
     write('docs/prd/versions/v1.2.3.4.md', section('v1.2.3.4'))
     ticketDir('v1.2.3.4')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => l.includes('docs/prd/versions/v1.2.3.4.md') && /not a version file/.test(l))).toBe(true)
     expect(lines.some((l) => l.includes('docs/tickets/v1.2.3.4/'))).toBe(false)
   })
@@ -292,7 +298,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/PRD.md', HEAD + section('v1.10'))
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     for (const v of ['v1.2', 'v1.9', 'v1.10', 'v2']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => l.includes('docs/tickets/v1.9/'))).toBe(true)
     expect(lines.some((l) => l.includes('docs/tickets/v2/'))).toBe(false)
     expect(lines.some((l) => l.includes('docs/tickets/v1.10/'))).toBe(false)
@@ -306,10 +312,10 @@ describe.skipIf(!PYTHON3)('PRD layout — a version id may be dotless or short (
     write('docs/prd/PRD.md', HEAD + section('v1.0.0'))
     write('docs/prd/versions/v0.9.md', section('v0.9'))
     for (const v of ['v0.9', 'v1']) ticketDir(v)
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
     // and a genuinely closed section left beside it is still caught
     write('docs/prd/PRD.md', HEAD + section('v0.9') + '\n' + section('v1.0.0'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /closed section `## v0\.9`/.test(l) && /docs\/prd\/PRD\.md/.test(l))).toBe(true)
   })
 })
@@ -349,7 +355,7 @@ describe.skipIf(!PYTHON3)('PRD layout — CLI and GUI share one version-id defin
     setVersion('v9.9')
     write('docs/prd/PRD.md', HEAD + section('v9.9'))
     for (const v of [...LEGAL, ...ILLEGAL]) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     for (const v of LEGAL) {
       expect(lines.some((l) => l.includes(`docs/tickets/${v}/`)), `${v} is a round with no version file — expected a finding in:\n${lines.join('\n')}`).toBe(true)
     }
@@ -370,7 +376,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the closed section is identified, not 
     write('docs/prd/PRD.md', HEAD + section('v1.2'))
     write('docs/prd/versions/v1.1.md', 'no PRD section — decision\n')
     for (const v of ['v1.1', 'v1.2']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /closed section `## v1\.2`/.test(l) && /docs\/prd\/PRD\.md/.test(l))).toBe(true)
   })
 
@@ -380,7 +386,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the closed section is identified, not 
     write('docs/prd/versions/v1.2.md', section('v1.2'))
     write('docs/prd/versions/v1.1.md', 'no PRD section — decision\n')
     for (const v of ['v1.1', 'v1.2']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /closed section `## v1\.2`/.test(l) && /docs\/prd\/PRD\.md/.test(l))
     expect(hit, `no copy-not-move line in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/copy/)
@@ -390,15 +396,15 @@ describe.skipIf(!PYTHON3)('PRD layout — the closed section is identified, not 
   test('the open section itself is never reported, and PRD.md repeating it is', () => {
     setVersion('v1.3')
     write('docs/prd/PRD.md', HEAD + section('v1.3'))
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
     write('docs/prd/PRD.md', HEAD + section('v1.3') + '\n' + section('v1.3'))
-    expect(prdLines(doctor()).some((l) => /repeats the open section/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /repeats the open section/.test(l))).toBe(true)
   })
 
   test('with no readable open version in po-state the count rule still catches two sections', () => {
     setVersion('')
     write('docs/prd/PRD.md', HEAD + section('v1.2') + '\n' + section('v1.3'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     expect(lines.some((l) => /docs\/prd\/PRD\.md/.test(l) && /2 `## v` sections/.test(l))).toBe(true)
   })
 
@@ -406,7 +412,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the closed section is identified, not 
     cleanLayout()
     write('docs/prd/PRD.md', HEAD + section('v1.3')
       + '\n### 인용\n\n```md\n## v1.2 — round\n```\n')
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 })
 
@@ -421,31 +427,31 @@ describe.skipIf(!PYTHON3)('PRD layout — the snapshot exemption is narrow (T-65
   test('junk above a version heading is caught, and an added H1 does not silence it', () => {
     cleanLayout()
     write('docs/prd/versions/v1.2.md', 'stray preamble\n\n' + section('v1.2'))
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /above its/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /above its/.test(l))).toBe(true)
     write('docs/prd/versions/v1.2.md', '# a title\n\nstray preamble\n\n' + section('v1.2'))
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l))).toBe(true)
   })
 
   test('two sections in one version file are caught, and an added H1 does not silence it', () => {
     cleanLayout()
     write('docs/prd/versions/v1.2.md', '# a title\n\n' + section('v1.2') + '\n' + section('v1.2'))
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l))).toBe(true)
   })
 
   test('a malformed stub is caught, and an H1 appended below its body does not silence it', () => {
     cleanLayout()
     const bad = 'no PRD section — decision\n\nand then some prose that is not a section.\n'
     write('docs/prd/versions/v1.1.md', bad)
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.1\.md/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.1\.md/.test(l))).toBe(true)
     write('docs/prd/versions/v1.1.md', bad + '\n# stray heading\n')
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.1\.md/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.1\.md/.test(l))).toBe(true)
   })
 
   test('a `# comment` inside a ```sh fence does not exempt a file — this repo quotes shell', () => {
     cleanLayout()
     write('docs/prd/versions/v1.2.md',
       'stray preamble\n\n' + section('v1.2') + '\n```sh\n# install it\nmake\n```\n')
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /above its/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v1\.2\.md/.test(l) && /above its/.test(l))).toBe(true)
   })
 
   // The shape docs/prd/versions/v0.4.md actually has: a `> **[버전 스냅샷 …]**`
@@ -457,16 +463,16 @@ describe.skipIf(!PYTHON3)('PRD layout — the snapshot exemption is narrow (T-65
       '> **[version snapshot — v0.4]** the record as v0.4 close left it.\n\n'
       + '# PRD: proj\n\n## Why\n\nold.\n\n## What\n\nold scope.\n\n```sh\n# a quoted comment\n```\n')
     ticketDir('v0.4')
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 
   test('a snapshot with frontmatter above its H1 is silent; content above the H1 is not a snapshot', () => {
     cleanLayout()
     write('docs/prd/versions/v0.4.md', '---\ntitle: old\n---\n\n# PRD: proj\n\n## Why\n\nold.\n')
     ticketDir('v0.4')
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
     write('docs/prd/versions/v0.4.md', 'loose prose first.\n\n# PRD: proj\n\n## Why\n\nold.\n')
-    expect(prdLines(doctor()).some((l) => /docs\/prd\/versions\/v0\.4\.md/.test(l))).toBe(true)
+    expect(prdLines(prdFindings()).some((l) => /docs\/prd\/versions\/v0\.4\.md/.test(l))).toBe(true)
   })
 })
 
@@ -514,7 +520,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the finding says WHICH shape it found 
     write('docs/prd/PRD.md', HEAD + section('v1.1'))
     write('docs/prd/versions/v1.1.md', 'no PRD section — docs/wiki/decision--tickets-only.md\n')
     for (const v of ['v1.1', 'v1.3']) ticketDir(v)
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /closed section `## v1\.1`/.test(l) && /docs\/prd\/PRD\.md/.test(l))
     expect(hit, `no finding for the section in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/docs\/prd\/versions\/v1\.1\.md/)
@@ -527,7 +533,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the finding says WHICH shape it found 
   test('the same shape in any other docs/prd file reads the same way', () => {
     cleanLayout()
     write('docs/prd/history.md', '# history\n\n' + section('v1.1'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /docs\/prd\/history\.md/.test(l) && /v1\.1/.test(l))
     expect(hit, `no finding in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/stub/)
@@ -537,7 +543,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the finding says WHICH shape it found 
   test('a real section on disk is still diagnosed as a leftover copy — the copy half is not lost', () => {
     cleanLayout()
     write('docs/prd/PRD.md', HEAD + section('v1.2') + '\n' + section('v1.3'))
-    const hit = prdLines(doctor()).find((l) => /closed section `## v1\.2`/.test(l))
+    const hit = prdLines(prdFindings()).find((l) => /closed section `## v1\.2`/.test(l))
     expect(hit).toBeTruthy()
     expect(hit!).toMatch(/leftover copy/)
     expect(hit!).toMatch(/docs\/prd\/versions\/v1\.2\.md/)
@@ -555,7 +561,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the open round is not in versions/ yet
   test('the open section sitting in BOTH PRD.md and versions/ is reported, naming both paths', () => {
     cleanLayout()
     write('docs/prd/versions/v1.3.md', section('v1.3'))
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /docs\/prd\/versions\/v1\.3\.md/.test(l) && /docs\/prd\/PRD\.md/.test(l))
     expect(hit, `no open-round duplicate line in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/v1\.3/)
@@ -564,7 +570,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the open round is not in versions/ yet
   test('a stub for the open round is reported too — it registers as absent a section that is open', () => {
     cleanLayout()
     write('docs/prd/versions/v1.3.md', 'no PRD section — decision\n')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /docs\/prd\/versions\/v1\.3\.md/.test(l))
     expect(hit, `no finding in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/docs\/prd\/PRD\.md/)
@@ -577,7 +583,7 @@ describe.skipIf(!PYTHON3)('PRD layout — the open round is not in versions/ yet
     cleanLayout()
     write('docs/prd/versions/v1.3.md', section('v1.3'))
     write('docs/prd/PRD.md', HEAD)
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 })
 
@@ -594,7 +600,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a round has exactly one file (T-657 re
     write('docs/prd/versions/v1.md', section('v1'))
     write('docs/prd/versions/v1.0.md', section('v1'))
     ticketDir('v1')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /docs\/prd\/versions\/v1\.md/.test(l) && /docs\/prd\/versions\/v1\.0\.md/.test(l))
     expect(hit, `no duplicate-file line in:\n${lines.join('\n')}`).toBeTruthy()
   })
@@ -604,7 +610,7 @@ describe.skipIf(!PYTHON3)('PRD layout — a round has exactly one file (T-657 re
     write('docs/prd/versions/v1.md', section('v1'))
     write('docs/prd/versions/v1.0.md', section('v1') + '\nand another paragraph.\n')
     ticketDir('v1')
-    const lines = prdLines(doctor())
+    const lines = prdLines(prdFindings())
     const hit = lines.find((l) => /docs\/prd\/versions\/v1\.md/.test(l) && /docs\/prd\/versions\/v1\.0\.md/.test(l))
     expect(hit, `no duplicate-file line in:\n${lines.join('\n')}`).toBeTruthy()
     expect(hit!).toMatch(/DIFFER/)
@@ -614,6 +620,6 @@ describe.skipIf(!PYTHON3)('PRD layout — a round has exactly one file (T-657 re
     cleanLayout()
     write('docs/prd/versions/v1.md', section('v1'))
     ticketDir('v1')
-    expect(prdLines(doctor())).toEqual([])
+    expect(prdLines(prdFindings())).toEqual([])
   })
 })

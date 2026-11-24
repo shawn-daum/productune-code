@@ -27,6 +27,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -93,12 +94,20 @@ function writeCorruptJson(file: string) {
 function userSettingsPath(): string { return path.join(claudeDir, 'settings.json') }
 function codeRoot(): string { return path.join(projectDir, 'code') }
 
-function doctorStatuslineLines(cwd: string = projectDir, home: string = machineHome): string[] {
+/** Whole `prdt doctor` — kept for the roster wiring (the check is registered and its lines reach the output). */
+function wholeDoctorStatuslineLines(cwd: string = projectDir, home: string = machineHome): string[] {
   const out = execFileSync('python3', [PRDT_CLI, 'doctor'], {
     cwd,
     env: { ...process.env, PRDT_HOME: home, PRDT_DISCIPLINE: disciplineDir, CLAUDE_DIR: claudeDir },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+  return out.split('\n').filter((l) => l.includes('statusline:'))
+}
+
+function doctorStatuslineLines(cwd: string = projectDir, home: string = machineHome): string[] {
+  // T-1636: the statusline check's own function (what `prdt doctor` prints for it), not the whole roster.
+  const out = doctorLines(prdtCall(cwd, 'statusline_warnings(root)',
+    { PRDT_HOME: home, PRDT_DISCIPLINE: disciplineDir, CLAUDE_DIR: claudeDir })).join('\n')
   return out.split('\n').filter((l) => l.includes('statusline:'))
 }
 
@@ -135,12 +144,12 @@ afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 describe.skipIf(!PYTHON3)('prdt doctor — statusline registration states', () => {
   test('positive control: healthy (registered at the prdt path, executable) is silent', () => {
     writeStatusline(userSettingsPath(), prdtStatuslinePath())
-    expect(doctorStatuslineLines()).toEqual([])
+    expect(wholeDoctorStatuslineLines()).toEqual([])
   })
 
   test('not registered anywhere is reported, naming the exact repair command', () => {
     // no statusLine written at all — user settings.json doesn't even exist
-    const lines = doctorStatuslineLines()
+    const lines = wholeDoctorStatuslineLines()
     expect(lines.length).toBe(1)
     expect(lines[0]).toContain('not registered anywhere')
     expect(lines[0]).toContain(path.join(CORE_ROOT, 'scripts', 'install.sh') + ' --statusline')

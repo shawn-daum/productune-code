@@ -29,6 +29,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -111,13 +112,11 @@ const JUDGED: Judgment = {
   reason: 'a fresh sandbox per case that the body then mutates — sharing would leak state',
 }
 
-/** Only this check's lines. Everything else doctor says belongs to another check. */
+/** Only this check's lines — its own function, not the whole `prdt doctor` roster (T-1636). The two
+ *  non-blocking tests below keep a whole-command run: roster wiring · exit code · tail line. */
 function setupWarnings(): string[] {
-  const out = execFileSync('python3', [PRDT_CLI, 'doctor'],
-    { cwd: projectRoot, encoding: 'utf8', env, timeout: subprocessTimeout('doctor') })
-  // proof the run reached the end — silence below is then a verdict, not a crash
-  expect(out).toMatch(/^doctor: (clean|\d+ warning\(s\)) \(non-blocking\)$/m)
-  return out.split('\n').filter(l => l.startsWith('⚠ tests:')).map(l => l.replace(/^⚠ /, ''))
+  return prdtCall(projectRoot, 'test_setup_rebuild_warnings(root)', env)
+    .filter(l => l.startsWith('tests:'))
 }
 
 beforeEach(() => { if (CAN_RUN) makeFixture() })

@@ -26,6 +26,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -50,7 +51,13 @@ function runPrdt(args: string[]): { out: string; code: number } {
   }
 }
 
-const doctor = () => runPrdt(['doctor']).out
+/** The three checks this file is about (P1 · E4 · E4 coverage), each by its own function — not the whole
+ *  `prdt doctor` roster (T-1636). The two tests below that read the exit code and the tail line keep a whole run. */
+const doctor = () => doctorLines(prdtCall(projectRoot, [
+  'prd_form_warnings(root, st, tickets)',
+  'prd_item_edge_warnings(root, st, trows)',
+  'Advisory(prd_item_coverage_notes(root, st, trows))',
+], env)).join('\n')
 
 function poState(version: string): void {
   fs.writeFileSync(path.join(projectRoot, '.prdt', 'po-state.json'),
