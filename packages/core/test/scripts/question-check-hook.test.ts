@@ -698,7 +698,8 @@ describe('T-1285 — an ask the judge names as asking a recorded decision again 
     const reason = JSON.parse(run(both, REASK_REPLY, [[12, 'T-1313']])).reason as string
     const parts = ['12', 'T-1313']
     // T-1647: no draft was checked in this turn, so the block also names that (one line, before the tail)
-    const NONE = '[prdt draft partial] no draft was checked this turn; the checks above judged the sent reply only.'
+    const NONE = '[prdt draft check] none ran this turn. Next reply: pipe the whole draft to `prdt wordlist check -` first.'
+    expect(Buffer.byteLength(NONE)).toBe(105)
     expect(reason).toBe(TO_BE.replace(/%s/g, () => parts.shift() as string) + '\n\n' + NONE + '\n' + SENT.replace('%s', ''))
   })
 
@@ -1824,7 +1825,7 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
   // tobe_c2_1 ran no `prdt wordlist check -`, tobe_c2_2 piped a 2-line summary (`asks=0`); both sent
   // an 11~12-item numbered ask list, 「1-A, 5-B」 answer form, table 0, and Stop's batch-ask blocked.
   const BATCH = '[prdt batch-ask check]'
-  const PARTIAL = '[prdt draft partial]'
+  const PARTIAL = '[prdt draft check]'
   const ITEMS = ['삭제 방식', '목록 정렬', '빈 화면 문구', '새 메모 버튼', '메모와 노트', '저장 실패 문구', '첫 화면', '저장 방식', '제목 칸', '빈 메모', '검색 위치', '알림']
   const listReply = (n: number) => ['결정할 것을 T-002 에 모았어요. 항목마다 추천을 붙였어요.', '',
     ...ITEMS.slice(0, n).map((t, k) => `${k + 1}. ${t}: A 로 할까요, B 로 할까요? (추천 A)`),
@@ -1857,7 +1858,7 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
     const { reason } = turn({ 'T-002': DEC() }, [], C2_1, askLines(C2_1))
     expect(reason.startsWith(BATCH)).toBe(true)
     expect(reason).toContain('11 decisions asked at once')
-    expect(reason).toContain(`${PARTIAL} no draft was checked this turn`)
+    expect(reason).toContain(`${PARTIAL} none ran this turn. Next reply: pipe the whole draft`)
     expect(reason.endsWith('never the reply again.')).toBe(true) // the sent tail still closes it
   })
 
@@ -1865,15 +1866,13 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
     const { post, reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2))
     expect(post).toEqual(['']) // the summary carries no ask: the draft check had nothing to say
     expect(reason.startsWith(BATCH)).toBe(true)
-    expect(reason).toContain(PARTIAL)
-    expect(reason).toContain('the draft check saw 0 of 14 reply lines')
-    expect(reason).toContain('asks: lines 3, 4, 5, 6, 7, +8 more')
+    expect(reason).toContain(`${PARTIAL} saw 0 of 14 reply lines (unseen asks: lines 3, 4, 5, 6, 7, +8 more). Next reply: pipe the whole draft to \`prdt wordlist check -\` first, never a summary.`)
     expect(reason).not.toContain('삭제') // never echoes the reply
   })
 
   test('Stop without prompt_id still finds the draft by the transcript turn', () => {
     const { reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2), { stopPromptId: false })
-    expect(reason).toContain('the draft check saw 0 of 14 reply lines')
+    expect(reason).toContain(`${PARTIAL} saw 0 of 14 reply lines`)
   })
 
   test('the whole reply piped (notice ignored) → the block carries no partial line', () => {

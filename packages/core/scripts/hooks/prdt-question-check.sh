@@ -17,8 +17,8 @@
 # when that reply still breaks a check — a reply that complies is never blocked.
 # T-1647: the draft check sees only what the PO pipes. PostToolUse records the drafted
 # lines per turn (run/question-check/drafts/<session>.json); a Stop that blocks anyway
-# adds one `[prdt draft partial]` line naming what the draft check never saw (no draft
-# this turn, or the reply's unseen lines and asks). Never printed without a block.
+# adds one `[prdt draft check]` line naming what the draft check never saw (no draft
+# this turn, or the share of reply lines seen and the unseen asks). Never printed without a block.
 #
 # WHY. PO habit says an ask whose answer outlives the turn becomes a `type:
 # decision` ticket the moment it is raised, but nothing noticed when a PO asked
@@ -334,14 +334,15 @@ DECISIONS_FIND_TIMEOUT_S = 3
 # to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while
 # the sent reply asked 11~13 decisions), so the draft notices above judged a different
 # text. PostToolUse records the drafted lines per turn; when Stop blocks anyway, one line
-# names the gap. Printed only beside a Stop block, never alone (a reply that complies is
-# never blocked). Placeholder wording (English), for a later Designer inject-edit.
-# %s = the turn's state ("no draft was checked this turn").
-DRAFT_NONE_NOTICE = "[prdt draft partial] %s; the checks above judged the sent reply only."
-# %d = draft lines seen, %d = reply lines; %s = reply lines not in the draft; %s = the asks among them.
-DRAFT_PARTIAL_NOTICE = ("[prdt draft partial] the draft check saw %d of %d reply lines; not in it: lines %s%s. "
-                        "Pipe the whole reply to `prdt wordlist check -`, not a summary.")
-DRAFT_PARTIAL_ASKS = " (asks: lines %s)"
+# names the gap and the next act. Printed only beside a Stop block, never alone (a reply
+# that complies is never blocked); every Stop check also runs on the draft, so the line
+# rides any block. Wording: T-1647 inject-edit (Designer, 2026-11-25).
+DRAFT_NONE_NOTICE = "[prdt draft check] none ran this turn. Next reply: pipe the whole draft to `prdt wordlist check -` first."
+# %d = draft lines seen, %d = reply lines; %s = DRAFT_PARTIAL_ASKS or "".
+DRAFT_PARTIAL_NOTICE = ("[prdt draft check] saw %d of %d reply lines%s. "
+                        "Next reply: pipe the whole draft to `prdt wordlist check -` first, never a summary.")
+# %s = the reply's ask lines absent from every draft.
+DRAFT_PARTIAL_ASKS = " (unseen asks: lines %s)"
 # a draft with fewer than 1/DRAFT_PARTIAL_RATIO of the reply's lines is partial even with no ask missing
 DRAFT_PARTIAL_RATIO = 2
 DRAFT_LINES_MAX = 400
@@ -1676,7 +1677,7 @@ def partial_draft_notice(ev, reply):
         return None
     seen = _read_drafts(ev, keys)
     if seen is None:
-        return DRAFT_NONE_NOTICE % "no draft was checked this turn"
+        return DRAFT_NONE_NOTICE
     lines = reply.split("\n")
     body = [(i + 1, ln) for i, ln in enumerate(lines) if ln.strip()]
     seen_set = set(seen)
@@ -1688,7 +1689,7 @@ def partial_draft_notice(ev, reply):
     shown = len(body) - len(missing)
     if not ask_missing and shown * DRAFT_PARTIAL_RATIO >= len(body):
         return None
-    return DRAFT_PARTIAL_NOTICE % (shown, len(body), _shown_lines(missing),
+    return DRAFT_PARTIAL_NOTICE % (shown, len(body),
                                    DRAFT_PARTIAL_ASKS % _shown_lines(ask_missing) if ask_missing else "")
 
 
