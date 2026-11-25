@@ -1372,11 +1372,9 @@ def shipped_move_gate(srcs, dest, base, how):
     deny_shipped(hit, how)
 
 
-# Placeholder wording (designer `inject-edit` owns it).
-CLOSE_WATCH_REVERTED = ("[prdt close watch] A Bash call set {tid} to `status: done` past these checks; the hook put "
-                        "`status: {old}` back in {rel}.")
-CLOSE_WATCH_NOT_REVERTED = ("[prdt close watch] A Bash call set {tid} to `status: done` past these checks and the hook "
-                            "could not put `status:` back in {rel} ({why}); set it to `{old}` yourself.")
+# Appended to the close refusal on the same line; the refusal already names the ticket.
+CLOSE_WATCH_REVERTED = "The hook put `status: {old}` back in {rel}."
+CLOSE_WATCH_NOT_REVERTED = "The hook could not put `status: {old}` back in {rel} ({why}): set it yourself before closing again."
 
 
 def _fm_span(text):

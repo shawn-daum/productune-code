@@ -625,7 +625,7 @@ const statusOf = (id: string) => /^status: (.*)$/m.exec(fs.readFileSync(tpath(id
 const rel = (id: string) => path.join('docs', 'tickets', 'v1.0', `${id}.md`)
 const E2_T20 = () => `[prdt effect check] close of T-20 refused: it edits discipline (${hash['T-20']}) ${E2_TAIL}`
 const reverted = (id: string, old = 'open') =>
-  ` [prdt close watch] A Bash call set ${id} to \`status: done\` past these checks; the hook put \`status: ${old}\` back in ${rel(id)}.`
+  ` The hook put \`status: ${old}\` back in ${rel(id)}.`
 const OUTCOME_DENY = (id: string) =>
   `[prdt close check] close of ${id} refused: \`outcome\` is empty. Next: write what the work changed into \`outcome\`; then close again.`
 
@@ -829,7 +829,7 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
       const r88 = path.join('docs', 'tickets', 'v1.2', 'T-88.md')
       const out = blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${r88} && rm ${r88}.bak`))
       expect(out).toBe(OUTCOME_DENY('T-88') +
-        ` [prdt close watch] A Bash call set T-88 to \`status: done\` past these checks; the hook put \`status: open\` back in ${r88}.`)
+        ` The hook put \`status: open\` back in ${r88}.`)
       expect(/^status: (.*)$/m.exec(fs.readFileSync(path.join(ext, 'T-88.md'), 'utf8'))?.[1]).toBe('open')
     } finally {
       fs.unlinkSync(link)

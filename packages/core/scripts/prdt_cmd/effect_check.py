@@ -366,7 +366,6 @@ def effect_report(root, fm, body, tid, scopes=None):
 # requires outcome`; a decision's bare `### why|how|module|what` scaffold is not a filled outcome), judged at
 # the close write so a ticket cannot reach `done` with an empty outcome by Write, Edit or Bash (the
 # worktree guard's PostToolUse close watch calls this same gate). Pre-frame tickets are skipped like fmt.
-# Placeholder wording (designer `inject-edit` owns it).
 CLOSE_TAG = "[prdt close check]"
 
 
