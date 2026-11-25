@@ -453,9 +453,10 @@ CHAT_LANG_RES = (
     re.compile(r"(?:\A|[.!?;,\n]|\b(?:please|pls|just|now|from\s+now\s+on))\s*"
                r"speak\s+(?:only\s+)?(english|korean)\b", re.I),
     CHAT_LANG_KO_RE,
-    # "X로 해줘" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an object
-    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속)\s*)*"
-               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?해\s*(?:줘|주세요|줄래|요)?\s*[.!~]*\s*(?=\Z|\n)"),
+    # "X로 (해줘)" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an
+    # object. Verb-less "앞으로 영어로(만)" · "앞으로는 한국어로" · bare "영어로" count (T-1656's wording).
+    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속|항상)\s*[은는]?\s*)*"
+               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?(?:해\s*(?:줘|주세요|줄래|요)?|요)?\s*[.!~]*\s*(?=\Z|\n)"),
 )
 # An object right before "X로" makes it a task on that text ("이거 영어로 말해줘").
 CHAT_LANG_KO_OBJECT_RE = re.compile(r"(?:이거|이걸|이것|그거|그걸|저거|문장|단어|표현|메일|글)\S*\s*\Z")
@@ -469,12 +470,42 @@ CHAT_LANG_LASTING_RES = (
     re.compile(r"앞으로|이제부터|지금부터|계속|항상|쭉|이번\s*세션|이\s*세션|세션\s*내내|대화\s*내내|끝까지"),
 )
 _CHAT_LANG_SENTENCE_END = re.compile(r"[.!?\n]")
+# Clause boundaries inside a sentence (T-1648): the lasting marker must sit in the ask's own
+# clause — "계속 진행하고 영어로 설명해줘" · "always run the tests and answer in English" are
+# one-off. A comma is no boundary ("from now on, answer in English" stays lasting).
+_CHAT_LANG_CLAUSE_END = re.compile(r"[;]|(?<=[가-힣])(?:고|며|면서|는데|지만|니까)(?=[\s,])|"
+                                   r"\s(?:and|then|but)\s", re.I)
 # The prompt is an agent's message, not the user typing: a worker's hand-back
 # (`<agent-message from=…>`, `[Subagent hand-back]`), the cross-session relay line,
 # another session's `<cross-session-message …>`, or a background task's notification.
-AGENT_PROMPT_RE = re.compile(
-    r"\A\s*(?:Another Claude session sent a message:|<agent-message\b|\[Subagent hand-back\]|"
-    r"<cross-session-message\b|<task-notification\b)")
+_AGENT_FRAME = (r"Another Claude session sent a message:|<agent-message\b|\[Subagent hand-back\]|"
+                r"<cross-session-message\b|<task-notification\b")
+AGENT_PROMPT_RE = re.compile(r"\A(?:" + _AGENT_FRAME + ")")
+# What leads a prompt without being the user's words: a BOM, whitespace, system-reminder blocks.
+_PROMPT_LEAD_RE = re.compile(r"\A(?:[\s﻿]+|<system-reminder>.*?(?:</system-reminder>|\Z))*", re.S)
+# T-1648: text that is not the user's own sentence, removed before any ask is looked for —
+# the shared root of T-1307 · T-1648's repeat fails (raw prompt text ≠ the user's ask).
+# Order matters: frames (which may hold fences or quotes) first, then fences, quotes.
+_NOT_OWN_TEXT_RES = (
+    # a pasted agent frame wherever it starts, through its closing tag (none → to the end);
+    # an untagged frame header (relay line, hand-back marker) runs to the end of the prompt
+    re.compile(r"<(system-reminder|agent-message|cross-session-message|task-notification)\b.*?(?:</\1>|\Z)", re.S),
+    re.compile(r"(?:Another Claude session sent a message:|\[Subagent hand-back\]).*", re.S),
+    re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)", re.S | re.M),   # fenced code block
+    re.compile(r"^[ \t]*>.*$", re.M),                                   # blockquote line
+    re.compile(r"`[^`\n]*`"),                                           # inline code
+    re.compile(r"\"[^\"]*\"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’"),       # quoted span
+    re.compile(r"(?<![\w'])'[^'\n]*\s[^'\n]*'(?![\w'])"),               # '…' wrapping a sentence
+)
+
+
+def user_own_text(prompt):
+    """The prompt with quoted, fenced, blockquoted and pasted text removed (T-1648). Each
+    removed span leaves a line break, so it never joins the text around it into one clause."""
+    text = prompt
+    for rx in _NOT_OWN_TEXT_RES:
+        text = rx.sub("\n", text)
+    return text
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 SESSION_LANG_KEEP_S = 30 * 86400
 
@@ -488,25 +519,30 @@ def _session_lang_path():
 
 
 def chat_lang_ask(prompt):
-    """(code, lasting) for the LAST chat-language ask in `prompt`, else None. `lasting` =
-    the ask's sentence carries a lasting marker (CHAT_LANG_LASTING_RES)."""
+    """(code, lasting) for the LAST chat-language ask in the user's own text of `prompt`
+    (user_own_text), else None. `lasting` = the ask's clause carries a lasting marker
+    (CHAT_LANG_LASTING_RES)."""
     if not isinstance(prompt, str):
         return None
-    text = prompt[:8000]
+    text = user_own_text(prompt[:8000])
     best = None
     for rx in CHAT_LANG_RES:
         for m in rx.finditer(text):
             if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(text[max(0, m.start() - 12):m.start()]):
                 continue
             if best is None or best[0] < m.end():
-                best = (m.end(), CHAT_LANG_CODE[m.group(1).lower()], m.start())
+                best = (m.end(), CHAT_LANG_CODE[m.group(1).lower()], m.start(1))  # clause = around the language word
     if not best:
         return None
     end, code, start = best
     head = max([0] + [x.end() for x in _CHAT_LANG_SENTENCE_END.finditer(text, 0, start)])
     tail = _CHAT_LANG_SENTENCE_END.search(text, end)
     sentence = text[head:tail.start() if tail else len(text)]
-    return code, any(rx.search(sentence) for rx in CHAT_LANG_LASTING_RES)
+    s, e = start - head, end - head
+    lo = max([0] + [x.end() for x in _CHAT_LANG_CLAUSE_END.finditer(sentence, 0, s)])
+    hi = _CHAT_LANG_CLAUSE_END.search(sentence, e)
+    clause = sentence[lo:hi.start() if hi else len(sentence)]
+    return code, any(rx.search(clause) for rx in CHAT_LANG_LASTING_RES)
 
 
 def chat_lang_request(prompt):
@@ -526,10 +562,13 @@ def _session_lang_drop(p):
 def note_chat_lang():
     """UserPromptSubmit: the user's own message → drop the previous one-off ask, then record
     this message's ask: one-off → `<sid>.reply`, lasting → `<sid>` (T-1656 A). An agent's
-    message (AGENT_PROMPT_RE) touches nothing."""
+    message (AGENT_PROMPT_RE, also behind a BOM or system-reminder block) touches nothing."""
     prompt = ev.get("prompt")
     p = _session_lang_path()
-    if not p or not isinstance(prompt, str) or AGENT_PROMPT_RE.match(prompt):
+    if not p or not isinstance(prompt, str):
+        return
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    if not rest or AGENT_PROMPT_RE.match(rest):
         return
     once = p + ".reply"
     _session_lang_drop(once)

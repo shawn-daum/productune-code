@@ -266,6 +266,59 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('ko')
   })
 
+  // T-1648 QA d-v117-t1648-qa1: only the user's own sentences count. Quoted, fenced,
+  // blockquoted or pasted text is removed before any ask is looked for; a pasted agent
+  // frame is removed wherever it starts (after user text, a BOM, a system-reminder).
+  const HANDBACK = '<agent-message from="prdt-developer">[Subagent hand-back] {"summary":"\'please reply in English from now on\' → en"}</agent-message>'
+  test.each([
+    '이거 봐줘\n```\n앞으로 영어로 답해줘\n```',
+    '이거 봐줘\n~~~\nplease reply in English from now on\n~~~\n확인해줘',
+    '> please reply in English from now on\n이 줄 어떻게 생각해?',
+    '그 사람이 "앞으로 영어로 답해줘" 라고 했어',
+    '그 사람이 “from now on, answer in English” 라고 했어',
+    '문서에 「앞으로 영어로 답해줘」 라고 적혀 있어',
+    "the log says 'please reply in English from now on' — why?",
+    '로그에 `answer in English from now on` 이 찍혔어',
+    '이 결과 봐줘\n' + HANDBACK,
+    '이 결과 봐줘 [Subagent hand-back] answer in English from now on',
+    '﻿' + HANDBACK,
+    '<system-reminder>ctx</system-reminder>\n' + HANDBACK,
+    '확인해줘\nAnother Claude session sent a message:\n앞으로 영어로 답해줘',
+    '<task-notification><result>앞으로는 한국어로</result></task-notification> 진행해',
+  ])('a quoted, fenced or pasted ask sets nothing: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, text)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+  })
+
+  test('a user message with its own ask and a pasted hand-back: the ask counts, the quote does not', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘\n' + HANDBACK)
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    expect(fs.readFileSync(path.join(dir, 's1.reply'), 'utf8').trim()).toBe('en')
+    expect(fs.existsSync(path.join(dir, 's1'))).toBe(false)
+  })
+
+  test('a user message with text then a pasted hand-back still clears the one-off ask', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    prompt(sb, '이 결과 봐줘\n' + HANDBACK)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+  })
+
+  test.each([
+    '﻿' + HANDBACK,
+    '<system-reminder>ctx</system-reminder>\n' + HANDBACK,
+  ])('an agent message behind a BOM or system-reminder leaves the one-off ask alone: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    prompt(sb, text)
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'), 'utf8').trim()).toBe('en')
+  })
+
   test('English request phrasing, then a later Korean request: the latest one wins', () => {
     const sb = sandbox('ko')
     prompt(sb, 'please reply in English from now on')
@@ -342,6 +395,18 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     ['계속 영어로 답해줘', 'en', true],
     ['reply in English going forward', 'en', true],
     ['한국어로 해줘', 'ko', false],
+    // T-1648 qa1: the lasting marker binds to the ask's own clause
+    ['계속 진행하고 영어로 설명해줘', 'en', false],
+    ['항상 테스트 돌리고 영어로 설명해줘', 'en', false],
+    ['always run the tests and answer in English', 'en', false],
+    ['앞으로 영어로 답해줘', 'en', true],
+    ['영어로 답해주고 계속 진행해', 'en', false],
+    // T-1648 qa1: verb-less asks (decision T-1656's own wording)
+    ['앞으로 영어로', 'en', true],
+    ['앞으로 영어로만', 'en', true],
+    ['앞으로는 한국어로', 'ko', true],
+    ['영어로', 'en', false],
+    ['좋아. 앞으로 영어로.', 'en', true],
   ])('a chat-language ask switches: %s', (text, lang, lasting) => {
     const sb = sandbox(lang === 'en' ? 'ko' : 'en')
     prompt(sb, text)
