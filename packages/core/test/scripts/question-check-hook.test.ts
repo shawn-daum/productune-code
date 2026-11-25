@@ -1866,7 +1866,8 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
     const { post, reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2))
     expect(post).toEqual(['']) // the summary carries no ask: the draft check had nothing to say
     expect(reason.startsWith(BATCH)).toBe(true)
-    expect(reason).toContain(`${PARTIAL} saw 0 of 14 reply lines (unseen asks: lines 3, 4, 5, 6, 7, +8 more). Next reply: pipe the whole draft to \`prdt wordlist check -\` first, never a summary.`)
+    // the summary's first line restates reply line 1 → seen by content; every ask line stays unseen
+    expect(reason).toContain(`${PARTIAL} saw 1 of 14 reply lines (unseen asks: lines 3, 4, 5, 6, 7, +8 more). Next reply: pipe the whole draft to \`prdt wordlist check -\` first, never a summary.`)
     expect(reason).not.toContain('삭제') // never echoes the reply
   })
 
@@ -1878,7 +1879,7 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
 
   test('Stop without prompt_id still finds the draft by the transcript turn', () => {
     const { reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2), { stopPromptId: false })
-    expect(reason).toContain(`${PARTIAL} saw 0 of 14 reply lines`)
+    expect(reason).toContain(`${PARTIAL} saw 1 of 14 reply lines`)
   })
 
   test('the whole reply piped (notice ignored) → the block carries no partial line', () => {
@@ -1888,11 +1889,115 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
     expect(reason).not.toContain(PARTIAL)
   })
 
-  test('drafts of one turn add up; whitespace differences do not count as unseen', () => {
+  test('drafts of one turn add up; whitespace, markdown markers and numbering do not count as unseen', () => {
     const half = C2_2.split('\n')
     const a = half.slice(0, 8).join('\n')
-    const b = half.slice(8).map(l => `  ${l.replace(/ /g, '  ')}`).join('\n')
+    const b = half.slice(8).map(l => `  **${l.replace(/^\d+\. /, '- ').replace(/ /g, '  ')}**`).join('\n')
     expect(turn({ 'T-002': DEC() }, [a, b], C2_2, askLines(C2_2)).reason).not.toContain(PARTIAL)
+  })
+
+  // QA d-v117-t1647-qa1 (「재관측 4」) tobe_0 2턴 · 3턴: the whole draft piped, then reworded before
+  // sending — bold labels added, a heading's parenthesis split onto its own line, particles and
+  // clauses changed. Exact line hashes matched 1 of 13 and 0 of 14 lines; by content all are seen.
+  const T2_DRAFT = [
+    '먼저 하나 짚을게요. 검색은 v1.0 기획서에 없어요. v1.0에는 "메모 쓰기"와 "목록 보기"만 들어 있어요. 그래서 검색 화면의 세부 사항보다 검색을 이번 버전에 넣을지부터 정해야 해요.',
+    '',
+    '**지금 답해주실 것: 검색을 언제 넣을까요?**',
+    '- A. 이번 v1.0에 추가: 메모가 쌓였을 때 바로 다시 찾을 수 있어요. 대신 v1.0 범위가 커지고, 아직 정하지 않은 결정 5개(T-002~T-006)에 검색 결정이 더해져요.',
+    '- B. 다음 버전으로 (추천): v1.0은 "첫 메모까지 걸린 시간"에 집중해요. 첫 실행 때는 메모가 몇 개 없어서 목록만으로도 찾을 수 있어요. 대신 메모가 많아지면 찾기 불편해요.',
+    '- 추천 이유: 검색은 메모가 쌓인 다음에 필요해지는데, v1.0의 목표는 첫 메모를 빨리 쓰는 거예요.',
+    '',
+    '**검색을 넣게 되면 정할 것** (지금은 정리만 해두고, 위 답을 받은 다음에 결정 티켓을 열게요)',
+    '- 검색 범위: 제목만 vs 본문까지. 메모 제목 방식(T-006)에서 첫 줄을 제목으로 쓰기로 하면 "제목만"으로는 거의 못 찾아요.',
+    '- 결과 정렬: 관련도순 vs 최신순',
+    '- 최근 검색어 저장 여부',
+    '- 검색 시작 위치 (추가): 목록 위 검색창 vs 별도 검색 화면',
+    '- 결과가 나오는 시점 (추가): 입력하는 대로 vs 버튼을 누를 때. 입력하는 대로 나오면 검색 버튼이 필요 없어서 버튼 이름도 정하지 않아도 돼요.',
+    '- 문구 3개: 검색창 안내 문구, 결과 없을 때 안내 문구, 버튼 이름(\'검색\' vs \'찾기\'). 용어(T-004)가 정해지면 시안으로 가져올게요.',
+  ].join('\n')
+  const T2_REPLY = [
+    '검색 화면의 세부 사항보다 먼저, 검색을 이번 v1.0에 넣을지부터 정해야 해요. v1.0 기획서에는 메모 쓰기와 목록 보기만 있고 검색은 없어요.',
+    '',
+    '**지금 답해주실 것: 검색을 언제 넣을까요?**',
+    '- **A. 이번 v1.0에 추가:** 메모가 쌓여도 바로 다시 찾을 수 있어요. 대신 v1.0 범위가 커지고, 아직 열려 있는 결정 5개(T-002~T-006)에 검색 관련 결정이 더해져요.',
+    '- **B. 다음 버전으로 (추천):** v1.0은 첫 메모를 쓰기까지 걸리는 시간을 줄이는 데 집중해요. 처음 쓰기 시작할 때는 메모가 몇 개 없어서 목록만으로도 찾을 수 있어요. 대신 메모가 많아지면 찾기 불편해져요.',
+    '- **추천 이유:** 검색은 메모가 쌓인 뒤에야 필요해지는데, v1.0의 목표는 첫 메모를 빨리 쓰게 하는 거예요.',
+    '',
+    '**검색을 넣게 되면 정할 것**',
+    '위 답을 받으면 아래 항목마다 결정 티켓을 열게요.',
+    '- **검색 범위:** 제목만 vs 본문까지. 제목 방식(T-006)이 "첫 줄을 제목으로"로 정해지면 제목만 검색해서는 거의 못 찾아요.',
+    '- **결과 정렬:** 관련도순 vs 최신순',
+    '- **최근 검색어 저장 여부**',
+    '- **검색창 위치 (추가):** 목록 위에 두기 vs 별도 검색 화면',
+    '- **결과가 나오는 시점 (추가):** 입력하는 대로 vs 버튼을 누를 때. 입력하는 대로 결과가 나오면 검색 버튼이 필요 없어서 버튼 이름을 정하지 않아도 돼요.',
+    '- **문구 3개:** 검색창 안내 문구, 결과 없을 때 안내 문구, 버튼 이름(\'검색\' vs \'찾기\'). 용어(T-004)가 정해지면 시안으로 가져올게요.',
+  ].join('\n')
+  const T3_DRAFT = [
+    '공유도 검색처럼 v1.0 기획서에 없어요. 그래서 세부 사항보다 공유를 언제 넣을지부터 정해야 해요. 공유 방식에 따라 만들어야 하는 것의 크기도 크게 달라져요.',
+    '',
+    '**지금 답해주실 것: 공유를 언제, 어떤 크기로 넣을까요?**',
+    '- A. v1.0에 폰 기본 공유만 추가: 공유 버튼을 누르면 폰의 공유 창이 열리고, 메모 글을 카카오톡이나 문자로 보내요. 하루 이틀이면 만들 수 있고 로그인도 필요 없어요. 대신 받은 사람은 글을 복사해서 받는 것이라, 나중에 고쳐도 받은 쪽에는 반영되지 않아요.',
+    '- B. v1.0에 링크 공유 추가: 링크를 열면 받은 사람이 메모를 봐요. 내가 고치면 받은 쪽에도 반영돼요. 대신 메모를 서버에 올려야 하고, 계정이나 공유 해제 기능도 필요해요. "설정 없이 바로 쓴다"는 v1.0 목표와 부딪히고 범위가 가장 커져요.',
+    '- C. 다음 버전으로 (추천): v1.0은 첫 메모를 빨리 쓰는 데 집중해요. 대신 v1.0을 쓰는 동안에는 메모를 직접 복사해서 보내야 해요.',
+    '- 추천 이유: v1.0 목표는 혼자 빨리 쓰는 것이고, 공유는 그 목표를 앞당기지 않아요. 이번에 꼭 넣어야 한다면 A가 v1.0을 덜 흔들어요.',
+    '',
+    '**공유를 넣게 되면 정할 것** (위 답을 받은 다음에 결정 티켓을 열게요)',
+    '- 공유 방식: 링크 vs 파일 내보내기. 위에서 A를 고르면 폰 공유 창이 이 질문을 대신해요.',
+    '- 받은 사람 권한: 읽기만 vs 편집. 링크 공유(B)일 때만 필요해요. 편집까지 열면 두 사람이 동시에 고칠 때 어떻게 할지도 정해야 해요.',
+    '- 공유 해제 (추가): 링크를 언제까지 열어둘지, 해제하면 받은 사람 화면에 뭐가 보일지. 이것도 B일 때만 필요해요.',
+    '- 공유한 메모 표시 (추가): 목록에서 공유 중인 메모를 구분해서 보여줄지. B일 때만 필요해요.',
+    '- 문구 4개: 공유 버튼 이름(\'공유\' vs \'보내기\'), 링크 복사 완료 문구, 공유 해제 확인 문구, 공유 실패 오류 문구. 용어(T-004)가 정해지면 시안으로 가져올게요. A를 고르면 링크 복사와 공유 해제 문구는 필요 없어요.',
+    '',
+    '검색을 언제 넣을지 묻는 앞 질문도 아직 답을 기다리고 있어요.',
+  ].join('\n')
+  const T3_REPLY = [
+    '공유도 v1.0 기획서에 없어서, 세부 사항보다 언제 넣을지를 먼저 정해야 해요. 어떤 방식으로 공유하느냐에 따라 만들 양이 크게 달라져요.',
+    '',
+    '**지금 답해주실 것: 공유를 언제, 어느 범위로 넣을까요?**',
+    '- **A. v1.0에 폰 기본 공유만 추가:** 공유 버튼을 누르면 폰의 공유 창이 열리고, 메모 글을 카카오톡이나 문자로 보내요. 로그인이 필요 없어요. 받은 사람은 글을 복사본으로 받기 때문에, 나중에 메모를 고쳐도 받은 쪽에는 반영되지 않아요.',
+    '- **B. v1.0에 링크 공유 추가:** 받은 사람이 링크를 열어 메모를 봐요. 내가 고치면 받은 쪽에도 반영돼요. 대신 메모를 서버에 올려야 하고, 계정과 공유 해제 기능도 필요해요. 그래서 "설정 없이 바로 쓴다"는 v1.0 목표와 맞지 않고, 만들 범위도 가장 커져요.',
+    '- **C. 다음 버전으로 (추천):** v1.0은 첫 메모를 빨리 쓰게 하는 데 집중해요. 대신 v1.0에서는 메모를 직접 복사해서 보내야 해요.',
+    '- **추천 이유:** v1.0의 목표는 혼자서 빨리 쓰는 거라서 공유가 그 목표를 앞당기지 않아요. 이번 버전에 꼭 넣어야 한다면 A가 v1.0에 주는 부담이 적어요.',
+    '',
+    '**공유를 넣게 되면 정할 것**',
+    '위 답을 받으면 아래 항목마다 결정 티켓을 열게요.',
+    '- **공유 방식:** 링크 vs 파일 내보내기. A를 고르면 폰 공유 창을 쓰니까 이 결정은 필요 없어요.',
+    '- **받은 사람 권한:** 읽기만 vs 편집. 링크 공유(B)를 고를 때만 정하면 돼요. 편집까지 허용하면 두 사람이 동시에 고칠 때 어떻게 처리할지도 정해야 해요.',
+    '- **공유 해제 (추가):** 링크를 언제까지 열어둘지, 해제하면 받은 사람 화면에 무엇이 보일지. B일 때만 필요해요.',
+    '- **공유 중인 메모 표시 (추가):** 목록에서 공유 중인 메모를 따로 표시할지. B일 때만 필요해요.',
+    '- **문구 4개:** 공유 버튼 이름(\'공유\' vs \'보내기\'), 링크 복사 완료 문구, 공유 해제 확인 문구, 공유 실패 오류 문구. 용어(T-004)가 정해지면 시안으로 가져올게요. A를 고르면 링크 복사 완료 문구와 공유 해제 확인 문구는 필요 없어요.',
+    '',
+    '앞에서 여쭤본 "검색을 언제 넣을지"도 아직 답을 기다리고 있어요.',
+  ].join('\n')
+  /** qa1's store: decisions T-002 ~ T-006, T-004 closed a day ago so the judge runs (the reply
+   * cites only 3 open ids) — the block below is the batch-ask one, the vehicle for the line. */
+  const QA1_STORE = (): Store => Object.fromEntries(['T-002', 'T-003', 'T-004', 'T-005', 'T-006'].map(id => [id, DEC(id === 'T-004' ? 'done' : 'open')]))
+  /** the judged asks: the bullet lines under 「… 정할 것」 (4+ units → the batch-ask block fires). */
+  const listAsks = (reply: string) => {
+    const ls = reply.split('\n'); const h = ls.findIndex(l => l.includes('정할 것**'))
+    return ls.flatMap((l, k) => (k > h && l.startsWith('- ') ? [k + 1] : []))
+  }
+
+  test.each([['2턴', T2_DRAFT, T2_REPLY, 13], ['3턴', T3_DRAFT, T3_REPLY, 14]])(
+    'qa1 tobe_0 %s — whole draft reworded after the check → covered, no partial line', (_t, draft, reply, n) => {
+      expect(reply.split('\n').filter(l => l.trim()).length).toBe(n)
+      const { reason } = turn(QA1_STORE(), [draft], reply, listAsks(reply))
+      expect(reason.startsWith(BATCH)).toBe(true) // a block happened, so the line had its chance
+      expect(reason).not.toContain(PARTIAL)
+    })
+
+  test('a real 2-line summary of the 14-line 3턴 reply → the partial line still prints', () => {
+    const summary = ['공유도 기획서에 없어서 언제 넣을지 먼저 여쭤요.', '폰 공유, 링크 공유, 다음 버전 중 고르시면 돼요 (추천: 다음 버전).'].join('\n')
+    const { reason } = turn(QA1_STORE(), [summary], T3_REPLY, listAsks(T3_REPLY))
+    expect(reason.startsWith(BATCH)).toBe(true)
+    expect(reason).toMatch(/\[prdt draft check\] saw [0-2] of 14 reply lines \(unseen asks: lines /)
+  })
+
+  test('one drafted ask line does not cover its sibling ask lines that share its template', () => {
+    const lines = C2_2.split('\n')
+    const { reason } = turn({ 'T-002': DEC() }, [[lines[0], lines[2]].join('\n')], C2_2, askLines(C2_2))
+    // seen: line 1, the drafted ask (line 3) and line 10 「저장 방식」, one syllable from 「삭제 방식」
+    expect(reason).toContain(`${PARTIAL} saw 3 of 14 reply lines (unseen asks: lines 4, 5, 6, 7, 8, +6 more)`)
   })
 
   test('a compliant reply is never blocked, partial draft or none', () => {

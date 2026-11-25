@@ -191,7 +191,7 @@ exit 0
 # body out of bash's parser, so `bash -n` still reads this file end to end.
 : <<'PYEOF'
 # ---- python ----
-import hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import collections, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata
 from datetime import datetime
 
 # T-1104: product-first docs layout (docs/artifacts/v1.14/product-first-docs-layout.html).
@@ -346,6 +346,16 @@ DRAFT_PARTIAL_ASKS = " (unseen asks: lines %s)"
 # a draft with fewer than 1/DRAFT_PARTIAL_RATIO of the reply's lines is partial even with no ask missing
 DRAFT_PARTIAL_RATIO = 2
 DRAFT_LINES_MAX = 400
+# A reply line counts as seen by content, not by bytes (QA d-v117-t1647-qa1: the PO rewords after
+# the check — a whole draft matched 0~1 of 13~14 lines exactly). Line → normalized text (NFKC,
+# lowercase, list/heading/quote markers and numbering dropped, punctuation and spaces dropped) →
+# character bigrams. Score = the reply line's bigrams found in one draft line, each bigram weighted
+# 1/(reply lines holding it) so a template shared by many ask lines (「A 로 할까요, B 로 할까요?」)
+# does not make one drafted ask cover all of them. Seen when the best draft line scores
+# >= DRAFT_LINE_SEEN_MIN. Measured on qa1's 18 turns: reworded whole drafts score >= 0.49 on every
+# line; summary lines score <= 0.23 on the lines they leave out.
+DRAFT_LINE_SEEN_MIN = 0.4
+DRAFT_GRAMS_MAX = 300  # bigrams kept per draft line
 
 # What counts as a citable record id, and where its files live (T-996 = C:
 # decisions later get their own `D-NNN` records — add "D" and its dir here).
@@ -1603,12 +1613,15 @@ def unreported(ev, keys):
     return new
 
 
-def _norm_line(ln):
-    return " ".join(ln.split())
+_LINE_MARKERS_RE = re.compile(r"^\s*(?:[-*+>#|]+\s*)*(?:\(?\d+(?:[-.]\d+)*[.)]\s*)?")
+_NONWORD_RE = re.compile(r"[\W_]+")
 
 
-def _line_hash(ln):
-    return hashlib.sha256(_norm_line(ln).encode("utf-8")).hexdigest()[:12]
+def _line_grams(ln):
+    """T-1647: the content bigrams of a line, hashed (the record keeps no draft text)."""
+    s = _NONWORD_RE.sub("", _LINE_MARKERS_RE.sub("", unicodedata.normalize("NFKC", ln).lower(), count=1))
+    gs = {s[i:i + 2] for i in range(len(s) - 1)} if len(s) > 1 else ({s} if s else set())
+    return {hashlib.blake2s(g.encode("utf-8"), digest_size=3).hexdigest() for g in gs}
 
 
 def turn_keys(ev):
@@ -1633,7 +1646,8 @@ def _drafts_path(ev):
 
 
 def _read_drafts(ev, keys):
-    """The drafted line hashes recorded this turn, or None when no draft was recorded."""
+    """The drafted lines recorded this turn (each a list of bigram hashes), or None when no
+    draft was recorded."""
     _d, p = _drafts_path(ev)
     try:
         with open(p, encoding="utf-8") as f:
@@ -1642,19 +1656,21 @@ def _read_drafts(ev, keys):
         return None
     if not (isinstance(st, dict) and isinstance(st.get("turns"), list) and set(st["turns"]) & set(keys)):
         return None
-    seen = st.get("lines")
-    return [h for h in seen if isinstance(h, str)] if isinstance(seen, list) else None
+    seen = st.get("grams")
+    if not isinstance(seen, list):
+        return None
+    return [[h for h in g if isinstance(h, str)] for g in seen if isinstance(g, list)]
 
 
 def record_draft(ev, draft):
-    """T-1647: add the draft's non-blank line hashes to this turn's record (all drafts of a
-    turn together). Never raises."""
+    """T-1647: add the draft's lines, as content bigram hashes, to this turn's record (all
+    drafts of a turn together). Never raises."""
     keys = turn_keys(ev)
     if not keys:
         return
     seen = _read_drafts(ev, keys) or []
-    new = [_line_hash(ln) for ln in draft.split("\n") if ln.strip()]
-    merged = list(dict.fromkeys(seen + new))[:DRAFT_LINES_MAX]
+    new = [sorted(g)[:DRAFT_GRAMS_MAX] for g in map(_line_grams, draft.split("\n")) if g]
+    merged = [list(t) for t in dict.fromkeys(tuple(g) for g in seen + new)][:DRAFT_LINES_MAX]
     d, p = _drafts_path(ev)
     sd = os.environ.get("PRDT_SAFE_DIR")
     if not sd:
@@ -1666,7 +1682,7 @@ def record_draft(ev, draft):
         home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
         dfd = prdt_safe_fs.open_dir(home, ("run", "question-check", "drafts"), create=True, mode=0o700)
         try:
-            prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps({"turns": keys, "lines": merged}), 0o600)
+            prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps({"turns": keys, "grams": merged}), 0o600)
         finally:
             os.close(dfd)
         prune_turn_files(d)
@@ -1677,8 +1693,9 @@ def record_draft(ev, draft):
 def partial_draft_notice(ev, reply):
     """T-1647: the line naming what the draft check did not see of the sent `reply`, or None.
     A hit: no draft recorded this turn; or a reply ask line (a decision unit or an ask
-    sentence) absent from every draft; or a draft under 1/DRAFT_PARTIAL_RATIO of the reply's
-    non-blank lines. Turn unknown → None (nothing to compare)."""
+    sentence) no draft line covers; or drafts covering under 1/DRAFT_PARTIAL_RATIO of the
+    reply's content lines. Covered = by content (DRAFT_LINE_SEEN_MIN), never by bytes. Turn
+    unknown → None (nothing to compare)."""
     keys = turn_keys(ev)
     if not keys:
         return None
@@ -1686,9 +1703,14 @@ def partial_draft_notice(ev, reply):
     lines = reply.split("\n")
     if seen is None:
         return DRAFT_NONE_NOTICE if sum(1 for ln in lines if ln.strip()) > 1 else None
-    body = [(i + 1, ln) for i, ln in enumerate(lines) if ln.strip()]
-    seen_set = set(seen)
-    missing = [n for n, ln in body if _line_hash(ln) not in seen_set]
+    body = [(i + 1, g) for i, g in enumerate(map(_line_grams, lines)) if g]
+    drafted = [set(g) for g in seen]
+    df = collections.Counter(h for _n, g in body for h in g)
+
+    def covered(g):
+        w = sum(1.0 / df[h] for h in g)
+        return any(sum(1.0 / df[h] for h in g & d) >= DRAFT_LINE_SEEN_MIN * w for d in drafted)
+    missing = [n for n, g in body if not covered(g)]
     if not missing:
         return None
     asks = set(decision_units(lines)) | {i + 1 for i, _r, t in visible_lines(lines) if ASK_SENTENCE_RE.search(t)}
