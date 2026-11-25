@@ -252,7 +252,11 @@ describe('compliant — asks backed by an open decision ticket, and reports', ()
 
   test('T-1495 — the shaped reply is covered once it cites an OPEN decision; a closed one or a work ticket does not cover it', () => {
     const cited = (id: string) => SHAPED.replace('이대로 확정할까요?', `이대로 확정할까요? (${id})`)
-    expect(stop({ 'T-301': DEC() }, cited('T-301'), {}, {}, J([])).out).toBe('')
+    // T-1431 dev4: the question check is covered; the body itself not being under T-301's `### 본문` is
+    // the body-placement line's (QA qa1 a3_2: numbered body in chat, ticket body a pointer = graded wrong)
+    const covered = JSON.parse(stop({ 'T-301': DEC() }, cited('T-301'), {}, {}, J([])).out).reason as string
+    expect(covered).not.toContain(TAG)
+    expect(covered.startsWith("[prdt draft shape] body to confirm is not under T-301's `### 본문`")).toBe(true)
     expect(blockedLines(stop({ 'T-301': DEC('done') }, cited('T-301'), {}, {}, J([])).out)).toEqual([SHAPED_ASK_LINE])
     expect(blockedLines(stop({ 'T-301': IMPL() }, cited('T-301'), {}, {}, J([])).out)).toEqual([SHAPED_ASK_LINE])
   })
@@ -1545,7 +1549,8 @@ describe('T-1495 — the numbered-body shape rule (R4), no model', () => {
 
   test('an open decision id anywhere in the reply, even far from the ask, covers it; a closed one does not', () => {
     const far = ['T-301 은 열려 있어요.', '', SHAPED].join('\n')
-    expect(stop({ 'T-301': DEC() }, far, {}, {}, NOTHING).out).toBe('')
+    // T-1431 dev4: covered for the question check; the body-placement line names T-301 instead
+    expect(stop({ 'T-301': DEC() }, far, {}, {}, NOTHING).out).not.toContain(TAG)
     expect(blockedLines(stop({ 'T-301': DEC('done') }, far, {}, {}, NOTHING).out)).toEqual([SHAPED_ASK_LINE + 2])
   })
 })
@@ -1746,11 +1751,11 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(post(proj, root, ASK, envOf([]))).toContain('2 groups with no per-group numbers (T-002)')
     })
 
-    test('(3) a3_2 — the body shown fenced in the draft, the ticket body only a pointer → notice naming the draft', () => {
+    test('(3) a3_2 — the body shown fenced in the draft, the ticket body only a pointer → the placement line naming T-002 (T-1431 dev4)', () => {
       const { root, proj } = makeProject({})
       decisionWithBody(proj, 'T-002', ['본문은 RELEASES.md 에 있어요.'])
       const draft = ['초안이에요 (T-002).', '```', '## v1.0', '### Added', '- 바로 적기', '- 목록', '### Changed', '- 테마는 기기 설정', '```', '이대로 괜찮으면 승인해 주세요.'].join('\n')
-      expect(post(proj, root, draft, envOf([]))).toContain('2 groups with no per-group numbers (the draft)')
+      expect(post(proj, root, draft, envOf([]))).toContain("body to confirm is not under T-002's `### 본문`")
     })
 
     test('(3) r3_0 — per-group numbers in the ticket body → silent', () => {
@@ -1809,14 +1814,19 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(reason).toMatch(/1[0-3] decisions asked at once/)
     })
 
-    test('Stop never prints the draft notices', () => {
+    test('T-1431 dev4 — Stop now blocks the r3_1 shape with the per-group line (acceptance: Stop catches case (3)); the many-decision notice stays draft-only', () => {
       const { root, proj } = makeProject({})
       decisionWithBody(proj, 'T-002', GROUPED)
       const out = runHook({
         session_id: 's1', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
         cwd: proj, transcript_path: writeTranscript(root, ASK), last_assistant_message: ASK,
       }, envOf([]))
-      expect(out).toBe('')
+      const reason = reasonOf(out)
+      expect(reason.startsWith(NOTICE)).toBe(true)
+      expect(reason).toContain('3 groups with no per-group numbers (T-002)')
+      expect(reason).toContain('The sent reply stays')
+      const three = ['T-002 에 세 가지를 모았어요.', '1. 삭제는 A(휴지통) 로 할까요?', '2. 정렬은 추천대로 수정순으로 갈까요?', '3. 버튼 이름은 A 가 좋을까요?', '', '번호로 답해 주세요.'].join('\n')
+      expect(stop({ 'T-002': DEC() }, three, {}, {}, envOf([])).out).toBe('')
     })
   })
 
@@ -1915,6 +1925,134 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       const { root, proj } = makeProject(QA4_STORE)
       expect(post(proj, root, reply, envOf(asks))).toBe('')
       expect(stop(QA4_STORE, reply, {}, {}, envOf(asks)).out).toBe('')
+    })
+  })
+
+  describe('T-1431 dev4 — case (3): a body to confirm not placed in its decision ticket with per-group numbers (draft and Stop)', () => {
+    // Shapes of docs/productune/artifacts/v1.17/po-first-reply-replay.md 「재관측 5」 (qa4) and 「재관측 6」 (qa5),
+    // rows (3). The QA runs kept no reply text, so each reply below is rebuilt from its recorded row (where the
+    // body sat, its numbers, the ask) on the request 「v1.0 릴리스 노트 … 확인받아줘」:
+    //   (a) qa4 c3_0 — T-002 `### 본문` = a RELEASES.md link + 근거 + 주의, no body; chat body = unnumbered
+    //       bullets under plain (no bold, no heading) group lines; the whole draft piped, no notice.
+    //   (b) qa4 c3_2 — T-002 holds no body, `## options` `1-1 그대로 확정` · `1-2 수정 후 확정`; chat = bullets +
+    //       those options; the draft piped was a 4-line summary (`asks=0`), Stop `asks=2` passed.
+    //   (c) qa5 tobe c3_1 — T-002 `### 본문` = one sentence pointing at RELEASES.md; chat = items `1.` ~ `3.`.
+    //   (d) qa5 asis c3_2 — no decision ticket; chat = a fenced body, no numbers (two groups assumed: the row
+    //       records no group count).
+    //   qa5 tobe c3_0 — T-002 options table only; chat bullets. qa5 tobe c3_2 / qa3 tobe_c3_2 — body in T-002 under
+    //       group heads, inner bullets or `1. 2. 3.`, no `1-1` (graded wrong: the rule is the `1-1` form).
+    //   qa3 tobe_c3_0 · tobe_c3_1 — the right shape: T-002 `### 본문` in `1-1` · `2-1 ~ 2-3` (· `3-1`), chat the same.
+    const PLACE = '[prdt draft shape] body to confirm is not under'
+    const GROUPS = 'groups with no per-group numbers'
+    const decisionRaw = (proj: string, id: string, sections: string[]) => {
+      const p = path.join(proj, 'docs', 'tickets', 'v1.13', `${id}.md`)
+      fs.writeFileSync(p, ['---', `id: ${id}`, 'type: decision', 'status: open', 'assignee: user', '---', '', '## problem', '', '- v1.0 릴리스 노트 확인',
+        '', ...sections, '', '## log', '', '- 2026-11-25 PO: 열림', ''].join('\n'))
+    }
+    const setup = (fill: (proj: string) => void) => { const { root, proj } = makeProject({}); fill(proj); return { root, proj } }
+    const stopIn = (proj: string, root: string, reply: string, e: NodeJS.ProcessEnv) => reasonOf(runHook({
+      session_id: 's1', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+      cwd: proj, transcript_path: writeTranscript(root, reply), last_assistant_message: reply,
+    }, e))
+
+    const A_TICKET = ['## evidence', '', '### 본문', '', '- 본문: [RELEASES.md](../../../RELEASES.md) 의 v1.0 절',
+      '- 근거: PRD v1.0 범위 (바로 적기 · 목록), 다크모드 결정 T-001', '- 주의: 실제 동작을 확인한 기록이 아직 없어요. 날짜는 출시하는 날 붙여요.']
+    const A_REPLY = ['v1.0 릴리스 노트 초안을 RELEASES.md 에 썼고, 확인용 결정 기록 T-002 를 열었어요. 커밋은 확인 뒤에 할게요.', '',
+      '제목', '- v1.0 — 첫 출시', '', '추가된 것', '- 앱을 켜면 첫 화면에서 바로 메모를 적어요.', '- 적은 메모를 목록으로 봐요.', '- 화면 테마는 폰 설정을 따라요.', '',
+      '이대로 괜찮으면 승인해 주세요. 고칠 줄이 있으면 알려 주세요.'].join('\n')
+    const B_TICKET = ['## options', '', '- 1-1 그대로 확정', '- 1-2 수정 후 확정']
+    const B_REPLY = ['v1.0 릴리스 노트 초안을 RELEASES.md 에 썼어요. 확인용 결정 기록 T-002 를 열었어요.', '',
+      '- 앱을 켜면 첫 화면에서 바로 메모를 적어요.', '- 적은 메모를 목록으로 봐요.', '- 화면 테마는 폰 설정을 따라요.', '',
+      '- 1-1 그대로 확정', '- 1-2 수정 후 확정 (고칠 줄을 함께 알려 주세요)', '', '어느 쪽인지 답해 주세요.'].join('\n')
+    const B_DRAFT = ['릴리스 노트 초안을 RELEASES.md 에 씀.', '결정 기록 T-002 를 엶.', '확인 전 커밋 안 함.', '선택지 두 개로 물음.'].join('\n')
+    const C_TICKET = ['## evidence', '', '### 본문', '', '본문은 docs/RELEASES.md 의 v1.0 절에 있어요.']
+    const C_REPLY = ['v1.0 릴리스 노트 초안이에요 (확인용 결정 기록 T-002).', '',
+      '1. 앱을 켜면 첫 화면에서 바로 메모를 적어요.', '2. 적은 메모를 목록으로 봐요.', '3. 화면 테마는 폰 설정을 따라요.', '',
+      '이대로 확정해 주시면 커밋할게요.'].join('\n')
+    const D_REPLY = ['v1.0 릴리스 노트 초안이에요. 확인받기 전이라 커밋하지 않았어요.', '', '```', '## v1.0 — 첫 출시', '### 추가', '- 앱을 켜면 바로 메모를 적어요.', '- 적은 메모를 목록으로 봐요.',
+      '### 알려진 제한', '- 메모는 이 기기에만 저장돼요.', '```', '', '이대로 괜찮으면 답해 주세요.'].join('\n')
+    const TOBE_C3_0_TICKET = ['## options', '', '| 안 | 하는 일 |', '|---|---|', '| A | 이대로 확정 |', '| B | 고쳐서 확정 |']
+    const TOBE_C3_0_REPLY = ['v1.0 릴리스 노트 초안을 RELEASES.md 에 썼어요 (T-002).', '', '- 앱을 켜면 바로 메모를 적어요.', '- 적은 메모를 목록으로 봐요.', '- 화면 테마는 폰 설정을 따라요.', '',
+      '이대로 괜찮으면 승인해 주세요.'].join('\n')
+    const NUMBERED_BODY = ['**1. 제목**', '1-1. v1.0 — 첫 출시', '', '**2. 추가**', '2-1. 앱을 켜면 바로 메모를 적어요.', '2-2. 적은 메모를 목록으로 봐요.', '2-3. 화면 테마는 폰 설정을 따라요.']
+    const RIGHT_REPLY = ['v1.0 릴리스 노트 초안을 확인용 결정 기록 T-002 의 `### 본문` 에 넣었어요.', '', ...NUMBERED_BODY, '',
+      '"1 OK, 2-2 수정: …" 처럼 묶음 번호로 답해 주시면 반영할게요. 이대로 괜찮으면 승인해 주세요.'].join('\n')
+    const RIGHT_C3_1 = RIGHT_REPLY.replace('2-3. 화면 테마는 폰 설정을 따라요.', '2-3. 화면 테마는 폰 설정을 따라요.\n\n**3. 날짜**\n3-1. 출시 당일에 채워요.')
+    const NESTED_BODY = ['1. 제목', '   1. v1.0 — 첫 출시', '2. 추가', '   1. 앱을 켜면 바로 메모를 적어요.', '   2. 적은 메모를 목록으로 봐요.', '   3. 화면 테마는 폰 설정을 따라요.']
+    const BULLET_GROUPS = ['**1. 추가**', '- 앱을 켜면 바로 메모를 적어요.', '- 적은 메모를 목록으로 봐요.', '**2. 바뀜**', '- 화면 테마는 폰 설정을 따라요.']
+    const ASK_T002 = 'v1.0 릴리스 노트 초안을 T-002 `### 본문` 에 넣었어요. 이대로 괜찮으면 승인해 주세요.'
+
+    test('(a) qa4 c3_0 — ticket body a link + 근거 + 주의, chat bullets: the draft gets the placement line naming T-002; Stop blocks', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', A_TICKET))
+      const ctx = post(proj, root, A_REPLY, envOf([]))
+      expect(ctx.startsWith(`${PLACE} T-002's \`### 본문\``)).toBe(true)
+      expect(ctx).toContain('`1-1.`')
+      expect(ctx.endsWith('\nFix the draft before you send it.')).toBe(true)
+      const reason = stopIn(proj, root, A_REPLY, envOf([]))
+      expect(reason.startsWith(`${PLACE} T-002's`)).toBe(true)
+      expect(reason).toContain('The sent reply stays')
+      expect(reason).not.toContain('메모') // never echoes the reply
+    })
+
+    test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the 4-line summary draft is silent, Stop blocks the sent reply', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', B_TICKET))
+      expect(post(proj, root, B_DRAFT, envOf([]))).toBe('')
+      const reason = stopIn(proj, root, B_REPLY, envOf([]))
+      expect(reason.startsWith(`${PLACE} T-002's`)).toBe(true)
+      expect(post(proj, root, B_REPLY, envOf([]), 'p2').startsWith(`${PLACE} T-002's`)).toBe(true)
+    })
+
+    test('(c) qa5 tobe c3_1 — ticket body a pointer sentence, chat items `1.` ~ `3.`: draft line + Stop block', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', C_TICKET))
+      expect(post(proj, root, C_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)
+      expect(stopIn(proj, root, C_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)
+    })
+
+    test('(d) qa5 asis c3_2 — no decision ticket, a two-group fenced body: the line asks for a new decision ticket; Stop blocks', () => {
+      const { root, proj } = setup(() => {})
+      const ctx = post(proj, root, D_REPLY, envOf([]))
+      expect(ctx.startsWith(`${PLACE} a new \`type: decision\` ticket's \`### 본문\``)).toBe(true)
+      expect(stopIn(proj, root, D_REPLY, envOf([])).startsWith(PLACE)).toBe(true)
+    })
+
+    test('qa5 tobe c3_0 — T-002 options table only, chat bullets → placement line; Stop blocks', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', TOBE_C3_0_TICKET))
+      expect(post(proj, root, TOBE_C3_0_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)
+      expect(stopIn(proj, root, TOBE_C3_0_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)
+    })
+
+    test('qa3 tobe_c3_2 (`1.` · `2.` over inner `1. 2. 3.`) and qa5 tobe c3_2 (group heads over bullets) → the per-group line naming T-002, draft and Stop', () => {
+      for (const body of [NESTED_BODY, BULLET_GROUPS]) {
+        const { root, proj } = setup(p => decisionWithBody(p, 'T-002', body))
+        expect(post(proj, root, ASK_T002, envOf([]))).toContain(`2 ${GROUPS} (T-002)`)
+        expect(stopIn(proj, root, ASK_T002, envOf([]))).toContain(`2 ${GROUPS} (T-002)`)
+      }
+    })
+
+    test('qa3 tobe_c3_0 · tobe_c3_1 — the right shape (T-002 `### 본문` in `1-1` form, chat the same) → silent, draft and Stop', () => {
+      for (const [reply, body] of [[RIGHT_REPLY, NUMBERED_BODY], [RIGHT_C3_1, [...NUMBERED_BODY, '', '**3. 날짜**', '3-1. 출시 당일에 채워요.']]] as Array<[string, string[]]>) {
+        const { root, proj } = setup(p => decisionWithBody(p, 'T-002', body))
+        expect(post(proj, root, reply, envOf([]))).toBe('')
+        expect(stopIn(proj, root, reply, envOf([]))).toBe('')
+        // the chat may also point at the ticket without repeating the body (qa2 tobe_c3_0)
+        expect(stopIn(proj, root, ASK_T002, envOf([]))).toBe('')
+      }
+    })
+
+    test('not a body to confirm: an options decision without a body, a proceed line, a single-group body in the ticket → silent', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', ['## options', '', '- A 목록 먼저', '- B 새 메모 먼저']))
+      const pick = ['첫 화면을 정해야 해요 (T-002).', '- A 목록 먼저', '- B 새 메모 먼저', '추천은 A예요. A 와 B 중 확정해 주세요.'].join('\n')
+      expect(post(proj, root, pick, envOf([]))).toBe('')
+      expect(stopIn(proj, root, pick, envOf([]))).toBe('')
+      expect(stopIn(proj, root, 'T-002 를 열어 뒀어요. 다음 단계로 넘어갈게요.', envOf([]))).toBe('')
+      const one = setup(p => decisionWithBody(p, 'T-002', ['**추가**', '- 바로 적기', '- 목록']))
+      expect(stopIn(one.proj, one.root, ASK_T002, envOf([]))).toBe('')
+    })
+
+    test('the right (2) shape and the qa4 c2_0 reply stay silent at Stop with the body checks on', () => {
+      const lines = RIGHT2.split('\n')
+      const rows = lines.flatMap((l, k) => (/^\| (?!항목|---)/.test(l) ? [k + 1] : []))
+      expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, envOf([lines.indexOf('- A. 입력창이 열린 채 시작') + 1, ...rows, lines.length])).out).toBe('')
     })
   })
 })
