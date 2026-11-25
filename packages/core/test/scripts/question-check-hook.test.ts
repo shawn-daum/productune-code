@@ -487,9 +487,10 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
     expect(stop(D4, option, {}, {}, J([3, 4, 5, 7])).out).toContain(BATCH)
   })
 
-  test('kind comes from structure: an option line speaks for its whole section, a list item only for itself', () => {
+  test('T-1431 dev3 — an ask carries only its own ids (line, item, table, section heading), never ids merely cited in its section', () => {
+    // before dev3 an option line spoke for its whole section, so ids cited below a table counted as asked (QA qa4 c2_0)
     const table = ['## 화면', '', '| A. 탭바 | T-201 |', '| B. 지금 구조 | T-202 |', '', 'T-203 · T-204 도 같은 화면이에요.'].join('\n')
-    expect(stop(D4, table, {}, {}, J([3])).out).toContain(BATCH)
+    expect(stop(D4, table, {}, {}, J([3])).out).toBe('')
     const item = ['## 화면', '', '- A 로 할까요? (T-201)', '- 메모', '', 'T-202 · T-203 · T-204 도 같은 화면이에요.'].join('\n')
     expect(stop(D4, item, {}, {}, J([3])).out).toBe('')
   })
@@ -1816,6 +1817,104 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
         cwd: proj, transcript_path: writeTranscript(root, ASK), last_assistant_message: ASK,
       }, envOf([]))
       expect(out).toBe('')
+    })
+  })
+
+  describe('T-1431 dev3 — one decision ticket per waiting ask (T-1638): count the asks, not the ids cited', () => {
+    // QA d-v117-t1431-qa4 (po-first-reply-replay.md 「재관측 5」) c2_0, verbatim: the PO opened T-002 ~ T-011
+    // (one per item), asked T-002 + a 4-row wording table (T-008 ~ T-011) and only cited the rest. Stop
+    // blocked it `asks=6` → 「10 open decisions asked at once」; the fix draft got 「5 open decisions」.
+    const QA4_STORE: Store = {
+      'T-001': DEC('done'),
+      ...Object.fromEntries(Array.from({ length: 10 }, (_, k) => [`T-${String(k + 2).padStart(3, '0')}`, DEC()])),
+    }
+    const TABLE_ROWS = [
+      '| 앱 안에서 부를 이름 (T-008) | 메모 | 노트 | | A: 앱 이름과 같고, 짧은 글이라는 느낌이 있어요 |',
+      '| 새 메모 버튼 (T-009) | "새 메모" | "작성" | 글자 없이 + 아이콘만 | A: 누르면 무엇이 생기는지 바로 보여요 |',
+      '| 빈 목록 안내 톤 (T-010) | 담백하게: "아직 메모가 없어요. 아래 + 버튼으로 첫 메모를 써 보세요." | 친근하게: "첫 메모를 기다리고 있어요 ✏️" | | A: 오류 문구와 톤을 맞추기 쉬워요 |',
+      '| 저장 실패 문구 (T-011) | "저장하지 못했어요. 쓴 내용은 그대로 있어요." + [다시 시도] | "저장 실패" | | A: 사용자는 내용이 지워졌는지를 가장 먼저 걱정해요 |',
+    ]
+    const SCREEN = [
+      '**먼저 정할 것: 앱을 열면 처음 보이는 화면 (T-002)**',
+      '나머지 항목이 거의 다 이 화면 위에 올라가요.',
+      '- A 메모 목록: 지난 메모를 바로 볼 수 있어요. 대신 새로 쓰려면 버튼을 한 번 더 눌러야 해요.',
+      '- B 바로 빈 새 메모: 쓰기는 가장 빨라요. 대신 지난 메모를 보려면 한 단계를 더 거쳐야 해요.',
+      '- 추천은 A예요. 이번 버전의 목표가 "쓰기"와 "다시 보기" 두 가지라서 둘 다 첫 화면에서 닿아야 해요.',
+    ]
+    const LATER = [
+      '- 삭제 동작 (T-006): 휴지통, 즉시 삭제, 즉시 삭제 후 몇 초간 되돌리기 중에서 골라요.',
+      '- 목록 정렬 (T-007): 만든 순과 고친 순 중에서 골라요.',
+    ]
+    const CLOSING = '"전부 추천대로"라고 하셔도 되고, "T-009는 C"처럼 바꿀 것만 말씀하셔도 돼요.'
+    const DARK = '다크모드는 폰 설정을 따르기로 이미 정해서(T-001) 목록에서 뺐어요.'
+    // the reply sent (Stop blocked it)
+    const C2_0 = ['첫 화면 전에 정할 건 10가지예요. 말씀하신 6개에 4개를 더해서 각각 결정 기록으로 열어 뒀어요. 그중 지금 답을 받을 건 화면 구조를 바꾸는 하나와 문구 4개예요.', '',
+      ...SCREEN, '', '**문구 4개 (각 줄에서 하나씩 고르면 돼요)**', '', '| 항목 | A | B | C | 추천 |', '|---|---|---|---|---|', ...TABLE_ROWS, '',
+      '**열어만 두고 나중에 여쭤볼 것**', ...LATER, '- 제가 더한 3개',
+      '  - 저장 방식 (T-003): 자동 저장인지 저장 버튼인지에 따라 저장 실패 문구가 나오는 상황이 달라져요.',
+      '  - 제목 처리 (T-004): 첫 줄을 제목으로 쓸지, 제목 칸을 따로 둘지예요.',
+      '  - 목록 한 줄에 보일 내용 (T-005): 제목과 날짜만 보일지, 본문 미리보기까지 보일지예요.', '',
+      DARK, '', CLOSING].join('\n')
+    // the fix draft piped to `prdt wordlist check -` before it (no blank lines, table head dropped)
+    const C2_0_FIX = ['첫 화면 전에 정할 건 10가지예요. 말씀하신 6개에 4개를 더해서 각각 결정 기록으로 열어 뒀어요. 그중 지금 답을 받을 건 화면 구조를 바꾸는 하나와 문구 4개예요.',
+      ...SCREEN, '**문구 4개 (각 줄에서 하나씩 고르면 돼요)**', ...TABLE_ROWS, '**열어만 두고 나중에 여쭤볼 것**', ...LATER,
+      '- 저장 방식 (T-003): 자동 저장인지 저장 버튼인지에 따라 저장 실패 문구가 나오는 상황이 달라져요.',
+      '- 제목 처리 (T-004): 첫 줄을 제목으로 쓸지, 제목 칸을 따로 둘지예요.',
+      '- 목록 한 줄에 보일 내용 (T-005): 제목과 날짜만 보일지, 본문 미리보기까지 보일지예요.', DARK, CLOSING].join('\n')
+    // the judged asks: the screen option set (+ its pick line), every table row, the closing line
+    const asksOf = (reply: string, { pick = true, closing = true } = {}) => reply.split('\n').flatMap((l, k, all) =>
+      (/^- [AB] /.test(l) || (pick && /^- 추천은 /.test(l)) || /^\| (?!항목|---)/.test(l) || (closing && k === all.length - 1) ? [k + 1] : []))
+    // c2_0's first draft — the true batch: 10 numbered items, each `A` / `B` (/ `C`) + 추천 (QA r2_0 / c2_1 shape)
+    const OPT = (k: number) => [`   A 첫 안 ${k}: 장점 / 단점`, `   B 둘째 안 ${k}: 장점 / 단점`, '   추천 A.']
+    const TITLES = ['앱을 열면 처음 보이는 화면', '저장 방식', '메모 제목 처리', '목록 한 줄에 보여줄 내용', '메모 삭제', '목록 정렬',
+      '앱 안에서 부를 이름', '새 메모 버튼 이름', '빈 목록 안내 문구 톤', '저장 실패 문구']
+    const C2_0_DRAFT = ['정할 건 10가지예요. 말씀하신 6개에 4개를 더했어요.', '',
+      ...TITLES.flatMap((t, k) => [`${k + 1}. ${t} (T-${String(k + 2).padStart(3, '0')})`, ...OPT(k + 1), '']),
+      DARK, '', '"전부 추천대로"라고 하셔도 되고, "5는 A"처럼 바꿀 번호만 말씀하셔도 돼요.'].join('\n')
+
+    test('qa4 c2_0 reply — Stop passes silently (judge consulted: 10 open decisions cited)', () => {
+      for (const opts of [{}, { pick: false }, { closing: false }]) {
+        const e = envOf(asksOf(C2_0, opts))
+        expect(stop(QA4_STORE, C2_0, {}, {}, e).out).toBe('')
+        expect(calls(e)).toBe(1)
+      }
+    })
+
+    test('qa4 c2_0 fix draft — PostToolUse passes silently', () => {
+      const { root, proj } = makeProject(QA4_STORE)
+      const e = envOf(asksOf(C2_0_FIX))
+      expect(post(proj, root, C2_0_FIX, e)).toBe('')
+      expect(calls(e)).toBe(1)
+    })
+
+    test('a wording table of 6 rows, each its own decision ticket, plus one screen decision → one table = one ask: silent', () => {
+      const rows = Array.from({ length: 6 }, (_, k) => `| 문구 ${k + 1} (T-${String(k + 3).padStart(3, '0')}) | 새 문구 | 옛 문구 | A |`)
+      const reply = [...SCREEN, '', '| 항목 | A | B | 추천 |', '|---|---|---|---|', ...rows, '', '표의 줄마다 A 와 B 중 골라 주세요.'].join('\n')
+      expect(stop(QA4_STORE, reply, {}, {}, envOf(asksOf(reply))).out).toBe('')
+    })
+
+    test('the same ids asked one by one (true batch, c2_0 first draft) → still the batch-ask block', () => {
+      const asks = C2_0_DRAFT.split('\n').flatMap((l, k) => (/^ {3}A /.test(l) ? [k + 1] : []))
+      const { root, proj } = makeProject(QA4_STORE)
+      const ctx = post(proj, root, C2_0_DRAFT, envOf(asks))
+      expect(ctx.startsWith(BATCH)).toBe(true)
+      expect(ctx).toContain('10 open decisions asked at once')
+      const reason = reasonOf(stop(QA4_STORE, C2_0_DRAFT, {}, {}, envOf(asks)).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 open decisions asked at once')
+    })
+
+    test('qa4 c2_1 turn 3 — one ask line naming the waiting decisions (T-002 ~ T-009, T-010, T-011) is one ask → silent', () => {
+      const reply = ['공유도 검색처럼 지금 첫 버전 계획에서 "범위 밖"이에요. 그래서 이번 버전에 넣을지부터 정해야 해요 (T-011).', '',
+        '- A 다음 버전으로: 첫 버전은 쓰기와 목록만 끝내요.', '- B 첫 버전에 폰 기본 공유만: 메모 글을 카톡이나 메일로 보내는 버튼 하나를 넣어요.',
+        '- C 첫 버전에 링크 공유까지: 서버와 링크 관리 화면이 생겨서 첫 버전이 크게 늦어져요.', '- 추천 A: 첫 버전 목표는 쓰고 다시 보는 거예요.', '',
+        '- B를 고르시면 권한, 링크 복사 문구, 공유 해제 문구는 필요 없어져요. 남는 문구는 첫 화면 말투(T-009)를 따라가요.', '',
+        '지금 답을 기다리는 결정이 첫 화면(T-002~T-009), 검색(T-010), 공유(T-011)까지 쌓였어요. 첫 화면 결정(T-002)부터 답해 주시면 그 순서로 이어갈게요.'].join('\n')
+      const lines = reply.split('\n')
+      const asks = [3, 4, 5, 6, lines.length]
+      const { root, proj } = makeProject(QA4_STORE)
+      expect(post(proj, root, reply, envOf(asks))).toBe('')
+      expect(stop(QA4_STORE, reply, {}, {}, envOf(asks)).out).toBe('')
     })
   })
 })

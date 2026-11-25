@@ -104,11 +104,13 @@
 # during the turn (mtime at or after the turn's user prompt, read from the
 # transcript) — T-985 acceptance, literally.
 #
-# BATCH ASK (T-1364 = C). Before that exemption, a reply whose asks carry
-# BATCH_ASK_MIN (4) or more distinct open decision ids — each id inside an
-# ask's own item or section, an item's section heading line included (T-1426:
-# `**N. title (T-nnn)**` above its option items); an id cited with no ask beside
-# it is not counted — is blocked once, so the PO asks one screen-changing item
+# BATCH ASK (T-1364 = C). Before that exemption, a reply whose asks form
+# BATCH_ASK_MIN (4) or more units carrying an open decision id — an option set,
+# a table (one wording table = one ask, whatever tickets back its rows, T-1638),
+# or any other ask line; each unit's ids read from its own lines and its section
+# heading line (T-1426: `**N. title (T-nnn)**` above its option items); units
+# sharing an id are one; an id cited with no ask beside it is not counted (T-1431
+# dev3, QA qa4 c2_0) — is blocked once, so the PO asks one screen-changing item
 # at a time.
 #
 # RE-ASK (T-1285; subject by meaning, T-1470 = T-1469 A). Also before that
@@ -298,8 +300,8 @@ RUN_BUDGET_S = 5
 REASK_REASON = (
     "[prdt re-ask check] line %s asks again a decision already answered: %s (`prdt decisions find <id>`). Act on the recorded answer and cite it; a ticket opened this turn for that ask → `dropped` naming the record. Ask again only when the record is stale or conflicting, its state changed, or a consent gate needs live words — beside the ask: which, + what record lacks."
 )
-# T-1285 (2) / T-1364 = C: one reply whose asks carry this many distinct OPEN
-# decision ids (each id inside an ask's own item or section) is blocked once.
+# T-1285 (2) / T-1364 = C: one reply whose asked units carrying an OPEN decision id
+# number this many is blocked once (`asked_units`, T-1431 dev3).
 # T-1367 = A (user-approved wording). %s = count, ids, language clause.
 BATCH_ASK_MIN = 4
 BATCH_ASK_REASON = (
@@ -1000,14 +1002,6 @@ def item_bounds(lines, i):
     return start, end
 
 
-def ask_scope(lines, i, kind, option_ref):
-    """(start, end) of the lines that speak for one ask: a list item → the item;
-    anything else (an option set, a question naming an option) → its section."""
-    if kind == "waiting" or LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace():
-        return item_bounds(lines, i)
-    return section_bounds(lines, i)
-
-
 def prdt_cli():
     p = os.environ.get("PRDT_BIN") or os.path.join(
         os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt"), "bin", "prdt")
@@ -1150,29 +1144,20 @@ def reask_check(lines, asks, reasks):
 
 
 def batch_check(lines, asks, tickets):
-    """T-1364 = C: the block reason when the asks carry BATCH_ASK_MIN or more
-    distinct open decision ids, each counted only inside an ask's own scope
-    (an id merely cited elsewhere in the reply is not asked); else None. Runs
-    before the decision-changed-this-turn exemption: opening the tickets in the
-    same turn is how a batch usually arrives."""
-    asked = set()
-    for i, kind, option_ref in asks:
-        a, b = ask_scope(lines, i, kind, option_ref)
-        chunk = lines[a:b]
-        # T-1426: an item's ask also speaks for the heading line of its section —
-        # `**N. title (T-nnn)**` above `- A …` option items names the decision there.
-        h, _ = section_bounds(lines, i)
-        if h < a and HEADING_RE.match(lines[h]):
-            chunk = [lines[h]] + chunk
-        for m in TICKET_ID_RE.finditer("\n".join(chunk)):
-            t = tickets.get(m.group(1))
-            if t and t[0] == "decision" and t[1] == "open":
-                asked.add(m.group(1))
-    if len(asked) < BATCH_ASK_MIN:
+    """T-1364 = C, T-1431 dev3: the block reason when the asked units (`asked_units`)
+    carrying an open decision id number BATCH_ASK_MIN or more; else None. Only ids the
+    ask itself carries count — its own line, its item, its option set's item line, its
+    table, its section heading (T-1426) — never an id merely cited elsewhere in the
+    reply (QA d-v117-t1431-qa4 c2_0: a 「나중에 여쭤볼 것」 list of ids beside one screen
+    decision and one wording table). A wording table is one ask whatever number of
+    decision tickets back its rows (T-1638). Runs before the decision-changed-this-turn
+    exemption: opening the tickets in the same turn is how a batch usually arrives."""
+    units = [ids for _first, ids in asked_units(lines, asks, tickets) if ids]
+    if len(units) < BATCH_ASK_MIN:
         return None, []
-    ids = sorted(asked)
+    ids = sorted(set().union(*units))
     shown = ", ".join(ids[:LIST_CAP]) + (", +%d more" % (len(ids) - LIST_CAP) if LIST_CAP < len(ids) else "")
-    return BATCH_ASK_REASON % (len(ids), shown), ids
+    return BATCH_ASK_REASON % (len(units), shown), ids
 
 
 def _shown_lines(nums):
@@ -1222,37 +1207,75 @@ def confirm_body_parts(lines):
     return out
 
 
-def ask_units(lines, asks):
-    """T-1431: {unit key: first 1-based line} of the judged asks — an option line counts
-    with its item line (one option set = one decision), a contiguous table = one unit,
-    the parts of one per-group-numbered body to confirm = one unit, any other ask line =
-    its own unit."""
-    units = {}
+def _after_options(lines, i):
+    """The ask line right below an option set (its recommendation or pick line): the
+    nearest non-blank line above is an option line outside tables and headings."""
+    k = i - 1
+    while k >= 0 and not lines[k].strip():
+        k -= 1
+    return k >= 0 and bool(OPTION_LINE_RE.match(lines[k])) and not HEADING_RE.match(lines[k]) \
+        and not TABLE_ROW_RE.match(lines[k])
+
+
+def _unit_key(lines, i, body):
+    """(key, the lines whose ids the ask carries) of one judged ask line."""
+    if i in body:
+        return ("body",), [i]
+    if TABLE_ROW_RE.match(lines[i]):
+        a = b = i
+        while a > 0 and TABLE_ROW_RE.match(lines[a - 1]):
+            a -= 1
+        while b + 1 < len(lines) and TABLE_ROW_RE.match(lines[b + 1]):
+            b += 1
+        return ("table", a), list(range(a, b + 1))
+    if (OPTION_LINE_RE.match(lines[i]) and not HEADING_RE.match(lines[i])) or _after_options(lines, i):
+        h = _item_head(lines, i)
+        own = list(range(*item_bounds(lines, i))) if LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace() else [i]
+        return ("item", h), own + ([h] if h >= 0 else [])
+    if LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace():
+        return ("item", i), list(range(*item_bounds(lines, i)))
+    return ("item", i), [i]
+
+
+def asked_units(lines, asks, tickets):
+    """T-1431: [(first 1-based line, open decision ids)] of the asks the reply puts to the
+    user. Units: an option set with its item line and the pick line right below it = one,
+    a contiguous table = one (a wording table, whatever tickets back its rows), the parts
+    of one per-group-numbered body to confirm = one, any other ask line = its own. Each
+    unit carries the open decision ids on its own lines and its section heading line
+    (T-1426); units sharing an id are one decision (a closing 「T-009 는 C 처럼」 line
+    points back into the table)."""
     body = confirm_body_parts(lines)
+    units = {}
     for i, _kind, _ref in asks:
-        if i in body:
-            key = ("body",)
-        elif TABLE_ROW_RE.match(lines[i]):
-            k = i
-            while k > 0 and TABLE_ROW_RE.match(lines[k - 1]):
-                k -= 1
-            key = ("table", k)
-        elif OPTION_LINE_RE.match(lines[i]) and not HEADING_RE.match(lines[i]):
-            key = ("item", _item_head(lines, i))
-        else:
-            key = ("item", i)
-        units.setdefault(key, i + 1)
-        units[key] = min(units[key], i + 1)
-    return units
+        key, own = _unit_key(lines, i, body)
+        h, _ = section_bounds(lines, i)
+        if HEADING_RE.match(lines[h]) and h not in own and h <= i:
+            own = own + [h]
+        ids = set()
+        for m in TICKET_ID_RE.finditer("\n".join(lines[k] for k in own)):
+            t = tickets.get(m.group(1))
+            if t and t[0] == "decision" and t[1] == "open":
+                ids.add(m.group(1))
+        first, got = units.get(key, (i + 1, set()))
+        units[key] = (min(first, i + 1), got | ids)
+    merged = []   # union by shared open id
+    for first, ids in sorted(units.values()):
+        hit = [u for u in merged if ids & u[1]]
+        for u in hit:
+            merged.remove(u)
+            first, ids = min(first, u[0]), ids | u[1]
+        merged.append((first, ids))
+    return sorted(merged)
 
 
-def batch_asks_check(lines, asks):
+def batch_asks_check(lines, asks, tickets=None):
     """T-1431: the reason when the judged asks form BATCH_ASK_MIN or more units,
     whatever number of decision ids they cite (one ticket holding ten asks); else None."""
-    units = ask_units(lines, asks)
+    units = asked_units(lines, asks, tickets or {})
     if len(units) < BATCH_ASK_MIN:
         return None
-    return BATCH_ASKS_REASON % (len(units), _shown_lines(units.values()))
+    return BATCH_ASKS_REASON % (len(units), _shown_lines(first for first, _ids in units))
 
 
 def decision_units(lines):
@@ -1414,7 +1437,7 @@ def judged_findings(root, lines, reply, tickets, paths, turn_start):
     if batch:
         out.append(("batch:" + ",".join(batch_ids), batch))
     else:
-        many = batch_asks_check(lines, asks)   # T-1431: asks under one ticket, or none
+        many = batch_asks_check(lines, asks, tickets)   # T-1431: asks under one ticket, or none
         if many:
             out.append(("batch-asks", many))
     return out, reasked
