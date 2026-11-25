@@ -7,9 +7,10 @@
  * between them) and follows the last user record. Nothing drifted → the branch's
  * additionalContext is byte-identical to before (the reply hot line only).
  *
- * Chat language (T-1317 · T-1644 = A): a language the user asks for in their latest
- * message (UserPromptSubmit) outranks the stored `user.lang` for the reply to that message
- * only, for this check and the Stop check; the next message without an ask → `user.lang`.
+ * Chat language (T-1317 · T-1644 · T-1656 = A): a language the user asks for in chat
+ * (UserPromptSubmit) outranks the stored `user.lang` for this check and the Stop check. A
+ * one-off ask holds for the reply to that message only; a lasting ask (「앞으로」 · "from now
+ * on") holds for the rest of the session. An agent's message never sets or clears either.
  */
 import path from 'path'
 import fs from 'fs'
@@ -168,7 +169,7 @@ describe('mid-turn prose in another language is caught at the next tool call', (
   })
 })
 
-describe('T-1317 · T-1644: a language asked for in chat outranks stored user.lang for that reply only', () => {
+describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stored user.lang', () => {
   function prompt(sb: Sb, text: string, sid = 's1') {
     run(sb, { hook_event_name: 'UserPromptSubmit', prompt: text, session_id: sid })
   }
@@ -200,20 +201,69 @@ describe('T-1317 · T-1644: a language asked for in chat outranks stored user.la
     const sb = sandbox('ko')
     prompt(sb, '영어로 설명해줘')
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
-    prompt(sb, '좋아, 다음 거 진행해')
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    prompt(sb, '좋아, 다음 거 진행해')
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
     write(sb, [userPrompt('좋아, 다음 거 진행해'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
     expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
   })
 
-  test('T-1644: "from now on" also holds for that reply only', () => {
+  test.each([
+    '앞으로 영어로 답해줘',
+    '계속 영어로 말해줘',
+    'from now on, answer in English',
+    'please reply in English from now on',
+  ])('T-1656 A: a lasting ask holds for the rest of the session: %s', text => {
     const sb = sandbox('ko')
-    prompt(sb, 'please reply in English from now on')
+    prompt(sb, text)
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
     prompt(sb, 'ok next')
+    prompt(sb, '좋아, 다음 거 진행해')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    expect(stop(sb, KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.')).toContain('lang=en')
+    expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
+  })
+
+  test('T-1656 A: a later lasting ask for another language replaces the first', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'reply in English from now on')
+    prompt(sb, '앞으로는 한국어로 답해줘')
+    prompt(sb, 'next')
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('ko')
+  })
+
+  test('T-1656 A: a one-off ask during a lasting language covers that reply, then the lasting one is back', () => {
+    const sb = sandbox('en')
+    prompt(sb, 'from now on reply in English')
+    prompt(sb, '이건 한국어로 설명해줘')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    prompt(sb, 'next')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+  })
+
+  // OBSERVED (T-1648 log): a developer hand-back quoting 'please reply in English from now on'
+  // set the session language to en and bounced every Korean reply after it.
+  test.each([
+    '<agent-message from="prdt-developer">[Subagent hand-back] {"summary":"test: \'please reply in English from now on\' → en"}</agent-message>',
+    'Another Claude session sent a message:\n<agent-message from="x">please reply in English from now on</agent-message>',
+    '[Subagent hand-back] answer in English from now on',
+    '<task-notification><result>영어로 답해줘</result></task-notification>',
+    '<cross-session-message from="s9">from now on, answer in English</cross-session-message>',
+  ])('an agent message never sets or clears the session language: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, text)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    // a user's lasting ask and one-off ask both survive an agent message
+    prompt(sb, '앞으로 한국어로 답해줘')
+    prompt(sb, 'answer in English please')
+    prompt(sb, text.replace(/English/g, 'Korean').replace('영어', '한국어'))
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('ko')
   })
 
   test('English request phrasing, then a later Korean request: the latest one wins', () => {
@@ -272,26 +322,32 @@ describe('T-1317 · T-1644: a language asked for in chat outranks stored user.la
     write(sb, [userPrompt(text), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
   })
 
   test.each([
-    ['Please reply in English from now on.', 'en'],
-    ['영어로 대답해줘', 'en'],
-    ['앞으로 영어로만 답해', 'en'],
-    ['switch to English please', 'en'],
-    ['Can you answer in English?', 'en'],
-    ['한국어로 답해줘', 'ko'],
+    ['Please reply in English from now on.', 'en', true],
+    ['영어로 대답해줘', 'en', false],
+    ['앞으로 영어로만 답해', 'en', true],
+    ['switch to English please', 'en', false],
+    ['Can you answer in English?', 'en', false],
+    ['한국어로 답해줘', 'ko', false],
     // qa2: clear asks the first matcher missed
-    ['From now on, speak English.', 'en'],
-    ["Let's switch back to Korean.", 'ko'],
-    ['영어로 대화하자', 'en'],
-    // T-1644 decision example
-    ['영어로 설명해줘', 'en'],
-    ['한국어로 해줘', 'ko'],
-  ])('a chat-language ask switches: %s', (text, lang) => {
+    ['From now on, speak English.', 'en', true],
+    ["Let's switch back to Korean.", 'ko', false],
+    ['영어로 대화하자', 'en', false],
+    // T-1644 / T-1656 decision examples
+    ['영어로 설명해줘', 'en', false],
+    ['answer in English', 'en', false],
+    ['계속 영어로 답해줘', 'en', true],
+    ['reply in English going forward', 'en', true],
+    ['한국어로 해줘', 'ko', false],
+  ])('a chat-language ask switches: %s', (text, lang, lasting) => {
     const sb = sandbox(lang === 'en' ? 'ko' : 'en')
     prompt(sb, text)
-    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe(lang)
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    expect(fs.readFileSync(path.join(dir, lasting ? 's1' : 's1.reply'), 'utf8').trim()).toBe(lang)
+    expect(fs.existsSync(path.join(dir, lasting ? 's1.reply' : 's1'))).toBe(false)
     write(sb, [userPrompt(text), aText(lang === 'en' ? KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.' : ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO.replace('--lang ko', `--lang ${lang}`) + '\n' + NOTICE(lang))
   })
