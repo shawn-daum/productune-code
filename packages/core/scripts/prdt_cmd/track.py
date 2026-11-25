@@ -886,7 +886,7 @@ TRACK_RELEVANT_ALIASES = (
     # T-1584 "cli": a test reached only through the wrapper runs when it runs a command the change reaches
     # (see _track_cli_reach); "reads": names that make a test read the body's whole text — it always runs
     {"glob": "packages/core/scripts/prdt_cli.py", "names": ("'scripts', 'prdt'", '"scripts", "prdt"', "scripts/prdt'"), "tests": (),
-     "cli": True, "reads": ("prdtSource",)},
+     "cli": True, "reads": ("prdtSource",), "wrapper": "packages/core/scripts/prdt"},
     # T-1585: the body's per-command parts run through the same wrapper, in the body's namespace — a test that
     # execs the wrapper or loads the body in-process may reach any of them (file-level: no command attribution)
     {"glob": "packages/core/scripts/prdt_cmd/*.py",
@@ -908,9 +908,10 @@ TRACK_READ_DIRS = (
 )
 
 
-def _track_names_of(path):
+def _track_names_of(path, aliases=True):
     """Strings a test text may use to NAME a changed file: its basename, its repo path, and the
-    last two path.join pieces quoted (`'scripts', 'prdt'` — extension optional on the last)."""
+    last two path.join pieces quoted (`'scripts', 'prdt'` — extension optional on the last); with
+    `aliases`, the declared alias names of its glob too."""
     parts = path.split("/")
     base = parts[-1]
     stem = base.rsplit(".", 1)[0] if "." in base else base
@@ -919,7 +920,7 @@ def _track_names_of(path):
         for last in {base, stem}:
             names.add(f"'{parts[-2]}', '{last}'")
             names.add(f'"{parts[-2]}", "{last}"')
-    for al in TRACK_RELEVANT_ALIASES:
+    for al in TRACK_RELEVANT_ALIASES if aliases else ():
         if fnmatch.fnmatchcase(path, al["glob"]):
             names.update(al["names"])
     return names
@@ -939,6 +940,110 @@ def _track_stem_re(path):
     if len(stem) < 5 or not re.search(r"[A-Za-z0-9][_-][A-Za-z0-9]|[a-z][A-Z]", stem):
         return None
     return re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+
+
+# Load closure (T-1641). A script a test runs may load the changed file itself: `prdt_cli.py` and half the hooks
+# import prdt_lanes.py / prdt_safe_fs.py, so a test that runs the CLI or such a hook never names the changed file.
+# Within TRACK_LOAD_TREES, a script LOADS a target when it imports it (`import m` · `from m import`), loads a .py
+# by path in-process (SourceFileLoader / spec_from_file_location on a line naming its basename or quoted module
+# name), executes a CLI part
+# (`_cli_part("m")`), or RUNS the CLI wrapper (`…/prdt`, `"bin", "prdt"`). The closure follows those edges
+# transitively; a mere mention (a copy list, a comment, a roster) is no edge. A test naming any script in the
+# closure counts as naming the changed file. For the CLI body (command-scoped, T-1584) a script that loads the
+# body in-process is a direct reader (its test always runs); one reached only through the wrapper runs commands,
+# so its test is kept the way a wrapper test is (_track_cli_keeps). Comment lines never make an edge.
+TRACK_LOAD_TREES = ("packages/core/scripts/",)
+TRACK_LOADER_CALLS = re.compile(r"SourceFileLoader|spec_from_file_location|runpy\.run_path")
+
+
+def _track_load_files(wt):
+    """{repo path: text with comment lines dropped} for every file under TRACK_LOAD_TREES."""
+    out = {}
+    for tree in TRACK_LOAD_TREES:
+        top = Path(wt) / tree
+        if not top.is_dir():
+            continue
+        for d, dirs, files in os.walk(str(top)):
+            dirs[:] = [x for x in dirs if x not in ("node_modules", "__pycache__", ".git")]
+            for f in files:
+                fp = Path(d) / f
+                try:
+                    raw = fp.read_bytes()
+                except OSError:
+                    continue
+                if b"\0" in raw[:4096]:
+                    continue
+                text = raw.decode("utf-8", errors="replace")
+                keep = [ln for ln in text.splitlines() if not ln.lstrip().startswith(("#", "//"))]
+                out[fp.relative_to(wt).as_posix()] = "\n".join(keep)
+    return out
+
+
+def _track_loads(text, target, wrapper=None):
+    """How `text` (a script, comments dropped) loads `target`: "load" (in-process), "run" (runs the CLI
+    wrapper), or None."""
+    base = target.rsplit("/", 1)[-1]
+    if target == wrapper:
+        q = re.escape(base)
+        hit = re.search(r"/" + q + r"(?![\w.-])", text) or re.search(r"""["']bin["']\s*,\s*["']""" + q + r"""["']""", text)
+        return "run" if hit else None
+    if not base.endswith(".py"):
+        return None
+    stem = re.escape(base[:-3])
+    if re.search(r"(?m)^\s*(?:from\s+" + stem + r"\s+import\b|import\s+(?:[\w.]+\s*,\s*)*" + stem + r"\b)", text) \
+            or re.search(r"""\b_cli_part\(\s*["']""" + stem + r"""["']""", text):
+        return "load"
+    own = re.compile(r"(?<![\w.-])" + re.escape(base) + r"(?![\w-])|[\"']" + stem + r"[\"']")
+    if any(TRACK_LOADER_CALLS.search(ln) and own.search(ln) for ln in text.splitlines()):
+        return "load"
+    return None
+
+
+def _track_load_closure(files, c, wrapper=None):
+    """{script: "direct" | "run"} — every script in the load closure of changed file `c` (itself excluded).
+    "direct" = loads `c`'s code in-process along every edge; "run" = reached through the CLI wrapper. A script
+    reached both ways is "direct"."""
+    if c not in files:
+        return {}
+    kind, todo = {c: "direct"}, [c]
+    while todo:
+        t = todo.pop(0)
+        for s, text in files.items():
+            if s == c or s == t:
+                continue
+            how = _track_loads(text, t, wrapper)
+            if how is None:
+                continue
+            k = "run" if (how == "run" or s == wrapper or kind[t] == "run") else "direct"
+            if kind.get(s) == "direct" or kind.get(s) == k:
+                continue
+            kind[s] = k
+            todo.append(s)
+    del kind[c]
+    return kind
+
+
+def _track_loader_names(path):
+    """The naming strings of a loader script: its own names (_track_names_of without alias names — a part's
+    alias names are the wrapper's, which the wrapper node carries) minus a bare extensionless basename (`prdt`
+    would match every test), plus its compound stem."""
+    base = path.rsplit("/", 1)[-1]
+    ns = {n for n in _track_names_of(path, aliases=False) if not (n == base and "." not in base)}
+    return ns, _track_stem_re(path)
+
+
+# CLI run record (T-1641). A test may run a command only through a hook or a GUI IPC path that runs the CLI:
+# nothing in its text names the CLI, and its reads in the vitest worker never touch the body. The test-read map
+# records the commands every CLI run below the test ran (kind "c", T-1584), so a change the CLI runs selects
+# the tests recorded running a reached command: every recorded command when the change is not attributable (the
+# body's own shared code, a part, a module the body loads), else a reached one or "*". Only ADDS — a record
+# older than the test text still adds; skipping stays with _track_cli_keeps.
+def _track_cmd_hit(entry, reach):
+    """`reach` = None (every command) or the reached command names; the test's record of commands ran one."""
+    c = entry.get("c") if entry else None
+    if not c:
+        return False
+    return reach is None or "*" in c or bool(set(c) & set(reach))
 
 
 # Command-scoped selection (T-1584). Most tests exec the CLI through `scripts/prdt`, so naming the
@@ -1498,6 +1603,18 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
     cli = {c: (al, _track_cli_scope(wt, base_sha, c)) for c in changed for al in TRACK_RELEVANT_ALIASES
            if al.get("cli") and fnmatch.fnmatchcase(c, al["glob"])}
     tot["cli_skipped"] = 0
+    # T-1641: the scripts that load each changed file (load closure), and the commands a change the CLI runs reaches
+    wrapper = next((al.get("wrapper") for al in TRACK_RELEVANT_ALIASES if al.get("cli")), None)
+    lfiles = _track_load_files(wt) if any(c.startswith(TRACK_LOAD_TREES) for c in changed) else {}
+    closure = {c: _track_load_closure(lfiles, c, wrapper) for c in changed}
+    lnames = {c: [(*_track_loader_names(s), k) for s, k in sorted(cl.items())] for c, cl in closure.items()}
+    cli_globs = [al["glob"] for al in TRACK_RELEVANT_ALIASES if al.get("cli")]
+    reach = {}
+    for c in changed:
+        if c in cli:
+            reach[c] = cli[c][1][0]
+        elif any(fnmatch.fnmatchcase(s, g) for s in closure[c] for g in cli_globs):
+            reach[c] = None
     for c, (_al, sc) in cli.items():
         print(msg(load_messages(), "track.relevant.reach", path=c, what=msg(load_messages(), "track.relevant.reach_all") if sc[0] is None else
                   msg(load_messages(), "track.relevant.reach_cmds", cmds=", ".join(sorted(sc[0])) or msg(load_messages(), "track.none"))), flush=True)
@@ -1526,9 +1643,11 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
                 continue
             text = raw.decode("utf-8", errors="replace")
             for c, ns in names.items():
-                if not (any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text))):
+                named = any(n in text for n in ns) or (stems[c] is not None and stems[c].search(text) is not None)
+                via = {k for lns, lst, k in lnames[c] if any(n in text for n in lns) or (lst is not None and lst.search(text))}
+                if not named and not via:
                     continue
-                if c in cli and not _track_cli_direct(c, cli[c][0], ns, stems[c], text) \
+                if c in cli and not (named and _track_cli_direct(c, cli[c][0], ns, stems[c], text)) and "direct" not in via \
                         and not _track_cli_keeps(text, cli[c][1], ran_of(t, raw)):
                     skipped.add(t)
                     continue
@@ -1563,6 +1682,7 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
                 if len(kept) < len(hits):
                     skipped.add(t)
                 hits = kept
+            hits += [c for c in changed if c in reach and c not in hits and _track_cmd_hit(entry, reach[c])]
             if hits:
                 traced.add(t)
                 named_any.update(hits)
