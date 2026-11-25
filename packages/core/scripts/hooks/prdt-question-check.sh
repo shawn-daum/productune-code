@@ -15,6 +15,10 @@
 # transcript), recorded in $PRDT_HOME/run/question-check/turns/<session>.json.
 # Stop stays the last resort: it judges the FINAL reply as before and blocks only
 # when that reply still breaks a check — a reply that complies is never blocked.
+# T-1647: the draft check sees only what the PO pipes. PostToolUse records the drafted
+# lines per turn (run/question-check/drafts/<session>.json); a Stop that blocks anyway
+# adds one `[prdt draft partial]` line naming what the draft check never saw (no draft
+# this turn, or the reply's unseen lines and asks). Never printed without a block.
 #
 # WHY. PO habit says an ask whose answer outlives the turn becomes a `type:
 # decision` ticket the moment it is raised, but nothing noticed when a PO asked
@@ -326,6 +330,21 @@ DRAFT_GROUPS_NOTICE = (
     "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
 )
 DECISIONS_FIND_TIMEOUT_S = 3
+# T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
+# to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while
+# the sent reply asked 11~13 decisions), so the draft notices above judged a different
+# text. PostToolUse records the drafted lines per turn; when Stop blocks anyway, one line
+# names the gap. Printed only beside a Stop block, never alone (a reply that complies is
+# never blocked). Placeholder wording (English), for a later Designer inject-edit.
+# %s = the turn's state ("no draft was checked this turn").
+DRAFT_NONE_NOTICE = "[prdt draft partial] %s; the checks above judged the sent reply only."
+# %d = draft lines seen, %d = reply lines; %s = reply lines not in the draft; %s = the asks among them.
+DRAFT_PARTIAL_NOTICE = ("[prdt draft partial] the draft check saw %d of %d reply lines; not in it: lines %s%s. "
+                        "Pipe the whole reply to `prdt wordlist check -`, not a summary.")
+DRAFT_PARTIAL_ASKS = " (asks: lines %s)"
+# a draft with fewer than 1/DRAFT_PARTIAL_RATIO of the reply's lines is partial even with no ask missing
+DRAFT_PARTIAL_RATIO = 2
+DRAFT_LINES_MAX = 400
 
 # What counts as a citable record id, and where its files live (T-996 = C:
 # decisions later get their own `D-NNN` records — add "D" and its dir here).
@@ -1583,6 +1602,96 @@ def unreported(ev, keys):
     return new
 
 
+def _norm_line(ln):
+    return " ".join(ln.split())
+
+
+def _line_hash(ln):
+    return hashlib.sha256(_norm_line(ln).encode("utf-8")).hexdigest()[:12]
+
+
+def turn_keys(ev):
+    """T-1647: every key this turn may be filed under — `prompt_id` and the transcript's last
+    prompt record — so a draft recorded on PostToolUse is found at Stop whichever one each
+    event carries."""
+    keys = []
+    pid = ev.get("prompt_id")
+    if isinstance(pid, str) and pid:
+        keys.append("p:" + pid)
+    t = turn_key({k: v for k, v in ev.items() if k != "prompt_id"})
+    if t:
+        keys.append(t)
+    return keys
+
+
+def _drafts_path(ev):
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(ev.get("session_id") or "nosession"))[:80]
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    d = os.path.join(home, "run", "question-check", "drafts")
+    return d, os.path.join(d, sid + ".json")
+
+
+def _read_drafts(ev, keys):
+    """The drafted line hashes recorded this turn, or None when no draft was recorded."""
+    _d, p = _drafts_path(ev)
+    try:
+        with open(p, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(st, dict) and isinstance(st.get("turns"), list) and set(st["turns"]) & set(keys)):
+        return None
+    seen = st.get("lines")
+    return [h for h in seen if isinstance(h, str)] if isinstance(seen, list) else None
+
+
+def record_draft(ev, draft):
+    """T-1647: add the draft's non-blank line hashes to this turn's record (all drafts of a
+    turn together). Never raises."""
+    keys = turn_keys(ev)
+    if not keys:
+        return
+    seen = _read_drafts(ev, keys) or []
+    new = [_line_hash(ln) for ln in draft.split("\n") if ln.strip()]
+    merged = list(dict.fromkeys(seen + new))[:DRAFT_LINES_MAX]
+    d, p = _drafts_path(ev)
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = "%s.tmp%d" % (p, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"turns": keys, "lines": merged}, f)
+        os.replace(tmp, p)
+        prune_turn_files(d)
+    except OSError:
+        pass
+
+
+def partial_draft_notice(ev, reply):
+    """T-1647: the line naming what the draft check did not see of the sent `reply`, or None.
+    A hit: no draft recorded this turn; or a reply ask line (a decision unit or an ask
+    sentence) absent from every draft; or a draft under 1/DRAFT_PARTIAL_RATIO of the reply's
+    non-blank lines. Turn unknown → None (nothing to compare)."""
+    keys = turn_keys(ev)
+    if not keys:
+        return None
+    seen = _read_drafts(ev, keys)
+    if seen is None:
+        return DRAFT_NONE_NOTICE % "no draft was checked this turn"
+    lines = reply.split("\n")
+    body = [(i + 1, ln) for i, ln in enumerate(lines) if ln.strip()]
+    seen_set = set(seen)
+    missing = [n for n, ln in body if _line_hash(ln) not in seen_set]
+    if not missing:
+        return None
+    asks = set(decision_units(lines)) | {i + 1 for i, _r, t in visible_lines(lines) if ASK_SENTENCE_RE.search(t)}
+    ask_missing = sorted(set(missing) & asks)
+    shown = len(body) - len(missing)
+    if not ask_missing and shown * DRAFT_PARTIAL_RATIO >= len(body):
+        return None
+    return DRAFT_PARTIAL_NOTICE % (shown, len(body), _shown_lines(missing),
+                                   DRAFT_PARTIAL_ASKS % _shown_lines(ask_missing) if ask_missing else "")
+
+
 def post_tool_main(ev, root):
     """T-1389: the checks on the draft a `prdt wordlist check -` call read,
     reported once per finding per turn as PostToolUse additionalContext."""
@@ -1592,6 +1701,7 @@ def post_tool_main(ev, root):
     draft = wordlist_draft(ti.get("command") if isinstance(ti, dict) else None)
     if not draft:
         return
+    record_draft(ev, draft)  # T-1647: Stop compares the sent reply with what was checked
     turn_start, _ = scan_transcript(ev.get("transcript_path"))
     if turn_start is None:
         return
@@ -1644,6 +1754,9 @@ def main():
             judge_log("k2=%s %s" % (K2_MODE, k[3:]))
     reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
     if reasons:
+        partial = partial_draft_notice(ev, reply)  # T-1647: only beside a block
+        if partial:
+            reasons.append(partial)
         block("\n\n".join(reasons) + "\n" + SENT_TAIL % lang_clause())
 
 
