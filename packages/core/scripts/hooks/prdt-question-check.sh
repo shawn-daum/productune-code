@@ -1163,13 +1163,46 @@ def _item_head(lines, i):
     return k
 
 
+def _decision_marked(text):
+    """A line that carries its own pick: an option letter, a recommendation or a question form."""
+    return bool(OPTION_REF_RE.search(text) or "추천" in text or QUESTION_FORM_RE.search(text))
+
+
+def confirm_body_parts(lines):
+    """T-1431 (qa2 tobe_c3_0): 0-based lines that are parts of ONE body to confirm — when the
+    reply carries per-group numbers (`1.` / `**1. …**` heads, `1-1` · `1-2` · `2-1` lines), each
+    numbered line or group head with no pick of its own (no option letter, recommendation or
+    question form) and no option lines under it. One body = one decision; empty otherwise."""
+    rows = body_lines(lines)
+    if not numbered_shape(rows):
+        return set()
+    out = set()
+    for k, (i, raw, ln) in enumerate(rows):
+        if not (NUMBERED_LINE_RE.match(raw) or GROUP_HEAD_RE.match(raw)):
+            continue
+        if OPTION_LINE_RE.match(raw) or _decision_marked(ln):
+            continue
+        nxt = next((r for _j, r, _t in rows[k + 1:] if r.strip()), "")
+        if OPTION_LINE_RE.match(nxt) and not HEADING_RE.match(nxt):
+            continue
+        out.add(i)
+    # group heads alone (every numbered line under them carries options) are not a body
+    if not any(GL_RE.match(raw.strip().lstrip("*")) for i, raw, _t in rows if i in out):
+        return set()
+    return out
+
+
 def ask_units(lines, asks):
     """T-1431: {unit key: first 1-based line} of the judged asks — an option line counts
     with its item line (one option set = one decision), a contiguous table = one unit,
-    any other ask line = its own unit."""
+    the parts of one per-group-numbered body to confirm = one unit, any other ask line =
+    its own unit."""
     units = {}
+    body = confirm_body_parts(lines)
     for i, _kind, _ref in asks:
-        if TABLE_ROW_RE.match(lines[i]):
+        if i in body:
+            key = ("body",)
+        elif TABLE_ROW_RE.match(lines[i]):
             k = i
             while k > 0 and TABLE_ROW_RE.match(lines[k - 1]):
                 k -= 1
@@ -1196,7 +1229,8 @@ def decision_units(lines):
     """T-1431, no model: 1-based lines that each open one decision put to the user —
     the `A` line of an option set (outside tables and headings), or a numbered line
     (`3.` · `1-2`) carrying an option letter, a recommendation or a question form.
-    The larger of the two counts is returned (an item and its options are one)."""
+    The larger of the two counts is returned (an item and its options are one); the parts
+    of one per-group-numbered body to confirm add one decision to the numbered count."""
     vis = visible_lines(lines)
     opt_a, numbered = [], []
     for i, raw, ln in vis:
@@ -1206,8 +1240,11 @@ def decision_units(lines):
         if m and m.group(1) == "A":
             opt_a.append(i + 1)
         elif NUMBERED_LINE_RE.match(raw):
-            if OPTION_REF_RE.search(ln) or "추천" in ln or QUESTION_FORM_RE.search(ln):
+            if _decision_marked(ln):
                 numbered.append(i + 1)
+    body = confirm_body_parts(lines)
+    if body:
+        numbered = sorted(numbered + [min(body) + 1])
     return opt_a if len(numbered) <= len(opt_a) else numbered
 
 

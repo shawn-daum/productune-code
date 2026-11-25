@@ -1764,6 +1764,47 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(post(proj, root, ['## 한 일', '훅을 고쳤어요.', '## 남은 일', '문서를 맞춰요.', '결과 확인해 주세요.'].join('\n'), envOf([]), 'p3')).toBe('')
     })
 
+    // QA d-v117-t1431-qa2 tobe_c3_0: a per-group-numbered body + one confirm ask; the judge named the
+    // 7 body lines (11 ~ 17, `asks=7 decisions=1`) and the draft got a batch-ask notice — the PO then
+    // stripped the numbers the per-group rule asks for. One body to confirm = one decision.
+    const QA2_C3_0 = ['v1.0 릴리스 노트 초안을 확인용 티켓 T-002(사용자 확인을 기다리는 결정 건)에 넣었어요.', '',
+      '초안:', '## v1.0 · 첫 출시 (출시 날짜)', '### Added', '- 앱을 열면 바로 메모를 쓸 수 있는 한 화면 메모 작성 · 저장.',
+      '- 쓴 메모를 모아 보는 목록, 목록에서 메모 열기.', '- 화면 밝기 테마가 폰의 밝은/어두운 설정을 그대로 따름.', '',
+      '확인 묶음:', '1. 항목 (3줄)', '   1-1. 메모 작성 · 저장', '   1-2. 목록 · 열기', '   1-3. 테마가 폰 설정을 따름 (T-001 에서 정하신 내용)',
+      '2. 머리줄', '   2-1. 제목 「첫 출시」', '   2-2. 날짜는 출시 당일에 채움', '',
+      '"1 OK, 2-1 수정: …" 처럼 묶음 번호로 답해 주시면 반영할게요.'].join('\n')
+    const BODY_ASKS = [11, 12, 13, 14, 15, 16, 17]
+    const BOLD_HEADS = QA2_C3_0.replace('1. 항목 (3줄)', '**1. 항목 (3줄)**').replace('2. 머리줄', '**2. 머리줄**')
+
+    test('(3) qa2 tobe_c3_0 — the judge naming the 7 numbered body lines → one decision: no batch-ask, draft or Stop', () => {
+      // T-001 closed before the turn is cited, so the judge is consulted on both paths (as in the run)
+      const store = { 'T-002': DEC(), 'T-001': DEC('done') }
+      for (const reply of [QA2_C3_0, BOLD_HEADS]) {
+        const { root, proj } = makeProject(store)
+        const ePost = envOf(BODY_ASKS)
+        expect(post(proj, root, reply, ePost)).not.toContain(BATCH)
+        expect(calls(ePost)).toBe(1)
+        const eStop = envOf([...BODY_ASKS, 19])
+        expect(reasonOf(stop(store, reply, {}, {}, eStop).out)).not.toContain(BATCH)
+        expect(calls(eStop)).toBe(1)
+      }
+    })
+
+    test('(3) qa2 tobe_c3_0 — the body counts as exactly one decision in the no-model count (2 asks + the body = 3)', () => {
+      const reply = QA2_C3_0 + '\n\n3. 출시 날짜는 A(금요일) 로 할까요?\n4. 저장소 반영은 추천대로 출시 날에 할까요?'
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, reply, { ...envOf([]), QC_FAKE_MODE: 'error' })
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 decisions asked at once (lines 11, 21, 22)')
+    })
+
+    test('a per-group body whose numbered lines each carry options or a question is still many decisions', () => {
+      const asks = R2_2.split('\n').flatMap((l, k) => (/^(\*\*\d\.|\d-\d\.)/.test(l) ? [k + 1] : []))
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_2, {}, {}, envOf([...asks, ...R2_2_ASKS])).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toMatch(/1[0-3] decisions asked at once/)
+    })
+
     test('Stop never prints the draft notices', () => {
       const { root, proj } = makeProject({})
       decisionWithBody(proj, 'T-002', GROUPED)
