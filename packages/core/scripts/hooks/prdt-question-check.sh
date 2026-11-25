@@ -326,19 +326,23 @@ DRAFT_MANY_NOTICE = (
     "[prdt draft shape] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
     "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
 )
-# %d = group count; %s = where the body sits ("the draft" or a ticket id).
-DRAFT_GROUPS_NOTICE = (
-    "[prdt draft shape] body to confirm: %d groups with no per-group numbers (%s). "
-    "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
+# T-1431 dev4: the two body-to-confirm lines (body_findings), draft and Stop alike, each only on a hit.
+# First %s = BODY_MOMENT[draft]: the tag names the act it lands on (the draft, or the reply already sent).
+# Wording: T-1431 inject-edit (Designer, 2026-11-26).
+BODY_MOMENT = {True: "draft", False: "sent reply"}
+# %s = moment; %s = "T-002's"; %d = group count.
+BODY_GROUPS_NOTICE = (
+    "[prdt %s] body to confirm under %s `### 본문`: %d groups unnumbered. "
+    "Number them there: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
 )
 # T-1431 dev4 (QA qa4 c3_0 · c3_2, qa5 c3_0 · c3_1 · c3_2): a body to confirm that is not under any
 # cited open decision's `### 본문` — the ticket holds a file link, a pointer sentence or options only,
 # or no decision is cited at all. Printed only on a hit, on the draft (DRAFT_TAIL) and at Stop
 # (SENT_TAIL); the per-group-number line above also runs at Stop once the body is placed.
-# %s = "T-002's" or "a new `type: decision` ticket's". Wording: draft, for the designer's inject-edit.
+# %s = moment; %s = "T-002's" or "a new `type: decision` ticket's".
 BODY_PLACE_NOTICE = (
-    "[prdt draft shape] body to confirm is not under %s `### 본문`. "
-    "Put it there, each group `**1. heading**`, its lines `1-1.` `1-2.`; the reply cites the ticket + group numbers."
+    "[prdt %s] body to confirm is not under %s `### 본문`. "
+    "Write it there, not a link: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
 )
 DECISIONS_FIND_TIMEOUT_S = 3
 # T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
@@ -1538,7 +1542,7 @@ def body_list_lines(text_lines):
     return out
 
 
-def body_findings(lines, reply, tickets, unknown, paths, found_keys):
+def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False):
     """T-1431: [(key, reason)] for a body to confirm (draft and Stop alike), each only on a hit:
     `body:place` — the reply asks to confirm a body and no cited open decision holds it under
     `### 본문` (2+ list lines): a decision is cited (its section a link, a pointer, absent), or none
@@ -1558,15 +1562,15 @@ def body_findings(lines, reply, tickets, unknown, paths, found_keys):
         for k, b in placed:
             g = body_groups(b)
             if g >= 2:
-                return [("body:groups", DRAFT_GROUPS_NOTICE % (g, k))]
+                return [("body:groups", BODY_GROUPS_NOTICE % (BODY_MOMENT[draft], k + "'s", g))]
         return []
     if not open_dec and any(GL_RE.search(t) for _i, _r, t in body_lines(lines)):
         return []   # per-group numbers already, no decision cited: the question check's (T-1495)
     shown = body_list_lines(lines) >= 2 or bool(MD_FILE_RE.search(reply))
     if open_dec and (shown or any(secs.values())):
-        return [("body:place", BODY_PLACE_NOTICE % (open_dec[0] + "'s"))]
+        return [("body:place", BODY_PLACE_NOTICE % (BODY_MOMENT[draft], open_dec[0] + "'s"))]
     if not open_dec and body_groups(lines) >= 2:
-        return [("body:place", BODY_PLACE_NOTICE % "a new `type: decision` ticket's")]
+        return [("body:place", BODY_PLACE_NOTICE % (BODY_MOMENT[draft], "a new `type: decision` ticket's"))]
     return []
 
 
@@ -1597,7 +1601,7 @@ def findings(root, reply, turn_start, draft=False):
         out.append(("question", question))
     if draft:
         out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
-    out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out})  # T-1431 dev4
+    out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
 
