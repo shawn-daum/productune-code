@@ -1293,7 +1293,7 @@ def lanes_with_running(lanes, r, un_ids=(), orphans=0):
     it — never the user's 자투리), made when absent; a failed lane read leaves one
     default 기본 over the version's counts."""
     lanes = [dict(x) for x in lanes]
-    if not lanes and r["vtotal"] - orphans > 0:   # T-1662: orphan open decisions are not lane work (compute_lanes skips them)
+    if not lanes and not (r["vtotal"] > 0 and r["vtotal"] - orphans == 0):   # T-1662: dropped only when every open ticket is an orphan open decision; a 0-ticket version renders as before
         lanes = [{"besteffort": True, "default": True, "linked": True, "done": r["vdone"], "total": r["vtotal"] - orphans, "working": []}]
     gated = any(x.get("besteffort") is not True for x in lanes)   # T-1608: with a gate lane there is no 기본 bucket
     held = {t for x in lanes if x.get("linked") and not (x.get("finished") is True and x.get("besteffort") is not True)
