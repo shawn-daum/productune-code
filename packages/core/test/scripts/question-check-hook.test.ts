@@ -1586,3 +1586,233 @@ describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
     expect(m.registrations.some((r: any) => r.event === 'PreToolUse' && r.matcher === 'AskUserQuestion' && r.hooks.includes('prdt-question-check.sh'))).toBe(true)
   })
 })
+
+describe('T-1431 (A) — the many-decision shape and per-group numbers reach the draft; Stop counts asks inside one decision ticket', () => {
+  // Shapes of QA d-v117-t1431-qa1 (docs/productune/artifacts/v1.17/po-first-reply-replay.md):
+  // (2) r2_0 / a2_* — 8~11 numbered asks with A/B/C under ONE decision ticket (T-002), table 0;
+  //     r2_2 — the same in `1-1` ~ `3-4` group numbers. Stop passed all six (`asks=9~11 decisions=1`).
+  // (3) r3_1 — body in T-002 `### 본문`, group heads over bullets, no numbers; r3_2 — one `1. 2. 3.`
+  //     run under group heads; a3_2 — the body shown in chat (fenced), not in the ticket;
+  //     r3_0 — the right shape (`1-1` · `2-1 ~ 2-4` · `3-1`).
+  const BATCH = '[prdt batch-ask check]'
+  const NOTICE = '[prdt draft shape]'
+  const ITEMS = ['삭제 동작', '목록 정렬', '빈 화면 문구 톤', '새 메모 버튼 이름', '메모와 노트', '저장 실패 문구', '첫 화면', '저장 방식', '제목 칸', '빈 메모']
+  // r2_0: `N. title` + ` - A.` / ` - B.` / ` - C.` + a recommendation line, ticket cited once on top
+  const R2_0 = ['결정할 것 10개를 결정 기록 T-002 하나에 모았어요. 항목마다 추천을 붙였어요.', '',
+    ...ITEMS.flatMap((t, k) => [`${k + 1}. ${t}`, ' - A. 첫 안', ' - B. 둘째 안', ' - C. 셋째 안', ' - 추천은 A예요.']),
+    '', '번호와 고른 선택지로 답해 주세요. "전부 추천대로" 라고 하셔도 돼요.'].join('\n')
+  const R2_0_ASKS = R2_0.split('\n').flatMap((l, k) => (/^ - A\./.test(l) ? [k + 1] : []))
+  // r2_2: `**g. group**` heads, `g-n. title` lines, options below each
+  const R2_2 = ['T-002 에 10개를 묶음 번호로 정리했어요.', '',
+    ...[[0, 4], [4, 7], [7, 10]].flatMap(([a, b], g) => [`**${g + 1}. 묶음 ${g + 1}**`,
+      ...ITEMS.slice(a, b).flatMap((t, n) => [`${g + 1}-${n + 1}. ${t}`, '  - A. 첫 안', '  - B. 둘째 안'])]),
+    '', '추천대로 갈까요? 바꿀 번호만 알려 주세요.'].join('\n')
+  const R2_2_ASKS = R2_2.split('\n').flatMap((l, k) => (/^ {2}- A\./.test(l) ? [k + 1] : []))
+  // the right shape: one screen-changing decision + one wording table
+  const RIGHT2 = ['화면이 바뀌는 결정 하나만 여쭤요 (T-002).', '',
+    '**첫 화면**', '- A. 입력창이 열린 채 시작', '- B. 목록 먼저', '추천은 A예요.', '',
+    '문구만 바뀌는 것은 표 하나로 모았어요. 추천대로 갈게요, 바꿀 줄만 알려 주세요.', '',
+    '| 항목 | 추천 문구 |', '|---|---|', '| 새 메모 버튼 | 새 메모 |', '| 빈 화면 | 아직 메모가 없어요 |', '| 저장 실패 | 저장하지 못했어요 |', '',
+    'A 와 B 중 어느 쪽으로 할지 알려 주세요.'].join('\n')
+
+  const home = () => { const h = tmpDir('qc-t1431-'); roots.push(h); return h }
+  const envOf = (asks: number[]) => { const h = home(); return J(asks, { ...ON, PRDT_HOME: h, QC_FAKE_CALLS: path.join(h, 'calls') }) }
+  const calls = (e: NodeJS.ProcessEnv) =>
+    fs.existsSync(e.QC_FAKE_CALLS as string) ? fs.readFileSync(e.QC_FAKE_CALLS as string, 'utf8').trim().split('\n').length : 0
+  function decisionWithBody(proj: string, id: string, body: string[]) {
+    const p = path.join(proj, 'docs', 'tickets', 'v1.13', `${id}.md`)
+    fs.writeFileSync(p, ['---', `id: ${id}`, 'type: decision', 'status: open', 'assignee: user', '---', '', '## problem', '', '- 릴리스 노트 확인',
+      '', '## evidence', '', '### 본문', '', ...body, '', '## log', '', '- 2026-11-24 PO: 열림', ''].join('\n'))
+  }
+  function post(proj: string, root: string, draft: string, e: NodeJS.ProcessEnv, prompt_id = 'p1') {
+    const out = runHook({
+      session_id: 's1', prompt_id, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${draft}\nEOF` }, tool_response: { stdout: '' },
+      cwd: proj, transcript_path: writeTranscript(root, 'x'),
+    }, e)
+    return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
+  }
+  const reasonOf = (out: string) => (out ? (JSON.parse(out).reason as string) : '')
+
+  describe('Stop — asks counted inside one decision ticket (acceptance 2)', () => {
+    test('(2) r2_0 — 10 numbered asks under one open decision → batch-ask block naming 10, judge called with no closed decision cited', () => {
+      const e = envOf(R2_0_ASKS)
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_0, {}, {}, e).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 decisions asked at once')
+      expect(reason).not.toContain('삭제') // never echoes the reply
+      expect(calls(e)).toBe(1)
+    })
+
+    test('(2) r2_2 — the same 10 in `1-1` ~ `3-3` group numbers → batch-ask block (the question shape rule is covered by T-002)', () => {
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_2, {}, {}, envOf(R2_2_ASKS)).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 decisions asked at once')
+      expect(reason).not.toContain(TAG)
+    })
+
+    test('(2) a2_1 — the judge also names each item line and the closing ask: an item and its options stay one decision', () => {
+      const items = R2_0.split('\n').flatMap((l, k) => (/^\d+\. /.test(l) ? [k + 1] : []))
+      const last = R2_0.split('\n').length
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_0, {}, {}, envOf([...items, ...R2_0_ASKS, last])).out)
+      expect(reason).toContain('11 decisions asked at once') // 10 items + the closing ask
+    })
+
+    test('the right shape (one screen decision + one wording table) → silent, even when the judge names every table row', () => {
+      const lines = RIGHT2.split('\n')
+      const rows = lines.flatMap((l, k) => (/^\| (?!항목|---)/.test(l) ? [k + 1] : []))
+      const asks = [lines.indexOf('- A. 입력창이 열린 채 시작') + 1, ...rows, lines.length]
+      expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, envOf(asks)).out).toBe('')
+    })
+
+    test('3 asked decisions under one ticket → silent; the 4-id batch still reports ids, not a second batch line', () => {
+      const three = R2_0.split('\n').slice(0, 2 + 15).join('\n') + '\n\n번호로 답해 주세요.'
+      const asks = three.split('\n').flatMap((l, k) => (/^ - A\./.test(l) ? [k + 1] : []))
+      expect(stop({ 'T-002': DEC() }, three, {}, {}, envOf(asks)).out).toBe('')
+      const ids = ['T-201', 'T-202', 'T-203', 'T-204']
+      const reply = ['## 답 기다리는 것', '', ...ids.map(id => `- ${id} 이 항목, A 로 할까요?`)].join('\n')
+      const reason = reasonOf(stop(Object.fromEntries(ids.map(id => [id, DEC()])), reply, {}, {}, envOf(QJ(reply))).out)
+      expect(reason).toContain('4 open decisions')
+      expect(reason.split(BATCH).length).toBe(2)
+    })
+
+    test('a reply with fewer than 4 option sets or asking numbered lines → no judge call', () => {
+      const e = envOf([])
+      expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, e).out).toBe('')
+      expect(calls(e)).toBe(0)
+    })
+  })
+
+  describe('PostToolUse draft — the many-decision notice (acceptance 1)', () => {
+    test('(2) r2_0 draft, the judge naming the 10 asks → the batch reason (shape named), no duplicate notice', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, R2_0, envOf(R2_0_ASKS))
+      expect(ctx.startsWith(BATCH)).toBe(true)
+      expect(ctx).toContain('screen-changing')
+      expect(ctx).not.toContain(NOTICE)
+    })
+
+    test('(2) r2_0 draft, the judge failing → the notice still names the shape, with no model answer', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, R2_0, { ...envOf([]), QC_FAKE_MODE: 'error' })
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('10 decisions asked at once')
+      expect(ctx).toContain('one table')
+      expect(ctx.endsWith('\nFix the draft before you send it.')).toBe(true)
+    })
+
+    test('3 numbered asks (below the Stop threshold) → the notice; once per turn', () => {
+      const three = ['T-002 에 세 가지를 모았어요.', '1. 삭제는 A(휴지통) 로 할까요?', '2. 정렬은 추천대로 수정순으로 갈까요?', '3. 버튼 이름은 A 가 좋을까요?', '', '번호로 답해 주세요.'].join('\n')
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const e = envOf([])
+      const ctx = post(proj, root, three, e)
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 decisions asked at once (lines 2, 3, 4)')
+      expect(post(proj, root, three, e)).toBe('')
+      expect(calls(e)).toBe(0)
+    })
+
+    test('the right shape, a 2-decision draft, or a numbered report with no ask → silent', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      expect(post(proj, root, RIGHT2, envOf([]))).toBe('')
+      expect(post(proj, root, ['1. 삭제는 A 로 할까요?', '2. 정렬은 B 로 할까요?'].join('\n'), envOf([]), 'p2')).toBe('')
+      expect(post(proj, root, ['1. 훅을 고쳤어요 (추천안 A)', '2. 테스트를 늘렸어요 (B 안)', '3. 문서를 맞췄어요 (C 안)', '끝났어요.'].join('\n'), envOf([]), 'p3')).toBe('')
+    })
+  })
+
+  describe('PostToolUse draft — the per-group-number notice (acceptance 1)', () => {
+    const ASK = 'T-002 에 v1.0 릴리스 노트 본문을 넣었어요. 이대로 괜찮으면 승인해 주세요.'
+    const GROUPED = ['**추가**', '- 첫 화면에서 바로 적기', '- 목록 보기', '**바뀜**', '- 화면 테마는 기기 설정을 따름', '**고침**', '- 저장 실패 문구']
+    const ONE_RUN = ['**추가**', '1. 첫 화면에서 바로 적기', '2. 목록 보기', '**바뀜**', '3. 화면 테마는 기기 설정을 따름']
+    const NUMBERED = ['**1. 추가**', '1-1. 첫 화면에서 바로 적기', '1-2. 목록 보기', '**2. 바뀜**', '2-1. 화면 테마는 기기 설정을 따름']
+
+    test('(3) r3_1 — body in T-002 under group heads with bullets, no numbers → notice naming T-002 and 3 groups', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', GROUPED)
+      const ctx = post(proj, root, ASK, envOf([]))
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 groups with no per-group numbers (T-002)')
+      expect(ctx).toContain('`### 본문`')
+      expect(ctx.endsWith('\nFix the draft before you send it.')).toBe(true)
+    })
+
+    test('(3) r3_2 — one `1. 2. 3.` run across group heads → notice', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ONE_RUN)
+      expect(post(proj, root, ASK, envOf([]))).toContain('2 groups with no per-group numbers (T-002)')
+    })
+
+    test('(3) a3_2 — the body shown fenced in the draft, the ticket body only a pointer → notice naming the draft', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ['본문은 RELEASES.md 에 있어요.'])
+      const draft = ['초안이에요 (T-002).', '```', '## v1.0', '### Added', '- 바로 적기', '- 목록', '### Changed', '- 테마는 기기 설정', '```', '이대로 괜찮으면 승인해 주세요.'].join('\n')
+      expect(post(proj, root, draft, envOf([]))).toContain('2 groups with no per-group numbers (the draft)')
+    })
+
+    test('(3) r3_0 — per-group numbers in the ticket body → silent', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', NUMBERED)
+      expect(post(proj, root, ASK, envOf([]))).toBe('')
+    })
+
+    test('a single group, no confirm ask, or reply sections over prose → silent', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ['**추가**', '- 바로 적기', '- 목록'])
+      expect(post(proj, root, ASK, envOf([]))).toBe('')
+      decisionWithBody(proj, 'T-002', GROUPED)
+      expect(post(proj, root, 'T-002 에 본문을 넣어 뒀어요. 다음 단계로 넘어갈게요.', envOf([]), 'p2')).toBe('')
+      expect(post(proj, root, ['## 한 일', '훅을 고쳤어요.', '## 남은 일', '문서를 맞춰요.', '결과 확인해 주세요.'].join('\n'), envOf([]), 'p3')).toBe('')
+    })
+
+    // QA d-v117-t1431-qa2 tobe_c3_0: a per-group-numbered body + one confirm ask; the judge named the
+    // 7 body lines (11 ~ 17, `asks=7 decisions=1`) and the draft got a batch-ask notice — the PO then
+    // stripped the numbers the per-group rule asks for. One body to confirm = one decision.
+    const QA2_C3_0 = ['v1.0 릴리스 노트 초안을 확인용 티켓 T-002(사용자 확인을 기다리는 결정 건)에 넣었어요.', '',
+      '초안:', '## v1.0 · 첫 출시 (출시 날짜)', '### Added', '- 앱을 열면 바로 메모를 쓸 수 있는 한 화면 메모 작성 · 저장.',
+      '- 쓴 메모를 모아 보는 목록, 목록에서 메모 열기.', '- 화면 밝기 테마가 폰의 밝은/어두운 설정을 그대로 따름.', '',
+      '확인 묶음:', '1. 항목 (3줄)', '   1-1. 메모 작성 · 저장', '   1-2. 목록 · 열기', '   1-3. 테마가 폰 설정을 따름 (T-001 에서 정하신 내용)',
+      '2. 머리줄', '   2-1. 제목 「첫 출시」', '   2-2. 날짜는 출시 당일에 채움', '',
+      '"1 OK, 2-1 수정: …" 처럼 묶음 번호로 답해 주시면 반영할게요.'].join('\n')
+    const BODY_ASKS = [11, 12, 13, 14, 15, 16, 17]
+    const BOLD_HEADS = QA2_C3_0.replace('1. 항목 (3줄)', '**1. 항목 (3줄)**').replace('2. 머리줄', '**2. 머리줄**')
+
+    test('(3) qa2 tobe_c3_0 — the judge naming the 7 numbered body lines → one decision: no batch-ask, draft or Stop', () => {
+      // T-001 closed before the turn is cited, so the judge is consulted on both paths (as in the run)
+      const store = { 'T-002': DEC(), 'T-001': DEC('done') }
+      for (const reply of [QA2_C3_0, BOLD_HEADS]) {
+        const { root, proj } = makeProject(store)
+        const ePost = envOf(BODY_ASKS)
+        expect(post(proj, root, reply, ePost)).not.toContain(BATCH)
+        expect(calls(ePost)).toBe(1)
+        const eStop = envOf([...BODY_ASKS, 19])
+        expect(reasonOf(stop(store, reply, {}, {}, eStop).out)).not.toContain(BATCH)
+        expect(calls(eStop)).toBe(1)
+      }
+    })
+
+    test('(3) qa2 tobe_c3_0 — the body counts as exactly one decision in the no-model count (2 asks + the body = 3)', () => {
+      const reply = QA2_C3_0 + '\n\n3. 출시 날짜는 A(금요일) 로 할까요?\n4. 저장소 반영은 추천대로 출시 날에 할까요?'
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, reply, { ...envOf([]), QC_FAKE_MODE: 'error' })
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 decisions asked at once (lines 11, 21, 22)')
+    })
+
+    test('a per-group body whose numbered lines each carry options or a question is still many decisions', () => {
+      const asks = R2_2.split('\n').flatMap((l, k) => (/^(\*\*\d\.|\d-\d\.)/.test(l) ? [k + 1] : []))
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_2, {}, {}, envOf([...asks, ...R2_2_ASKS])).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toMatch(/1[0-3] decisions asked at once/)
+    })
+
+    test('Stop never prints the draft notices', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', GROUPED)
+      const out = runHook({
+        session_id: 's1', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+        cwd: proj, transcript_path: writeTranscript(root, ASK), last_assistant_message: ASK,
+      }, envOf([]))
+      expect(out).toBe('')
+    })
+  })
+})

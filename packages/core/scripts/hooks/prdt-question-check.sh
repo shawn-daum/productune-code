@@ -302,6 +302,29 @@ BATCH_ASK_REASON = (
     "[prdt batch-ask check] %s open decisions asked at once (%s). Ask the one screen-changing decision, "
     "wording-only ones in one table; the rest stay open, cited by id, no ask."
 )
+# T-1431 (A): the same batch counted by ASKS, not ids — the PO put 8~11 asks under ONE
+# decision ticket (QA d-v117-t1431-qa1 (2), `asks=9~11 decisions=1`) and the id count
+# passed it. Judged asks are grouped into units (an option set with its item line = one,
+# a contiguous table = one); BATCH_ASK_MIN or more units → this reason, unless the id
+# count above already fired. Wording: T-1431 inject-edit (Designer, 2026-11-25).
+# %d = unit count; %s = the units' first line numbers.
+BATCH_ASKS_REASON = (
+    "[prdt batch-ask check] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
+)
+# T-1431 (A): draft-only notices (PostToolUse of `prdt wordlist check -`, never Stop), each
+# printed only on a hit; DRAFT_TAIL closes them. Wording: T-1431 inject-edit (Designer, 2026-11-25).
+DRAFT_MANY_MIN = 3
+# %d = decision count; %s = line numbers.
+DRAFT_MANY_NOTICE = (
+    "[prdt draft shape] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
+)
+# %d = group count; %s = where the body sits ("the draft" or a ticket id).
+DRAFT_GROUPS_NOTICE = (
+    "[prdt draft shape] body to confirm: %d groups with no per-group numbers (%s). "
+    "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
+)
 DECISIONS_FIND_TIMEOUT_S = 3
 
 # What counts as a citable record id, and where its files live (T-996 = C:
@@ -917,7 +940,10 @@ def judge_needed(reply, tickets, turn_start):
     dec = [tickets[k] for k in cited if k in tickets and tickets[k][0] == "decision"]
     if any(s == "done" and mt < turn_start - 1 for _, s, _, mt in dec):
         return True
-    return sum(1 for _, s, _, _ in dec if s == "open") >= BATCH_ASK_MIN
+    if sum(1 for _, s, _, _ in dec if s == "open") >= BATCH_ASK_MIN:
+        return True
+    # T-1431: many decisions asked under one ticket (or none) — the ask-count batch needs the judge
+    return len(decision_units(reply.split("\n"))) >= BATCH_ASK_MIN
 
 
 def section_bounds(lines, i):
@@ -1119,6 +1145,109 @@ def batch_check(lines, asks, tickets):
     return BATCH_ASK_REASON % (len(ids), shown), ids
 
 
+def _shown_lines(nums):
+    nums = sorted(nums)
+    return ", ".join(str(n) for n in nums[:LIST_CAP]) + (", +%d more" % (len(nums) - LIST_CAP) if LIST_CAP < len(nums) else "")
+
+
+TABLE_ROW_RE = re.compile(r"^\s*\|")
+NUMBERED_LINE_RE = re.compile(r"^\s*(?:[-*+•]\s+)?(?:\*\*)?(?:\d{1,3}[.)]|[1-9]-(?:[1-9][0-9]?|[a-h])[.):]?)\s+\S")
+
+
+def _item_head(lines, i):
+    """0-based index of the line an option line belongs to: the nearest line above
+    that is neither an option line, a table row nor blank (the item or its heading)."""
+    k = i - 1
+    while k >= 0 and (not lines[k].strip() or (OPTION_LINE_RE.match(lines[k]) and not HEADING_RE.match(lines[k]))):
+        k -= 1
+    return k
+
+
+def _decision_marked(text):
+    """A line that carries its own pick: an option letter, a recommendation or a question form."""
+    return bool(OPTION_REF_RE.search(text) or "추천" in text or QUESTION_FORM_RE.search(text))
+
+
+def confirm_body_parts(lines):
+    """T-1431 (qa2 tobe_c3_0): 0-based lines that are parts of ONE body to confirm — when the
+    reply carries per-group numbers (`1.` / `**1. …**` heads, `1-1` · `1-2` · `2-1` lines), each
+    numbered line or group head with no pick of its own (no option letter, recommendation or
+    question form) and no option lines under it. One body = one decision; empty otherwise."""
+    rows = body_lines(lines)
+    if not numbered_shape(rows):
+        return set()
+    out = set()
+    for k, (i, raw, ln) in enumerate(rows):
+        if not (NUMBERED_LINE_RE.match(raw) or GROUP_HEAD_RE.match(raw)):
+            continue
+        if OPTION_LINE_RE.match(raw) or _decision_marked(ln):
+            continue
+        nxt = next((r for _j, r, _t in rows[k + 1:] if r.strip()), "")
+        if OPTION_LINE_RE.match(nxt) and not HEADING_RE.match(nxt):
+            continue
+        out.add(i)
+    # group heads alone (every numbered line under them carries options) are not a body
+    if not any(GL_RE.match(raw.strip().lstrip("*")) for i, raw, _t in rows if i in out):
+        return set()
+    return out
+
+
+def ask_units(lines, asks):
+    """T-1431: {unit key: first 1-based line} of the judged asks — an option line counts
+    with its item line (one option set = one decision), a contiguous table = one unit,
+    the parts of one per-group-numbered body to confirm = one unit, any other ask line =
+    its own unit."""
+    units = {}
+    body = confirm_body_parts(lines)
+    for i, _kind, _ref in asks:
+        if i in body:
+            key = ("body",)
+        elif TABLE_ROW_RE.match(lines[i]):
+            k = i
+            while k > 0 and TABLE_ROW_RE.match(lines[k - 1]):
+                k -= 1
+            key = ("table", k)
+        elif OPTION_LINE_RE.match(lines[i]) and not HEADING_RE.match(lines[i]):
+            key = ("item", _item_head(lines, i))
+        else:
+            key = ("item", i)
+        units.setdefault(key, i + 1)
+        units[key] = min(units[key], i + 1)
+    return units
+
+
+def batch_asks_check(lines, asks):
+    """T-1431: the reason when the judged asks form BATCH_ASK_MIN or more units,
+    whatever number of decision ids they cite (one ticket holding ten asks); else None."""
+    units = ask_units(lines, asks)
+    if len(units) < BATCH_ASK_MIN:
+        return None
+    return BATCH_ASKS_REASON % (len(units), _shown_lines(units.values()))
+
+
+def decision_units(lines):
+    """T-1431, no model: 1-based lines that each open one decision put to the user —
+    the `A` line of an option set (outside tables and headings), or a numbered line
+    (`3.` · `1-2`) carrying an option letter, a recommendation or a question form.
+    The larger of the two counts is returned (an item and its options are one); the parts
+    of one per-group-numbered body to confirm add one decision to the numbered count."""
+    vis = visible_lines(lines)
+    opt_a, numbered = [], []
+    for i, raw, ln in vis:
+        if HEADING_RE.match(raw) or TABLE_ROW_RE.match(raw):
+            continue
+        m = OPTION_LINE_RE.match(raw)
+        if m and m.group(1) == "A":
+            opt_a.append(i + 1)
+        elif NUMBERED_LINE_RE.match(raw):
+            if _decision_marked(ln):
+                numbered.append(i + 1)
+    body = confirm_body_parts(lines)
+    if body:
+        numbered = sorted(numbered + [min(body) + 1])
+    return opt_a if len(numbered) <= len(opt_a) else numbered
+
+
 # T-1424 K2 (decision 3 = notify first, block later): an artifact the PO shows the user
 # beside a decision · options ticket must be linked in that ticket outside `## log`
 # (docs/productune/artifacts/v1.17/ticket-context-proposal.md §2 K2). Self-contained:
@@ -1254,13 +1383,97 @@ def judged_findings(root, lines, reply, tickets, paths, turn_start):
     batch, batch_ids = batch_check(lines, asks, tickets)
     if batch:
         out.append(("batch:" + ",".join(batch_ids), batch))
+    else:
+        many = batch_asks_check(lines, asks)   # T-1431: asks under one ticket, or none
+        if many:
+            out.append(("batch-asks", many))
     return out, reasked
 
 
-def findings(root, reply, turn_start):
+# T-1431: a body to confirm — group heads (a markdown heading or a bold-line head) each
+# followed by content, read inside fences and blockquotes too (a body is often shown fenced).
+CONFIRM_BODY_RE = re.compile(
+    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행)"
+    r"|\b(?:please\s+(?:confirm|approve|review)|approve\s+(?:this|the))\b", re.I)
+BODY_SECTION_RE = re.compile(r"^###[ \t]+본문[ \t]*$(.*?)(?=^#{1,3}[ \t]|\Z)", re.M | re.S)
+
+
+def body_lines(text_lines):
+    """[(index, raw, text)] of every line, fences and `> ` quotes unwrapped — the body as read."""
+    out = []
+    for i, ln in enumerate(text_lines):
+        if FENCE_RE.match(ln):
+            continue
+        raw = re.sub(r"^\s*>\s?", "", ln)
+        out.append((i, raw, TIED_RE.sub(" ", URL_RE.sub(" ", QUOTED_RE.sub(" ", raw)))))
+    return out
+
+
+def body_groups(text_lines):
+    """Number of group heads followed by at least one list line (`-` · `1.` · `1-1`)
+    before the next head — a heading over prose is a reply section, not a body group."""
+    rows = body_lines(text_lines)
+    n, open_head, filled = 0, False, False
+    for _i, raw, _t in rows:
+        if HEADING_RE.match(raw):
+            n += 1 if open_head and filled else 0
+            open_head, filled = True, False
+        elif LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw):
+            filled = filled or open_head
+    return n + (1 if open_head and filled else 0)
+
+
+def confirm_body_asked(lines):
+    for _i, _raw, ln in visible_lines(lines):
+        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln):
+            return True
+    return False
+
+
+def ticket_body_section(path):
+    try:
+        if not path or not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = BODY_SECTION_RE.search(f.read(K2_TICKET_READ_MAX))
+    except OSError:
+        return None
+    return m.group(1) if m and m.group(1).strip() else None
+
+
+def draft_notices(lines, reply, tickets, paths, found_keys):
+    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape and
+    the per-group-number rule, each only on a hit."""
+    out = []
+    if not any(k.startswith("batch") for k in found_keys):
+        units = decision_units(lines)
+        if len(units) >= DRAFT_MANY_MIN and any(ASK_SENTENCE_RE.search(ln) for _i, _r, ln in visible_lines(lines)):
+            out.append(("draft:many", DRAFT_MANY_NOTICE % (len(units), _shown_lines(units))))
+    if "question" in found_keys or not confirm_body_asked(lines):
+        return out
+    # the body as shown in the draft, then each cited open decision's `### 본문`
+    bodies = [("the draft", lines)]
+    for k in dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(reply)):
+        t = tickets.get(k)
+        if t and t[0] == "decision" and t[1] == "open":
+            sec = ticket_body_section(paths.get(k))
+            if sec:
+                bodies.append((k, sec.split("\n")))
+    if any(numbered_shape(body_lines(b)) for _w, b in bodies):
+        return out
+    for where, b in bodies:
+        g = body_groups(b)
+        if g >= 2:
+            out.append(("draft:groups", DRAFT_GROUPS_NOTICE % (g, where)))
+            break
+    return out
+
+
+def findings(root, reply, turn_start, draft=False):
     """[(key, reason)] — every check that applies to `reply`, in block order
     (re-ask, batch-ask, question). `key` names the violation for the once-per-turn
-    PostToolUse report (T-1389). [] when nothing applies or anything fails open."""
+    PostToolUse report (T-1389). [] when nothing applies or anything fails open.
+    `draft` (PostToolUse only) adds the T-1431 draft-shape notices."""
     idx = ticket_index(root)
     if idx is None:
         return []
@@ -1270,6 +1483,8 @@ def findings(root, reply, turn_start):
     question = shape_check(lines, tickets, unknown, reasked)
     if question:
         out.append(("question", question))
+    if draft:
+        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
 
@@ -1380,7 +1595,7 @@ def post_tool_main(ev, root):
     turn_start, _ = scan_transcript(ev.get("transcript_path"))
     if turn_start is None:
         return
-    found = findings(root, draft, turn_start)
+    found = findings(root, draft, turn_start, draft=True)
     new = set(unreported(ev, [k for k, _ in found]))
     reasons = [r for k, r in found if k in new]
     if reasons:
