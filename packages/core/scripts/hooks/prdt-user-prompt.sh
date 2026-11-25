@@ -419,9 +419,11 @@ LANG_MIDTURN_NOTICE = (
     "[prdt lang check] your text before this tool call is not in lang=%s. Write this "
     "turn's remaining user-chat text in that language; code, paths, ids, quoted text unchanged."
 )
-# T-1317 (decision A): a language the user asks for in chat outranks the stored
-# `user.lang` for the rest of that session. UserPromptSubmit records the latest request
-# in `$PRDT_HOME/run/session-lang/<session_id>`; the Stop and PostToolUse checks read it.
+# T-1317 · T-1644 (decision A): a language the user asks for in chat outranks the stored
+# `user.lang` for the reply to THAT message only — never a lasting setting. Every
+# UserPromptSubmit rewrites `$PRDT_HOME/run/session-lang/<session_id>`: the ask's code when
+# the message carries one, else the entry is removed, so the next reply is judged by
+# `user.lang` again. The Stop and PostToolUse checks of that turn read it.
 # Only a request addressed to the assistant about the CHAT counts (T-1307 QA): an
 # imperative verb at a clause start or after please / can you / let's / from now on …,
 # then `in X` ("switch to X", bare "speak X"); "X로(만) 답해/대답해/말해/대화하자 …";
@@ -429,12 +431,12 @@ LANG_MIDTURN_NOTICE = (
 # English", "write a reply in English", "이 문장 영어로 바꿔줘", "영어로 답장 써줘"), a how-to
 # ("영어로 말하는 법", "how do I talk to Korean users") or a negated ask ("Don't reply in
 # English") does not. Unsure → no switch: a missed switch costs one rewrite, a wrong one
-# flags the user's own language for the whole session.
+# flags the user's own language for that reply.
 CHAT_LANG_CODE = {"english": "en", "korean": "ko", "영어": "en", "한국어": "ko", "한글": "ko"}
 _CHAT_LANG_LEAD = (r"(?:\A|[.!?;,\n]|\b(?:please|pls|kindly|just|now|and|then|from\s+now\s+on|"
                    r"let['’]?s|let\s+us|(?:can|could|would|will)\s+you|you\s+(?:should|must)))\s*")
 CHAT_LANG_KO_RE = re.compile(r"(영어|한국어|한글)\s*로\s*(?:만\s*)?"
-                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화)\s*(?:해|하자|합시다)"
+                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화|설명)\s*(?:해|하자|합시다)"
                              r"(?!\s*(?:주지|서|야|도|봐도|본|보는))")
 CHAT_LANG_RES = (
     re.compile(_CHAT_LANG_LEAD +
@@ -479,10 +481,18 @@ def chat_lang_request(prompt):
 
 
 def note_chat_lang():
-    """UserPromptSubmit: record this session's chat-language ask (writes only on a match)."""
+    """UserPromptSubmit: record this message's chat-language ask; no ask → drop the
+    previous one (T-1644 A: an ask holds for the reply to its own message only)."""
     lang = chat_lang_request(ev.get("prompt"))
     p = _session_lang_path()
-    if not (lang and p):
+    if not p:
+        return
+    if not lang:
+        try:  # the entry itself (a symlink is removed, never followed); a directory stays
+            if not stat.S_ISDIR(os.lstat(p).st_mode):
+                os.unlink(p)
+        except OSError:
+            pass
         return
     d = os.path.dirname(p)
     os.makedirs(d, exist_ok=True)
@@ -501,7 +511,7 @@ def note_chat_lang():
 
 
 def session_lang():
-    """T-1317: this session's chat-language ask, else the stored `user.lang`, else None."""
+    """T-1317 · T-1644: the latest user message's chat-language ask, else the stored `user.lang`, else None."""
     p = _session_lang_path()
     if p:
         try:  # a regular file only: a symlink, FIFO or directory there is never read

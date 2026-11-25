@@ -7,8 +7,9 @@
  * between them) and follows the last user record. Nothing drifted → the branch's
  * additionalContext is byte-identical to before (the reply hot line only).
  *
- * Session language (T-1317 = A): a language the user asked for in chat this session
- * (UserPromptSubmit) outranks the stored `user.lang`, for this check and the Stop check.
+ * Chat language (T-1317 · T-1644 = A): a language the user asks for in their latest
+ * message (UserPromptSubmit) outranks the stored `user.lang` for the reply to that message
+ * only, for this check and the Stop check; the next message without an ask → `user.lang`.
  */
 import path from 'path'
 import fs from 'fs'
@@ -167,7 +168,7 @@ describe('mid-turn prose in another language is caught at the next tool call', (
   })
 })
 
-describe('T-1317: a language asked for in chat outranks stored user.lang for the session', () => {
+describe('T-1317 · T-1644: a language asked for in chat outranks stored user.lang for that reply only', () => {
   function prompt(sb: Sb, text: string, sid = 's1') {
     run(sb, { hook_event_name: 'UserPromptSubmit', prompt: text, session_id: sid })
   }
@@ -184,6 +185,35 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
     write(sb, [userPrompt('ok'), aText(KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.'), aTool('t2')])
     expect(post(sb, 't2')).toBe(HOT_EN + '\n' + NOTICE('en'))
+  })
+
+  test('T-1644: explicit ask → that reply passes the Stop check; no ask → bounced as before', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'answer in English please')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    const sb2 = sandbox('ko')
+    prompt(sb2, '진행해줘')
+    expect(stop(sb2, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
+  })
+
+  test('T-1644: the next message without an ask is judged by stored user.lang again; user.lang untouched', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    prompt(sb, '좋아, 다음 거 진행해')
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
+    write(sb, [userPrompt('좋아, 다음 거 진행해'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
+    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
+  })
+
+  test('T-1644: "from now on" also holds for that reply only', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'please reply in English from now on')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    prompt(sb, 'ok next')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
   })
 
   test('English request phrasing, then a later Korean request: the latest one wins', () => {
@@ -218,7 +248,7 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
 
   // T-1307 QA qa1 fail rows: a task on text, a how-to, or a negated ask never switches.
   // When unsure, no switch: a missed switch costs one rewrite, a wrong one flags the
-  // user's own language for the whole session.
+  // user's own language for that reply.
   test.each([
     'Translate your answer to English',
     'Translate my reply to English for the client',
@@ -235,6 +265,7 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
     '커밋 메시지는 영어로 해줘',
     'Do you speak Korean?',
     '그 사람한테 영어로 말해야 하나?',
+    '이 문장 영어로 설명해줘',
   ])('not a chat-language ask: %s', text => {
     const sb = sandbox('ko')
     prompt(sb, text)
@@ -254,6 +285,8 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
     ['From now on, speak English.', 'en'],
     ["Let's switch back to Korean.", 'ko'],
     ['영어로 대화하자', 'en'],
+    // T-1644 decision example
+    ['영어로 설명해줘', 'en'],
     ['한국어로 해줘', 'ko'],
   ])('a chat-language ask switches: %s', (text, lang) => {
     const sb = sandbox(lang === 'en' ? 'ko' : 'en')
