@@ -945,7 +945,12 @@ def marker_prune():
             t = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
         except Exception:
             continue  # unreadable/unparseable: not this hook's to judge — left alone
-        if t < cutoff:
+        # T-1659: a STOPPED marker (kept only for a resume) whose project root is gone
+        # has nothing left to resume into — a scratch project deleted right after its
+        # worker returned left such markers for the full retention window.
+        root_gone = (isinstance(data.get("stopped_at"), str) and isinstance(data.get("project_root"), str)
+                     and data["project_root"] != "" and not os.path.isdir(data["project_root"]))
+        if t < cutoff or root_gone:
             try:
                 os.unlink(fp)
             except Exception:

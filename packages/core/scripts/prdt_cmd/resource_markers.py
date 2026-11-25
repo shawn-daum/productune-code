@@ -223,3 +223,27 @@ def _resource_owner(name):
     original verdict answers ("did an agent dispatch start this") stays true
     right up until the stop that dispatch owed actually succeeds."""
     return "prdt" if _resource_markers(name) or name in _resource_failed_stops() else "user"
+
+
+def _dispatch_markers_sweep(dry_run=False):
+    """T-1659: remove in-flight dispatch markers (`run/dispatches/*.json`, written by
+    prdt-post-dispatch.sh) whose `project_root` no longer exists on disk — a scratch
+    project deleted after its worker returned leaves a marker nothing else removes
+    until the 24 h retention. Tooling-owned `run/`; unreadable files are left alone.
+    Returns the list of (file name, project_root) removed (or that would be)."""
+    base = prdt_home() / "run" / "dispatches"
+    out = []
+    if not base.is_dir():
+        return out
+    for f in sorted(base.glob("*.json")):
+        data = read_json(f)
+        root = data.get("project_root") if isinstance(data, dict) else None
+        if not isinstance(root, str) or not root or Path(root).is_dir():
+            continue
+        out.append((f.name, root))
+        if not dry_run:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    return out
