@@ -20,6 +20,21 @@ def menu_content(persona_dir):
     return "\n".join(lines) + "\n"
 
 
+def write_menu(path, text):
+    """T-1650: install.sh runs `prdt menus` on every install, and a session's hooks read
+    these menus at any moment — an in-place `write_text` truncates the live file first,
+    so a reader in that window got an empty or half menu. temp + os.replace
+    (`atomic_write_text`) swaps it in one step. Mode as the in-place write left it: an
+    existing file keeps its bits, a new one gets 0o666 under the umask."""
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    atomic_write_text(path, text, mode=mode)
+
+
 def cmd_menus(_args):
     droot = discipline_root()
     if not droot:
@@ -27,5 +42,5 @@ def cmd_menus(_args):
     for persona in ("po", "designer", "developer", "qa"):
         pdir = droot / persona
         if (pdir / "playbooks").is_dir():
-            (pdir / "playbooks" / "_index.md").write_text(menu_content(pdir), encoding="utf-8")
+            write_menu(pdir / "playbooks" / "_index.md", menu_content(pdir))
             print(msg(load_messages(), "menus.wrote", persona=persona))

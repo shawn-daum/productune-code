@@ -181,4 +181,107 @@ describe.skipIf(!hasJq())('install.sh atomic replace (T-1650)', () => {
     }
     expect(fs.statSync(path.join(prdtHome, 'doctrine.md')).mode & 0o777).toBe(0o644)
   }, 60000)
+
+  // T-1650 grill (QA d-v117-t1650-qa1): what the old `cp` did that the first temp+rename cut dropped.
+  // One fresh install under umask 077 with every planted condition at once (installs are ~3 s each).
+  test('file symlinks are written through, leftovers swept everywhere, modes follow umask', () => {
+    const root = fs.realpathSync(tmpDir('core-install-atomic-grill-'))
+    const a = makePayload(root, 'payload', false)
+    const home = path.join(root, 'home')
+    const prdtHome = path.join(root, 'prdt')
+    const claudeDir = path.join(root, 'claude')
+    const ext = path.join(root, 'ext')
+    const realAgents = path.join(root, 'real-agents')
+    for (const d of [home, prdtHome, claudeDir, ext, realAgents, path.join(prdtHome, 'bin', 'prdt_cmd'), path.join(prdtHome, 'hooks')]) {
+      fs.mkdirSync(d, { recursive: true })
+    }
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), '{}')
+    // directory symlink: ~/.claude/agents -> real-agents (written into, link kept — unchanged behavior)
+    fs.symlinkSync(realAgents, path.join(claudeDir, 'agents'))
+    // file symlinks: agents/prdt-qa.md -> ext/prdt-qa.md, bin/statusline-prdt.sh -> ext/statusline-prdt.sh
+    fs.writeFileSync(path.join(ext, 'prdt-qa.md'), 'old agent')
+    fs.symlinkSync(path.join(ext, 'prdt-qa.md'), path.join(realAgents, 'prdt-qa.md'))
+    fs.writeFileSync(path.join(ext, 'statusline-prdt.sh'), 'old statusline', { mode: 0o755 })
+    fs.symlinkSync(path.join(ext, 'statusline-prdt.sh'), path.join(prdtHome, 'bin', 'statusline-prdt.sh'))
+    // leftover temps from a killed run in every directory the installer writes
+    const leftovers = [
+      path.join(prdtHome, 'bin', '.prdt.prdt-new.Ab12_x'),
+      path.join(prdtHome, 'bin', 'prdt_cmd', '.menus.py.prdt-new.Cd34yz'),
+      path.join(prdtHome, 'hooks', '.prdt-session-start.sh.prdt-new.Ef56gh'),
+      path.join(realAgents, '.prdt-po.md.prdt-new.Gh78ij'),
+      path.join(prdtHome, '.doctrine.md.prdt-new.Ij90kl'),
+    ]
+    for (const f of leftovers) fs.writeFileSync(f, 'leftover')
+    // look-alikes that are not our temp shape stay
+    const keepers = [path.join(prdtHome, 'bin', 'prdt-new.notes'), path.join(realAgents, 'my.prdt-new.md.bak.')]
+    for (const f of keepers) fs.writeFileSync(f, 'mine')
+
+    const r = spawnSync('bash', ['-c', 'umask 077; exec bash "$0"', path.join(a, 'scripts', 'install.sh')], {
+      env: { ...process.env, HOME: home, PRDT_HOME: prdtHome, CLAUDE_DIR: claudeDir },
+      encoding: 'utf8',
+    })
+    if (r.status !== 0) throw new Error(`install.sh exit ${r.status}: ${r.stderr}`)
+
+    // (1) file symlinks kept, their targets carry the new bytes; the dir symlink kept
+    for (const [link, real, src] of [
+      [path.join(realAgents, 'prdt-qa.md'), path.join(ext, 'prdt-qa.md'), path.join(a, 'agents', 'prdt-qa.md')],
+      [path.join(prdtHome, 'bin', 'statusline-prdt.sh'), path.join(ext, 'statusline-prdt.sh'), path.join(a, 'scripts', 'statusline-prdt.sh')],
+    ]) {
+      expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+      expect(fs.readlinkSync(link)).toBe(real)
+      expect(fs.readFileSync(real)).toEqual(fs.readFileSync(src))
+    }
+    expect(fs.lstatSync(path.join(claudeDir, 'agents')).isSymbolicLink()).toBe(true)
+    expect(fs.readFileSync(path.join(realAgents, 'prdt-po.md'))).toEqual(fs.readFileSync(path.join(a, 'agents', 'prdt-po.md')))
+
+    // (2) leftovers swept from bin/, bin/prdt_cmd/, hooks/, agents/, PRDT_HOME top level; look-alikes kept
+    for (const f of leftovers) expect(fs.existsSync(f), f).toBe(false)
+    for (const f of keepers) expect(fs.readFileSync(f, 'utf8')).toBe('mine')
+    for (const d of [prdtHome, path.join(prdtHome, 'bin'), path.join(prdtHome, 'hooks'), realAgents, ext]) {
+      expect(fs.readdirSync(d).filter((n) => n.includes('.prdt-new.') && n.startsWith('.'))).toEqual([])
+    }
+
+    // (4) modes = source bits under umask 077, as `cp` gave a new file
+    const mode = (p: string) => fs.statSync(p).mode & 0o777
+    expect(mode(path.join(prdtHome, 'doctrine.md'))).toBe(0o600)
+    expect(mode(path.join(prdtHome, 'bin', 'prdt'))).toBe(0o700)
+    expect(mode(path.join(prdtHome, 'hooks', 'prdt-session-start.sh'))).toBe(0o700)
+    expect(mode(path.join(realAgents, 'prdt-po.md'))).toBe(0o600)
+    expect(mode(path.join(prdtHome, 'discipline', 'contracts.md'))).toBe(0o600)
+    expect(mode(path.join(prdtHome, 'discipline', 'developer', 'playbooks', '_index.md'))).toBe(0o600)
+  }, 60000)
 })
+
+// (3) `prdt menus` writes playbooks/_index.md via temp + os.replace, keeping the old file's mode.
+describe('prdt menus write_menu (T-1650)', () => {
+  const CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
+  const DRIVER = String.raw`
+import importlib.util, importlib.machinery, os, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+m.write_menu(sys.argv[2], sys.argv[3])
+`
+  test('replaces the file (new inode, never truncated in place), keeps its mode', () => {
+    const root = fs.realpathSync(tmpDir('core-menus-atomic-'))
+    const home = path.join(root, 'home')
+    fs.mkdirSync(home)
+    const idx = path.join(root, '_index.md')
+    fs.writeFileSync(idx, 'old menu')
+    fs.chmodSync(idx, 0o600)
+    const before = fs.statSync(idx).ino
+    execFileSync('python3', ['-c', DRIVER, CLI, idx, 'new menu\n'], {
+      env: { ...process.env, HOME: home, PRDT_HOME: path.join(root, 'prdt') },
+      cwd: root,
+    })
+    expect(fs.readFileSync(idx, 'utf8')).toBe('new menu\n')
+    expect(fs.statSync(idx).ino).not.toBe(before)
+    expect(fs.statSync(idx).mode & 0o777).toBe(0o600)
+    expect(fs.readdirSync(root).filter((n) => n.endsWith('.tmp'))).toEqual([])
+    // the live CLI's menus step goes through write_menu, not an in-place write_text
+    const src = fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_cmd', 'menus.py'), 'utf8')
+    expect(src).not.toMatch(/_index\.md"\)\.write_text/)
+  })
+})
+

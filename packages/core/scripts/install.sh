@@ -59,28 +59,60 @@ die() { printf 'prdt-install: %s\n' "$*" >&2; exit 1; }
 # blank when it ran bin/statusline-prdt.sh mid-install (bash also reads a script
 # incrementally, so a run already in progress could read new bytes). A rename swaps
 # the directory entry in one step: a reader opens the old file or the new one,
-# never a partial one, and a run in progress keeps reading the old inode. A symlink
-# at the target is replaced, never written through. Mode: 0755 when the source is
-# executable, else 0644. One python3 process per call, not four forks per file: the
-# per-file bash version measured 21-24 s against 3 s for the old `cp` install.
+# never a partial one, and a run in progress keeps reading the old inode.
+# What the old `cp` did and this keeps (T-1650 grill, QA d-v117-t1650-qa1):
+#   - install_files: a target that is a symlink to a FILE (or a dangling one) is
+#     written through — the temp goes beside the resolved real file and is renamed
+#     over it, so the link stays and its target gets the new bytes. A symlink to a
+#     directory is replaced (unchanged). sync_tree never writes through: the old
+#     `rm -rf discipline; cp -R` replaced every link inside it with a real file.
+#   - mode = the source's permission bits masked by the current umask (what `cp`
+#     gives a new file), never a fixed 0644/0755.
+# A leftover `.<name>.prdt-new.<random>` temp from a killed run is swept from every
+# directory a call writes into, before that call writes. One python3 process per
+# call, not four forks per file: the per-file bash version measured 21-24 s against
+# 3 s for the old `cp` install.
 #   install_files <src> <dst> [<src> <dst> ...]
 #   sync_tree <src dir> <dst dir> — mirror without a moment where a file present in
 #     both is missing (the old `rm -rf dst; cp -R src dst` had one): dirs, then every
-#     file, then remove what the source no longer has (a leftover `.prdt-new.` temp
-#     from a killed run included).
+#     file, then remove what the source no longer has (a leftover temp included).
 _atomic_install() {
   python3 -I - "$@" <<'PYEOF' || die "atomic install ($1) failed — see the line above"
-import os, shutil, sys, tempfile
+import os, re, shutil, stat, sys, tempfile
 
-def put(src, dst):
+UMASK = os.umask(0)
+os.umask(UMASK)
+LEFTOVER = re.compile(r"^\..+\.prdt-new\.[A-Za-z0-9_]+$")
+swept = set()
+
+def sweep(d):
+    if d in swept:
+        return
+    swept.add(d)
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        if LEFTOVER.match(name) and (os.path.islink(p) or os.path.isfile(p)):
+            os.unlink(p)
+
+def real_target(dst, follow):
+    # a link to a file, or a dangling one, is written through; a link to a dir is replaced
+    if follow and os.path.islink(dst):
+        real = os.path.realpath(dst)
+        if not os.path.isdir(real) and os.path.isdir(os.path.dirname(real)):
+            return real
+    return dst
+
+def put(src, dst, follow):
+    dst = real_target(dst, follow)
     if os.path.isdir(dst) and not os.path.islink(dst):
         sys.exit(f"prdt-install: cannot install {src}: {dst} is a directory")
-    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".prdt-new.",
-                               dir=os.path.dirname(dst))
+    d = os.path.dirname(dst) or "."
+    sweep(d)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".prdt-new.", dir=d)
     try:
         with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
             shutil.copyfileobj(inp, out)
-        os.chmod(tmp, 0o755 if os.access(src, os.X_OK) else 0o644)
+        os.chmod(tmp, stat.S_IMODE(os.stat(src).st_mode) & 0o777 & ~UMASK)
         os.replace(tmp, dst)
     except BaseException:
         try:
@@ -96,7 +128,7 @@ def clear_nondir(p):
 mode, args = sys.argv[1], sys.argv[2:]
 if mode == "files":
     for i in range(0, len(args), 2):
-        put(args[i], args[i + 1])
+        put(args[i], args[i + 1], True)
 elif mode == "sync":
     src, dst = args
     clear_nondir(dst)
@@ -114,7 +146,7 @@ elif mode == "sync":
             t = os.path.join(dst, r)
             if os.path.isdir(t) and not os.path.islink(t):
                 shutil.rmtree(t)
-            put(os.path.join(src, r), t)
+            put(os.path.join(src, r), t, False)
     for d, dirs, files in os.walk(dst, topdown=False):
         rel = os.path.relpath(d, dst)
         for name in files + dirs:
