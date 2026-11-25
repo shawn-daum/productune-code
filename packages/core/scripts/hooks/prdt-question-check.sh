@@ -306,26 +306,24 @@ BATCH_ASK_REASON = (
 # decision ticket (QA d-v117-t1431-qa1 (2), `asks=9~11 decisions=1`) and the id count
 # passed it. Judged asks are grouped into units (an option set with its item line = one,
 # a contiguous table = one); BATCH_ASK_MIN or more units → this reason, unless the id
-# count above already fired. PLACEHOLDER wording — Designer inject-edit next.
+# count above already fired. Wording: T-1431 inject-edit (Designer, 2026-11-25).
 # %d = unit count; %s = the units' first line numbers.
 BATCH_ASKS_REASON = (
-    "[prdt batch-ask check] %d decisions asked at once (lines %s). Ask the one screen-changing decision, "
-    "wording-only ones in one table; the rest stay open, cited by id, no ask."
+    "[prdt batch-ask check] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
 )
 # T-1431 (A): draft-only notices (PostToolUse of `prdt wordlist check -`, never Stop), each
-# printed only on a hit. PLACEHOLDER wording — Designer inject-edit next.
+# printed only on a hit; DRAFT_TAIL closes them. Wording: T-1431 inject-edit (Designer, 2026-11-25).
 DRAFT_MANY_MIN = 3
 # %d = decision count; %s = line numbers.
 DRAFT_MANY_NOTICE = (
-    "[prdt draft shape] this draft asks %d decisions at once (lines %s). Shape: ask the one "
-    "screen-changing decision; put the wording-only ones in one table (item, recommended wording); "
-    "the rest stay open, cited by id, no ask."
+    "[prdt draft shape] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
 )
 # %d = group count; %s = where the body sits ("the draft" or a ticket id).
 DRAFT_GROUPS_NOTICE = (
-    "[prdt draft shape] this draft asks to confirm a body of %d groups with no per-group numbers (%s). "
-    "Shape: the body goes in a `type: decision` ticket under `### 본문`, each group numbered "
-    "(`**1. title**`, lines `1-1`, `1-2` …) so the user answers by number."
+    "[prdt draft shape] body to confirm: %d groups with no per-group numbers (%s). "
+    "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
 )
 DECISIONS_FIND_TIMEOUT_S = 3
 
