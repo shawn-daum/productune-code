@@ -1870,6 +1870,12 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
     expect(reason).not.toContain('삭제') // never echoes the reply
   })
 
+  test('a one-line reply with no draft checked → no none-ran line (one-line replies are exempt from the draft check)', () => {
+    const one = '삭제 방식: A 로 할까요, B 로 할까요? (추천 A)'
+    const { reason } = turn({ 'T-002': DEC() }, [], one, [1])
+    expect(reason).not.toContain(PARTIAL)
+  })
+
   test('Stop without prompt_id still finds the draft by the transcript turn', () => {
     const { reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2), { stopPromptId: false })
     expect(reason).toContain(`${PARTIAL} saw 0 of 14 reply lines`)

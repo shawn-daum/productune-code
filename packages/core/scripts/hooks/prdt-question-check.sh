@@ -1656,14 +1656,21 @@ def record_draft(ev, draft):
     new = [_line_hash(ln) for ln in draft.split("\n") if ln.strip()]
     merged = list(dict.fromkeys(seen + new))[:DRAFT_LINES_MAX]
     d, p = _drafts_path(ev)
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return
     try:
-        os.makedirs(d, exist_ok=True)
-        tmp = "%s.tmp%d" % (p, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"turns": keys, "lines": merged}, f)
-        os.replace(tmp, p)
+        if sd not in sys.path:
+            sys.path.append(sd)
+        import prdt_safe_fs
+        home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+        dfd = prdt_safe_fs.open_dir(home, ("run", "question-check", "drafts"), create=True, mode=0o700)
+        try:
+            prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps({"turns": keys, "lines": merged}), 0o600)
+        finally:
+            os.close(dfd)
         prune_turn_files(d)
-    except OSError:
+    except Exception:
         pass
 
 
@@ -1676,9 +1683,9 @@ def partial_draft_notice(ev, reply):
     if not keys:
         return None
     seen = _read_drafts(ev, keys)
-    if seen is None:
-        return DRAFT_NONE_NOTICE
     lines = reply.split("\n")
+    if seen is None:
+        return DRAFT_NONE_NOTICE if sum(1 for ln in lines if ln.strip()) > 1 else None
     body = [(i + 1, ln) for i, ln in enumerate(lines) if ln.strip()]
     seen_set = set(seen)
     missing = [n for n, ln in body if _line_hash(ln) not in seen_set]
