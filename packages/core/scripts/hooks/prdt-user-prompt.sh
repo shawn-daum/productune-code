@@ -422,8 +422,9 @@ LANG_MIDTURN_NOTICE = (
 # T-1317 · T-1644 · T-1656 (decision A, split by wording): a language the user asks for in
 # chat outranks the stored `user.lang`. A one-off ask ("영어로 설명해줘", "answer in English")
 # holds for the reply to THAT message only: `$PRDT_HOME/run/session-lang/<sid>.reply`, removed
-# by the user's next message. A lasting ask (its sentence carries 앞으로 · 계속 · 이제부터 ·
-# "from now on" · "going forward" … — CHAT_LANG_LASTING_RES) sets the session language:
+# by the user's next message. A lasting ask (앞으로 · 계속 · 지금부터 right before "X로", or
+# "from now on" · "going forward" … leading or closing the ask — CHAT_LANG_*_LASTING_*_RE)
+# sets the session language:
 # `…/session-lang/<sid>`, kept until a later lasting ask replaces it. The stored `user.lang`
 # is never written. The Stop and PostToolUse checks read `.reply` first, then `<sid>`.
 # Only the user's own words count: a prompt that is an agent's message (a worker hand-back,
@@ -460,21 +461,26 @@ CHAT_LANG_RES = (
 )
 # An object right before "X로" makes it a task on that text ("이거 영어로 말해줘").
 CHAT_LANG_KO_OBJECT_RE = re.compile(r"(?:이거|이걸|이것|그거|그걸|저거|문장|단어|표현|메일|글)\S*\s*\Z")
-# A lasting-ask marker, searched in the sentence holding the ask.
-CHAT_LANG_LASTING_RES = (
-    re.compile(r"\b(?:from\s+now\s+on|from\s+here\s+on|going\s+forward|henceforth|"
-               r"for\s+the\s+rest\s+of|(?:for\s+)?(?:this|the)\s+(?:whole\s+|entire\s+)?"
-               r"(?:session|conversation|chat)|always|every\s+(?:reply|answer|response|time)|"
-               r"all\s+(?:your\s+)?(?:replies|answers|responses)|keep\s+(?:replying|answering|"
-               r"responding|speaking|talking|using)|until\s+I\s+say\s+otherwise)\b", re.I),
-    re.compile(r"앞으로|이제부터|지금부터|계속|항상|쭉|이번\s*세션|이\s*세션|세션\s*내내|대화\s*내내|끝까지"),
-)
-_CHAT_LANG_SENTENCE_END = re.compile(r"[.!?\n]")
-# Clause boundaries inside a sentence (T-1648): the lasting marker must sit in the ask's own
-# clause — "계속 진행하고 영어로 설명해줘" · "always run the tests and answer in English" are
-# one-off. A comma is no boundary ("from now on, answer in English" stays lasting).
-_CHAT_LANG_CLAUSE_END = re.compile(r"[;]|(?<=[가-힣])(?:고|며|면서|는데|지만|니까)(?=[\s,])|"
-                                   r"\s(?:and|then|but)\s", re.I)
+# A lasting-ask marker counts only where it governs the language phrase itself (T-1648 qa2):
+# Korean — directly before "X로", optionally with 은/는/도/부터 ("앞으로 영어로", "앞으로는
+# 한국어로", "지금부터 영어로 답해줘"); English — leading the ask ("from now on, answer in
+# English") or closing it ("reply in English from now on."). A marker on another clause
+# ("계속 진행해, 영어로 설명해줘", "always run the tests, answer in English") leaves the ask
+# one-off: unsure → one-off, since a wrong lasting switch flags every later reply.
+_KO_LASTING_MARK = (r"(?:앞으로|이제부터|지금부터|계속|항상|쭉|끝까지|(?:이번|이)\s*세션\s*(?:내내|동안)?|"
+                    r"세션\s*내내|대화\s*내내)\s*(?:[은는도]|부터)?\s*")
+CHAT_LANG_KO_LASTING_BEFORE_RE = re.compile(
+    r"(?<![가-힣])" + _KO_LASTING_MARK + r"(?:(?:" + _KO_LASTING_MARK + r"|(?:다시|그냥|좀|꼭|이제)\s*))*\Z")
+_EN_LASTING_MARK = (r"(?:from\s+now\s+on|from\s+here\s+on|going\s+forward|henceforth|always|every\s+time|"
+                    r"for\s+the\s+rest\s+of\s+(?:this|the)\s+(?:session|conversation|chat)|"
+                    r"for\s+(?:this|the)\s+(?:whole\s+|entire\s+)?(?:session|conversation|chat)|"
+                    r"until\s+I\s+say\s+otherwise)")
+CHAT_LANG_EN_LASTING_BEFORE_RE = re.compile(
+    r"(?:\A|[.!?;,:\n]|\b(?:please|ok(?:ay)?|so|and|now))\s*" + _EN_LASTING_MARK +
+    r"\s*,?\s*(?:(?:please|pls|kindly|just)\s+)?\Z", re.I)
+CHAT_LANG_EN_LASTING_LEAD_RE = re.compile(r"[\s,]*from\s+now\s+on\b", re.I)
+CHAT_LANG_EN_LASTING_AFTER_RE = re.compile(
+    r"\A\s*,?\s*" + _EN_LASTING_MARK + r"\s*,?\s*(?:please\s*)?(?:[.!?;\n]|\Z)", re.I)
 # The prompt is an agent's message, not the user typing: a worker's hand-back
 # (`<agent-message from=…>`, `[Subagent hand-back]`), the cross-session relay line,
 # another session's `<cross-session-message …>`, or a background task's notification.
@@ -506,6 +512,8 @@ def user_own_text(prompt):
     for rx in _NOT_OWN_TEXT_RES:
         text = rx.sub("\n", text)
     return text
+CHAT_LANG_SCAN_CAP = 8000
+_WS_RUN_RE = re.compile(r"\s{2,}")
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 SESSION_LANG_KEEP_S = 30 * 86400
 
@@ -520,29 +528,34 @@ def _session_lang_path():
 
 def chat_lang_ask(prompt):
     """(code, lasting) for the LAST chat-language ask in the user's own text of `prompt`
-    (user_own_text), else None. `lasting` = the ask's clause carries a lasting marker
-    (CHAT_LANG_LASTING_RES)."""
+    (user_own_text), else None. `lasting` = a lasting marker governs that ask's language
+    phrase (CHAT_LANG_*_LASTING_*_RE)."""
     if not isinstance(prompt, str):
         return None
-    text = user_own_text(prompt[:8000])
+    # own text first, on the whole prompt; the cap applies to what is left (T-1648 qa2), so a
+    # long quote never pushes the ask out and a cut never splits a quoted span
+    # (whitespace runs fold to one char first: the removed spans leave line breaks, and a long
+    # run of them makes the `\s*` after each boundary in CHAT_LANG_RES quadratic)
+    text = _WS_RUN_RE.sub(lambda w: "\n" if "\n" in w.group(0) else " ", user_own_text(prompt))
+    text = text[-CHAT_LANG_SCAN_CAP:]
     best = None
     for rx in CHAT_LANG_RES:
         for m in rx.finditer(text):
             if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(text[max(0, m.start() - 12):m.start()]):
                 continue
-            if best is None or best[0] < m.end():
-                best = (m.end(), CHAT_LANG_CODE[m.group(1).lower()], m.start(1))  # clause = around the language word
+            if best is None or best.end() < m.end():
+                best = m
     if not best:
         return None
-    end, code, start = best
-    head = max([0] + [x.end() for x in _CHAT_LANG_SENTENCE_END.finditer(text, 0, start)])
-    tail = _CHAT_LANG_SENTENCE_END.search(text, end)
-    sentence = text[head:tail.start() if tail else len(text)]
-    s, e = start - head, end - head
-    lo = max([0] + [x.end() for x in _CHAT_LANG_CLAUSE_END.finditer(sentence, 0, s)])
-    hi = _CHAT_LANG_CLAUSE_END.search(sentence, e)
-    clause = sentence[lo:hi.start() if hi else len(sentence)]
-    return code, any(rx.search(clause) for rx in CHAT_LANG_LASTING_RES)
+    m = best
+    code = CHAT_LANG_CODE[m.group(1).lower()]
+    if m.group(1) in ("영어", "한국어", "한글"):  # a Korean-worded ask
+        lasting = bool(CHAT_LANG_KO_LASTING_BEFORE_RE.search(text[:m.start(1)]))
+    else:
+        lasting = bool(CHAT_LANG_EN_LASTING_LEAD_RE.match(m.group(0))
+                       or CHAT_LANG_EN_LASTING_BEFORE_RE.search(text[:m.start()])
+                       or CHAT_LANG_EN_LASTING_AFTER_RE.search(text[m.end():]))
+    return code, lasting
 
 
 def chat_lang_request(prompt):

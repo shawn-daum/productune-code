@@ -407,6 +407,16 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     ['앞으로는 한국어로', 'ko', true],
     ['영어로', 'en', false],
     ['좋아. 앞으로 영어로.', 'en', true],
+    // T-1648 qa2: a lasting marker counts only right before the language phrase (Korean) or
+    // inside the same short ask (English); a marker on another clause leaves the ask one-off
+    ['계속 진행해, 영어로 설명해줘', 'en', false],
+    ['계속 진행해 영어로 설명해줘', 'en', false],
+    ['계속 해줘, 영어로 답해줘', 'en', false],
+    ['always run the tests, answer in English', 'en', false],
+    ['앞으로는 한국어로 답해줘', 'ko', true],
+    ['지금부터 영어로 답해줘', 'en', true],
+    ['answer in English from now on', 'en', true],
+    ['reply in English from now on', 'en', true],
   ])('a chat-language ask switches: %s', (text, lang, lasting) => {
     const sb = sandbox(lang === 'en' ? 'ko' : 'en')
     prompt(sb, text)
@@ -415,6 +425,22 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(fs.existsSync(path.join(dir, lasting ? 's1.reply' : 's1'))).toBe(false)
     write(sb, [userPrompt(text), aText(lang === 'en' ? KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.' : ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO.replace('--lang ko', `--lang ${lang}`) + '\n' + NOTICE(lang))
+  })
+
+  // T-1648 qa2: own text is found on the whole prompt first, the length cap applies after —
+  // a long quote never pushes the user's ask out, and a cap never splits a quoted span.
+  test('an ask after 160 blockquoted lines still counts', () => {
+    const sb = sandbox('ko')
+    const quote = Array.from({ length: 160 }, (_, i) => `> line ${i} ` + 'x'.repeat(60)).join('\n')
+    prompt(sb, quote + '\n\n앞으로 영어로 답해줘')
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('en')
+  })
+
+  test('an ask inside a long quoted span crossing the length cap sets nothing', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '이거 봐줘 "' + 'a '.repeat(3980) + 'please reply in English from now on ' + 'b '.repeat(100) + '"')
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
   })
 
   test('the session-lang entry is read only when it is a regular file (symlink, FIFO ignored)', () => {
