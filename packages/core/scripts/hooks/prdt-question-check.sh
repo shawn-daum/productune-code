@@ -1459,7 +1459,7 @@ def judged_findings(root, lines, reply, tickets, paths, turn_start):
 # T-1431: a body to confirm — group heads (a markdown heading or a bold-line head) each
 # followed by content, read inside fences and blockquotes too (a body is often shown fenced).
 CONFIRM_BODY_RE = re.compile(
-    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행)"
+    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행[^.!\n]{0,15}\?)"
     r"|\b(?:please\s+(?:confirm|approve|review)|approve\s+(?:this|the))\b", re.I)
 BODY_SECTION_RE = re.compile(r"^###[ \t]+본문[ \t]*$(.*?)(?=^#{1,3}[ \t]|\Z)", re.M | re.S)
 
@@ -1495,7 +1495,7 @@ def body_groups(text_lines):
         if HEADING_RE.match(raw) or _numbered_head(rows, k):
             n += 1 if open_head and filled else 0
             open_head, filled = True, False
-        elif LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw):
+        elif (LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw)) and not ATTR_LINE_RE.match(raw):
             filled = filled or open_head
     return n + (1 if open_head and filled else 0)
 
@@ -1506,6 +1506,12 @@ MD_FILE_RE = re.compile(r"[\w.-]+\.md\b")
 # a line about the body, not of it (qa4 c3_0: `### 본문` held a RELEASES.md link, 근거, 주의)
 META_LINE_RE = re.compile(r"^\s*(?:(?:[-*+\u2022]|\d{1,3}[.)])\s+)?(?:\*\*)?(?:근거|주의(?:할\s*점)?|출처|위치|파일|링크|본문|날짜|참고|비고"
                           r"|note|source|file|link)(?:\*\*)?\s*[:：]", re.I)
+# T-1431 dev5 (qa6 ii-a · ii-b · asis c2_1 t2): a bullet line `- <one word>: <value>` is an attribute
+# of the body or of an option (기준: · 상태: · 결과: · 장점: …), not a body line. By shape, no label list;
+# a numbered line (`1.` · `1-1.`) is never one, so a numbered body keeps such lines.
+ATTR_LINE_RE = re.compile(r"^\s*(?:[-*+\u2022]\s+)?(?:\*\*)?[^\W\d_][^\s:：*`|/()\[\]]{0,11}(?:\*\*)?\s*[:：](?!/)")
+PROBLEM_SECTION_RE = re.compile(r"^##[ \t]+problem[ \t]*$(.*?)(?=^##[ \t]|\Z)", re.M | re.S)
+TITLE_RE = re.compile(r"^title:[ \t]*(.*)$", re.M)
 
 
 def confirm_body_asked(lines):
@@ -1526,6 +1532,26 @@ def ticket_body_section(path):
     return m.group(1) if m and m.group(1).strip() else None
 
 
+def ticket_subject(path):
+    """T-1431 dev5: a ticket's title + `## problem` section — what the decision is about."""
+    try:
+        if not path or not stat.S_ISREG(os.stat(path).st_mode):
+            return ""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(K2_TICKET_READ_MAX)
+    except OSError:
+        return ""
+    return " ".join(m.group(1) for r in (TITLE_RE, PROBLEM_SECTION_RE) for m in [r.search(text)] if m)
+
+
+def body_file_named(reply, open_dec, paths):
+    """T-1431 dev5 (qa6 i-a · i-b): the reply names a `.md` file that a cited open decision is about
+    (in its title or `## problem`) — the body sits in that file. Any other `.md` (a rationale path,
+    PRD.md as the basis) is a citation, not the body."""
+    names = set(MD_FILE_RE.findall(reply))
+    return bool(names) and any(n in ticket_subject(paths.get(k)) for k in open_dec for n in names)
+
+
 def body_list_lines(text_lines):
     """Lines of a body as shown (fences unwrapped): list or numbered lines that are not an
     option, a table row, a pick (option letter · recommendation · question form) or a line
@@ -1536,7 +1562,7 @@ def body_list_lines(text_lines):
             continue
         if OPTION_LINE_RE.match(raw) or TABLE_ROW_RE.match(raw) or _decision_marked(ln) \
                 or BODY_CONFIRM_OPTION_RE.search(ln) or TICKET_ID_RE.search(raw) \
-                or META_LINE_RE.match(raw) or "](" in raw or MD_FILE_RE.search(raw):
+                or META_LINE_RE.match(raw) or ATTR_LINE_RE.match(raw) or "](" in raw or MD_FILE_RE.search(raw):
             continue
         out += 1
     return out
@@ -1566,7 +1592,7 @@ def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False
         return []
     if not open_dec and any(GL_RE.search(t) for _i, _r, t in body_lines(lines)):
         return []   # per-group numbers already, no decision cited: the question check's (T-1495)
-    shown = body_list_lines(lines) >= 2 or bool(MD_FILE_RE.search(reply))
+    shown = body_list_lines(lines) >= 2 or body_file_named(reply, open_dec, paths)
     if open_dec and (shown or any(secs.values())):
         return [("body:place", BODY_PLACE_NOTICE % (BODY_MOMENT[draft], open_dec[0] + "'s"))]
     if not open_dec and body_groups(lines) >= 2:

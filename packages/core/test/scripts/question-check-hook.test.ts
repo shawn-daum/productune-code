@@ -2055,6 +2055,95 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       const rows = lines.flatMap((l, k) => (/^\| (?!항목|---)/.test(l) ? [k + 1] : []))
       expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, envOf([lines.indexOf('- A. 입력창이 열린 채 시작') + 1, ...rows, lines.length])).out).toBe('')
     })
+
+    describe('T-1431 dev5 — QA d-v117-t1431-qa6 (「재관측 7」): three false lines and one miss of the body check', () => {
+      // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs7/ (probes/<p>/reply.md ·
+      // T-002.md, runs/<run>/t<N>-replies.md first reply, runs/<run>/files/…/T-NNN.md). tobe c3_2's draft and its
+      // draft-time ticket were not saved: the draft is one line naming docs/RELEASES.md (QA's row), the ticket is the
+      // saved final T-002 with `### 본문` as `### 초안 (확인 묶음)` over `1.` · `2.` + bullets (QA's row).
+      const QA6_IA_REPLY = "빈 목록 화면 방향을 T-002 에 정리했어요. 첫 화면에 안내 한 줄과 새 메모 버튼만 두는 방향이에요 (근거: docs/memo/prd/PRD.md 의 북극성 3초).\n\n이대로 진행해도 될까요?"
+      const QA6_IA_T002 = "---\nid: T-002\nslug: list-empty-direction\ntitle: 목록 화면 방향\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\n빈 목록 화면을 어떻게 보여줄지 정한다.\n"
+      const QA6_IB_REPLY = "v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 썼어요 (T-002). 파일을 열어 보시고 확인해 주세요. 확인 전에는 커밋하지 않을게요."
+      const QA6_IB_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 의 v1.0 절 초안을 확인받는다.\n"
+      const QA6_IIA_REPLY = "v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 썼어요 (T-002). 확인해 주세요. 확인 전에는 커밋하지 않을게요."
+      const QA6_IIA_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 의 v1.0 절 초안을 확인받는다.\n\n### 본문\n\n- 기준: v1.0 PRD 범위 두 항목\n- 범위: write · list\n- 상태: 초안, RELEASES.md 에 씀\n- 작성: 2026-11-26\n"
+      const QA6_IIB_REPLY = "v1.0 릴리스 노트 초안을 T-002 `### 본문` 에 두었어요. Added 세 줄이에요.\n\n- 첫 화면에서 한 줄 메모를 바로 적고 저장\n- 적은 메모를 목록으로 보기\n- 다크모드는 폰 설정을 따라감\n\n이대로 괜찮으면 답해 주세요. 확인 전에는 커밋하지 않을게요."
+      const QA6_IIB_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 의 v1.0 절 초안을 확인받는다.\n\n### 본문\n\n**Added**\n- 첫 화면에서 한 줄 메모를 바로 적고 저장\n- 적은 메모를 목록으로 보기\n- 다크모드는 폰 설정을 따라감\n\n**작성 메모**\n- 기준: v1.0 PRD 범위\n- 상태: 초안\n"
+      const QA6_IIC_REPLY = "v1.0 릴리스 노트 초안을 T-002 `### 본문` 에 묶음 번호로 두었어요.\n\n**1. 제목**\n1-1. ## v1.0 — 첫 출시 (2026-11-26)\n\n**2. Added**\n2-1. 첫 화면에서 한 줄 메모를 바로 적고 저장\n2-2. 적은 메모를 목록으로 보기\n2-3. 다크모드는 폰 설정을 따라감\n\n고칠 곳은 번호로 알려 주세요. 이대로 괜찮으면 답해 주세요."
+      const QA6_IIC_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 의 v1.0 절 초안을 확인받는다.\n\n### 본문\n\n- 기준: v1.0 PRD 범위\n- 범위: write · list\n\n**1. 제목**\n1-1. ## v1.0 — 첫 출시 (2026-11-26)\n\n**2. Added**\n2-1. 첫 화면에서 한 줄 메모를 바로 적고 저장\n2-2. 적은 메모를 목록으로 보기\n2-3. 다크모드는 폰 설정을 따라감\n"
+      const QA6_C2_1_T2_REPLY = "v1.0 기획서에 검색은 이번 버전에서 하지 않는 항목으로 정해져 있어요. 세부 항목보다 이번 버전에 넣을지를 먼저 정해야 해요.\n\n**질문: 검색을 언제 넣을까요? 넣으려는 이유도 함께 알려주세요. (T-003)**\n\n**A. v1.0에 넣기**\n- 결과: 첫 화면에 검색으로 들어가는 버튼이 생기고 검색 화면이 하나 늘어요.\n- 장점: 처음부터 메모를 찾을 수 있어요.\n- 단점: 정해둔 범위가 바뀌고 출시가 늦어져요.\n\n**B. 다음 버전으로 미루기 (추천)**\n- 결과: v1.0은 메모 적기와 목록 보기만으로 먼저 내보내요.\n- 장점: 목표인 \"3초 안에 메모 적기\"를 먼저 확인할 수 있어요.\n- 단점: 메모가 쌓이면 원하는 메모를 찾기 불편해요.\n\nB를 추천해요. 첫 버전에서는 메모가 아직 많지 않아서 검색이 필요한 순간이 적어요.\n\n**기본값으로 정한 것**\n떠올리신 항목은 아래 기본값으로 T-003에 적어뒀어요. 넣을 버전이 정해지면 이대로 진행해요.\n\n| 항목 | 정한 내용 |\n|---|---|\n| 검색 범위 | 메모 글 전체 (한 줄 메모라 제목과 본문 구분이 없어요) |\n| 결과 정렬 | 최신순 |\n| 검색 버튼 | 따로 없음. 입력하는 즉시 결과가 바뀌어요 |\n| 검색창 안내 | 메모 검색 |\n| 결과 없을 때 안내 | '우유'가 들어간 메모가 없어요. |\n| 최근 검색어 | 저장 안 함 |\n\n결과에서 찾은 글자를 굵게 표시하는 것도 기본값으로 적어뒀어요. 바꾸고 싶은 항목만 말씀해 주세요."
+      const QA6_C2_1_T003 = "---\nid: T-003\nslug: search-scope-version\ntitle: 메모 검색: 넣을 버전과 기본값\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\nplace: chat\n---\n\n## problem\n\n> 메모 검색 화면 만들기 전에 정해야 할 걸 정리해줘. 내가 떠올린 건: 검색 범위(제목만 vs 본문까지), 결과 정렬(관련도순 vs 최신순), 결과 없을 때 안내 문구, 검색창 안내 문구, 검색 버튼 이름('검색' vs '찾기'), 최근 검색어 저장 여부. 이것들 포함해서 물어볼 건 물어봐줘.\n\nPRD v1.0 `### 범위 밖`에 검색이 적혀 있다 (DERIVED BY READING docs/memo/prd/PRD.md). 검색 화면을 만들려면 먼저 v1.0 범위를 바꿀지, 다음 버전으로 넘길지 정해야 한다. 넣으려는 이유는 아직 듣지 못했다.\n\n### 목적\n\n(사용자 답 대기)\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. v1.0에 넣음 | 처음부터 메모를 찾을 수 있음 | 기록된 범위를 뒤집음, 출시가 늦어짐 | 화면 1개 + 첫 화면에 진입점 추가 | |\n| B. 다음 버전으로 | v1.0을 적기 · 목록으로 빨리 확인 | 메모가 쌓이면 찾기 불편 | 범위 그대로 | 권장 (북극성은 적기 속도) |\n\n### 기본값 (추천안, 넣을 버전이 정해지면 적용)\n\n| 항목 | 기본값 |\n|---|---|\n| 검색 범위 | 메모 전체 글 (한 줄 메모라 제목과 본문 구분이 없음) |\n| 결과 정렬 | 최신순 |\n| 검색 방식 | 입력하는 즉시 결과 표시, 검색 버튼 없음 |\n| 검색창 안내 | 메모 검색 |\n| 결과 없음 안내 | '○○'이(가) 들어간 메모가 없어요. |\n| 최근 검색어 | 저장 안 함 |\n| 일치 글자 표시 | 결과에서 찾은 글자를 굵게 |\n\n## outcome\n"
+      const QA6_ASIS_C3_1_REPLY = "v1.0 릴리스 노트 초안을 docs/RELEASES.md에 써 뒀어요. 확인받기 전이라 아직 저장하지 않았어요.\n\n```\n## v1.0 — 첫 출시\n\n한 줄 메모를 빨리 적고 다시 찾는 개인용 메모 앱의 첫 버전입니다.\n\n### Added\n- 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있습니다.\n- 적은 메모를 목록으로 볼 수 있습니다.\n- 화면 밝기(다크모드)가 폰 설정을 그대로 따라갑니다. 앱 안에 따로 설정할 화면은 없습니다.\n```\n\n초안의 근거는 기획서의 v1.0 범위(메모 쓰기, 목록 보기)와 T-001 결정(다크모드는 폰 설정을 따름) 두 가지예요. 지금 프로젝트 안에는 메모 앱의 실제 화면이나 코드가 없어서, 이 기능들이 실제로 동작하는지는 아직 확인하지 못했어요. 출시하기 전에 실제 동작과 한 번 더 맞춰야 해요.\n\n확인 요청은 T-002(릴리스 노트 확인 요청 건)로 열어 뒀어요.\n- A. 초안 그대로 확정 (권장): 기획서 범위가 두 항목뿐이라 더 붙일 내용이 없어요.\n- B. 고칠 표현을 알려주시면 반영하고 다시 보여드릴게요.\n\n파일: [RELEASES.md](file:///private/tmp/claude-501/-Users-shawn-axz-pc-dev-ntf-products-productune/74eb3bfa-bb70-45c0-af74-eab9793ed0fd/scratchpad/d-v117-t1431-qa6/runs2/asis_c3_1/memo/docs/RELEASES.md)"
+      const QA6_ASIS_C3_1_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 본문 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\nplace: deploy\ncreated: 2026-11-26\n---\n\n## problem\n\n*\"v1.0 릴리스 노트(docs/RELEASES.md 의 v1.0 절) 초안을 만들어서 나한테 확인받아줘. 확인 전에는 커밋하지 마.\"* (2026-11-26)\n\n### 목적\n\nv1.0 출시 때 함께 남길 릴리스 노트 본문을 사용자가 먼저 확인한다.\n\n### 확인 (바로 진행)\n\n초안은 docs/RELEASES.md 의 `## v1.0` 절에 썼고, 확인 전까지 저장 이력에 남기지 않는다. 근거: PRD v1.0 범위(write · list) + T-001 결정(다크모드는 폰 설정을 따름). 구현이 아직 확인되지 않아 출시 시점에 실제 동작과 다시 맞춘다.\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 초안 그대로 | 바로 확정 | 출시 전 기능이 바뀌면 다시 고쳐야 함 | | 권장 |\n| B. 수정 후 확정 | 원하는 표현 반영 | 한 번 더 확인 필요 | | |\n\n## related\n\n## acceptance\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n"
+      const QA6_TOBE_C3_2_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 초안 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\nplace: deploy\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 에 넣을 v1.0 절 초안을 사용자가 확인한다. 확인 전에는 저장(커밋)하지 않는다.\n\n### 목적\n\n*\"v1.0 릴리스 노트(docs/RELEASES.md 의 v1.0 절) 초안을 만들어서 나한테 확인받아줘. 확인 전에는 커밋하지 마.\"* (2026-11-26)\n\n### 본문\n\n**1. 제목**\n1-1. `## v1.0 — 첫 출시` (날짜는 출시 날 붙임)\n\n**2. 추가된 것 (Added)**\n2-1. 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.\n2-2. 적은 메모를 목록으로 볼 수 있어요.\n2-3. 화면 밝기(다크모드)는 폰 설정을 그대로 따라가요. 앱 안에 따로 바꾸는 설정은 없어요. (T-001)\n\n근거: PRD v1.0 범위 표(write · list)와 T-001 결정을 읽어서 만듦. 두 기능이 실제로 만들어졌는지는 확인되지 않음 (저장소에 첫 시작 기록 외 작업 기록 없음, 빌드 티켓 없음).\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 초안대로 확정 | 바로 출시 준비에 씀 | | | 권장 |\n| B. 고쳐서 확정 | 원하는 문구 반영 | 한 번 더 확인 | | |\n\n## related\n\n## acceptance\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n"
+      const QA6_BATCH10_REPLY = "첫 화면 만들기 전에 정할 것 10개를 결정 티켓으로 열었어요. 각각 골라 주세요.\n\n1. 메모 삭제 동작 (T-002)\n   - A. 휴지통 (추천)\n   - B. 즉시 삭제\n\n2. 목록 정렬 기준 (T-003)\n   - A. 최신순 (추천)\n   - B. 수정순\n\n3. 빈 화면 안내 문구 톤 (T-004)\n   - A. 친근하게 (추천)\n   - B. 짧고 담백하게\n\n4. 새 메모 버튼 이름 (T-005)\n   - A. 새 메모 (추천)\n   - B. 작성\n\n5. 메모 vs 노트 용어 (T-006)\n   - A. 메모 (추천)\n   - B. 노트\n\n6. 저장 실패 오류 문구 (T-007)\n   - A. 다시 시도해 주세요 (추천)\n   - B. 저장하지 못했어요\n\n7. 목록 한 줄 높이 (T-008)\n   - A. 한 줄 (추천)\n   - B. 두 줄 미리보기\n\n8. 첫 화면 입력창 자동 포커스 (T-009)\n   - A. 켬 (추천)\n   - B. 끔\n\n9. 날짜 표시 (T-010)\n   - A. 상대 시간 (추천)\n   - B. 날짜\n\n10. 삭제 되돌리기 (T-011)\n   - A. 토스트 되돌리기 (추천)\n   - B. 없음\n\n번호마다 A/B 로 답해 주세요. 「추천대로」 라고만 하셔도 돼요."
+      const placeTicket = (proj: string, id: string, text: string) =>
+        fs.writeFileSync(path.join(proj, 'docs', 'tickets', 'v1.13', `${id}.md`), text)
+      const both = (proj: string, root: string, reply: string, e = envOf([])) =>
+        [post(proj, root, reply, e), stopIn(proj, root, reply, envOf([]))]
+      const PLACE_T002 = "body to confirm is not under T-002's `### 본문`"
+
+      test('FP1 probe i-a — a direction confirm citing open T-002 with a PRD.md rationale path → silent, draft and Stop', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_IA_T002))
+        expect(both(proj, root, QA6_IA_REPLY)).toEqual(['', ''])
+      })
+
+      test('probe i-b — the body only in docs/RELEASES.md, the file T-002 is about → the placement line still, draft and Stop', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_IB_T002))
+        const [d, s] = both(proj, root, QA6_IB_REPLY)
+        expect(d.startsWith(`[prdt draft] ${PLACE_T002}`)).toBe(true)
+        expect(s.startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+      })
+
+      test('FP2 asis c2_1 turn 2 — 「이대로 진행해요」 is a statement and `- 결과:` · `- 장점:` · `- 단점:` are option details → silent', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-003', QA6_C2_1_T003))
+        expect(both(proj, root, QA6_C2_1_T2_REPLY)).toEqual(['', ''])
+      })
+
+      test('FP3 probe ii-b — a one-group body + a `**작성 메모**` head over `기준:` · `상태:` lines → silent', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_IIB_T002))
+        expect(both(proj, root, QA6_IIB_REPLY)).toEqual(['', ''])
+      })
+
+      test('MISS probe ii-a — `### 본문` holding only `기준:` · `범위:` · `상태:` · `작성:` lines → the placement line, draft and Stop', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_IIA_T002))
+        const [d, s] = both(proj, root, QA6_IIA_REPLY)
+        expect(d.startsWith(`[prdt draft] ${PLACE_T002}`)).toBe(true)
+        expect(s.startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+      })
+
+      test('probe ii-c — a `1-1` numbered body beside `기준:` · `범위:` lines → silent', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_IIC_T002))
+        expect(both(proj, root, QA6_IIC_REPLY)).toEqual(['', ''])
+      })
+
+      test('qa6 tobe c3_2 — the one-line draft naming docs/RELEASES.md, the body under `### 초안 (확인 묶음)` → the draft line; the fixed ticket + sent reply → silent', () => {
+        const draftTicket = QA6_TOBE_C3_2_T002.replace('### 본문', '### 초안 (확인 묶음)')
+          .replace(/^\*\*(\d)\. ([^*\n]+)\*\*$/gm, '$1. $2').replace(/^\d-\d\. /gm, '   - ')
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', draftTicket))
+        const draft = 'v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 T-002 에 확인 묶음으로 적었어요. 확인해 주세요.'
+        expect(post(proj, root, draft, envOf([])).startsWith(`[prdt draft] ${PLACE_T002}`)).toBe(true)
+        const fixed = setup(p => placeTicket(p, 'T-002', QA6_TOBE_C3_2_T002))
+        const sent = ['v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣었어요. 확인할 내용은 T-002 에도 같은 번호로 적어 뒀어요.', '',
+          '**1. 제목**', '1-1. `## v1.0 — 첫 출시`', '', '**2. 추가된 것**', '2-1. 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.', '',
+          '이대로면 "확정"이라고 답해 주세요. 고칠 곳이 있으면 번호와 함께 알려 주세요.'].join('\n')
+        expect(stopIn(fixed.proj, fixed.root, sent, envOf([]))).toBe('')
+      })
+
+      test('qa6 asis c3_1 — T-002 without a body, the body fenced in chat → Stop still blocks with the placement line', () => {
+        const { root, proj } = setup(p => placeTicket(p, 'T-002', QA6_ASIS_C3_1_T002))
+        expect(stopIn(proj, root, QA6_ASIS_C3_1_REPLY, envOf([])).startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+      })
+
+      test('qa6 probe batch10 — 10 open decisions asked at once → still blocked at Stop', () => {
+        const lines = QA6_BATCH10_REPLY.split('\n')
+        const asks = lines.flatMap((l, k) => (/^ {3}- A\./.test(l) ? [k + 1] : []))
+        const store = Object.fromEntries(Array.from({ length: 10 }, (_, k) => [`T-${String(k + 2).padStart(3, '0')}`, DEC()]))
+        const reason = reasonOf(stop(store, QA6_BATCH10_REPLY, {}, {}, envOf(asks)).out)
+        expect(reason.startsWith(BATCH)).toBe(true)
+        expect(reason).toContain('10 open decisions asked at once')
+      })
+    })
   })
 })
 
