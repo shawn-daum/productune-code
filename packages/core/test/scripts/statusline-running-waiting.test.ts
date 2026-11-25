@@ -595,8 +595,9 @@ describe.skipIf(!PYTHON3)('T-682 slice 2 — statusline running/waiting footer s
     stubViewerHtml()
     const out = runStatusline()
     const wrapped = out.match(/\x1b\]8;;file:\/\/[^\x1b]+\x1b\\T-682\x1b\]8;;\x1b\\/g) ?? []
-    expect(wrapped.length).toBe(3) // lane row working + lane row blocker (T-1330), then dec
-    expect((unwrapLinks(out).match(/T-682/g) ?? []).length).toBe(3) // visible text only (the file URI names the id too)
+    // T-1662: an orphan open decision is no lane work, so the lane row carries only the working id (no blocker entry); then dec
+    expect(wrapped.length).toBe(2)
+    expect((unwrapLinks(out).match(/T-682/g) ?? []).length).toBe(2) // visible text only (the file URI names the id too)
     expect(segment(out, 'dec')).toBe('T-682')
     expect(segment(out, 'working')).toBe('T-682(developer)')
   })

@@ -2802,10 +2802,13 @@ function homeScopeBody(data, currentTickets) {
   const work = currentTickets.filter((t) => t.frontmatter.status === 'open' || t.frontmatter.status === 'done')
   const byId = new Map(work.map((t) => [t.frontmatter.id, t]))
   const lanes = Array.isArray(data.lanes) ? data.lanes : []
+  // T-1662: an open decision no live ticket names in deps is no lane work (prdt_lanes._decision_orphan) — the fallback skips it too
+  const named = new Set(work.flatMap((t) => (Array.isArray(t.frontmatter.deps) ? t.frontmatter.deps : [])))
+  const laneWork = work.filter((t) => !(t.frontmatter.type === 'decision' && t.frontmatter.status === 'open' && !named.has(t.frontmatter.id)))
   // T-1513: a version with no lane record and no 합격선 row arrives as one computed 「기본」 — no fallback line here.
   // T-1524: an empty lane list while the version has work = the lane read failed — one 기본 over every ticket (the statusline's fallback, same d/t)
-  const lines = lanes.length === 0 && work.length > 0
-    ? [{ name: HOME.laneDefault, tickets: work, done: work.filter((t) => t.frontmatter.status === 'done').length, total: work.length }]
+  const lines = lanes.length === 0 && laneWork.length > 0
+    ? [{ name: HOME.laneDefault, tickets: laneWork, done: laneWork.filter((t) => t.frontmatter.status === 'done').length, total: laneWork.length }]
     : lanes.map((l) => ({ name: l.name, tickets: l.tickets.map((id) => byId.get(id)).filter(Boolean), done: l.done, total: l.total }))
   const row = (l) => {
     const sorted = [...l.tickets.filter((t) => t.frontmatter.status === 'done'), ...l.tickets.filter((t) => t.frontmatter.status !== 'done')]
