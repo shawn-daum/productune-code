@@ -944,15 +944,20 @@ def _track_stem_re(path):
 
 # Load closure (T-1641). A script a test runs may load the changed file itself: `prdt_cli.py` and half the hooks
 # import prdt_lanes.py / prdt_safe_fs.py, so a test that runs the CLI or such a hook never names the changed file.
-# Within TRACK_LOAD_TREES, a script LOADS a target when it imports it (`import m` · `from m import`), loads a .py
-# by path in-process (SourceFileLoader / spec_from_file_location on a line naming its basename or quoted module
-# name), executes a CLI part
+# Within TRACK_LOAD_TREES, a script LOADS a target when it imports it (`import m` · `from m import` at a line start
+# or inside a code string — after a literal `\n`, a `;` or a quote: `python3 -c "import m"`, a JS-held
+# `'import sys\nimport m as x'`), imports it by name (`importlib.import_module("m")` · `__import__("m")`), loads a .py
+# by path in-process (SourceFileLoader / spec_from_file_location / runpy.run_path whose call — every line of its
+# argument list — names its basename or quoted module name, or passes a variable an earlier line assigned from
+# a value naming it), executes a CLI part
 # (`_cli_part("m")`), or RUNS the CLI wrapper (`…/prdt`, `"bin", "prdt"`). The closure follows those edges
 # transitively; a mere mention (a copy list, a comment, a roster) is no edge. A test naming any script in the
 # closure counts as naming the changed file. For the CLI body (command-scoped, T-1584) a script that loads the
 # body in-process is a direct reader (its test always runs); one reached only through the wrapper runs commands,
 # so its test is kept the way a wrapper test is (_track_cli_keeps). Comment lines never make an edge.
-TRACK_LOAD_TREES = ("packages/core/scripts/",)
+# A changed path absent from the tree (deleted, or the old side of a rename) still has a closure: the loaders
+# that still name it are the scripts that break.
+TRACK_LOAD_TREES = ("packages/core/scripts/", "packages/viewer/lib/")
 TRACK_LOADER_CALLS = re.compile(r"SourceFileLoader|spec_from_file_location|runpy\.run_path")
 
 
@@ -990,20 +995,50 @@ def _track_loads(text, target, wrapper=None):
     if not base.endswith(".py"):
         return None
     stem = re.escape(base[:-3])
-    if re.search(r"(?m)^\s*(?:from\s+" + stem + r"\s+import\b|import\s+(?:[\w.]+\s*,\s*)*" + stem + r"\b)", text) \
-            or re.search(r"""\b_cli_part\(\s*["']""" + stem + r"""["']""", text):
+    if re.search(r"(?m)(?:^|\\n|;|[\"'])[ \t]*(?:from\s+" + stem + r"\s+import\b|import\s+(?:[\w.]+\s*,\s*)*" + stem + r"\b)", text) \
+            or re.search(r"""\b(?:_cli_part|import_module|__import__)\(\s*["']""" + stem + r"""["']""", text):
         return "load"
     own = re.compile(r"(?<![\w.-])" + re.escape(base) + r"(?![\w-])|[\"']" + stem + r"[\"']")
-    if any(TRACK_LOADER_CALLS.search(ln) and own.search(ln) for ln in text.splitlines()):
-        return "load"
-    return None
+    return "load" if _track_loader_call_hit(text, own) else None
+
+
+def _track_loader_call_hit(text, own):
+    """True when a by-path loader call in `text` loads the file `own` names: the call's lines (its whole argument
+    list) name it, or an argument is a variable an earlier line assigned from a value naming it."""
+    calls = list(TRACK_LOADER_CALLS.finditer(text))
+    if not calls:
+        return False
+    assigned = set()
+    for ln in text.splitlines():
+        m = re.match(r"\s*(?:(?:const|let|var|local)\s+)?([A-Za-z_]\w*)\s*=(?!=)(.*)", ln)
+        if m and own.search(m.group(2)):
+            assigned.add(m.group(1))
+    for m in calls:
+        start = text.rfind("\n", 0, m.start()) + 1
+        j = m.end()
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        args, end = "", j
+        if j < len(text) and text[j] == "(":
+            depth, k = 0, j
+            while k < len(text) and k < j + 4000:
+                depth += {"(": 1, ")": -1}.get(text[k], 0)
+                k += 1
+                if depth == 0:
+                    break
+            args, end = text[j:k], k
+        stop = text.find("\n", end)
+        region = text[start:len(text) if stop < 0 else stop]
+        if own.search(region) or any(re.search(r"(?<![\w.])" + re.escape(v) + r"\b", args) for v in assigned):
+            return True
+    return False
 
 
 def _track_load_closure(files, c, wrapper=None):
     """{script: "direct" | "run"} — every script in the load closure of changed file `c` (itself excluded).
     "direct" = loads `c`'s code in-process along every edge; "run" = reached through the CLI wrapper. A script
     reached both ways is "direct"."""
-    if c not in files:
+    if c not in files and not c.startswith(TRACK_LOAD_TREES):
         return {}
     kind, todo = {c: "direct"}, [c]
     while todo:
@@ -1585,6 +1620,13 @@ def _track_pkg_extra_steps(pkg):
     return [seg.strip() for seg in t.split("&&") if seg.strip() and not re.match(r"vitest(\s|$)", seg.strip())]
 
 
+def _track_merge_changed(wt, base_sha):
+    """Paths the merged diff base..HEAD touches, both sides of a rename and deleted paths included: a test that
+    loads a deleted or renamed-away module breaks, so the old path selects too (T-1641)."""
+    r = _tgit(["diff", "--name-only", "--no-renames", base_sha, "HEAD"], wt)
+    return [x for x in r.stdout.splitlines() if x]
+
+
 def _track_relevant_set(wt, base_sha, changed, tmap=None):
     """([(pkg, vbin, [files], extras_due)], covered, counts, has_pkgs, fallback) — the union per vitest package.
     A package the diff touches always carries its declared directory-scanner tests (TRACK_SCANNER_LIST) in
@@ -1824,7 +1866,7 @@ def cmd_track_merge(args):
         else:
             if lane_note:
                 print(lane_note)
-            chg = [x for x in _tgit(["diff", "--name-only", old, "HEAD"], wt).stdout.splitlines() if x]
+            chg = _track_merge_changed(wt, old)
             tmap, tnote = _track_test_map_read(code)
             print(msg(load_messages(), "track.map.note", note=tnote))
             plan, covered, tot, _, fallback = _track_relevant_set(wt, old, chg, tmap)
