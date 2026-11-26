@@ -344,6 +344,15 @@ BODY_PLACE_NOTICE = (
     "[prdt %s] body to confirm is not under %s `### 본문`. "
     "Write it there, not a link: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
 )
+# T-1431 dev6 (QA qa7 G2): the draft is a fragment of the reply being written — it asks nothing
+# (no ask sentence, no confirm, no option line) while an open `type: decision` ticket changed this
+# turn, so the ask and the body the decision carries were left out of the check (reobs8 tobe c3_0:
+# 4 of 13 lines piped, the 「"확인"이라고 답해 주세요」 line not among them; the draft check fired 0
+# times in 15 live turns, Stop caught all). Draft only (PostToolUse of `prdt wordlist check -`),
+# once per turn, only on a hit; DRAFT_TAIL closes it. Always-on bytes +0.
+# %s = the decision id changed this turn.
+DRAFT_FRAGMENT_NOTICE = ("[prdt draft] asks nothing, yet open decision %s changed this turn. "
+                         "If the reply asks it, pipe the whole reply, ask line included, to `prdt wordlist check -`.")
 DECISIONS_FIND_TIMEOUT_S = 3
 # T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
 # to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while
@@ -1514,9 +1523,30 @@ PROBLEM_SECTION_RE = re.compile(r"^##[ \t]+problem[ \t]*$(.*?)(?=^##[ \t]|\Z)", 
 TITLE_RE = re.compile(r"^title:[ \t]*(.*)$", re.M)
 
 
+# T-1431 dev6 (QA qa7 G1, reobs7 tobe c3_2): approve-by-word asks — 「이대로면 "확정"이라고 답해 주세요」,
+# 「"T-002 확인"이라고 답해 주세요」, `Reply "approve" if it reads right`. The quoted word is blanked in the
+# visible text, so CONFIRM_BODY_RE never saw it. Two shapes: (1) a quoted approve word, then (이)라고 + an
+# answer verb + 주- (read on the raw line, URLs blanked); (2) a this-as-is condition (이대로면 · 그대로 가려면 …),
+# then (이)라고 + an answer verb + 주-, whatever word is quoted. Silent: a statement (「"확정"이라고 답하셨어요」,
+# 「확정되면 알려 드릴게요」), an option pick by letter (「"A" 라고 답해 주세요」), an answer verb with no 주-.
+_ANSWER_ASK = (r"(?:(?:답|회신|말씀|입력)\s*(?:을\s*)?(?:해\s*)?|(?:적어|보내|써|남겨)\s*)"
+               r"(?:주세요|주시면|주시겠어요|주실래요|주셔도|줘)")
+_APPROVE_WORD = (r"(?<![가-힣A-Za-z])(?:확정|승인|확인|컨펌|동의|진행|좋아요|좋아|괜찮아요|괜찮아|네|예|ㅇㅇ|ㅇㅋ|오케이"
+                 r"|ok|okay|yes|approved?|confirm(?:ed)?|lgtm|go)(?![가-힣A-Za-z])")
+APPROVE_WORD_ASK_RE = re.compile(
+    r"[\"“'‘「『`][^\"”'’」』`\n]{0,20}?" + _APPROVE_WORD + r"[^\"”'’」』`\n]{0,8}[\"”'’」』`]\s*"
+    r"(?:이?라고|하고)?\s*(?:만\s*)?" + _ANSWER_ASK
+    + r"|\b(?:reply|answer|respond|say|type|write)\s+(?:back\s+)?(?:with\s+)?[\"“'‘`][^\"”'’`\n]{0,20}?" + _APPROVE_WORD,
+    re.I)
+ASIS_KEYWORD_ASK_RE = re.compile(
+    r"(?:이대로|그대로|이렇게)\s*(?:면|라면|가면|가려면|두려면|진행하려면|확정하려면|좋으면|좋다면)"
+    r"[^.?!\n]{0,40}?(?:이?라고|하고)\s*(?:만\s*)?" + _ANSWER_ASK)
+
+
 def confirm_body_asked(lines):
-    for _i, _raw, ln in visible_lines(lines):
-        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln):
+    for _i, raw, ln in visible_lines(lines):
+        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln) \
+                or ASIS_KEYWORD_ASK_RE.search(ln) or APPROVE_WORD_ASK_RE.search(URL_RE.sub(" ", raw)):
             return True
     return False
 
@@ -1600,14 +1630,33 @@ def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False
     return []
 
 
-def draft_notices(lines, reply, tickets, paths, found_keys):
-    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape, only on a hit.
+def draft_fragment(lines, tickets, turn_start):
+    """T-1431 dev6: the open decision id changed this turn (latest first) when the draft asks
+    nothing — no ask sentence, no confirm request, no option line; else None. A one-line draft
+    is the whole reply (the `[prdt reply]` line asks for the check only over one line): None."""
+    if sum(1 for ln in lines if ln.strip()) < 2:
+        return None
+    vis = visible_lines(lines)
+    if any(ASK_SENTENCE_RE.search(t) or OPTION_LINE_RE.match(r) for _i, r, t in vis) or confirm_body_asked(lines):
+        return None
+    changed = sorted(((t[3], k) for k, t in tickets.items()
+                      if t[0] == "decision" and t[1] == "open" and t[3] >= turn_start - 1), reverse=True)
+    return changed[0][1] if changed else None
+
+
+def draft_notices(lines, reply, tickets, paths, found_keys, turn_start=None):
+    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape, and (dev6) the
+    draft that is a fragment of the reply, each only on a hit.
     The body-to-confirm lines moved to body_findings (T-1431 dev4: draft and Stop)."""
     out = []
     if not any(k.startswith("batch") for k in found_keys):
         units = decision_units(lines)
         if len(units) >= DRAFT_MANY_MIN and any(ASK_SENTENCE_RE.search(ln) for _i, _r, ln in visible_lines(lines)):
             out.append(("draft:many", DRAFT_MANY_NOTICE % (len(units), _shown_lines(units))))
+    if turn_start is not None and not found_keys:
+        frag = draft_fragment(lines, tickets, turn_start)
+        if frag:
+            out.append(("draft:fragment", DRAFT_FRAGMENT_NOTICE % frag))
     return out
 
 
@@ -1626,7 +1675,7 @@ def findings(root, reply, turn_start, draft=False):
     if question:
         out.append(("question", question))
     if draft:
-        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
+        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out}, turn_start)
     out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out

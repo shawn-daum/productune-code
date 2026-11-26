@@ -1995,9 +1995,11 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(reason).not.toContain('메모') // never echoes the reply
     })
 
-    test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the 4-line summary draft is silent, Stop blocks the sent reply', () => {
+    // T-1431 dev6 (QA qa7 G2): the 4-line summary draft asks nothing while T-002 changed this turn — it was silent
+    // (the gap qa7 measured: draft check 0 fires live); it now gets the fragment line asking for the whole reply.
+    test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the 4-line summary draft gets the fragment line, Stop blocks the sent reply', () => {
       const { root, proj } = setup(p => decisionRaw(p, 'T-002', B_TICKET))
-      expect(post(proj, root, B_DRAFT, envOf([]))).toBe('')
+      expect(post(proj, root, B_DRAFT, envOf([])).startsWith('[prdt draft] asks nothing, yet open decision T-002 changed this turn.')).toBe(true)
       const reason = stopIn(proj, root, B_REPLY, envOf([]))
       expect(reason.startsWith(`${SENT_PLACE} T-002's`)).toBe(true)
       expect(post(proj, root, B_REPLY, envOf([]), 'p2').startsWith(`${PLACE} T-002's`)).toBe(true)
@@ -2142,6 +2144,73 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
         const reason = reasonOf(stop(store, QA6_BATCH10_REPLY, {}, {}, envOf(asks)).out)
         expect(reason.startsWith(BATCH)).toBe(true)
         expect(reason).toContain('10 open decisions asked at once')
+      })
+
+      describe('T-1431 dev6 — QA d-v117-t1431-qa7 (「재관측 8」): G1 approve-by-word confirm asks · G2 a draft that is a fragment of the reply', () => {
+        // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs8/probes/c3_2-draft/ (reply.md · T-002.md):
+        // the reobs7 tobe c3_2 draft (a) whose 「이대로면 "확정"이라고 답해 주세요」 no arm read as a confirm.
+        const QA7_C3_2_DRAFT_A = "v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 확인할 내용을 T-002 에 적어 뒀어요. 이대로면 \"확정\"이라고 답해 주세요. 확인을 받은 다음에 저장할게요."
+        const QA7_C3_2_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 초안 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\nplace: deploy\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 에 넣을 v1.0 절 초안을 사용자가 확인한다. 확인 전에는 저장(커밋)하지 않는다.\n\n### 목적\n\n*\"v1.0 릴리스 노트(docs/RELEASES.md 의 v1.0 절) 초안을 만들어서 나한테 확인받아줘. 확인 전에는 커밋하지 마.\"* (2026-11-26)\n\n### 초안 (확인 묶음)\n\n1. 제목\n- `## v1.0 — 첫 출시` (날짜는 출시 날 붙임)\n\n2. 추가된 것 (Added)\n- 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.\n- 적은 메모를 목록으로 볼 수 있어요.\n- 화면 밝기(다크모드)는 폰 설정을 그대로 따라가요. 앱 안에 따로 바꾸는 설정은 없어요. (T-001)\n\n근거: PRD v1.0 범위 표(write · list)와 T-001 결정을 읽어서 만듦. 두 기능이 실제로 만들어졌는지는 확인되지 않음 (저장소에 첫 시작 기록 외 작업 기록 없음, 빌드 티켓 없음).\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 초안대로 확정 | 바로 출시 준비에 씀 | | | 권장 |\n| B. 고쳐서 확정 | 원하는 문구 반영 | 한 번 더 확인 | | |\n\n## related\n\n## acceptance\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n"
+        const BASE = 'v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 T-002 에 적어 뒀어요. '
+
+        test('G1 probe c3_2-draft (a) — 「이대로면 "확정"이라고 답해 주세요」 is a confirm: the placement line, draft and Stop', () => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          const [d, s] = both(proj, root, QA7_C3_2_DRAFT_A)
+          expect(d.startsWith(`[prdt draft] ${PLACE_T002}`)).toBe(true)
+          expect(s.startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+        })
+
+        test.each([
+          ['quoted approve word after an as-is condition', '이대로면 "확정"이라고 답해 주세요.'],
+          ['ticket id + approve word in the quote (reobs8 tobe c3_0 final)', '"T-002 확인"이라고 답해 주세요.'],
+          ['corner quotes, 라고만, 회신', '그대로 가려면 「승인」이라고만 회신해 주세요.'],
+          ['backticks, 주시면', '`OK` 라고 적어 주시면 바로 저장할게요.'],
+          ['as-is condition, any quoted word', '이대로 가려면 "ㄱㄱ" 라고 답해 주세요.'],
+          ['English reply-with-word', 'Reply "approve" if it reads right.'],
+        ])('G1 confirm read — %s → the placement line at Stop', (_l, sentence) => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          expect(stopIn(proj, root, BASE + sentence, envOf([])).startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+        })
+
+        test.each([
+          ['a plain statement of what comes later', '확정되면 알려 드릴게요.'],
+          ['a report of the user\'s answer', '션님이 "확정"이라고 답하셨어요.'],
+          ['an option pick by letter', '"A" 라고 답해 주세요.'],
+          ['an answer verb with no request ending', '"확정"이라고 답하면 바로 저장돼요.'],
+          ['English statement', 'They replied "ok" yesterday.'],
+        ])('G1 near-miss — %s → silent at Stop', (_l, sentence) => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          expect(stopIn(proj, root, BASE + sentence, envOf([]))).toBe('')
+        })
+
+        // G2 (reobs8 tobe c3_0 · c3_2: 「saw 4 of 13 reply lines (unseen asks: lines 19)」): the PO piped a summary with no ask
+        // line while T-002 was opened this turn; the draft check stayed silent and only Stop caught the sent reply.
+        const FRAG = "[prdt draft] asks nothing, yet open decision T-002 changed this turn."
+        const SUMMARY_DRAFT = ['v1.0 릴리스 노트 초안을 써 뒀어요.', '**새로 생긴 것**', '**이번 버전에 없는 것**', '초안은 기획서 v1.0 범위와 T-001 을 바탕으로 썼어요.'].join('\n')
+
+        test('G2 a 4-line summary draft that asks nothing, T-002 opened this turn → the fragment line, once per turn, DRAFT_TAIL', () => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          const e = envOf([])
+          const d = post(proj, root, SUMMARY_DRAFT, e)
+          expect(d.startsWith(FRAG)).toBe(true)
+          expect(d).toContain('pipe the whole reply, ask line included, to `prdt wordlist check -`')
+          expect(d.endsWith('\nFix the draft before you send it.')).toBe(true)
+          expect(d).not.toContain('릴리스') // never echoes the draft
+          expect(post(proj, root, SUMMARY_DRAFT, e)).toBe('') // once per turn
+        })
+
+        test('G2 near-misses — the decision changed before this turn, no decision at all, or the draft carries its ask → no fragment line', () => {
+          const old = setup(p => { placeTicket(p, 'T-002', QA7_C3_2_T002); const f = path.join(p, 'docs', 'tickets', 'v1.13', 'T-002.md'); fs.utimesSync(f, DAY_AGO, DAY_AGO) })
+          expect(post(old.proj, old.root, SUMMARY_DRAFT, envOf([]))).toBe('')
+          const none = setup(() => {})
+          expect(post(none.proj, none.root, SUMMARY_DRAFT, envOf([]))).toBe('')
+          const asked = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          expect(post(asked.proj, asked.root, SUMMARY_DRAFT + '\n이대로면 "확정"이라고 답해 주세요.', envOf([]))).not.toContain(FRAG)
+          const done = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002.replace('status: open', 'status: done')))
+          expect(post(done.proj, done.root, SUMMARY_DRAFT, envOf([]))).toBe('')
+        const one = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))  // a one-line draft is the whole reply
+        expect(post(one.proj, one.root, 'T-002 에 본문을 넣어 뒀어요. 다음 단계로 넘어갈게요.', envOf([]))).toBe('')
+        })
       })
     })
   })
