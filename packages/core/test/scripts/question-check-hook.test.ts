@@ -2442,6 +2442,8 @@ describe('T-1653 — a reply re-appending a question waiting in dec', () => {
   test('tobe_3 turn 2 — the waiting ask re-appended on an unrelated turn → draft notice naming the line and T-005', () => {
     const n = draft(STORE, UNRELATED, REPLY)
     expect(n.startsWith(RE_TAG)).toBe(true)
+    expect(n).toContain("[prdt re-append check] line 3 repeats T-005: shown in `dec=` of the state line, "
+      + "absent from the user's message. Drop that line.\nFix the draft before you send it.")
     expect(n).toContain('line 3 ')
     expect(n).toContain('T-005')
     expect(n).not.toContain('T-001')

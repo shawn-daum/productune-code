@@ -1652,10 +1652,10 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
 # Stop: a log line, and the reason only beside a block another check raised (main()).
 WAIT_CUE_RE = re.compile(r"기다리|대기|답(?:을|이)?\s*(?:주시면|필요)|\bwaiting\b|\bawaiting\b|\bpending\b", re.I)
 TITLE_WORD_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]{2,}")
-# Wording: T-1653 draft (Designer pass pending). %s = line numbers; %s = decision ids.
+# %s = line numbers; %s = decision ids.
 REAPPEND_REASON = (
-    "[prdt re-append check] line %s re-appends %s: waiting in `dec`, untouched by the user's message. "
-    "Drop that line; the state line already shows it."
+    "[prdt re-append check] line %s repeats %s: shown in `dec=` of the state line, absent from the user's message. "
+    "Drop that line."
 )
 
 
