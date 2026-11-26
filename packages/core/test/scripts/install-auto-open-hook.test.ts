@@ -44,21 +44,20 @@ test.skipIf(!hasJq())('PostToolUse carries the pre-existing Agent entry and BOTH
   // T-1025: plus the matcher-less prdt-user-prompt.sh entry (form=outline hot line).
   const hot = entries.find((e) => e.matcher === undefined)
   expect(hot?.hooks?.[0]?.command).toContain('prdt-user-prompt.sh')
-  // T-977: plus prdt-wordlist-check.sh as its OWN Write|Edit|MultiEdit entry, after auto-open's.
-  const wordlist = entries.filter((e) => e.matcher === 'Write|Edit|MultiEdit')[1]
-  expect(wordlist?.hooks?.[0]?.command).toContain('prdt-wordlist-check.sh')
-  // T-1389: plus the question check (Bash, after auto-open's Bash entry) and the matcher-less lane check.
-  // T-1556: prdt-prior-tickets.sh's Bash entry sits between auto-open's and the question check's.
-  const priorBash = entries.filter((e) => e.matcher === 'Bash')[1]
-  expect(priorBash?.hooks?.[0]?.command).toContain('prdt-prior-tickets.sh')
-  const question = entries.filter((e) => e.matcher === 'Bash')[2]
-  expect(question?.hooks?.[0]?.command).toContain('prdt-question-check.sh')
-  const lane = entries.filter((e) => e.matcher === undefined)[1]
-  expect(lane?.hooks?.[0]?.command).toContain('prdt-lane-check.sh')
-  // T-1471: plus prdt-prior-tickets.sh as its OWN Write|Edit|MultiEdit entry, after the word list's.
-  const prior = entries.filter((e) => e.matcher === 'Write|Edit|MultiEdit')[2]
-  expect(prior?.hooks?.[0]?.command).toContain('prdt-prior-tickets.sh')
-  expect(entries.length).toBe(9)
+  // Entries are found by script name, not array position: order is intent, not a contract (install.sh §4).
+  const byScript = (matcher: string | undefined, script: string) =>
+    entries.find((e) => e.matcher === matcher && String(e.hooks?.[0]?.command ?? '').includes(script))
+  // T-977: prdt-wordlist-check.sh is its OWN Write|Edit|MultiEdit entry.
+  expect(byScript('Write|Edit|MultiEdit', 'prdt-wordlist-check.sh')).toBeDefined()
+  // T-1389 / T-1556: Bash entries for the question check and prior-tickets; matcher-less lane check.
+  expect(byScript('Bash', 'prdt-prior-tickets.sh')).toBeDefined()
+  expect(byScript('Bash', 'prdt-question-check.sh')).toBeDefined()
+  // T-1634: the close watch registers worktree-guard on Bash.
+  expect(byScript('Bash', 'prdt-worktree-guard.sh')).toBeDefined()
+  expect(byScript(undefined, 'prdt-lane-check.sh')).toBeDefined()
+  // T-1471: prdt-prior-tickets.sh as its OWN Write|Edit|MultiEdit entry.
+  expect(byScript('Write|Edit|MultiEdit', 'prdt-prior-tickets.sh')).toBeDefined()
+  expect(entries.length).toBe(10) // T-1634: +worktree-guard Bash
 })
 
 test.skipIf(!hasJq())('re-running install.sh is idempotent (single auto-open entry per matcher, single command each)', () => {
