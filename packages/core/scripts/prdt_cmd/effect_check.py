@@ -135,16 +135,15 @@ class _EffectTagDisk:
         return res
 
     def flush(self):
-        """Atomic best-effort write; a failure leaves the old file (a cache is never what breaks a check)."""
+        """Symlink-safe atomic best-effort write (`state_write`); a failure leaves the old file (a cache is never what breaks a check)."""
         if not self.dirty:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             keep = dict(list(self.tags.items())[-_EFFECT_TAGS_MAX:])
-            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"rule": _EFFECT_TAGS_RULE, "py": list(sys.version_info[:2]), "tags": keep},
-                                      ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, self.path)
+            state_write(prdt_home(), self.path, json.dumps(   # T-1642: link-refusing atomic write (StateLinkError is an OSError)
+                {"rule": _EFFECT_TAGS_RULE, "py": list(sys.version_info[:2]), "tags": keep},
+                ensure_ascii=False, separators=(",", ":")))
             self.dirty = False
         except (OSError, ValueError):
             pass
