@@ -3881,7 +3881,8 @@ ${DISCIPLINE_LOAD_CSS}
   .rail-tool { display: flex; align-items: center; flex: 0 0 auto; padding-left: var(--space-6); font-family: var(--font-mono); font-size: 10.5px; color: var(--text-tertiary); white-space: nowrap; }
   .sidebar { width: auto; flex: 0 0 auto; max-height: 360px; border-right: none; border-bottom: 1px solid var(--border-item); }
   .sidebar-foot { display: none; }
-  .frame-main-col { flex: 0 0 auto; min-height: 420px; overflow: visible; width: 100%; }
+  /* T-1282: overflow-x stays clipped (T-909) — overflow: visible let the closed detail panel parked at translateX(100%) add its 331px to .app-shell's scrollWidth (691 at 360), a sideways scroll under the page. */
+  .frame-main-col { flex: 0 0 auto; min-height: 420px; overflow-x: clip; overflow-y: visible; width: 100%; }
   .main-inner { min-width: 0; }
   .table-wrap { overflow-x: auto; }
   /* T-1391: the fixed 230 + 112 px term/category columns left the 정의 column ~48px at 390 — one glyph a line. Phone: narrower leading columns, a table floor so 정의 keeps >= 220px (the wrap scrolls sideways), Korean wraps by phrase. */

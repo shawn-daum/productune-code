@@ -7,6 +7,8 @@ import { PRD_READING_SCRIPT } from '@productune/viewer/lib/prd-reading.mjs'
 import { renderPage } from '@productune/viewer/lib/render.mjs'
 import { plainInline, parsePrdTree, parseQuestions, openDecisionTickets, renderPrdReading, PRD_READING_CSS } from '@productune/viewer/lib/prd-reading.mjs'
 import { PRD_READING } from '@productune/viewer/lib/labels.mjs'
+import { fileURLToPath } from 'node:url'
+const PRD_READING_SRC = join(dirname(fileURLToPath(import.meta.url)), '../../../viewer/lib/prd-reading.mjs')
 
 const PRD = `# PRD: demo
 
@@ -407,12 +409,21 @@ describe('T-1048 As-Is → To-Be meaning groups', () => {
   })
 })
 
-// T-1282: at 360 the 264px outline column left the doc column 40px. Vitest cannot launch a
-// browser, so this pins the phone rules; the measured render (360/700/1280) was a Playwright run.
-describe('PRD reading screen at phone width (T-1282)', () => {
+// T-1282: the stack switch follows the reading area (.main-inner container), not the viewport. Vitest
+// cannot launch a browser, so the doc-column widths below are a model of the shell's own CSS numbers; the
+// measured render (360/390/699/701/768/900/1024/1280) was a headless Chrome run, table in the T-1282 return.
+describe('PRD reading screen stacks by reading-area width (T-1282)', () => {
   const css = PRD_READING_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
-  const phone = /@media \(max-width: 700px\) \{([\s\S]*)\}\s*$/.exec(css)?.[1] ?? ''
-  const decl = (sel: string) => [...phone.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => m[1].trim() === sel)?.[2] ?? ''
+  const m = /@container prdmain \(max-width: (\d+)px\) \{([\s\S]*)\}\s*$/.exec(css)
+  const stack = m?.[2] ?? ''
+  const threshold = Number(m?.[1])
+  const decl = (sel: string) => [...stack.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((x) => x[1].trim() === sel)?.[2] ?? ''
+  const OUTLINE = 264, GAP = 32 // the desktop rule below pins both
+
+  it('the reading area is the size container', () => {
+    expect(css).toContain('.store-section[data-store="prd"] .main-inner { container: prdmain / inline-size; }')
+    expect(css).not.toMatch(/@media \(max-width: 700px\)/)
+  })
 
   it('stacks to one full-width column with the outline above the doc', () => {
     expect(decl('.pr-wrap')).toContain('grid-template-columns: minmax(0, 1fr)')
@@ -426,6 +437,30 @@ describe('PRD reading screen at phone width (T-1282)', () => {
   })
 
   it('desktop two-column rule is unchanged', () => {
-    expect(PRD_READING_CSS).toContain('.pr-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 264px;')
+    expect(PRD_READING_CSS).toContain('.pr-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 264px; gap: var(--space-32);')
+  })
+
+  it('no viewport width from 360 to 1280 gives a doc column under 320px', () => {
+    const shell = readFileSync(join(dirname(PRD_READING_SRC), 'render.mjs'), 'utf8')
+    const px = (re: RegExp) => Number(re.exec(shell)?.[1])
+    const rail = px(/\.activity \{\s*width: (\d+)px/) + px(/\.sidebar \{\s*width: (\d+)px/)
+    const pad = 2 * px(/\.frame-body \{[^}]*padding: var\(--space-32\) var\(--space-(\d+)\)/)
+    const phonePad = 24 // .frame-body padding: var(--space-16) var(--space-12) at <= 700px
+    expect([rail, pad]).toEqual([298, 80])
+    for (let w = 360; w <= 1280; w++) {
+      const area = w > 700 ? w - rail - pad : w - phonePad
+      const doc = area <= threshold ? area : area - OUTLINE - GAP
+      expect(doc, `viewport ${w}`).toBeGreaterThanOrEqual(320)
+    }
+  })
+
+  it('the outline jump scrolls whichever ancestor scrolls, not only .frame-body', () => {
+    expect(PRD_READING_SCRIPT).toContain('getComputedStyle(p).overflowY')
+    expect(PRD_READING_SCRIPT).not.toContain("closest('.frame-body')")
+  })
+
+  it('phone shell clips the parked detail panel sideways (no 331px scrollWidth under the page)', () => {
+    const shell = readFileSync(join(dirname(PRD_READING_SRC), 'render.mjs'), 'utf8')
+    expect(shell).toMatch(/\.frame-main-col \{[^}]*overflow-x: clip; overflow-y: visible;/)
   })
 })

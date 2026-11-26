@@ -631,8 +631,9 @@ export const PRD_READING_CSS = `
 .pr-card.is-target, .pr-sec.is-target > summary { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 li.is-target { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: var(--radius-4); }
 .pr-doc h2, .pr-doc h3, .pr-doc h4, .pr-doc h5 { margin-top: var(--space-12); }
-/* T-1282: phone width — the fixed 264px outline column left the doc column 40px at 360 (「결정할 것」 text one glyph a line). Same 700px breakpoint as the shell's phone stack: one column, the outline above the doc as a short scroll box (same as .sidebar's max-height pattern), the doc column takes the full width. */
-@media (max-width: 700px) {
+/* T-1282: stack follows the reading area, not the viewport. The shell sidebar (48 + 250) and the frame padding (80) take 378px before the outline's 264 + 32, so a viewport switch (700px) left the doc column 27px at 701 and 94px at 768. The container is .main-inner (its inline size = the reading area); two columns need doc 344px + 296px = 640px, below that one column with the outline above the doc as a short scroll box. At 1280 the area is 902px, unchanged. */
+.store-section[data-store="prd"] .main-inner { container: prdmain / inline-size; }
+@container prdmain (max-width: 639px) {
   .pr-wrap { grid-template-columns: minmax(0, 1fr); gap: var(--space-16); }
   .pr-outline { order: -1; position: static; max-height: 180px; border-left: 0; border-bottom: 1px solid var(--border-item); padding: 0 0 var(--space-8); }
   .pr-doc { max-width: none; }
@@ -655,11 +656,19 @@ export const PRD_READING_SCRIPT = `
     });
   }
   function prdUnfold(el) { for (var p = el; p; p = p.parentElement) { if (p.tagName === 'DETAILS') p.open = true; } }
-  function prdScroller(wrap) { return wrap.closest('.frame-body'); }
+  // T-1282: the scrolling ancestor depends on width — .frame-body on desktop, .app-shell (overflow: auto) at phone width where .frame-body is overflow: visible.
+  function prdScroller(wrap) {
+    for (var p = wrap.parentElement; p; p = p.parentElement) {
+      var oy = getComputedStyle(p).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight + 1) return p;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function prdTop(sc) { return sc === document.scrollingElement || sc === document.documentElement ? 0 : sc.getBoundingClientRect().top; }
   function prdScrollTo(wrap, el) {
     var sc = prdScroller(wrap);
-    if (!sc) return;
-    sc.scrollTop = el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop - 12;
+    var top = prdTop(sc);
+    sc.scrollTop = el.getBoundingClientRect().top - top + sc.scrollTop - 12;
   }
   var prdFlashTimer = null;
   function prdFlash(el) {
@@ -685,7 +694,7 @@ export const PRD_READING_SCRIPT = `
     var decide = wrap.querySelector('.ol-decide');
     var decideId = decide ? decide.getAttribute('data-go') : '';
     if (sc.scrollTop < 40) { prdSetCurrent(wrap, decideId); return; }
-    var base = sc.getBoundingClientRect().top + 16;
+    var base = prdTop(sc) + 16;
     var cur = decideId;
     prdSecs(wrap).forEach(function (s) { if (s.offsetParent !== null && s.getBoundingClientRect().top <= base) cur = s.id; });
     prdSetCurrent(wrap, cur);
@@ -743,9 +752,9 @@ export const PRD_READING_SCRIPT = `
   }
   function prdInit() {
     document.querySelectorAll('.pr-wrap').forEach(function (wrap) {
-      var sc = prdScroller(wrap);
       var timer = null;
-      if (sc) sc.addEventListener('scroll', function () { clearTimeout(timer); timer = setTimeout(function () { prdSpy(wrap); }, 40); });
+      // T-1282: the scroller changes with width (frame-body ↔ app-shell), so listen in the capture phase for whichever one scrolls.
+      document.addEventListener('scroll', function () { clearTimeout(timer); timer = setTimeout(function () { prdSpy(wrap); }, 40); }, true);
       prdSyncDots(wrap);
       var decide = wrap.querySelector('.ol-decide');
       if (decide) prdSetCurrent(wrap, decide.getAttribute('data-go'));
