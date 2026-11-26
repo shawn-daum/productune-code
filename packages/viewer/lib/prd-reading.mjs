@@ -567,6 +567,13 @@ export const PRD_READING_CSS = `
 .pr-doc .v-body table.pr-tbl thead th { font-size: 11px; font-weight: 600; color: var(--text-tertiary); border-bottom-color: var(--border-inline); padding-top: 0; background: none; text-transform: none; letter-spacing: 0; }
 .pr-doc .v-body table.pr-tbl tbody tr:hover td { background: var(--bg-state-hover); }
 .pr-doc .v-body table.pr-tbl code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-surface-on); border-radius: 4px; padding: 1px 6px; }
+/* T-1282: a table never shrinks below a readable cell (~120px a column) — .pr-tw scrolls sideways instead (5 columns at 360 left 44px cells, one glyph a line). Same floor idea as .gl table.t-gl (T-1391). */
+.pr-doc .v-body table.pr-tbl td, .pr-doc .v-body table.pr-tbl th { word-break: keep-all; overflow-wrap: break-word; }
+.pr-doc .v-body table.pr-cols-3 { min-width: 420px; }
+.pr-doc .v-body table.pr-cols-4 { min-width: 480px; }
+.pr-doc .v-body table.pr-cols-5 { min-width: 540px; }
+.pr-doc .v-body table.pr-cols-6 { min-width: 640px; }
+.pr-doc .v-body table.pr-cols-7, .pr-doc .v-body table.pr-cols-8, .pr-doc .v-body table.pr-cols-9 { min-width: 760px; }
 .pr-doc .v-body table.pr-cols-2 td:first-child { width: 8.5em; font-weight: 600; color: var(--text-secondary); }
 .pr-doc .v-body table.pr-cols-2 tbody tr:first-child td:last-child { font-size: 13px; color: var(--text-primary); }
 .pr-doc .v-body table.pr-tbl:not(.pr-cols-2):not(.pr-pair) td:first-child { white-space: nowrap; }

@@ -348,6 +348,18 @@ describe('T-928 PRD screen scanability', () => {
   })
 })
 
+describe('T-1282 wide tables scroll instead of crushing cells', () => {
+  it('every column count from 3 up carries a min-width of >= 80px a column, so .pr-tw scrolls', () => {
+    const rule = (c: number) => {
+      const m = [...PRD_READING_CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((x) => x[1].split(',').some((q) => q.trim().endsWith(`table.pr-cols-${c}`)))
+      return Number(/min-width:\s*(\d+)px/.exec(m?.[2] ?? '')?.[1])
+    }
+    for (let c = 3; c <= 9; c++) expect(rule(c)).toBeGreaterThanOrEqual(c * 80)
+    expect(rule(5)).toBeGreaterThanOrEqual(540)
+    expect(PRD_READING_CSS).toContain('.pr-tw { overflow-x: auto;')
+  })
+})
+
 describe('T-1048 As-Is → To-Be meaning groups', () => {
   const OPEN = (extra: string) => `# PRD: demo\n\n## v1.13 — open\n\n${extra}`
   const run = (body: string) => renderPrdReading({ body, currentVersion: 'v1.13', decisionTickets: [], idPrefix: 'prd', deps }) as string
