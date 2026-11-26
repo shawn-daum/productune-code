@@ -195,6 +195,20 @@ describe.skipIf(!PYTHON3)('prdt schedule lanes', () => {
     expect(t).not.toContain('기본')
   })
 
+  test('T-1662: an open decision with a dependent counts in that work ticket\'s lane; one with no dependent is in no total and no 레인 미배정; a done decision keeps counting', () => {
+    writePrd([rowA, rowB])
+    writeTicket('v0.1', 'T-001', { gate: GATE_A, deps: '[T-002, T-004]' })
+    writeTicket('v0.1', 'T-002', { type: 'decision', assignee: 'user' }) // dependent T-001 → lane 1
+    writeTicket('v0.1', 'T-003', { type: 'decision', assignee: 'user' }) // no dependent
+    writeTicket('v0.1', 'T-004', { type: 'decision', assignee: 'user', status: 'done' })
+    writeTicket('v0.1', 'T-005', { gate: GATE_B })
+    const r = JSON.parse(run(['schedule', '--json']).out)
+    expect(r.lanes.map((l: any) => [l.name, l.done, l.total, l.tickets])).toEqual([
+      ['레인1', 1, 3, ['T-001', 'T-002', 'T-004']], ['레인2', 0, 1, ['T-005']]])
+    expect(r.unassigned).toBeUndefined()
+    expect(run(['schedule']).out).not.toMatch(/레인 미배정/)
+  })
+
   test('R7: every version ticket in a gate lane → no 레인 미배정 warning, no 자투리 lane; one lane is named 기본', () => {
     writePrd([rowA])
     writeTicket('v0.1', 'T-001', { gate: GATE_A })
@@ -572,6 +586,20 @@ describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-151
     expect(t).toMatch(/^warning: 레인 미배정 1 open ticket\(s\).*T-030/m)
     expect(t).toMatch(/^total 2\/6 = lanes 1\/4 \+ 레인 미배정 1 \+ 1 done outside the lanes · impl 2\/5$/m) // T-1608: 레인 미배정 = the warning's open count; the done T-031 in no lane is named apart
     expect(t).not.toContain('T-020')
+  })
+
+  test('T-1657: a carried 자투리 ticket (now in the next version) is in no next, text or --json; the record keeps its deps', () => {
+    writePrd([])
+    gate(); jat(); chosenAndRest()
+    expect(run(['tickets', 'carry', 'T-021', '--when', 'intake']).status).toBe(0)
+    const s = sched()
+    const j = s.lanes.find((l: any) => l.besteffort)
+    expect(j.total).toBe(1)
+    expect(j.next).toEqual([])
+    expect(j.ready).toEqual([])
+    const t = run(['schedule']).out
+    expect(t).toMatch(/^자투리 1\/1\b/m)
+    expect(t).not.toMatch(/^자투리 .*T-021/m)
   })
 
   test('records, no 자투리 record: open tickets in no record are 레인 미배정 (never 자투리, never a 기본 bucket)', () => {

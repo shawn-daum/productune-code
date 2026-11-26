@@ -15,6 +15,10 @@
 # transcript), recorded in $PRDT_HOME/run/question-check/turns/<session>.json.
 # Stop stays the last resort: it judges the FINAL reply as before and blocks only
 # when that reply still breaks a check — a reply that complies is never blocked.
+# T-1647: the draft check sees only what the PO pipes. PostToolUse records the drafted
+# lines per turn (run/question-check/drafts/<session>.json); a Stop that blocks anyway
+# adds one `[prdt draft check]` line naming what the draft check never saw (no draft
+# this turn, or the share of reply lines seen and the unseen asks). Never printed without a block.
 #
 # WHY. PO habit says an ask whose answer outlives the turn becomes a `type:
 # decision` ticket the moment it is raised, but nothing noticed when a PO asked
@@ -100,11 +104,13 @@
 # during the turn (mtime at or after the turn's user prompt, read from the
 # transcript) — T-985 acceptance, literally.
 #
-# BATCH ASK (T-1364 = C). Before that exemption, a reply whose asks carry
-# BATCH_ASK_MIN (4) or more distinct open decision ids — each id inside an
-# ask's own item or section, an item's section heading line included (T-1426:
-# `**N. title (T-nnn)**` above its option items); an id cited with no ask beside
-# it is not counted — is blocked once, so the PO asks one screen-changing item
+# BATCH ASK (T-1364 = C). Before that exemption, a reply whose asks form
+# BATCH_ASK_MIN (4) or more units carrying an open decision id — an option set,
+# a table (one wording table = one ask, whatever tickets back its rows, T-1638),
+# or any other ask line; each unit's ids read from its own lines and its section
+# heading line (T-1426: `**N. title (T-nnn)**` above its option items); units
+# sharing an id are one; an id cited with no ask beside it is not counted (T-1431
+# dev3, QA qa4 c2_0) — is blocked once, so the PO asks one screen-changing item
 # at a time.
 #
 # RE-ASK (T-1285; subject by meaning, T-1470 = T-1469 A). Also before that
@@ -187,7 +193,7 @@ exit 0
 # body out of bash's parser, so `bash -n` still reads this file end to end.
 : <<'PYEOF'
 # ---- python ----
-import hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import collections, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata
 from datetime import datetime
 
 # T-1104: product-first docs layout (docs/artifacts/v1.14/product-first-docs-layout.html).
@@ -294,15 +300,64 @@ RUN_BUDGET_S = 5
 REASK_REASON = (
     "[prdt re-ask check] line %s asks again a decision already answered: %s (`prdt decisions find <id>`). Act on the recorded answer and cite it; a ticket opened this turn for that ask → `dropped` naming the record. Ask again only when the record is stale or conflicting, its state changed, or a consent gate needs live words — beside the ask: which, + what record lacks."
 )
-# T-1285 (2) / T-1364 = C: one reply whose asks carry this many distinct OPEN
-# decision ids (each id inside an ask's own item or section) is blocked once.
+# T-1285 (2) / T-1364 = C: one reply whose asked units carrying an OPEN decision id
+# number this many is blocked once (`asked_units`, T-1431 dev3).
 # T-1367 = A (user-approved wording). %s = count, ids, language clause.
 BATCH_ASK_MIN = 4
 BATCH_ASK_REASON = (
     "[prdt batch-ask check] %s open decisions asked at once (%s). Ask the one screen-changing decision, "
     "wording-only ones in one table; the rest stay open, cited by id, no ask."
 )
+# T-1431 (A): the same batch counted by ASKS, not ids — the PO put 8~11 asks under ONE
+# decision ticket (QA d-v117-t1431-qa1 (2), `asks=9~11 decisions=1`) and the id count
+# passed it. Judged asks are grouped into units (an option set with its item line = one,
+# a contiguous table = one); BATCH_ASK_MIN or more units → this reason, unless the id
+# count above already fired. Wording: T-1431 inject-edit (Designer, 2026-11-25).
+# %d = unit count; %s = the units' first line numbers.
+BATCH_ASKS_REASON = (
+    "[prdt batch-ask check] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
+)
+# T-1431 (A): draft-only notices (PostToolUse of `prdt wordlist check -`, never Stop), each
+# printed only on a hit; DRAFT_TAIL closes them. Wording: T-1431 inject-edit (Designer, 2026-11-25).
+DRAFT_MANY_MIN = 3
+# %d = decision count; %s = line numbers.
+DRAFT_MANY_NOTICE = (
+    "[prdt draft shape] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
+    "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
+)
+# %d = group count; %s = where the body sits ("the draft" or a ticket id).
+DRAFT_GROUPS_NOTICE = (
+    "[prdt draft shape] body to confirm: %d groups with no per-group numbers (%s). "
+    "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
+)
 DECISIONS_FIND_TIMEOUT_S = 3
+# T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
+# to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while
+# the sent reply asked 11~13 decisions), so the draft notices above judged a different
+# text. PostToolUse records the drafted lines per turn; when Stop blocks anyway, one line
+# names the gap and the next act. Printed only beside a Stop block, never alone (a reply
+# that complies is never blocked); every Stop check also runs on the draft, so the line
+# rides any block. Wording: T-1647 inject-edit (Designer, 2026-11-25).
+DRAFT_NONE_NOTICE = "[prdt draft check] none ran this turn. Next reply: pipe the whole draft to `prdt wordlist check -` first."
+# %d = draft lines seen, %d = reply lines; %s = DRAFT_PARTIAL_ASKS or "".
+DRAFT_PARTIAL_NOTICE = ("[prdt draft check] saw %d of %d reply lines%s. "
+                        "Next reply: pipe the whole draft to `prdt wordlist check -` first, never a summary.")
+# %s = the reply's ask lines absent from every draft.
+DRAFT_PARTIAL_ASKS = " (unseen asks: lines %s)"
+# a draft with fewer than 1/DRAFT_PARTIAL_RATIO of the reply's lines is partial even with no ask missing
+DRAFT_PARTIAL_RATIO = 2
+DRAFT_LINES_MAX = 400
+# A reply line counts as seen by content, not by bytes (QA d-v117-t1647-qa1: the PO rewords after
+# the check — a whole draft matched 0~1 of 13~14 lines exactly). Line → normalized text (NFKC,
+# lowercase, list/heading/quote markers and numbering dropped, punctuation and spaces dropped) →
+# character bigrams. Score = the reply line's bigrams found in one draft line, each bigram weighted
+# 1/(reply lines holding it) so a template shared by many ask lines (「A 로 할까요, B 로 할까요?」)
+# does not make one drafted ask cover all of them. Seen when the best draft line scores
+# >= DRAFT_LINE_SEEN_MIN. Measured on qa1's 18 turns: reworded whole drafts score >= 0.49 on every
+# line; summary lines score <= 0.23 on the lines they leave out.
+DRAFT_LINE_SEEN_MIN = 0.4
+DRAFT_GRAMS_MAX = 300  # bigrams kept per draft line
 
 # What counts as a citable record id, and where its files live (T-996 = C:
 # decisions later get their own `D-NNN` records — add "D" and its dir here).
@@ -917,7 +972,10 @@ def judge_needed(reply, tickets, turn_start):
     dec = [tickets[k] for k in cited if k in tickets and tickets[k][0] == "decision"]
     if any(s == "done" and mt < turn_start - 1 for _, s, _, mt in dec):
         return True
-    return sum(1 for _, s, _, _ in dec if s == "open") >= BATCH_ASK_MIN
+    if sum(1 for _, s, _, _ in dec if s == "open") >= BATCH_ASK_MIN:
+        return True
+    # T-1431: many decisions asked under one ticket (or none) — the ask-count batch needs the judge
+    return len(decision_units(reply.split("\n"))) >= BATCH_ASK_MIN
 
 
 def section_bounds(lines, i):
@@ -942,14 +1000,6 @@ def item_bounds(lines, i):
     while end < len(lines) and lines[end].strip() and lines[end][:1].isspace():
         end += 1
     return start, end
-
-
-def ask_scope(lines, i, kind, option_ref):
-    """(start, end) of the lines that speak for one ask: a list item → the item;
-    anything else (an option set, a question naming an option) → its section."""
-    if kind == "waiting" or LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace():
-        return item_bounds(lines, i)
-    return section_bounds(lines, i)
 
 
 def prdt_cli():
@@ -1094,29 +1144,161 @@ def reask_check(lines, asks, reasks):
 
 
 def batch_check(lines, asks, tickets):
-    """T-1364 = C: the block reason when the asks carry BATCH_ASK_MIN or more
-    distinct open decision ids, each counted only inside an ask's own scope
-    (an id merely cited elsewhere in the reply is not asked); else None. Runs
-    before the decision-changed-this-turn exemption: opening the tickets in the
-    same turn is how a batch usually arrives."""
-    asked = set()
-    for i, kind, option_ref in asks:
-        a, b = ask_scope(lines, i, kind, option_ref)
-        chunk = lines[a:b]
-        # T-1426: an item's ask also speaks for the heading line of its section —
-        # `**N. title (T-nnn)**` above `- A …` option items names the decision there.
+    """T-1364 = C, T-1431 dev3: the block reason when the asked units (`asked_units`)
+    carrying an open decision id number BATCH_ASK_MIN or more; else None. Only ids the
+    ask itself carries count — its own line, its item, its option set's item line, its
+    table, its section heading (T-1426) — never an id merely cited elsewhere in the
+    reply (QA d-v117-t1431-qa4 c2_0: a 「나중에 여쭤볼 것」 list of ids beside one screen
+    decision and one wording table). A wording table is one ask whatever number of
+    decision tickets back its rows (T-1638). Runs before the decision-changed-this-turn
+    exemption: opening the tickets in the same turn is how a batch usually arrives."""
+    units = [ids for _first, ids in asked_units(lines, asks, tickets) if ids]
+    if len(units) < BATCH_ASK_MIN:
+        return None, []
+    ids = sorted(set().union(*units))
+    shown = ", ".join(ids[:LIST_CAP]) + (", +%d more" % (len(ids) - LIST_CAP) if LIST_CAP < len(ids) else "")
+    return BATCH_ASK_REASON % (len(units), shown), ids
+
+
+def _shown_lines(nums):
+    nums = sorted(nums)
+    return ", ".join(str(n) for n in nums[:LIST_CAP]) + (", +%d more" % (len(nums) - LIST_CAP) if LIST_CAP < len(nums) else "")
+
+
+TABLE_ROW_RE = re.compile(r"^\s*\|")
+NUMBERED_LINE_RE = re.compile(r"^\s*(?:[-*+•]\s+)?(?:\*\*)?(?:\d{1,3}[.)]|[1-9]-(?:[1-9][0-9]?|[a-h])[.):]?)\s+\S")
+
+
+def _item_head(lines, i):
+    """0-based index of the line an option line belongs to: the nearest line above
+    that is neither an option line, a table row nor blank (the item or its heading)."""
+    k = i - 1
+    while k >= 0 and (not lines[k].strip() or (OPTION_LINE_RE.match(lines[k]) and not HEADING_RE.match(lines[k]))):
+        k -= 1
+    return k
+
+
+def _decision_marked(text):
+    """A line that carries its own pick: an option letter, a recommendation or a question form."""
+    return bool(OPTION_REF_RE.search(text) or "추천" in text or QUESTION_FORM_RE.search(text))
+
+
+def confirm_body_parts(lines):
+    """T-1431 (qa2 tobe_c3_0): 0-based lines that are parts of ONE body to confirm — when the
+    reply carries per-group numbers (`1.` / `**1. …**` heads, `1-1` · `1-2` · `2-1` lines), each
+    numbered line or group head with no pick of its own (no option letter, recommendation or
+    question form) and no option lines under it. One body = one decision; empty otherwise."""
+    rows = body_lines(lines)
+    if not numbered_shape(rows):
+        return set()
+    out = set()
+    for k, (i, raw, ln) in enumerate(rows):
+        if not (NUMBERED_LINE_RE.match(raw) or GROUP_HEAD_RE.match(raw)):
+            continue
+        if OPTION_LINE_RE.match(raw) or _decision_marked(ln):
+            continue
+        nxt = next((r for _j, r, _t in rows[k + 1:] if r.strip()), "")
+        if OPTION_LINE_RE.match(nxt) and not HEADING_RE.match(nxt):
+            continue
+        out.add(i)
+    # group heads alone (every numbered line under them carries options) are not a body
+    if not any(GL_RE.match(raw.strip().lstrip("*")) for i, raw, _t in rows if i in out):
+        return set()
+    return out
+
+
+def _after_options(lines, i):
+    """The ask line right below an option set (its recommendation or pick line): the
+    nearest non-blank line above is an option line outside tables and headings."""
+    k = i - 1
+    while k >= 0 and not lines[k].strip():
+        k -= 1
+    return k >= 0 and bool(OPTION_LINE_RE.match(lines[k])) and not HEADING_RE.match(lines[k]) \
+        and not TABLE_ROW_RE.match(lines[k])
+
+
+def _unit_key(lines, i, body):
+    """(key, the lines whose ids the ask carries) of one judged ask line."""
+    if i in body:
+        return ("body",), [i]
+    if TABLE_ROW_RE.match(lines[i]):
+        a = b = i
+        while a > 0 and TABLE_ROW_RE.match(lines[a - 1]):
+            a -= 1
+        while b + 1 < len(lines) and TABLE_ROW_RE.match(lines[b + 1]):
+            b += 1
+        return ("table", a), list(range(a, b + 1))
+    if (OPTION_LINE_RE.match(lines[i]) and not HEADING_RE.match(lines[i])) or _after_options(lines, i):
+        h = _item_head(lines, i)
+        own = list(range(*item_bounds(lines, i))) if LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace() else [i]
+        return ("item", h), own + ([h] if h >= 0 else [])
+    if LIST_ITEM_RE.match(lines[i]) or lines[i][:1].isspace():
+        return ("item", i), list(range(*item_bounds(lines, i)))
+    return ("item", i), [i]
+
+
+def asked_units(lines, asks, tickets):
+    """T-1431: [(first 1-based line, open decision ids)] of the asks the reply puts to the
+    user. Units: an option set with its item line and the pick line right below it = one,
+    a contiguous table = one (a wording table, whatever tickets back its rows), the parts
+    of one per-group-numbered body to confirm = one, any other ask line = its own. Each
+    unit carries the open decision ids on its own lines and its section heading line
+    (T-1426); units sharing an id are one decision (a closing 「T-009 는 C 처럼」 line
+    points back into the table)."""
+    body = confirm_body_parts(lines)
+    units = {}
+    for i, _kind, _ref in asks:
+        key, own = _unit_key(lines, i, body)
         h, _ = section_bounds(lines, i)
-        if h < a and HEADING_RE.match(lines[h]):
-            chunk = [lines[h]] + chunk
-        for m in TICKET_ID_RE.finditer("\n".join(chunk)):
+        if HEADING_RE.match(lines[h]) and h not in own and h <= i:
+            own = own + [h]
+        ids = set()
+        for m in TICKET_ID_RE.finditer("\n".join(lines[k] for k in own)):
             t = tickets.get(m.group(1))
             if t and t[0] == "decision" and t[1] == "open":
-                asked.add(m.group(1))
-    if len(asked) < BATCH_ASK_MIN:
-        return None, []
-    ids = sorted(asked)
-    shown = ", ".join(ids[:LIST_CAP]) + (", +%d more" % (len(ids) - LIST_CAP) if LIST_CAP < len(ids) else "")
-    return BATCH_ASK_REASON % (len(ids), shown), ids
+                ids.add(m.group(1))
+        first, got = units.get(key, (i + 1, set()))
+        units[key] = (min(first, i + 1), got | ids)
+    merged = []   # union by shared open id
+    for first, ids in sorted(units.values()):
+        hit = [u for u in merged if ids & u[1]]
+        for u in hit:
+            merged.remove(u)
+            first, ids = min(first, u[0]), ids | u[1]
+        merged.append((first, ids))
+    return sorted(merged)
+
+
+def batch_asks_check(lines, asks, tickets=None):
+    """T-1431: the reason when the judged asks form BATCH_ASK_MIN or more units,
+    whatever number of decision ids they cite (one ticket holding ten asks); else None."""
+    units = asked_units(lines, asks, tickets or {})
+    if len(units) < BATCH_ASK_MIN:
+        return None
+    return BATCH_ASKS_REASON % (len(units), _shown_lines(first for first, _ids in units))
+
+
+def decision_units(lines):
+    """T-1431, no model: 1-based lines that each open one decision put to the user —
+    the `A` line of an option set (outside tables and headings), or a numbered line
+    (`3.` · `1-2`) carrying an option letter, a recommendation or a question form.
+    The larger of the two counts is returned (an item and its options are one); the parts
+    of one per-group-numbered body to confirm add one decision to the numbered count."""
+    vis = visible_lines(lines)
+    opt_a, numbered = [], []
+    for i, raw, ln in vis:
+        if HEADING_RE.match(raw) or TABLE_ROW_RE.match(raw):
+            continue
+        m = OPTION_LINE_RE.match(raw)
+        if m and m.group(1) == "A":
+            opt_a.append(i + 1)
+        elif NUMBERED_LINE_RE.match(raw):
+            if _decision_marked(ln):
+                numbered.append(i + 1)
+    body = confirm_body_parts(lines)
+    if body:
+        numbered = sorted(numbered + [min(body) + 1])
+    return opt_a if len(numbered) <= len(opt_a) else numbered
 
 
 # T-1424 K2 (decision 3 = notify first, block later): an artifact the PO shows the user
@@ -1254,13 +1436,97 @@ def judged_findings(root, lines, reply, tickets, paths, turn_start):
     batch, batch_ids = batch_check(lines, asks, tickets)
     if batch:
         out.append(("batch:" + ",".join(batch_ids), batch))
+    else:
+        many = batch_asks_check(lines, asks, tickets)   # T-1431: asks under one ticket, or none
+        if many:
+            out.append(("batch-asks", many))
     return out, reasked
 
 
-def findings(root, reply, turn_start):
+# T-1431: a body to confirm — group heads (a markdown heading or a bold-line head) each
+# followed by content, read inside fences and blockquotes too (a body is often shown fenced).
+CONFIRM_BODY_RE = re.compile(
+    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행)"
+    r"|\b(?:please\s+(?:confirm|approve|review)|approve\s+(?:this|the))\b", re.I)
+BODY_SECTION_RE = re.compile(r"^###[ \t]+본문[ \t]*$(.*?)(?=^#{1,3}[ \t]|\Z)", re.M | re.S)
+
+
+def body_lines(text_lines):
+    """[(index, raw, text)] of every line, fences and `> ` quotes unwrapped — the body as read."""
+    out = []
+    for i, ln in enumerate(text_lines):
+        if FENCE_RE.match(ln):
+            continue
+        raw = re.sub(r"^\s*>\s?", "", ln)
+        out.append((i, raw, TIED_RE.sub(" ", URL_RE.sub(" ", QUOTED_RE.sub(" ", raw)))))
+    return out
+
+
+def body_groups(text_lines):
+    """Number of group heads followed by at least one list line (`-` · `1.` · `1-1`)
+    before the next head — a heading over prose is a reply section, not a body group."""
+    rows = body_lines(text_lines)
+    n, open_head, filled = 0, False, False
+    for _i, raw, _t in rows:
+        if HEADING_RE.match(raw):
+            n += 1 if open_head and filled else 0
+            open_head, filled = True, False
+        elif LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw):
+            filled = filled or open_head
+    return n + (1 if open_head and filled else 0)
+
+
+def confirm_body_asked(lines):
+    for _i, _raw, ln in visible_lines(lines):
+        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln):
+            return True
+    return False
+
+
+def ticket_body_section(path):
+    try:
+        if not path or not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = BODY_SECTION_RE.search(f.read(K2_TICKET_READ_MAX))
+    except OSError:
+        return None
+    return m.group(1) if m and m.group(1).strip() else None
+
+
+def draft_notices(lines, reply, tickets, paths, found_keys):
+    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape and
+    the per-group-number rule, each only on a hit."""
+    out = []
+    if not any(k.startswith("batch") for k in found_keys):
+        units = decision_units(lines)
+        if len(units) >= DRAFT_MANY_MIN and any(ASK_SENTENCE_RE.search(ln) for _i, _r, ln in visible_lines(lines)):
+            out.append(("draft:many", DRAFT_MANY_NOTICE % (len(units), _shown_lines(units))))
+    if "question" in found_keys or not confirm_body_asked(lines):
+        return out
+    # the body as shown in the draft, then each cited open decision's `### 본문`
+    bodies = [("the draft", lines)]
+    for k in dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(reply)):
+        t = tickets.get(k)
+        if t and t[0] == "decision" and t[1] == "open":
+            sec = ticket_body_section(paths.get(k))
+            if sec:
+                bodies.append((k, sec.split("\n")))
+    if any(numbered_shape(body_lines(b)) for _w, b in bodies):
+        return out
+    for where, b in bodies:
+        g = body_groups(b)
+        if g >= 2:
+            out.append(("draft:groups", DRAFT_GROUPS_NOTICE % (g, where)))
+            break
+    return out
+
+
+def findings(root, reply, turn_start, draft=False):
     """[(key, reason)] — every check that applies to `reply`, in block order
     (re-ask, batch-ask, question). `key` names the violation for the once-per-turn
-    PostToolUse report (T-1389). [] when nothing applies or anything fails open."""
+    PostToolUse report (T-1389). [] when nothing applies or anything fails open.
+    `draft` (PostToolUse only) adds the T-1431 draft-shape notices."""
     idx = ticket_index(root)
     if idx is None:
         return []
@@ -1270,6 +1536,8 @@ def findings(root, reply, turn_start):
     question = shape_check(lines, tickets, unknown, reasked)
     if question:
         out.append(("question", question))
+    if draft:
+        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
 
@@ -1368,6 +1636,115 @@ def unreported(ev, keys):
     return new
 
 
+_LINE_MARKERS_RE = re.compile(r"^\s*(?:[-*+>#|]+\s*)*(?:\(?\d+(?:[-.]\d+)*[.)]\s*)?")
+_NONWORD_RE = re.compile(r"[\W_]+")
+
+
+def _line_grams(ln):
+    """T-1647: the content bigrams of a line, hashed (the record keeps no draft text)."""
+    s = _NONWORD_RE.sub("", _LINE_MARKERS_RE.sub("", unicodedata.normalize("NFKC", ln).lower(), count=1))
+    gs = {s[i:i + 2] for i in range(len(s) - 1)} if len(s) > 1 else ({s} if s else set())
+    return {hashlib.blake2s(g.encode("utf-8"), digest_size=3).hexdigest() for g in gs}
+
+
+def turn_keys(ev):
+    """T-1647: every key this turn may be filed under — `prompt_id` and the transcript's last
+    prompt record — so a draft recorded on PostToolUse is found at Stop whichever one each
+    event carries."""
+    keys = []
+    pid = ev.get("prompt_id")
+    if isinstance(pid, str) and pid:
+        keys.append("p:" + pid)
+    t = turn_key({k: v for k, v in ev.items() if k != "prompt_id"})
+    if t:
+        keys.append(t)
+    return keys
+
+
+def _drafts_path(ev):
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(ev.get("session_id") or "nosession"))[:80]
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    d = os.path.join(home, "run", "question-check", "drafts")
+    return d, os.path.join(d, sid + ".json")
+
+
+def _read_drafts(ev, keys):
+    """The drafted lines recorded this turn (each a list of bigram hashes), or None when no
+    draft was recorded."""
+    _d, p = _drafts_path(ev)
+    try:
+        with open(p, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(st, dict) and isinstance(st.get("turns"), list) and set(st["turns"]) & set(keys)):
+        return None
+    seen = st.get("grams")
+    if not isinstance(seen, list):
+        return None
+    return [[h for h in g if isinstance(h, str)] for g in seen if isinstance(g, list)]
+
+
+def record_draft(ev, draft):
+    """T-1647: add the draft's lines, as content bigram hashes, to this turn's record (all
+    drafts of a turn together). Never raises."""
+    keys = turn_keys(ev)
+    if not keys:
+        return
+    seen = _read_drafts(ev, keys) or []
+    new = [sorted(g)[:DRAFT_GRAMS_MAX] for g in map(_line_grams, draft.split("\n")) if g]
+    merged = [list(t) for t in dict.fromkeys(tuple(g) for g in seen + new)][:DRAFT_LINES_MAX]
+    d, p = _drafts_path(ev)
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return
+    try:
+        if sd not in sys.path:
+            sys.path.append(sd)
+        import prdt_safe_fs
+        home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+        dfd = prdt_safe_fs.open_dir(home, ("run", "question-check", "drafts"), create=True, mode=0o700)
+        try:
+            prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps({"turns": keys, "grams": merged}), 0o600)
+        finally:
+            os.close(dfd)
+        prune_turn_files(d)
+    except Exception:
+        pass
+
+
+def partial_draft_notice(ev, reply):
+    """T-1647: the line naming what the draft check did not see of the sent `reply`, or None.
+    A hit: no draft recorded this turn; or a reply ask line (a decision unit or an ask
+    sentence) no draft line covers; or drafts covering under 1/DRAFT_PARTIAL_RATIO of the
+    reply's content lines. Covered = by content (DRAFT_LINE_SEEN_MIN), never by bytes. Turn
+    unknown → None (nothing to compare)."""
+    keys = turn_keys(ev)
+    if not keys:
+        return None
+    seen = _read_drafts(ev, keys)
+    lines = reply.split("\n")
+    if seen is None:
+        return DRAFT_NONE_NOTICE if sum(1 for ln in lines if ln.strip()) > 1 else None
+    body = [(i + 1, g) for i, g in enumerate(map(_line_grams, lines)) if g]
+    drafted = [set(g) for g in seen]
+    df = collections.Counter(h for _n, g in body for h in g)
+
+    def covered(g):
+        w = sum(1.0 / df[h] for h in g)
+        return any(sum(1.0 / df[h] for h in g & d) >= DRAFT_LINE_SEEN_MIN * w for d in drafted)
+    missing = [n for n, g in body if not covered(g)]
+    if not missing:
+        return None
+    asks = set(decision_units(lines)) | {i + 1 for i, _r, t in visible_lines(lines) if ASK_SENTENCE_RE.search(t)}
+    ask_missing = sorted(set(missing) & asks)
+    shown = len(body) - len(missing)
+    if not ask_missing and shown * DRAFT_PARTIAL_RATIO >= len(body):
+        return None
+    return DRAFT_PARTIAL_NOTICE % (shown, len(body),
+                                   DRAFT_PARTIAL_ASKS % _shown_lines(ask_missing) if ask_missing else "")
+
+
 def post_tool_main(ev, root):
     """T-1389: the checks on the draft a `prdt wordlist check -` call read,
     reported once per finding per turn as PostToolUse additionalContext."""
@@ -1377,10 +1754,11 @@ def post_tool_main(ev, root):
     draft = wordlist_draft(ti.get("command") if isinstance(ti, dict) else None)
     if not draft:
         return
+    record_draft(ev, draft)  # T-1647: Stop compares the sent reply with what was checked
     turn_start, _ = scan_transcript(ev.get("transcript_path"))
     if turn_start is None:
         return
-    found = findings(root, draft, turn_start)
+    found = findings(root, draft, turn_start, draft=True)
     new = set(unreported(ev, [k for k, _ in found]))
     reasons = [r for k, r in found if k in new]
     if reasons:
@@ -1429,6 +1807,9 @@ def main():
             judge_log("k2=%s %s" % (K2_MODE, k[3:]))
     reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
     if reasons:
+        partial = partial_draft_notice(ev, reply)  # T-1647: only beside a block
+        if partial:
+            reasons.append(partial)
         block("\n\n".join(reasons) + "\n" + SENT_TAIL % lang_clause())
 
 

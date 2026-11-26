@@ -7,7 +7,7 @@
 # ── agent stubs — the fourth surface (T-578) ─────────────────────────────────
 # `agents/prdt-*.md` is a fourth discipline surface: Claude Code reads the
 # INSTALLED copy at `~/.claude/agents/` as each persona's base prompt, and
-# `install.sh` §3 (`cp "$ROOT"/agents/prdt-*.md "$CLAUDE_DIR/agents/"`) is its
+# `install.sh` §3 (`"$ROOT"/agents/prdt-*.md` → `install_files` into `$CLAUDE_DIR/agents/`) is its
 # one sync path — with no content verification. T-578 measured what an
 # unchecked surface accumulates: 14,346 B across four files, ~9.6 KB of it the
 # same bootstrap paragraph four times, and one load-bearing rule (T-491) that
@@ -26,7 +26,7 @@
 #     has never run install.sh.
 #   - REPO: `<checkout>/packages/core/agents/` via `_repo_root_candidates()` —
 #     the drift comparand, exactly as the hooks and discipline checks find theirs.
-# T-578 QA F3: this IS install.sh §3's glob (`cp "$ROOT"/agents/prdt-*.md`),
+# T-578 QA F3: this IS install.sh §3's glob (`"$ROOT"/agents/prdt-*.md`),
 # transcribed rather than narrowed — the earlier `prdt-[a-z][a-z0-9-]*\.md`
 # silently dropped every name install.sh copies but this file did not like
 # (`prdt-my_agent.md`, `prdt-QA2.md`), which is the check walking a different

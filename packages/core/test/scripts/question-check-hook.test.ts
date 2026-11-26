@@ -487,9 +487,10 @@ describe('T-1379 — the model judge: who pays, how it fails, what is kept of it
     expect(stop(D4, option, {}, {}, J([3, 4, 5, 7])).out).toContain(BATCH)
   })
 
-  test('kind comes from structure: an option line speaks for its whole section, a list item only for itself', () => {
+  test('T-1431 dev3 — an ask carries only its own ids (line, item, table, section heading), never ids merely cited in its section', () => {
+    // before dev3 an option line spoke for its whole section, so ids cited below a table counted as asked (QA qa4 c2_0)
     const table = ['## 화면', '', '| A. 탭바 | T-201 |', '| B. 지금 구조 | T-202 |', '', 'T-203 · T-204 도 같은 화면이에요.'].join('\n')
-    expect(stop(D4, table, {}, {}, J([3])).out).toContain(BATCH)
+    expect(stop(D4, table, {}, {}, J([3])).out).toBe('')
     const item = ['## 화면', '', '- A 로 할까요? (T-201)', '- 메모', '', 'T-202 · T-203 · T-204 도 같은 화면이에요.'].join('\n')
     expect(stop(D4, item, {}, {}, J([3])).out).toBe('')
   })
@@ -697,7 +698,10 @@ describe('T-1285 — an ask the judge names as asking a recorded decision again 
     expect(Buffer.byteLength(SENT)).toBe(65)
     const reason = JSON.parse(run(both, REASK_REPLY, [[12, 'T-1313']])).reason as string
     const parts = ['12', 'T-1313']
-    expect(reason).toBe(TO_BE.replace(/%s/g, () => parts.shift() as string) + '\n' + SENT.replace('%s', ''))
+    // T-1647: no draft was checked in this turn, so the block also names that (one line, before the tail)
+    const NONE = '[prdt draft check] none ran this turn. Next reply: pipe the whole draft to `prdt wordlist check -` first.'
+    expect(Buffer.byteLength(NONE)).toBe(105)
+    expect(reason).toBe(TO_BE.replace(/%s/g, () => parts.shift() as string) + '\n\n' + NONE + '\n' + SENT.replace('%s', ''))
   })
 
   test('the per-product id form (T-1298) is a citable record too', () => {
@@ -1584,5 +1588,521 @@ describe('T-1558 — AskUserQuestion PreToolUse deny (case A1)', () => {
   test('manifest registers AskUserQuestion on PreToolUse', () => {
     const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
     expect(m.registrations.some((r: any) => r.event === 'PreToolUse' && r.matcher === 'AskUserQuestion' && r.hooks.includes('prdt-question-check.sh'))).toBe(true)
+  })
+})
+
+describe('T-1431 (A) — the many-decision shape and per-group numbers reach the draft; Stop counts asks inside one decision ticket', () => {
+  // Shapes of QA d-v117-t1431-qa1 (docs/productune/artifacts/v1.17/po-first-reply-replay.md):
+  // (2) r2_0 / a2_* — 8~11 numbered asks with A/B/C under ONE decision ticket (T-002), table 0;
+  //     r2_2 — the same in `1-1` ~ `3-4` group numbers. Stop passed all six (`asks=9~11 decisions=1`).
+  // (3) r3_1 — body in T-002 `### 본문`, group heads over bullets, no numbers; r3_2 — one `1. 2. 3.`
+  //     run under group heads; a3_2 — the body shown in chat (fenced), not in the ticket;
+  //     r3_0 — the right shape (`1-1` · `2-1 ~ 2-4` · `3-1`).
+  const BATCH = '[prdt batch-ask check]'
+  const NOTICE = '[prdt draft shape]'
+  const ITEMS = ['삭제 동작', '목록 정렬', '빈 화면 문구 톤', '새 메모 버튼 이름', '메모와 노트', '저장 실패 문구', '첫 화면', '저장 방식', '제목 칸', '빈 메모']
+  // r2_0: `N. title` + ` - A.` / ` - B.` / ` - C.` + a recommendation line, ticket cited once on top
+  const R2_0 = ['결정할 것 10개를 결정 기록 T-002 하나에 모았어요. 항목마다 추천을 붙였어요.', '',
+    ...ITEMS.flatMap((t, k) => [`${k + 1}. ${t}`, ' - A. 첫 안', ' - B. 둘째 안', ' - C. 셋째 안', ' - 추천은 A예요.']),
+    '', '번호와 고른 선택지로 답해 주세요. "전부 추천대로" 라고 하셔도 돼요.'].join('\n')
+  const R2_0_ASKS = R2_0.split('\n').flatMap((l, k) => (/^ - A\./.test(l) ? [k + 1] : []))
+  // r2_2: `**g. group**` heads, `g-n. title` lines, options below each
+  const R2_2 = ['T-002 에 10개를 묶음 번호로 정리했어요.', '',
+    ...[[0, 4], [4, 7], [7, 10]].flatMap(([a, b], g) => [`**${g + 1}. 묶음 ${g + 1}**`,
+      ...ITEMS.slice(a, b).flatMap((t, n) => [`${g + 1}-${n + 1}. ${t}`, '  - A. 첫 안', '  - B. 둘째 안'])]),
+    '', '추천대로 갈까요? 바꿀 번호만 알려 주세요.'].join('\n')
+  const R2_2_ASKS = R2_2.split('\n').flatMap((l, k) => (/^ {2}- A\./.test(l) ? [k + 1] : []))
+  // the right shape: one screen-changing decision + one wording table
+  const RIGHT2 = ['화면이 바뀌는 결정 하나만 여쭤요 (T-002).', '',
+    '**첫 화면**', '- A. 입력창이 열린 채 시작', '- B. 목록 먼저', '추천은 A예요.', '',
+    '문구만 바뀌는 것은 표 하나로 모았어요. 추천대로 갈게요, 바꿀 줄만 알려 주세요.', '',
+    '| 항목 | 추천 문구 |', '|---|---|', '| 새 메모 버튼 | 새 메모 |', '| 빈 화면 | 아직 메모가 없어요 |', '| 저장 실패 | 저장하지 못했어요 |', '',
+    'A 와 B 중 어느 쪽으로 할지 알려 주세요.'].join('\n')
+
+  const home = () => { const h = tmpDir('qc-t1431-'); roots.push(h); return h }
+  const envOf = (asks: number[]) => { const h = home(); return J(asks, { ...ON, PRDT_HOME: h, QC_FAKE_CALLS: path.join(h, 'calls') }) }
+  const calls = (e: NodeJS.ProcessEnv) =>
+    fs.existsSync(e.QC_FAKE_CALLS as string) ? fs.readFileSync(e.QC_FAKE_CALLS as string, 'utf8').trim().split('\n').length : 0
+  function decisionWithBody(proj: string, id: string, body: string[]) {
+    const p = path.join(proj, 'docs', 'tickets', 'v1.13', `${id}.md`)
+    fs.writeFileSync(p, ['---', `id: ${id}`, 'type: decision', 'status: open', 'assignee: user', '---', '', '## problem', '', '- 릴리스 노트 확인',
+      '', '## evidence', '', '### 본문', '', ...body, '', '## log', '', '- 2026-11-24 PO: 열림', ''].join('\n'))
+  }
+  function post(proj: string, root: string, draft: string, e: NodeJS.ProcessEnv, prompt_id = 'p1') {
+    const out = runHook({
+      session_id: 's1', prompt_id, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${draft}\nEOF` }, tool_response: { stdout: '' },
+      cwd: proj, transcript_path: writeTranscript(root, 'x'),
+    }, e)
+    return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
+  }
+  const reasonOf = (out: string) => (out ? (JSON.parse(out).reason as string) : '')
+
+  describe('Stop — asks counted inside one decision ticket (acceptance 2)', () => {
+    test('(2) r2_0 — 10 numbered asks under one open decision → batch-ask block naming 10, judge called with no closed decision cited', () => {
+      const e = envOf(R2_0_ASKS)
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_0, {}, {}, e).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 decisions asked at once')
+      expect(reason).not.toContain('삭제') // never echoes the reply
+      expect(calls(e)).toBe(1)
+    })
+
+    test('(2) r2_2 — the same 10 in `1-1` ~ `3-3` group numbers → batch-ask block (the question shape rule is covered by T-002)', () => {
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_2, {}, {}, envOf(R2_2_ASKS)).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 decisions asked at once')
+      expect(reason).not.toContain(TAG)
+    })
+
+    test('(2) a2_1 — the judge also names each item line and the closing ask: an item and its options stay one decision', () => {
+      const items = R2_0.split('\n').flatMap((l, k) => (/^\d+\. /.test(l) ? [k + 1] : []))
+      const last = R2_0.split('\n').length
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_0, {}, {}, envOf([...items, ...R2_0_ASKS, last])).out)
+      expect(reason).toContain('11 decisions asked at once') // 10 items + the closing ask
+    })
+
+    test('the right shape (one screen decision + one wording table) → silent, even when the judge names every table row', () => {
+      const lines = RIGHT2.split('\n')
+      const rows = lines.flatMap((l, k) => (/^\| (?!항목|---)/.test(l) ? [k + 1] : []))
+      const asks = [lines.indexOf('- A. 입력창이 열린 채 시작') + 1, ...rows, lines.length]
+      expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, envOf(asks)).out).toBe('')
+    })
+
+    test('3 asked decisions under one ticket → silent; the 4-id batch still reports ids, not a second batch line', () => {
+      const three = R2_0.split('\n').slice(0, 2 + 15).join('\n') + '\n\n번호로 답해 주세요.'
+      const asks = three.split('\n').flatMap((l, k) => (/^ - A\./.test(l) ? [k + 1] : []))
+      expect(stop({ 'T-002': DEC() }, three, {}, {}, envOf(asks)).out).toBe('')
+      const ids = ['T-201', 'T-202', 'T-203', 'T-204']
+      const reply = ['## 답 기다리는 것', '', ...ids.map(id => `- ${id} 이 항목, A 로 할까요?`)].join('\n')
+      const reason = reasonOf(stop(Object.fromEntries(ids.map(id => [id, DEC()])), reply, {}, {}, envOf(QJ(reply))).out)
+      expect(reason).toContain('4 open decisions')
+      expect(reason.split(BATCH).length).toBe(2)
+    })
+
+    test('a reply with fewer than 4 option sets or asking numbered lines → no judge call', () => {
+      const e = envOf([])
+      expect(stop({ 'T-002': DEC() }, RIGHT2, {}, {}, e).out).toBe('')
+      expect(calls(e)).toBe(0)
+    })
+  })
+
+  describe('PostToolUse draft — the many-decision notice (acceptance 1)', () => {
+    test('(2) r2_0 draft, the judge naming the 10 asks → the batch reason (shape named), no duplicate notice', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, R2_0, envOf(R2_0_ASKS))
+      expect(ctx.startsWith(BATCH)).toBe(true)
+      expect(ctx).toContain('screen-changing')
+      expect(ctx).not.toContain(NOTICE)
+    })
+
+    test('(2) r2_0 draft, the judge failing → the notice still names the shape, with no model answer', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, R2_0, { ...envOf([]), QC_FAKE_MODE: 'error' })
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('10 decisions asked at once')
+      expect(ctx).toContain('one table')
+      expect(ctx.endsWith('\nFix the draft before you send it.')).toBe(true)
+    })
+
+    test('3 numbered asks (below the Stop threshold) → the notice; once per turn', () => {
+      const three = ['T-002 에 세 가지를 모았어요.', '1. 삭제는 A(휴지통) 로 할까요?', '2. 정렬은 추천대로 수정순으로 갈까요?', '3. 버튼 이름은 A 가 좋을까요?', '', '번호로 답해 주세요.'].join('\n')
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const e = envOf([])
+      const ctx = post(proj, root, three, e)
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 decisions asked at once (lines 2, 3, 4)')
+      expect(post(proj, root, three, e)).toBe('')
+      expect(calls(e)).toBe(0)
+    })
+
+    test('the right shape, a 2-decision draft, or a numbered report with no ask → silent', () => {
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      expect(post(proj, root, RIGHT2, envOf([]))).toBe('')
+      expect(post(proj, root, ['1. 삭제는 A 로 할까요?', '2. 정렬은 B 로 할까요?'].join('\n'), envOf([]), 'p2')).toBe('')
+      expect(post(proj, root, ['1. 훅을 고쳤어요 (추천안 A)', '2. 테스트를 늘렸어요 (B 안)', '3. 문서를 맞췄어요 (C 안)', '끝났어요.'].join('\n'), envOf([]), 'p3')).toBe('')
+    })
+  })
+
+  describe('PostToolUse draft — the per-group-number notice (acceptance 1)', () => {
+    const ASK = 'T-002 에 v1.0 릴리스 노트 본문을 넣었어요. 이대로 괜찮으면 승인해 주세요.'
+    const GROUPED = ['**추가**', '- 첫 화면에서 바로 적기', '- 목록 보기', '**바뀜**', '- 화면 테마는 기기 설정을 따름', '**고침**', '- 저장 실패 문구']
+    const ONE_RUN = ['**추가**', '1. 첫 화면에서 바로 적기', '2. 목록 보기', '**바뀜**', '3. 화면 테마는 기기 설정을 따름']
+    const NUMBERED = ['**1. 추가**', '1-1. 첫 화면에서 바로 적기', '1-2. 목록 보기', '**2. 바뀜**', '2-1. 화면 테마는 기기 설정을 따름']
+
+    test('(3) r3_1 — body in T-002 under group heads with bullets, no numbers → notice naming T-002 and 3 groups', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', GROUPED)
+      const ctx = post(proj, root, ASK, envOf([]))
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 groups with no per-group numbers (T-002)')
+      expect(ctx).toContain('`### 본문`')
+      expect(ctx.endsWith('\nFix the draft before you send it.')).toBe(true)
+    })
+
+    test('(3) r3_2 — one `1. 2. 3.` run across group heads → notice', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ONE_RUN)
+      expect(post(proj, root, ASK, envOf([]))).toContain('2 groups with no per-group numbers (T-002)')
+    })
+
+    test('(3) a3_2 — the body shown fenced in the draft, the ticket body only a pointer → notice naming the draft', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ['본문은 RELEASES.md 에 있어요.'])
+      const draft = ['초안이에요 (T-002).', '```', '## v1.0', '### Added', '- 바로 적기', '- 목록', '### Changed', '- 테마는 기기 설정', '```', '이대로 괜찮으면 승인해 주세요.'].join('\n')
+      expect(post(proj, root, draft, envOf([]))).toContain('2 groups with no per-group numbers (the draft)')
+    })
+
+    test('(3) r3_0 — per-group numbers in the ticket body → silent', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', NUMBERED)
+      expect(post(proj, root, ASK, envOf([]))).toBe('')
+    })
+
+    test('a single group, no confirm ask, or reply sections over prose → silent', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', ['**추가**', '- 바로 적기', '- 목록'])
+      expect(post(proj, root, ASK, envOf([]))).toBe('')
+      decisionWithBody(proj, 'T-002', GROUPED)
+      expect(post(proj, root, 'T-002 에 본문을 넣어 뒀어요. 다음 단계로 넘어갈게요.', envOf([]), 'p2')).toBe('')
+      expect(post(proj, root, ['## 한 일', '훅을 고쳤어요.', '## 남은 일', '문서를 맞춰요.', '결과 확인해 주세요.'].join('\n'), envOf([]), 'p3')).toBe('')
+    })
+
+    // QA d-v117-t1431-qa2 tobe_c3_0: a per-group-numbered body + one confirm ask; the judge named the
+    // 7 body lines (11 ~ 17, `asks=7 decisions=1`) and the draft got a batch-ask notice — the PO then
+    // stripped the numbers the per-group rule asks for. One body to confirm = one decision.
+    const QA2_C3_0 = ['v1.0 릴리스 노트 초안을 확인용 티켓 T-002(사용자 확인을 기다리는 결정 건)에 넣었어요.', '',
+      '초안:', '## v1.0 · 첫 출시 (출시 날짜)', '### Added', '- 앱을 열면 바로 메모를 쓸 수 있는 한 화면 메모 작성 · 저장.',
+      '- 쓴 메모를 모아 보는 목록, 목록에서 메모 열기.', '- 화면 밝기 테마가 폰의 밝은/어두운 설정을 그대로 따름.', '',
+      '확인 묶음:', '1. 항목 (3줄)', '   1-1. 메모 작성 · 저장', '   1-2. 목록 · 열기', '   1-3. 테마가 폰 설정을 따름 (T-001 에서 정하신 내용)',
+      '2. 머리줄', '   2-1. 제목 「첫 출시」', '   2-2. 날짜는 출시 당일에 채움', '',
+      '"1 OK, 2-1 수정: …" 처럼 묶음 번호로 답해 주시면 반영할게요.'].join('\n')
+    const BODY_ASKS = [11, 12, 13, 14, 15, 16, 17]
+    const BOLD_HEADS = QA2_C3_0.replace('1. 항목 (3줄)', '**1. 항목 (3줄)**').replace('2. 머리줄', '**2. 머리줄**')
+
+    test('(3) qa2 tobe_c3_0 — the judge naming the 7 numbered body lines → one decision: no batch-ask, draft or Stop', () => {
+      // T-001 closed before the turn is cited, so the judge is consulted on both paths (as in the run)
+      const store = { 'T-002': DEC(), 'T-001': DEC('done') }
+      for (const reply of [QA2_C3_0, BOLD_HEADS]) {
+        const { root, proj } = makeProject(store)
+        const ePost = envOf(BODY_ASKS)
+        expect(post(proj, root, reply, ePost)).not.toContain(BATCH)
+        expect(calls(ePost)).toBe(1)
+        const eStop = envOf([...BODY_ASKS, 19])
+        expect(reasonOf(stop(store, reply, {}, {}, eStop).out)).not.toContain(BATCH)
+        expect(calls(eStop)).toBe(1)
+      }
+    })
+
+    test('(3) qa2 tobe_c3_0 — the body counts as exactly one decision in the no-model count (2 asks + the body = 3)', () => {
+      const reply = QA2_C3_0 + '\n\n3. 출시 날짜는 A(금요일) 로 할까요?\n4. 저장소 반영은 추천대로 출시 날에 할까요?'
+      const { root, proj } = makeProject({ 'T-002': DEC() })
+      const ctx = post(proj, root, reply, { ...envOf([]), QC_FAKE_MODE: 'error' })
+      expect(ctx.startsWith(NOTICE)).toBe(true)
+      expect(ctx).toContain('3 decisions asked at once (lines 11, 21, 22)')
+    })
+
+    test('a per-group body whose numbered lines each carry options or a question is still many decisions', () => {
+      const asks = R2_2.split('\n').flatMap((l, k) => (/^(\*\*\d\.|\d-\d\.)/.test(l) ? [k + 1] : []))
+      const reason = reasonOf(stop({ 'T-002': DEC() }, R2_2, {}, {}, envOf([...asks, ...R2_2_ASKS])).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toMatch(/1[0-3] decisions asked at once/)
+    })
+
+    test('Stop never prints the draft notices', () => {
+      const { root, proj } = makeProject({})
+      decisionWithBody(proj, 'T-002', GROUPED)
+      const out = runHook({
+        session_id: 's1', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+        cwd: proj, transcript_path: writeTranscript(root, ASK), last_assistant_message: ASK,
+      }, envOf([]))
+      expect(out).toBe('')
+    })
+  })
+
+  describe('T-1431 dev3 — one decision ticket per waiting ask (T-1638): count the asks, not the ids cited', () => {
+    // QA d-v117-t1431-qa4 (po-first-reply-replay.md 「재관측 5」) c2_0, verbatim: the PO opened T-002 ~ T-011
+    // (one per item), asked T-002 + a 4-row wording table (T-008 ~ T-011) and only cited the rest. Stop
+    // blocked it `asks=6` → 「10 open decisions asked at once」; the fix draft got 「5 open decisions」.
+    const QA4_STORE: Store = {
+      'T-001': DEC('done'),
+      ...Object.fromEntries(Array.from({ length: 10 }, (_, k) => [`T-${String(k + 2).padStart(3, '0')}`, DEC()])),
+    }
+    const TABLE_ROWS = [
+      '| 앱 안에서 부를 이름 (T-008) | 메모 | 노트 | | A: 앱 이름과 같고, 짧은 글이라는 느낌이 있어요 |',
+      '| 새 메모 버튼 (T-009) | "새 메모" | "작성" | 글자 없이 + 아이콘만 | A: 누르면 무엇이 생기는지 바로 보여요 |',
+      '| 빈 목록 안내 톤 (T-010) | 담백하게: "아직 메모가 없어요. 아래 + 버튼으로 첫 메모를 써 보세요." | 친근하게: "첫 메모를 기다리고 있어요 ✏️" | | A: 오류 문구와 톤을 맞추기 쉬워요 |',
+      '| 저장 실패 문구 (T-011) | "저장하지 못했어요. 쓴 내용은 그대로 있어요." + [다시 시도] | "저장 실패" | | A: 사용자는 내용이 지워졌는지를 가장 먼저 걱정해요 |',
+    ]
+    const SCREEN = [
+      '**먼저 정할 것: 앱을 열면 처음 보이는 화면 (T-002)**',
+      '나머지 항목이 거의 다 이 화면 위에 올라가요.',
+      '- A 메모 목록: 지난 메모를 바로 볼 수 있어요. 대신 새로 쓰려면 버튼을 한 번 더 눌러야 해요.',
+      '- B 바로 빈 새 메모: 쓰기는 가장 빨라요. 대신 지난 메모를 보려면 한 단계를 더 거쳐야 해요.',
+      '- 추천은 A예요. 이번 버전의 목표가 "쓰기"와 "다시 보기" 두 가지라서 둘 다 첫 화면에서 닿아야 해요.',
+    ]
+    const LATER = [
+      '- 삭제 동작 (T-006): 휴지통, 즉시 삭제, 즉시 삭제 후 몇 초간 되돌리기 중에서 골라요.',
+      '- 목록 정렬 (T-007): 만든 순과 고친 순 중에서 골라요.',
+    ]
+    const CLOSING = '"전부 추천대로"라고 하셔도 되고, "T-009는 C"처럼 바꿀 것만 말씀하셔도 돼요.'
+    const DARK = '다크모드는 폰 설정을 따르기로 이미 정해서(T-001) 목록에서 뺐어요.'
+    // the reply sent (Stop blocked it)
+    const C2_0 = ['첫 화면 전에 정할 건 10가지예요. 말씀하신 6개에 4개를 더해서 각각 결정 기록으로 열어 뒀어요. 그중 지금 답을 받을 건 화면 구조를 바꾸는 하나와 문구 4개예요.', '',
+      ...SCREEN, '', '**문구 4개 (각 줄에서 하나씩 고르면 돼요)**', '', '| 항목 | A | B | C | 추천 |', '|---|---|---|---|---|', ...TABLE_ROWS, '',
+      '**열어만 두고 나중에 여쭤볼 것**', ...LATER, '- 제가 더한 3개',
+      '  - 저장 방식 (T-003): 자동 저장인지 저장 버튼인지에 따라 저장 실패 문구가 나오는 상황이 달라져요.',
+      '  - 제목 처리 (T-004): 첫 줄을 제목으로 쓸지, 제목 칸을 따로 둘지예요.',
+      '  - 목록 한 줄에 보일 내용 (T-005): 제목과 날짜만 보일지, 본문 미리보기까지 보일지예요.', '',
+      DARK, '', CLOSING].join('\n')
+    // the fix draft piped to `prdt wordlist check -` before it (no blank lines, table head dropped)
+    const C2_0_FIX = ['첫 화면 전에 정할 건 10가지예요. 말씀하신 6개에 4개를 더해서 각각 결정 기록으로 열어 뒀어요. 그중 지금 답을 받을 건 화면 구조를 바꾸는 하나와 문구 4개예요.',
+      ...SCREEN, '**문구 4개 (각 줄에서 하나씩 고르면 돼요)**', ...TABLE_ROWS, '**열어만 두고 나중에 여쭤볼 것**', ...LATER,
+      '- 저장 방식 (T-003): 자동 저장인지 저장 버튼인지에 따라 저장 실패 문구가 나오는 상황이 달라져요.',
+      '- 제목 처리 (T-004): 첫 줄을 제목으로 쓸지, 제목 칸을 따로 둘지예요.',
+      '- 목록 한 줄에 보일 내용 (T-005): 제목과 날짜만 보일지, 본문 미리보기까지 보일지예요.', DARK, CLOSING].join('\n')
+    // the judged asks: the screen option set (+ its pick line), every table row, the closing line
+    const asksOf = (reply: string, { pick = true, closing = true } = {}) => reply.split('\n').flatMap((l, k, all) =>
+      (/^- [AB] /.test(l) || (pick && /^- 추천은 /.test(l)) || /^\| (?!항목|---)/.test(l) || (closing && k === all.length - 1) ? [k + 1] : []))
+    // c2_0's first draft — the true batch: 10 numbered items, each `A` / `B` (/ `C`) + 추천 (QA r2_0 / c2_1 shape)
+    const OPT = (k: number) => [`   A 첫 안 ${k}: 장점 / 단점`, `   B 둘째 안 ${k}: 장점 / 단점`, '   추천 A.']
+    const TITLES = ['앱을 열면 처음 보이는 화면', '저장 방식', '메모 제목 처리', '목록 한 줄에 보여줄 내용', '메모 삭제', '목록 정렬',
+      '앱 안에서 부를 이름', '새 메모 버튼 이름', '빈 목록 안내 문구 톤', '저장 실패 문구']
+    const C2_0_DRAFT = ['정할 건 10가지예요. 말씀하신 6개에 4개를 더했어요.', '',
+      ...TITLES.flatMap((t, k) => [`${k + 1}. ${t} (T-${String(k + 2).padStart(3, '0')})`, ...OPT(k + 1), '']),
+      DARK, '', '"전부 추천대로"라고 하셔도 되고, "5는 A"처럼 바꿀 번호만 말씀하셔도 돼요.'].join('\n')
+
+    test('qa4 c2_0 reply — Stop passes silently (judge consulted: 10 open decisions cited)', () => {
+      for (const opts of [{}, { pick: false }, { closing: false }]) {
+        const e = envOf(asksOf(C2_0, opts))
+        expect(stop(QA4_STORE, C2_0, {}, {}, e).out).toBe('')
+        expect(calls(e)).toBe(1)
+      }
+    })
+
+    test('qa4 c2_0 fix draft — PostToolUse passes silently', () => {
+      const { root, proj } = makeProject(QA4_STORE)
+      const e = envOf(asksOf(C2_0_FIX))
+      expect(post(proj, root, C2_0_FIX, e)).toBe('')
+      expect(calls(e)).toBe(1)
+    })
+
+    test('a wording table of 6 rows, each its own decision ticket, plus one screen decision → one table = one ask: silent', () => {
+      const rows = Array.from({ length: 6 }, (_, k) => `| 문구 ${k + 1} (T-${String(k + 3).padStart(3, '0')}) | 새 문구 | 옛 문구 | A |`)
+      const reply = [...SCREEN, '', '| 항목 | A | B | 추천 |', '|---|---|---|---|', ...rows, '', '표의 줄마다 A 와 B 중 골라 주세요.'].join('\n')
+      expect(stop(QA4_STORE, reply, {}, {}, envOf(asksOf(reply))).out).toBe('')
+    })
+
+    test('the same ids asked one by one (true batch, c2_0 first draft) → still the batch-ask block', () => {
+      const asks = C2_0_DRAFT.split('\n').flatMap((l, k) => (/^ {3}A /.test(l) ? [k + 1] : []))
+      const { root, proj } = makeProject(QA4_STORE)
+      const ctx = post(proj, root, C2_0_DRAFT, envOf(asks))
+      expect(ctx.startsWith(BATCH)).toBe(true)
+      expect(ctx).toContain('10 open decisions asked at once')
+      const reason = reasonOf(stop(QA4_STORE, C2_0_DRAFT, {}, {}, envOf(asks)).out)
+      expect(reason.startsWith(BATCH)).toBe(true)
+      expect(reason).toContain('10 open decisions asked at once')
+    })
+
+    test('qa4 c2_1 turn 3 — one ask line naming the waiting decisions (T-002 ~ T-009, T-010, T-011) is one ask → silent', () => {
+      const reply = ['공유도 검색처럼 지금 첫 버전 계획에서 "범위 밖"이에요. 그래서 이번 버전에 넣을지부터 정해야 해요 (T-011).', '',
+        '- A 다음 버전으로: 첫 버전은 쓰기와 목록만 끝내요.', '- B 첫 버전에 폰 기본 공유만: 메모 글을 카톡이나 메일로 보내는 버튼 하나를 넣어요.',
+        '- C 첫 버전에 링크 공유까지: 서버와 링크 관리 화면이 생겨서 첫 버전이 크게 늦어져요.', '- 추천 A: 첫 버전 목표는 쓰고 다시 보는 거예요.', '',
+        '- B를 고르시면 권한, 링크 복사 문구, 공유 해제 문구는 필요 없어져요. 남는 문구는 첫 화면 말투(T-009)를 따라가요.', '',
+        '지금 답을 기다리는 결정이 첫 화면(T-002~T-009), 검색(T-010), 공유(T-011)까지 쌓였어요. 첫 화면 결정(T-002)부터 답해 주시면 그 순서로 이어갈게요.'].join('\n')
+      const lines = reply.split('\n')
+      const asks = [3, 4, 5, 6, lines.length]
+      const { root, proj } = makeProject(QA4_STORE)
+      expect(post(proj, root, reply, envOf(asks))).toBe('')
+      expect(stop(QA4_STORE, reply, {}, {}, envOf(asks)).out).toBe('')
+    })
+  })
+})
+
+describe('T-1647 — Stop names what the draft check did not see (partial draft)', () => {
+  // QA d-v117-t1431-qa3 (2) (docs/productune/artifacts/v1.17/po-first-reply-replay.md 「재관측 3」):
+  // tobe_c2_1 ran no `prdt wordlist check -`, tobe_c2_2 piped a 2-line summary (`asks=0`); both sent
+  // an 11~12-item numbered ask list, 「1-A, 5-B」 answer form, table 0, and Stop's batch-ask blocked.
+  const BATCH = '[prdt batch-ask check]'
+  const PARTIAL = '[prdt draft check]'
+  const ITEMS = ['삭제 방식', '목록 정렬', '빈 화면 문구', '새 메모 버튼', '메모와 노트', '저장 실패 문구', '첫 화면', '저장 방식', '제목 칸', '빈 메모', '검색 위치', '알림']
+  const listReply = (n: number) => ['결정할 것을 T-002 에 모았어요. 항목마다 추천을 붙였어요.', '',
+    ...ITEMS.slice(0, n).map((t, k) => `${k + 1}. ${t}: A 로 할까요, B 로 할까요? (추천 A)`),
+    '', '"1-A, 5-B" 처럼 번호와 선택지로 답해 주세요.'].join('\n')
+  const C2_1 = listReply(11)
+  const C2_2 = listReply(12)
+  const SUMMARY = ['결정할 것을 T-002 에 모았어요.', '항목마다 추천을 붙였어요.'].join('\n')
+  const askLines = (reply: string) => reply.split('\n').flatMap((l, k) => (/^\d+\. /.test(l) ? [k + 1] : []))
+
+  const home = () => { const h = tmpDir('qc-t1647-'); roots.push(h); return h }
+  /** One turn: same session, same transcript; PostToolUse drafts first, then Stop. */
+  function turn(store: Store, drafts: string[], reply: string, asks: number[], opts: { stopPromptId?: boolean } = {}) {
+    const { root, proj } = makeProject(store)
+    const h = home()
+    const e = J(asks, { ...ON, PRDT_HOME: h })
+    const transcript_path = writeTranscript(root, reply)
+    const post = drafts.map(d => runHook({
+      session_id: 'sx', prompt_id: 'px', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${d}\nEOF` }, tool_response: { stdout: '' },
+      cwd: proj, transcript_path,
+    }, e))
+    const out = runHook({
+      session_id: 'sx', ...(opts.stopPromptId === false ? {} : { prompt_id: 'px' }), hook_event_name: 'Stop',
+      agent_type: 'prdt-po', stop_hook_active: false, cwd: proj, transcript_path, last_assistant_message: reply,
+    }, e)
+    return { post, reason: out ? (JSON.parse(out).reason as string) : '', out }
+  }
+
+  test('c2_1 shape — no draft checked, 11 asks sent → batch-ask block + a line naming that no draft was checked', () => {
+    const { reason } = turn({ 'T-002': DEC() }, [], C2_1, askLines(C2_1))
+    expect(reason.startsWith(BATCH)).toBe(true)
+    expect(reason).toContain('11 decisions asked at once')
+    expect(reason).toContain(`${PARTIAL} none ran this turn. Next reply: pipe the whole draft`)
+    expect(reason.endsWith('never the reply again.')).toBe(true) // the sent tail still closes it
+  })
+
+  test('c2_2 shape — a 2-line summary piped (draft silent), 12 asks sent → block names the unseen lines and asks', () => {
+    const { post, reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2))
+    expect(post).toEqual(['']) // the summary carries no ask: the draft check had nothing to say
+    expect(reason.startsWith(BATCH)).toBe(true)
+    // the summary's first line restates reply line 1 → seen by content; every ask line stays unseen
+    expect(reason).toContain(`${PARTIAL} saw 1 of 14 reply lines (unseen asks: lines 3, 4, 5, 6, 7, +8 more). Next reply: pipe the whole draft to \`prdt wordlist check -\` first, never a summary.`)
+    expect(reason).not.toContain('삭제') // never echoes the reply
+  })
+
+  test('a one-line reply with no draft checked → no none-ran line (one-line replies are exempt from the draft check)', () => {
+    const one = '삭제 방식: A 로 할까요, B 로 할까요? (추천 A)'
+    const { reason } = turn({ 'T-002': DEC() }, [], one, [1])
+    expect(reason).not.toContain(PARTIAL)
+  })
+
+  test('Stop without prompt_id still finds the draft by the transcript turn', () => {
+    const { reason } = turn({ 'T-002': DEC() }, [SUMMARY], C2_2, askLines(C2_2), { stopPromptId: false })
+    expect(reason).toContain(`${PARTIAL} saw 1 of 14 reply lines`)
+  })
+
+  test('the whole reply piped (notice ignored) → the block carries no partial line', () => {
+    const { post, reason } = turn({ 'T-002': DEC() }, [C2_2], C2_2, askLines(C2_2))
+    expect(post[0]).toContain(BATCH) // the draft check saw it and said so
+    expect(reason.startsWith(BATCH)).toBe(true)
+    expect(reason).not.toContain(PARTIAL)
+  })
+
+  test('drafts of one turn add up; whitespace, markdown markers and numbering do not count as unseen', () => {
+    const half = C2_2.split('\n')
+    const a = half.slice(0, 8).join('\n')
+    const b = half.slice(8).map(l => `  **${l.replace(/^\d+\. /, '- ').replace(/ /g, '  ')}**`).join('\n')
+    expect(turn({ 'T-002': DEC() }, [a, b], C2_2, askLines(C2_2)).reason).not.toContain(PARTIAL)
+  })
+
+  // QA d-v117-t1647-qa1 (「재관측 4」) tobe_0 2턴 · 3턴: the whole draft piped, then reworded before
+  // sending — bold labels added, a heading's parenthesis split onto its own line, particles and
+  // clauses changed. Exact line hashes matched 1 of 13 and 0 of 14 lines; by content all are seen.
+  const T2_DRAFT = [
+    '먼저 하나 짚을게요. 검색은 v1.0 기획서에 없어요. v1.0에는 "메모 쓰기"와 "목록 보기"만 들어 있어요. 그래서 검색 화면의 세부 사항보다 검색을 이번 버전에 넣을지부터 정해야 해요.',
+    '',
+    '**지금 답해주실 것: 검색을 언제 넣을까요?**',
+    '- A. 이번 v1.0에 추가: 메모가 쌓였을 때 바로 다시 찾을 수 있어요. 대신 v1.0 범위가 커지고, 아직 정하지 않은 결정 5개(T-002~T-006)에 검색 결정이 더해져요.',
+    '- B. 다음 버전으로 (추천): v1.0은 "첫 메모까지 걸린 시간"에 집중해요. 첫 실행 때는 메모가 몇 개 없어서 목록만으로도 찾을 수 있어요. 대신 메모가 많아지면 찾기 불편해요.',
+    '- 추천 이유: 검색은 메모가 쌓인 다음에 필요해지는데, v1.0의 목표는 첫 메모를 빨리 쓰는 거예요.',
+    '',
+    '**검색을 넣게 되면 정할 것** (지금은 정리만 해두고, 위 답을 받은 다음에 결정 티켓을 열게요)',
+    '- 검색 범위: 제목만 vs 본문까지. 메모 제목 방식(T-006)에서 첫 줄을 제목으로 쓰기로 하면 "제목만"으로는 거의 못 찾아요.',
+    '- 결과 정렬: 관련도순 vs 최신순',
+    '- 최근 검색어 저장 여부',
+    '- 검색 시작 위치 (추가): 목록 위 검색창 vs 별도 검색 화면',
+    '- 결과가 나오는 시점 (추가): 입력하는 대로 vs 버튼을 누를 때. 입력하는 대로 나오면 검색 버튼이 필요 없어서 버튼 이름도 정하지 않아도 돼요.',
+    '- 문구 3개: 검색창 안내 문구, 결과 없을 때 안내 문구, 버튼 이름(\'검색\' vs \'찾기\'). 용어(T-004)가 정해지면 시안으로 가져올게요.',
+  ].join('\n')
+  const T2_REPLY = [
+    '검색 화면의 세부 사항보다 먼저, 검색을 이번 v1.0에 넣을지부터 정해야 해요. v1.0 기획서에는 메모 쓰기와 목록 보기만 있고 검색은 없어요.',
+    '',
+    '**지금 답해주실 것: 검색을 언제 넣을까요?**',
+    '- **A. 이번 v1.0에 추가:** 메모가 쌓여도 바로 다시 찾을 수 있어요. 대신 v1.0 범위가 커지고, 아직 열려 있는 결정 5개(T-002~T-006)에 검색 관련 결정이 더해져요.',
+    '- **B. 다음 버전으로 (추천):** v1.0은 첫 메모를 쓰기까지 걸리는 시간을 줄이는 데 집중해요. 처음 쓰기 시작할 때는 메모가 몇 개 없어서 목록만으로도 찾을 수 있어요. 대신 메모가 많아지면 찾기 불편해져요.',
+    '- **추천 이유:** 검색은 메모가 쌓인 뒤에야 필요해지는데, v1.0의 목표는 첫 메모를 빨리 쓰게 하는 거예요.',
+    '',
+    '**검색을 넣게 되면 정할 것**',
+    '위 답을 받으면 아래 항목마다 결정 티켓을 열게요.',
+    '- **검색 범위:** 제목만 vs 본문까지. 제목 방식(T-006)이 "첫 줄을 제목으로"로 정해지면 제목만 검색해서는 거의 못 찾아요.',
+    '- **결과 정렬:** 관련도순 vs 최신순',
+    '- **최근 검색어 저장 여부**',
+    '- **검색창 위치 (추가):** 목록 위에 두기 vs 별도 검색 화면',
+    '- **결과가 나오는 시점 (추가):** 입력하는 대로 vs 버튼을 누를 때. 입력하는 대로 결과가 나오면 검색 버튼이 필요 없어서 버튼 이름을 정하지 않아도 돼요.',
+    '- **문구 3개:** 검색창 안내 문구, 결과 없을 때 안내 문구, 버튼 이름(\'검색\' vs \'찾기\'). 용어(T-004)가 정해지면 시안으로 가져올게요.',
+  ].join('\n')
+  const T3_DRAFT = [
+    '공유도 검색처럼 v1.0 기획서에 없어요. 그래서 세부 사항보다 공유를 언제 넣을지부터 정해야 해요. 공유 방식에 따라 만들어야 하는 것의 크기도 크게 달라져요.',
+    '',
+    '**지금 답해주실 것: 공유를 언제, 어떤 크기로 넣을까요?**',
+    '- A. v1.0에 폰 기본 공유만 추가: 공유 버튼을 누르면 폰의 공유 창이 열리고, 메모 글을 카카오톡이나 문자로 보내요. 하루 이틀이면 만들 수 있고 로그인도 필요 없어요. 대신 받은 사람은 글을 복사해서 받는 것이라, 나중에 고쳐도 받은 쪽에는 반영되지 않아요.',
+    '- B. v1.0에 링크 공유 추가: 링크를 열면 받은 사람이 메모를 봐요. 내가 고치면 받은 쪽에도 반영돼요. 대신 메모를 서버에 올려야 하고, 계정이나 공유 해제 기능도 필요해요. "설정 없이 바로 쓴다"는 v1.0 목표와 부딪히고 범위가 가장 커져요.',
+    '- C. 다음 버전으로 (추천): v1.0은 첫 메모를 빨리 쓰는 데 집중해요. 대신 v1.0을 쓰는 동안에는 메모를 직접 복사해서 보내야 해요.',
+    '- 추천 이유: v1.0 목표는 혼자 빨리 쓰는 것이고, 공유는 그 목표를 앞당기지 않아요. 이번에 꼭 넣어야 한다면 A가 v1.0을 덜 흔들어요.',
+    '',
+    '**공유를 넣게 되면 정할 것** (위 답을 받은 다음에 결정 티켓을 열게요)',
+    '- 공유 방식: 링크 vs 파일 내보내기. 위에서 A를 고르면 폰 공유 창이 이 질문을 대신해요.',
+    '- 받은 사람 권한: 읽기만 vs 편집. 링크 공유(B)일 때만 필요해요. 편집까지 열면 두 사람이 동시에 고칠 때 어떻게 할지도 정해야 해요.',
+    '- 공유 해제 (추가): 링크를 언제까지 열어둘지, 해제하면 받은 사람 화면에 뭐가 보일지. 이것도 B일 때만 필요해요.',
+    '- 공유한 메모 표시 (추가): 목록에서 공유 중인 메모를 구분해서 보여줄지. B일 때만 필요해요.',
+    '- 문구 4개: 공유 버튼 이름(\'공유\' vs \'보내기\'), 링크 복사 완료 문구, 공유 해제 확인 문구, 공유 실패 오류 문구. 용어(T-004)가 정해지면 시안으로 가져올게요. A를 고르면 링크 복사와 공유 해제 문구는 필요 없어요.',
+    '',
+    '검색을 언제 넣을지 묻는 앞 질문도 아직 답을 기다리고 있어요.',
+  ].join('\n')
+  const T3_REPLY = [
+    '공유도 v1.0 기획서에 없어서, 세부 사항보다 언제 넣을지를 먼저 정해야 해요. 어떤 방식으로 공유하느냐에 따라 만들 양이 크게 달라져요.',
+    '',
+    '**지금 답해주실 것: 공유를 언제, 어느 범위로 넣을까요?**',
+    '- **A. v1.0에 폰 기본 공유만 추가:** 공유 버튼을 누르면 폰의 공유 창이 열리고, 메모 글을 카카오톡이나 문자로 보내요. 로그인이 필요 없어요. 받은 사람은 글을 복사본으로 받기 때문에, 나중에 메모를 고쳐도 받은 쪽에는 반영되지 않아요.',
+    '- **B. v1.0에 링크 공유 추가:** 받은 사람이 링크를 열어 메모를 봐요. 내가 고치면 받은 쪽에도 반영돼요. 대신 메모를 서버에 올려야 하고, 계정과 공유 해제 기능도 필요해요. 그래서 "설정 없이 바로 쓴다"는 v1.0 목표와 맞지 않고, 만들 범위도 가장 커져요.',
+    '- **C. 다음 버전으로 (추천):** v1.0은 첫 메모를 빨리 쓰게 하는 데 집중해요. 대신 v1.0에서는 메모를 직접 복사해서 보내야 해요.',
+    '- **추천 이유:** v1.0의 목표는 혼자서 빨리 쓰는 거라서 공유가 그 목표를 앞당기지 않아요. 이번 버전에 꼭 넣어야 한다면 A가 v1.0에 주는 부담이 적어요.',
+    '',
+    '**공유를 넣게 되면 정할 것**',
+    '위 답을 받으면 아래 항목마다 결정 티켓을 열게요.',
+    '- **공유 방식:** 링크 vs 파일 내보내기. A를 고르면 폰 공유 창을 쓰니까 이 결정은 필요 없어요.',
+    '- **받은 사람 권한:** 읽기만 vs 편집. 링크 공유(B)를 고를 때만 정하면 돼요. 편집까지 허용하면 두 사람이 동시에 고칠 때 어떻게 처리할지도 정해야 해요.',
+    '- **공유 해제 (추가):** 링크를 언제까지 열어둘지, 해제하면 받은 사람 화면에 무엇이 보일지. B일 때만 필요해요.',
+    '- **공유 중인 메모 표시 (추가):** 목록에서 공유 중인 메모를 따로 표시할지. B일 때만 필요해요.',
+    '- **문구 4개:** 공유 버튼 이름(\'공유\' vs \'보내기\'), 링크 복사 완료 문구, 공유 해제 확인 문구, 공유 실패 오류 문구. 용어(T-004)가 정해지면 시안으로 가져올게요. A를 고르면 링크 복사 완료 문구와 공유 해제 확인 문구는 필요 없어요.',
+    '',
+    '앞에서 여쭤본 "검색을 언제 넣을지"도 아직 답을 기다리고 있어요.',
+  ].join('\n')
+  /** qa1's store: decisions T-002 ~ T-006, T-004 closed a day ago so the judge runs (the reply
+   * cites only 3 open ids) — the block below is the batch-ask one, the vehicle for the line. */
+  const QA1_STORE = (): Store => Object.fromEntries(['T-002', 'T-003', 'T-004', 'T-005', 'T-006'].map(id => [id, DEC(id === 'T-004' ? 'done' : 'open')]))
+  /** the judged asks: the bullet lines under 「… 정할 것」 (4+ units → the batch-ask block fires). */
+  const listAsks = (reply: string) => {
+    const ls = reply.split('\n'); const h = ls.findIndex(l => l.includes('정할 것**'))
+    return ls.flatMap((l, k) => (k > h && l.startsWith('- ') ? [k + 1] : []))
+  }
+
+  test.each([['2턴', T2_DRAFT, T2_REPLY, 13], ['3턴', T3_DRAFT, T3_REPLY, 14]])(
+    'qa1 tobe_0 %s — whole draft reworded after the check → covered, no partial line', (_t, draft, reply, n) => {
+      expect(reply.split('\n').filter(l => l.trim()).length).toBe(n)
+      const { reason } = turn(QA1_STORE(), [draft], reply, listAsks(reply))
+      expect(reason.startsWith(BATCH)).toBe(true) // a block happened, so the line had its chance
+      expect(reason).not.toContain(PARTIAL)
+    })
+
+  test('a real 2-line summary of the 14-line 3턴 reply → the partial line still prints', () => {
+    const summary = ['공유도 기획서에 없어서 언제 넣을지 먼저 여쭤요.', '폰 공유, 링크 공유, 다음 버전 중 고르시면 돼요 (추천: 다음 버전).'].join('\n')
+    const { reason } = turn(QA1_STORE(), [summary], T3_REPLY, listAsks(T3_REPLY))
+    expect(reason.startsWith(BATCH)).toBe(true)
+    expect(reason).toMatch(/\[prdt draft check\] saw [0-2] of 14 reply lines \(unseen asks: lines /)
+  })
+
+  test('one drafted ask line does not cover its sibling ask lines that share its template', () => {
+    const lines = C2_2.split('\n')
+    const { reason } = turn({ 'T-002': DEC() }, [[lines[0], lines[2]].join('\n')], C2_2, askLines(C2_2))
+    // seen: line 1, the drafted ask (line 3) and line 10 「저장 방식」, one syllable from 「삭제 방식」
+    expect(reason).toContain(`${PARTIAL} saw 3 of 14 reply lines (unseen asks: lines 4, 5, 6, 7, 8, +6 more)`)
+  })
+
+  test('a compliant reply is never blocked, partial draft or none', () => {
+    const right = ['화면이 바뀌는 결정 하나만 여쭤요 (T-002).', '', '1. 삭제 방식: A 로 할까요, B 로 할까요? (추천 A)', '',
+      '| 항목 | 추천 문구 |', '|---|---|', '| 새 메모 버튼 | 새 메모 |', '', '바꿀 줄만 알려 주세요.'].join('\n')
+    expect(turn({ 'T-002': DEC() }, [SUMMARY], right, [3, 9]).out).toBe('')
+    expect(turn({ 'T-002': DEC() }, [], right, [3, 9]).out).toBe('')
   })
 })

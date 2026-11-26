@@ -601,7 +601,7 @@ def _render_lanes_schedule(s, lab, stage=None):
     # T-1608: 레인 미배정 = the warning's open tickets only; the remainder (done tickets in no lane) is its own plain term
     rest = tot.get("total", 0) - sum(ln["total"] for ln in lanes)
     un_n = len(unassigned)
-    rest_done = rest - un_n
+    rest_done = rest - un_n - len(outside)   # T-1662: an OPEN ticket outside the lanes (an orphan decision) is not done
     print(f"total {tot.get('done', 0)}/{tot.get('total', 0)} = lanes {sum(ln['done'] for ln in lanes)}/"
           f"{sum(ln['total'] for ln in lanes)}" + (f" + 레인 미배정 {un_n}" if un_n > 0 else "")
           + (f" + {rest_done} done outside the lanes" if rest_done > 0 else "")

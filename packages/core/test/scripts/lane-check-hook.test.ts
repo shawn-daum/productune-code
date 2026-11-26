@@ -835,11 +835,13 @@ describe('T-1590 — a product with only the 기본 lane, in a two-product proje
     expect(runHook(p)).toBe('')
   })
 
-  test('a product whose 기본 head is an open decision is not named; the other still is', () => {
+  // T-1662: an orphan open decision is no lane work (it shows in dec), so the archive's 기본 head is T-083 and it IS named — T-081 never is.
+  test('an orphan open decision is not a lane row: its product is named by its real ready row, never by the decision', () => {
     const p = makeProducts(HOME, { version: 'v1.7', tickets: [{ id: 'T-081', type: 'decision', assignee: 'po' }, { id: 'T-083' }] })
     const reason = JSON.parse(runHook(p)).reason as string
     expect(reason).toContain('ntf-pm v2.7 기본: T-001')
-    expect(reason).not.toContain('ntf-archive')
+    expect(reason).toContain('ntf-archive v1.7 기본: T-083')
+    expect(reason).not.toContain('T-081')
   })
 
   test('a po-owned ready row is no row to dispatch', () => {

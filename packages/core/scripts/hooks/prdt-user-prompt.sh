@@ -419,22 +419,30 @@ LANG_MIDTURN_NOTICE = (
     "[prdt lang check] your text before this tool call is not in lang=%s. Write this "
     "turn's remaining user-chat text in that language; code, paths, ids, quoted text unchanged."
 )
-# T-1317 (decision A): a language the user asks for in chat outranks the stored
-# `user.lang` for the rest of that session. UserPromptSubmit records the latest request
-# in `$PRDT_HOME/run/session-lang/<session_id>`; the Stop and PostToolUse checks read it.
+# T-1317 · T-1644 · T-1656 (decision A, split by wording): a language the user asks for in
+# chat outranks the stored `user.lang`. A one-off ask ("영어로 설명해줘", "answer in English")
+# holds for the reply to THAT message only: `$PRDT_HOME/run/session-lang/<sid>.reply`, removed
+# by the user's next message. A lasting ask (앞으로 · 계속 · 지금부터 right before "X로", or
+# "from now on" · "going forward" … leading or closing the ask — CHAT_LANG_*_LASTING_*_RE)
+# sets the session language:
+# `…/session-lang/<sid>`, kept until a later lasting ask replaces it. The stored `user.lang`
+# is never written. The Stop and PostToolUse checks read `.reply` first, then `<sid>`.
+# Only the user's own words count: a prompt that is an agent's message (a worker hand-back,
+# a cross-session relay, a task-notification — AGENT_PROMPT_RE) neither sets nor clears
+# either entry, whatever it quotes.
 # Only a request addressed to the assistant about the CHAT counts (T-1307 QA): an
 # imperative verb at a clause start or after please / can you / let's / from now on …,
 # then `in X` ("switch to X", bare "speak X"); "X로(만) 답해/대답해/말해/대화하자 …";
 # "X로 해줘" only as a whole clause. A task on text ("translate your answer to
 # English", "write a reply in English", "이 문장 영어로 바꿔줘", "영어로 답장 써줘"), a how-to
 # ("영어로 말하는 법", "how do I talk to Korean users") or a negated ask ("Don't reply in
-# English") does not. Unsure → no switch: a missed switch costs one rewrite, a wrong one
-# flags the user's own language for the whole session.
+# English") does not. Unsure → no switch (and unsure → one-off, never lasting): a missed
+# switch costs one rewrite, a wrong one flags the user's own language.
 CHAT_LANG_CODE = {"english": "en", "korean": "ko", "영어": "en", "한국어": "ko", "한글": "ko"}
 _CHAT_LANG_LEAD = (r"(?:\A|[.!?;,\n]|\b(?:please|pls|kindly|just|now|and|then|from\s+now\s+on|"
                    r"let['’]?s|let\s+us|(?:can|could|would|will)\s+you|you\s+(?:should|must)))\s*")
 CHAT_LANG_KO_RE = re.compile(r"(영어|한국어|한글)\s*로\s*(?:만\s*)?"
-                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화)\s*(?:해|하자|합시다)"
+                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화|설명)\s*(?:해|하자|합시다)"
                              r"(?!\s*(?:주지|서|야|도|봐도|본|보는))")
 CHAT_LANG_RES = (
     re.compile(_CHAT_LANG_LEAD +
@@ -446,12 +454,66 @@ CHAT_LANG_RES = (
     re.compile(r"(?:\A|[.!?;,\n]|\b(?:please|pls|just|now|from\s+now\s+on))\s*"
                r"speak\s+(?:only\s+)?(english|korean)\b", re.I),
     CHAT_LANG_KO_RE,
-    # "X로 해줘" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an object
-    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속)\s*)*"
-               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?해\s*(?:줘|주세요|줄래|요)?\s*[.!~]*\s*(?=\Z|\n)"),
+    # "X로 (해줘)" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an
+    # object. Verb-less "앞으로 영어로(만)" · "앞으로는 한국어로" · bare "영어로" count (T-1656's wording).
+    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속|항상)\s*[은는]?\s*)*"
+               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?(?:해\s*(?:줘|주세요|줄래|요)?|요)?\s*[.!~]*\s*(?=\Z|\n)"),
 )
 # An object right before "X로" makes it a task on that text ("이거 영어로 말해줘").
 CHAT_LANG_KO_OBJECT_RE = re.compile(r"(?:이거|이걸|이것|그거|그걸|저거|문장|단어|표현|메일|글)\S*\s*\Z")
+# A lasting-ask marker counts only where it governs the language phrase itself (T-1648 qa2):
+# Korean — directly before "X로", optionally with 은/는/도/부터 ("앞으로 영어로", "앞으로는
+# 한국어로", "지금부터 영어로 답해줘"); English — leading the ask ("from now on, answer in
+# English") or closing it ("reply in English from now on."). A marker on another clause
+# ("계속 진행해, 영어로 설명해줘", "always run the tests, answer in English") leaves the ask
+# one-off: unsure → one-off, since a wrong lasting switch flags every later reply.
+_KO_LASTING_MARK = (r"(?:앞으로|이제부터|지금부터|계속|항상|쭉|끝까지|(?:이번|이)\s*세션\s*(?:내내|동안)?|"
+                    r"세션\s*내내|대화\s*내내)\s*(?:[은는도]|부터)?\s*")
+CHAT_LANG_KO_LASTING_BEFORE_RE = re.compile(
+    r"(?<![가-힣])" + _KO_LASTING_MARK + r"(?:(?:" + _KO_LASTING_MARK + r"|(?:다시|그냥|좀|꼭|이제)\s*))*\Z")
+_EN_LASTING_MARK = (r"(?:from\s+now\s+on|from\s+here\s+on|going\s+forward|henceforth|always|every\s+time|"
+                    r"for\s+the\s+rest\s+of\s+(?:this|the)\s+(?:session|conversation|chat)|"
+                    r"for\s+(?:this|the)\s+(?:whole\s+|entire\s+)?(?:session|conversation|chat)|"
+                    r"until\s+I\s+say\s+otherwise)")
+CHAT_LANG_EN_LASTING_BEFORE_RE = re.compile(
+    r"(?:\A|[.!?;,:\n]|\b(?:please|ok(?:ay)?|so|and|now))\s*" + _EN_LASTING_MARK +
+    r"\s*,?\s*(?:(?:please|pls|kindly|just)\s+)?\Z", re.I)
+CHAT_LANG_EN_LASTING_LEAD_RE = re.compile(r"[\s,]*from\s+now\s+on\b", re.I)
+CHAT_LANG_EN_LASTING_AFTER_RE = re.compile(
+    r"\A\s*,?\s*" + _EN_LASTING_MARK + r"\s*,?\s*(?:please\s*)?(?:[.!?;\n]|\Z)", re.I)
+# The prompt is an agent's message, not the user typing: a worker's hand-back
+# (`<agent-message from=…>`, `[Subagent hand-back]`), the cross-session relay line,
+# another session's `<cross-session-message …>`, or a background task's notification.
+_AGENT_FRAME = (r"Another Claude session sent a message:|<agent-message\b|\[Subagent hand-back\]|"
+                r"<cross-session-message\b|<task-notification\b")
+AGENT_PROMPT_RE = re.compile(r"\A(?:" + _AGENT_FRAME + ")")
+# What leads a prompt without being the user's words: a BOM, whitespace, system-reminder blocks.
+_PROMPT_LEAD_RE = re.compile(r"\A(?:[\s﻿]+|<system-reminder>.*?(?:</system-reminder>|\Z))*", re.S)
+# T-1648: text that is not the user's own sentence, removed before any ask is looked for —
+# the shared root of T-1307 · T-1648's repeat fails (raw prompt text ≠ the user's ask).
+# Order matters: frames (which may hold fences or quotes) first, then fences, quotes.
+_NOT_OWN_TEXT_RES = (
+    # a pasted agent frame wherever it starts, through its closing tag (none → to the end);
+    # an untagged frame header (relay line, hand-back marker) runs to the end of the prompt
+    re.compile(r"<(system-reminder|agent-message|cross-session-message|task-notification)\b.*?(?:</\1>|\Z)", re.S),
+    re.compile(r"(?:Another Claude session sent a message:|\[Subagent hand-back\]).*", re.S),
+    re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)", re.S | re.M),   # fenced code block
+    re.compile(r"^[ \t]*>.*$", re.M),                                   # blockquote line
+    re.compile(r"`[^`\n]*`"),                                           # inline code
+    re.compile(r"\"[^\"]*\"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’"),       # quoted span
+    re.compile(r"(?<![\w'])'[^'\n]*\s[^'\n]*'(?![\w'])"),               # '…' wrapping a sentence
+)
+
+
+def user_own_text(prompt):
+    """The prompt with quoted, fenced, blockquoted and pasted text removed (T-1648). Each
+    removed span leaves a line break, so it never joins the text around it into one clause."""
+    text = prompt
+    for rx in _NOT_OWN_TEXT_RES:
+        text = rx.sub("\n", text)
+    return text
+CHAT_LANG_SCAN_CAP = 8000
+_WS_RUN_RE = re.compile(r"\s{2,}")
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 SESSION_LANG_KEEP_S = 30 * 86400
 
@@ -464,26 +526,70 @@ def _session_lang_path():
     return os.path.join(home, "run", "session-lang", sid)
 
 
-def chat_lang_request(prompt):
-    """The language code the LAST chat-language ask in `prompt` names, else None."""
+def chat_lang_ask(prompt):
+    """(code, lasting) for the LAST chat-language ask in the user's own text of `prompt`
+    (user_own_text), else None. `lasting` = a lasting marker governs that ask's language
+    phrase (CHAT_LANG_*_LASTING_*_RE)."""
     if not isinstance(prompt, str):
         return None
+    # own text first, on the whole prompt; the cap applies to what is left (T-1648 qa2), so a
+    # long quote never pushes the ask out and a cut never splits a quoted span
+    # (whitespace runs fold to one char first: the removed spans leave line breaks, and a long
+    # run of them makes the `\s*` after each boundary in CHAT_LANG_RES quadratic)
+    text = _WS_RUN_RE.sub(lambda w: "\n" if "\n" in w.group(0) else " ", user_own_text(prompt))
+    text = text[-CHAT_LANG_SCAN_CAP:]
     best = None
     for rx in CHAT_LANG_RES:
-        for m in rx.finditer(prompt[:8000]):
-            if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(prompt[max(0, m.start() - 12):m.start()]):
+        for m in rx.finditer(text):
+            if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(text[max(0, m.start() - 12):m.start()]):
                 continue
-            if best is None or best[0] < m.end():
-                best = (m.end(), CHAT_LANG_CODE[m.group(1).lower()])
-    return best[1] if best else None
+            if best is None or best.end() < m.end():
+                best = m
+    if not best:
+        return None
+    m = best
+    code = CHAT_LANG_CODE[m.group(1).lower()]
+    if m.group(1) in ("영어", "한국어", "한글"):  # a Korean-worded ask
+        lasting = bool(CHAT_LANG_KO_LASTING_BEFORE_RE.search(text[:m.start(1)]))
+    else:
+        lasting = bool(CHAT_LANG_EN_LASTING_LEAD_RE.match(m.group(0))
+                       or CHAT_LANG_EN_LASTING_BEFORE_RE.search(text[:m.start()])
+                       or CHAT_LANG_EN_LASTING_AFTER_RE.search(text[m.end():]))
+    return code, lasting
+
+
+def chat_lang_request(prompt):
+    """The language code the LAST chat-language ask in `prompt` names, else None."""
+    a = chat_lang_ask(prompt)
+    return a[0] if a else None
+
+
+def _session_lang_drop(p):
+    try:  # the entry itself (a symlink is removed, never followed); a directory stays
+        if not stat.S_ISDIR(os.lstat(p).st_mode):
+            os.unlink(p)
+    except OSError:
+        pass
 
 
 def note_chat_lang():
-    """UserPromptSubmit: record this session's chat-language ask (writes only on a match)."""
-    lang = chat_lang_request(ev.get("prompt"))
+    """UserPromptSubmit: the user's own message → drop the previous one-off ask, then record
+    this message's ask: one-off → `<sid>.reply`, lasting → `<sid>` (T-1656 A). An agent's
+    message (AGENT_PROMPT_RE, also behind a BOM or system-reminder block) touches nothing."""
+    prompt = ev.get("prompt")
     p = _session_lang_path()
-    if not (lang and p):
+    if not p or not isinstance(prompt, str):
         return
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    if not rest or AGENT_PROMPT_RE.match(rest):
+        return
+    once = p + ".reply"
+    _session_lang_drop(once)
+    ask = chat_lang_ask(prompt)
+    if not ask:
+        return
+    lang, lasting = ask
+    target = p if lasting else once
     d = os.path.dirname(p)
     os.makedirs(d, exist_ok=True)
     now = time.time()
@@ -494,19 +600,20 @@ def note_chat_lang():
                 os.remove(q)
         except OSError:
             pass
-    tmp = "%s.tmp%d" % (p, os.getpid())
+    tmp = "%s.tmp%d" % (target, os.getpid())
     with open(tmp, "w") as f:
         f.write(lang + "\n")
-    os.replace(tmp, p)
+    os.replace(tmp, target)
 
 
 def session_lang():
-    """T-1317: this session's chat-language ask, else the stored `user.lang`, else None."""
+    """T-1317 · T-1644 · T-1656: the latest user message's one-off ask, else the session's
+    lasting ask, else the stored `user.lang`, else None."""
     p = _session_lang_path()
-    if p:
+    for q in ((p + ".reply", p) if p else ()):
         try:  # a regular file only: a symlink, FIFO or directory there is never read
-            if stat.S_ISREG(os.lstat(p).st_mode):
-                fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if stat.S_ISREG(os.lstat(q).st_mode):
+                fd = os.open(q, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as f:
                     v = "".join(f.read(16).decode("utf-8", "replace").split())
                 if USER_LANG_RE.match(v):

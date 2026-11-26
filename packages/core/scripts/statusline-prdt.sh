@@ -934,6 +934,9 @@ def read_lanes():
                      if isinstance(x, dict)]
             un = [t for t in (sched.get("unassigned") if isinstance(sched.get("unassigned"), list) else [])
                   if isinstance(t, str) and TICKET_RE.match(t)]
+            # T-1662: orphan open decisions are no lane work — the empty-lane fallback below skips them like compute_lanes
+            orphan_data[ln] = sum(1 for t in tickets if tickets[t][0]["version"] == sched.get("version")
+                                  and prdt_lanes._decision_orphan(t, tickets, sched.get("version")))
         except Exception:
             continue
         out[ln] = lanes
@@ -941,6 +944,7 @@ def read_lanes():
     return out
 
 
+orphan_data = {}  # T-1662: {line: count of open decisions no ticket names in deps} — no lane work
 unassigned_data = {}  # T-1608: {line: [open ticket ids in no lane]} — the 레인 미배정 row
 lane_data = read_lanes()
 
@@ -1282,15 +1286,15 @@ out_rows = []
 running_rows = set()  # T-1442: indexes of out_rows holding a running dispatch id
 
 
-def lanes_with_running(lanes, r, un_ids=()):
+def lanes_with_running(lanes, r, un_ids=(), orphans=0):
     """T-1330: the product row has no `working` cell — every running dispatch of the
     product sits on a lane row. One no lane row holds (another version's ticket, a
     finished lane, a lane read that failed) joins the 기본 (T-1514: nobody placed
     it — never the user's 자투리), made when absent; a failed lane read leaves one
     default 기본 over the version's counts."""
     lanes = [dict(x) for x in lanes]
-    if not lanes:
-        lanes = [{"besteffort": True, "default": True, "linked": True, "done": r["vdone"], "total": r["vtotal"], "working": []}]
+    if not lanes and not (r["vtotal"] > 0 and r["vtotal"] - orphans == 0):   # T-1662: dropped only when every open ticket is an orphan open decision; a 0-ticket version renders as before
+        lanes = [{"besteffort": True, "default": True, "linked": True, "done": r["vdone"], "total": r["vtotal"] - orphans, "working": []}]
     gated = any(x.get("besteffort") is not True for x in lanes)   # T-1608: with a gate lane there is no 기본 bucket
     held = {t for x in lanes if x.get("linked") and not (x.get("finished") is True and x.get("besteffort") is not True)
             for t in _ids(x.get("working"))}
@@ -1316,7 +1320,7 @@ for r in rows:
         lane_parts.append(([], []))
         continue
     try:
-        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r, unassigned_data.get(r["line"], ())), lane_cap()))
+        lane_parts.append(lane_block(lanes_with_running(lane_data.get(r["line"], []), r, unassigned_data.get(r["line"], ()), orphan_data.get(r["line"], 0)), lane_cap()))
     except Exception:
         lane_parts.append(lane_block(lanes_with_running([], r), lane_cap()))
 

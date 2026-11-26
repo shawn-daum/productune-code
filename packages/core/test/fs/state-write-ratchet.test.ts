@@ -126,7 +126,7 @@ function scanRepo(): Record<string, number> {
 const ALLOW: Record<string, number> = {
   // docs / release text the CLI scaffolds or derives (not under .prdt/)
   'core/scripts/prdt::scaffold_releases': 1,
-  'core/scripts/prdt::cmd_menus': 1,
+  'core/scripts/prdt::write_menu': 1, // T-1650: menus _index.md swapped via atomic_write_text (temp + os.replace); target is the discipline menu under the install/repo tree, never project .prdt/
   'core/scripts/prdt::wiki_promote': 1,
   'core/scripts/prdt::cmd_tickets_new': 1,
   'core/scripts/prdt::cmd_tickets_fmt': 1,

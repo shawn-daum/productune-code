@@ -1430,7 +1430,8 @@ def _lane_fill(lane, ids, tickets, in_flight, pos):
         return d not in tickets or tickets[d][0]["status"] in ("done", "dropped") or is_jatturi_record(tickets[d][0])
     # T-1158 = B: `ready` = R3's 다음 criteria, shown even while the lane has work running.
     # `next` stays the dispatch-gate-facing value (T-1147): only when nothing is running.
-    ready = [t for t in ids if tickets[t][0]["status"] == "open"
+    # T-1657: `ready` is over this version's tickets, like the counts — a ticket carried to the next version is no `next` here.
+    ready = [t for t in here if tickets[t][0]["status"] == "open"
              and tickets[t][0]["type"] != "decision" and tickets[t][0]["assignee"] != "user"
              and t not in in_flight and not work_ticket_waits_on_options(tickets[t][0]["type"], tickets[t][1]) and all(satisfied(d) for d in tickets[t][0]["deps"])]
     lane["ready"] = sorted(ready, key=lambda t: (pos.get(t, math.inf), _ticket_num_key(t)))
@@ -1470,7 +1471,7 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
             return []
         # T-1513: no record, no 합격선 row — one 기본 over the version's open+done tickets
         every = [t for t, (r, _p) in tickets.items() if r["version"] == version and r["status"] in ("open", "done")
-                 and not is_lane_record(r)]
+                 and not is_lane_record(r) and not _decision_orphan(t, tickets, version)]
         if not every:
             return []
         lane = _lane_new(LANE_DEFAULT_NAME, None, True, version, besteffort=True)
@@ -1553,7 +1554,7 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
         lanes.append(lane)
     rest = [t for t, (r, _p) in tickets.items()
             if r["version"] == version and r["status"] in ("open", "done") and t not in claimed
-            and not is_jatturi_record(r) and not is_lane_record(r)]
+            and not is_jatturi_record(r) and not is_lane_record(r) and not _decision_orphan(t, tickets, version)]
     if rest and not any(not x["besteffort"] for x in lanes):
         # T-1514: a version with only a 자투리 record: what it does not hold is the one 기본 lane.
         # T-1608: with a gate lane these are NOT a lane — `unassigned_tickets` names them (레인 미배정).
@@ -1565,6 +1566,17 @@ def compute_lanes(root, tickets, st, line, version, in_flight, order=None, close
         lanes.insert(at, lane)
     _name_lanes(lanes)
     return lanes
+
+
+def _decision_orphan(t, tickets, version):
+    """T-1662: an open `type: decision` ticket no live ticket of this version names in `deps` — it
+    waits on nobody's lane, so it is no lane work (the dec field shows it). One with a dependent
+    is a lane member through that dependent's deps closure."""
+    r = tickets[t][0]
+    if r["type"] != "decision" or r["status"] != "open":
+        return False
+    return not any(t in o["deps"] for u, (o, _p) in tickets.items()
+                   if u != t and o["version"] == version and o["status"] in ("open", "done"))
 
 
 def _name_lanes(lanes):
@@ -1602,7 +1614,8 @@ def unassigned_tickets(tickets, version, lanes):
     held = {t for x in lanes for t in x["tickets"]}
     return sorted((t for t, (r, _p) in tickets.items()
                    if r["version"] == version and r["status"] == "open" and t not in held
-                   and not is_jatturi_record(r) and not is_lane_record(r)), key=_ticket_num_key)
+                   and not is_jatturi_record(r) and not is_lane_record(r)
+                   and not (r["type"] == "decision" and r["status"] == "open")), key=_ticket_num_key)
 
 
 def lane_check_name(sched, lane, multi):

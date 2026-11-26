@@ -117,7 +117,8 @@ describe.skipIf(!READY)('statusline — T-984 layout, single line', () => {
     marker('T-985', 'qa')
     expect(rows()).toEqual([
       'productune v1.13 | stage: define 0/1 | total tickets 0/2',
-      'lane: 기본  0/2 | working T-985(qa) | blocker T-984(decision) T-985(request)',
+      // T-1662: T-984 is an orphan open decision (no work ticket names it in deps) -> not lane work, no decision blocker
+      'lane: 기본  0/1 | working T-985(qa) | blocker T-985(request)',
       'decision T-984 | request T-985',
     ])
   })
@@ -178,7 +179,8 @@ describe.skipIf(!READY)('statusline — release lines (T-961)', () => {
     marker('T-764')
     expect(rows()).toEqual([
       'ntf-pm v2.2 | stage: define 0/1 | total tickets 1/2',
-      'lane: 기본  1/2 | blocker T-760(decision)',
+      // T-1662: T-760 is an orphan open decision -> not lane work; the home lane has none left
+      'lane: 기본  1/1 | working 0',
       'ntf-archive v1.2 | stage: build 0/2 | total tickets 0/2',
       'lane: 기본  0/2 | working T-764(developer) | blocker T-767(request)',
       'decision T-760 | request T-767',

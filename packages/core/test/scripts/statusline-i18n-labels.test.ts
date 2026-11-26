@@ -106,9 +106,10 @@ describe.skipIf(!READY)('statusline label language (T-1015)', () => {
   test('ko (default, no token, no env): every label in Korean, ids/counts kept, last-row separator is `|`', () => {
     seedFull()
     const rows = run({}).split('\n')
+    // T-1662: T-3 is an open type:decision no work ticket names in deps -> orphan, not lane work (lane 1/3, no decision blocker)
     expect(rows).toEqual([
       'proj v1.13 | 단계: 개발 1/3 | 총 티켓 1/4',
-      '레인: 기본  1/4 | 작업 T-1(designer) T-2(developer+QA) | 블로커 T-3(결정사항) T-4(요청사항)',
+      '레인: 기본  1/3 | 작업 T-1(designer) T-2(developer+QA) | 블로커 T-4(요청사항)',
       '결정사항 T-3 | 요청사항 T-4',
     ])
   })
@@ -117,7 +118,8 @@ describe.skipIf(!READY)('statusline label language (T-1015)', () => {
     seedFull()
     expect(run({ PRDT_LANG: 'en' }).split('\n')).toEqual([
       'proj v1.13 | stage: build 1/3 | total tickets 1/4',
-      'lane: 기본  1/4 | working T-1(designer) T-2(developer+qa) | blocker T-3(decision) T-4(request)',
+      // T-1662: orphan open decision T-3 is not lane work (lane 1/3, no decision blocker)
+      'lane: 기본  1/3 | working T-1(designer) T-2(developer+qa) | blocker T-4(request)',
       'decision T-3 | request T-4',
     ])
   })
@@ -169,7 +171,8 @@ describe.skipIf(!READY)('statusline label language (T-1015)', () => {
     expect(fixtures[1].split('\n')[0]).toContain('단계: 유휴 0/0 | ')
     const idleEn = run({ PRDT_LANG: 'en' }).split('\n')
     expect(idleEn[0]).toContain('stage: idle 0/0 | total tickets 1/4 | branch: dev')
-    expect(idleEn[1]).toContain('lane: 기본  1/4 | working T-1(designer) T-2')
+    // T-1662: orphan open decision T-3 is not lane work (1/3)
+    expect(idleEn[1]).toContain('lane: 기본  1/3 | working T-1(designer) T-2')
   })
 
   test('T-1017: a long branch stays whole and last when the working segment has to give way', () => {
