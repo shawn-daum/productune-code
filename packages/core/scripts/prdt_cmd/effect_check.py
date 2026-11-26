@@ -35,15 +35,19 @@ _EFFECT_PATH_CLASS = (
     (re.compile(r"^packages/core/agents/[^/]+\.md$"), "agent stub"),
     (re.compile(r"^packages/core/scripts/hooks/.+$"), "hook"),   # any depth, any extension (lib/*.sh · *.py)
 )
+_EFFECT_HOOK_RE = _EFFECT_PATH_CLASS[2][0]
 _EFFECT_COMMIT_TYPES = ("feat", "fix", "docs", "chore", "perf")
 _EFFECT_TRAIL_RE = re.compile(r"\(([^()]*)\)\s*$")
 EFFECT_REPLAY_RE = re.compile(r"^- replay: (?P<case>.+?) · before (?P<kb>\d+)/(?P<nb>\d+) · after (?P<ka>\d+)/(?P<na>\d+)(?P<tail>.*)$", re.M)
 EFFECT_NOSHOW_RE = re.compile(r"^- effect not shown: (?P<reason>.+)$", re.M)
+EFFECT_BEHAVIOR_RE = re.compile(r"^- behavior: (?P<case>.+?) · before (?P<before>.+?) · after (?P<after>.+?) \((?P<src>[^()]+)\)\s*$", re.M)
 EFFECT_QUOTE_RE = re.compile(r"「[^」]+」|\*\"[^\"]+\"\*|“[^”]+”")
 EFFECT_REFUSING = ("E2", "E4", "E5", "E6")
 _EFFECT_ACTS = {
     "E2": "copy the worker's replay line into `evidence`, else dispatch the replay, else put the result "
           "to the user and write the not-shown line with their reply",
+    "E2b": "copy the QA or live before/after observation into a `- behavior:` line, else dispatch QA to observe "
+           "both arms on the real hook",
     "E4": "re-run to n ≥ 3, or write the not-shown line with the user's reply",
     "E5": "put the result to the user and append their reply",
     "E6": "ask the user and append their reply",
@@ -106,7 +110,7 @@ def _effect_tag_strings(src):
 # T-1642: persistent result cache + one-process blob reader. `_effect_tag_strings(text)` is a pure function of the
 # text (and of the Python version's grammar), so its result is also cached on disk, keyed by the git blob sha(s) the
 # text was read from: exact, no heuristic. Bump _EFFECT_TAGS_RULE when the parsing rule above changes. Safe to delete.
-_EFFECT_TAGS_RULE = 1
+_EFFECT_TAGS_RULE = 1   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
 _EFFECT_TAGS_MAX = 4096   # entries kept (least recently used dropped first)
 _EFFECT_UNSET = object()
 
@@ -234,6 +238,40 @@ class _EffectBlobs:
         text = "\n".join(_effect_show_or_empty(self.croot, sp) for sp in specs)
         return text, _EFFECT_UNSET
 
+    def plain_text(self, spec):
+        """T-1670: one `<rev>:<path>` text through cat-file (empty when the path does not exist there); the plain
+        `git show` once the reader is broken."""
+        sh = self.sha(spec)
+        if sh is not None and not self.broken:
+            try:
+                return self.text(sh) if sh else ""
+            except (OSError, ValueError):
+                self.broken = True
+        return _effect_show_or_empty(self.croot, spec)
+
+    def hook_moved(self, old_specs, new_specs, paths):
+        """T-1670: `_hook_text_moved` of the two sides, its verdict cached on disk under `h:` + the blob shas of
+        both sides (exact: the verdict is a pure function of those texts). A broken reader → the plain path."""
+        shas = [self.sha(sp) for sp in [*old_specs, *new_specs]]
+        if not self.broken and None not in shas:
+            key = "h:" + hashlib.sha1("\n".join(sh or "-" for sh in shas).encode()).hexdigest()
+            if key in self.disk.tags:
+                v = self.disk.tags.pop(key)
+                self.disk.tags[key] = v
+                return v or None
+            try:
+                txt = [self.text(sh) if sh else "" for sh in shas]
+            except (OSError, ValueError):
+                self.broken = True
+            else:
+                n = len(old_specs)
+                v = _hook_text_moved(list(zip(paths, txt[:n])), list(zip(paths, txt[n:])))
+                self.disk.tags[key] = v or ""
+                self.disk.dirty = True
+                return v
+        return _hook_text_moved([(p, self.plain_text(sp)) for p, sp in zip(paths, old_specs)],
+                                [(p, self.plain_text(sp)) for p, sp in zip(paths, new_specs)])
+
     def net_added(self, old_specs, new_specs):
         """`_effect_tag_net_added` over the two spec lists, same verdict."""
         old_src, old = self.side(old_specs)
@@ -291,6 +329,82 @@ def _effect_show_or_empty(croot, spec):
         return ""
 
 
+# ── T-1670: a hook edit is "hook text" only when it moves text the model reads ──
+# WHY: every hook diff used to ask for a live-model replay, so a logic-only fix (1fa0078e, T-1613) had no way to
+# close but a user reply. A hook file's MODEL-TEXT UNITS are collected per file and summed over every hook file of
+# one side (a commit's h^ vs h, or HEAD vs the work tree): units moved → "hook text" (replay form), else "hook"
+# (a `- behavior:` line also closes it). Text moved between hook files of one side moves nothing.
+# Spec: contracts/definition-of-done.md §Discipline · hook · override changes (designer d-v117-t1670-des1).
+_HOOK_SINK_RE = re.compile(r"additionalContext|permissionDecisionReason|[\"']reason[\"']|\breason:")
+_HOOK_INJ_RE = re.compile(r"discipline|playbooks|moments|overrides|doctrine\.md|_index\.md")
+_HOOK_EXIT2_RE = re.compile(r"\bexit\s+2\b")
+_HOOK_STDERR_RE = re.compile(r"(?<![0-9])>&2")
+_HOOK_SPAN_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'")
+_HOOK_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'’-]*$")
+_HOOK_PUNCT = "[](){}<>`'\".,:;!?*"
+_HOOK_SPAN_WORDS = 6
+_HOOK_DEF_RE = re.compile(r"^\s*(async\s+def|def|class)\b.*:\s*$")
+_HOOK_DOC_OPEN_RE = re.compile(r'^[rbuRBU]?("""|\'\'\')')
+
+
+def _hook_text_units(src):
+    """Ordered model-text units of one hook source (blank · `#` comment lines and Python docstrings skipped):
+    a line naming `[prdt `, a sink key or an injection source, and each same-line quoted span of ≥6 words.
+    A `>&2` line with no sink key, in a source with no `exit 2`, is a debug log no model reads → no units."""
+    no_exit2 = not _HOOK_EXIT2_RE.search(src)
+    lines, out, i, prev = src.splitlines(), [], 0, ""
+    while i < len(lines):
+        st = lines[i].strip()
+        m = _HOOK_DOC_OPEN_RE.match(st)
+        if m and _HOOK_DEF_RE.match(prev):   # a docstring: skip through its closing quotes
+            q = m.group(1)
+            if q not in st[m.end():]:
+                i += 1
+                while i < len(lines) and q not in lines[i]:
+                    i += 1
+            prev = ""
+            i += 1
+            continue
+        i += 1
+        if not st:
+            continue
+        prev = lines[i - 1]
+        if st.startswith("#"):
+            continue
+        sink = _HOOK_SINK_RE.search(st)
+        if no_exit2 and _HOOK_STDERR_RE.search(st) and not sink:
+            continue
+        if "[prdt " in st or sink or _HOOK_INJ_RE.search(st):
+            out.append(st)
+        for sm in _HOOK_SPAN_RE.finditer(st):
+            span = sm.group(1) if sm.group(1) is not None else sm.group(2)
+            if sum(1 for t in span.split() if _HOOK_WORD_RE.match(t.strip(_HOOK_PUNCT))) >= _HOOK_SPAN_WORDS:
+                out.append(span)
+    return out
+
+
+def _hook_text_moved(old_srcs, new_srcs):
+    """None when the two sides hold the same model-text units (as multisets), else `<basename>: <unit ≤60>` naming
+    the first unit added (after side, file order) or else removed. Each side = [(path, text)] of its hook files."""
+    def per(side):
+        return [(p, _hook_text_units(t)) for p, t in side]
+    old, new = per(old_srcs), per(new_srcs)
+    from collections import Counter
+    co, cn = Counter(u for _p, us in old for u in us), Counter(u for _p, us in new for u in us)
+    if co == cn:
+        return None
+    for side, other in ((new, co), (old, cn)):
+        left = Counter(other)
+        for p, us in side:
+            for u in us:
+                if left[u] > 0:
+                    left[u] -= 1
+                    continue
+                u = one_line(u)
+                return f"{p.rsplit('/', 1)[-1]}: {u if len(u) <= 60 else u[:59] + '…'}"
+    return "?"   # unreachable: unequal multisets always leave one unit unmatched
+
+
 def _effect_path_classes(p):
     return {c for rx, c in _EFFECT_PATH_CLASS if rx.match(p)}
 
@@ -300,12 +414,13 @@ def _effect_order(cls):
 
 
 def effect_scope(root, tid):
-    """(classes, ref, errors) of ticket `tid` — `effect_scopes` for one id."""
+    """(classes, ref, errors, hook_text_detail) of ticket `tid` — `effect_scopes` for one id."""
     return effect_scopes(root, [tid])[tid]
 
 
 def effect_scopes(root, tids):
-    """T-1526 R2: {tid: (classes, ref, errors)} for every id in `tids`, from ONE git log per repo.
+    """T-1526 R2: {tid: (classes, ref, errors, detail)} for every id in `tids`, from ONE git log per repo.
+    `detail` (T-1670) = `<basename>: <first moved unit>` when a hook-file commit moved model text, else None.
     Per ticket: the classes of scope text its own COMMITS changed (code repo: every ref, merges excluded;
     meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash, `errors` = one line per repo
     git could not read. An uncommitted change is never scope (whoever's it is): it is the E1 notice
@@ -316,6 +431,7 @@ def effect_scopes(root, tids):
     idres = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])") for t in tids}   # `(T-001a)` is not T-001
     grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
     cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
+    detail = {t: None for t in tids}   # T-1670: `<basename>: <unit>` of the newest hook-file commit that moved model text
     croot = code_root(root)
     blobs = None   # T-1642: the one cat-file reader + disk cache of this call, opened on first need
     if (croot / ".git").exists():
@@ -345,10 +461,24 @@ def effect_scopes(root, tids):
                         blobs = _EffectBlobs(croot)
                     if blobs.net_added([f"{h}^:{f}" for f in clis], [f"{h}:{f}" for f in clis]):
                         got.add("hook text")
+                # T-1670: every hook file of the commit judged as one side; model text moved → "hook text", not "hook"
+                hooks = [f for f in fl if _EFFECT_HOOK_RE.match(f)]
+                moved = None
+                if hooks:
+                    got.discard("hook")
+                    if all({"hook", "hook text"} <= cls[t] and detail[t] for t in named):
+                        pass   # this verdict changes neither classes, ref nor detail of any named ticket
+                    else:
+                        if blobs is None:
+                            blobs = _EffectBlobs(croot)
+                        moved = blobs.hook_moved([f"{h}^:{f}" for f in hooks], [f"{h}:{f}" for f in hooks], hooks)
+                        got.add("hook text" if moved else "hook")
                 if got:
                     for t in named:
                         cls[t] |= got
                         ref[t] = ref[t] or h
+                        if moved and detail[t] is None:
+                            detail[t] = moved
         except _EffectGitError as e:
             for t in tids:
                 errors[t].append(f"code repo: {e}")
@@ -379,7 +509,7 @@ def effect_scopes(root, tids):
             except _EffectGitError as e:
                 for t in tids:
                     errors[t].append(f"meta repo: {e}")
-    return {t: (_effect_order(cls[t]), ref[t], errors[t]) for t in tids}
+    return {t: (_effect_order(cls[t]), ref[t], errors[t], detail[t]) for t in tids}
 
 
 def effect_uncommitted_overrides(root):
@@ -407,13 +537,21 @@ def effect_uncommitted_classes(root):
     croot = code_root(root)
     if not (croot / ".git").exists():
         return _effect_order(cls)
-    clis = []
+    clis, hooks = [], []
     for line in _effect_git(["-C", str(croot), "status", "--porcelain", "-uall", "--", *EFFECT_CODE_PATHS],
                             croot).splitlines():
         old, _, new = line[3:].partition(" -> ")
         p = (new or old).strip().strip('"')
         cls |= _effect_path_classes(p)
         clis += [q.strip().strip('"') for q in (old, new) if q and _effect_is_cli(q.strip().strip('"'))]
+        hooks += [q.strip().strip('"') for q in (old, new) if q and _EFFECT_HOOK_RE.match(q.strip().strip('"'))]
+    if hooks:   # T-1670: HEAD vs the work tree, every changed hook file as one side
+
+        def wt(p):
+            return (croot / p).read_text(encoding="utf-8", errors="replace") if (croot / p).is_file() else ""
+        cls.discard("hook")
+        cls.add("hook text" if _hook_text_moved([(p, _effect_show_or_empty(croot, f"HEAD:{p}")) for p in hooks],
+                                                [(p, wt(p)) for p in hooks]) else "hook")
     # body + parts judged as one text: a string moved between them (T-1585 split) adds nothing
     if clis and _effect_tag_net_added(
             "\n".join(_effect_show_or_empty(croot, f"HEAD:{p}") for p in clis),
@@ -435,15 +573,25 @@ def _ticket_frame_sections(body):
     return out
 
 
-def effect_line_findings(body):
-    """The closed finding list over the `evidence` lines (scope not judged here):
-    E2 no line · E3 case not in `problem` · E4 n < 3 · E5 no effect, no user quote · E6 not shown, no quote."""
+def effect_behavior_only(classes):
+    """T-1670: the scope is hook behavior alone — a `- behavior:` line can close it."""
+    return bool(classes) and set(classes) <= {"hook"}
+
+
+def effect_line_findings(body, classes=None):
+    """The closed finding list over the `evidence` lines (scope judged only for which lines count):
+    E2 no line · E3 case not in `problem` · E4 n < 3 · E5 no effect, no user quote · E6 not shown, no quote.
+    T-1670: when `classes` is hook behavior only, a `- behavior:` line counts too (no user quote; E3 applies)."""
     sec = _ticket_frame_sections(body)
     ev, prob = sec.get("evidence", ""), sec.get("problem", "")
     reps, nos = list(EFFECT_REPLAY_RE.finditer(ev)), list(EFFECT_NOSHOW_RE.finditer(ev))
-    if not reps and not nos:
-        return [{"code": "E2"}]
+    behs = list(EFFECT_BEHAVIOR_RE.finditer(ev))
+    beh_only = effect_behavior_only(classes)
+    if not reps and not nos and not (beh_only and behs):
+        return [{"code": "E2", "behavior_only": beh_only, "behavior_lines": bool(behs)}]
     out = []
+    if beh_only:
+        out += [{"code": "E3", "case": m.group("case")} for m in behs if m.group("case") not in prob]
     for m in reps:
         case = m.group("case")
         kb, nb, ka, na = (int(m.group(k)) for k in ("kb", "nb", "ka", "na"))
@@ -464,17 +612,24 @@ def effect_line_findings(body):
 def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
     out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
-    cls, ref, errors = scope if scope is not None else effect_scope(root, tid)
-    return {"classes": cls, "ref": ref, "findings": effect_line_findings(body) if cls else [], "errors": errors}
+    cls, ref, errors, detail = scope if scope is not None else effect_scope(root, tid)
+    return {"classes": cls, "ref": ref, "findings": effect_line_findings(body, cls) if cls else [], "errors": errors,
+            "detail": detail}
 
 
 def effect_finding_text(f, res):
     c = f["code"]
     case = one_line(f.get("case", ""))
     if c == "E2":
-        return (f"it edits {' · '.join(res['classes'])} ({res['ref']}) and `evidence` has no "
+        if f.get("behavior_only"):
+            return (f"it edits {' · '.join(res['classes'])} ({res['ref']}), behavior only, and `evidence` has no "
+                    "`- behavior: <case from problem> · before <observed> · after <observed> "
+                    "(<QA dispatch id | live measure>)` line (or a replay / not-shown line)")
+        names = [f"hook text ({res['detail']})" if k == "hook text" and res.get("detail") else k for k in res["classes"]]
+        return (f"it edits {' · '.join(names)} ({res['ref']}) and `evidence` has no "
                 "`- replay: <case from problem> · before k/n · after k/n` (n≥3, live, no stub) or "
-                "`- effect not shown: <reason> · user 「<reply>」` line")
+                "`- effect not shown: <reason> · user 「<reply>」` line"
+                + (" (a `behavior` line covers a behavior-only hook edit, not this)" if f.get("behavior_lines") else ""))
     if c == "E3":
         return f"replay case `{case}` is not a string from problem"
     if c == "E4":
@@ -495,7 +650,7 @@ def effect_deny_text(tid, res, worker=False):
     if worker:
         nxt = "return `blocked` naming this close."
     else:
-        acts = list(dict.fromkeys(_EFFECT_ACTS[f["code"]] for f in refs))
+        acts = list(dict.fromkeys(_EFFECT_ACTS["E2b" if f.get("behavior_only") else f["code"]] for f in refs))
         nxt = "; ".join(acts) + "; then close again."
     return f"{EFFECT_TAG} close of {one_line(tid)} refused: {finding}. Next: {nxt}"
 
