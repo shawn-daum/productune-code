@@ -227,17 +227,22 @@ def _resource_owner(name):
 
 def _dispatch_markers_sweep(dry_run=False):
     """T-1659: remove in-flight dispatch markers (`run/dispatches/*.json`, written by
-    prdt-post-dispatch.sh) whose `project_root` no longer exists on disk — a scratch
-    project deleted after its worker returned leaves a marker nothing else removes
-    until the 24 h retention. Tooling-owned `run/`; unreadable files are left alone.
-    Returns the list of (file name, project_root) removed (or that would be)."""
+    prdt-post-dispatch.sh) that are STOPPED (`stopped_at` set) and whose `project_root`
+    no longer exists on disk — a scratch project deleted after its worker returned
+    leaves a marker nothing else removes until the 24 h retention. Same condition as
+    the hook's `marker_prune` `root_gone` (kept in step by hand: that hook is a
+    standalone script): a marker without `stopped_at` may still be running and is
+    never judged by its root alone. Tooling-owned `run/`; unreadable files are left
+    alone. Returns the list of (file name, project_root) removed (or that would be)."""
     base = prdt_home() / "run" / "dispatches"
     out = []
     if not base.is_dir():
         return out
     for f in sorted(base.glob("*.json")):
         data = read_json(f)
-        root = data.get("project_root") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("stopped_at"), str):
+            continue
+        root = data.get("project_root")
         if not isinstance(root, str) or not root or Path(root).is_dir():
             continue
         out.append((f.name, root))
