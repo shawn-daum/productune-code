@@ -57,8 +57,9 @@ def cmd_resource(args):
     if action == "sweep":
         removed = _dispatch_markers_sweep()
         for name, root in removed:
-            print(f"swept dispatch marker {safe_label(name[:12])}… (project root gone: {safe_label(root, limit=1024, ellipsis=True)})")
-        print(f"sweep: {len(removed)} stale dispatch marker(s) removed")
+            print(msg(load_messages(), "resource.sweep.marker", name=safe_label(name[:12]),
+                      root=safe_label(root, limit=1024, ellipsis=True)))
+        print(msg(load_messages(), "resource.sweep.total", n=len(removed)))
         return
 
     if action == "register-stop":

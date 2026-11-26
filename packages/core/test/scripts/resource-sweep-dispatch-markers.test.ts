@@ -29,7 +29,7 @@ test('sweep drops stopped markers with a missing project_root, keeps running and
 
   const r = spawnSync('python3', [PRDT_CLI, 'resource', 'sweep'], { env: { ...process.env, PRDT_HOME: home }, encoding: 'utf8' })
   expect(r.status).toBe(0)
-  expect(r.stdout).toContain('sweep: 1 stale dispatch marker(s) removed')
+  expect(r.stdout).toContain('sweep: 오래된 디스패치 마커 1개를 지웠어요')
   expect(r.stdout).toContain(gone) // full root path, not cut mid-way
   expect(fs.existsSync(path.join(dir, 'stopped-gone.json'))).toBe(false)
   for (const keep of ['running-gone.json', 'stopped-live.json', 'noroot.json', 'garbage.json']) expect(fs.existsSync(path.join(dir, keep))).toBe(true)
