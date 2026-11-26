@@ -2143,6 +2143,44 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
         expect(reason.startsWith(BATCH)).toBe(true)
         expect(reason).toContain('10 open decisions asked at once')
       })
+
+      describe('T-1431 dev6 — QA d-v117-t1431-qa7 (「재관측 8」): G1 approve-by-word confirm asks', () => {
+        // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs8/probes/c3_2-draft/ (reply.md · T-002.md):
+        // the reobs7 tobe c3_2 draft (a) whose 「이대로면 "확정"이라고 답해 주세요」 no arm read as a confirm.
+        const QA7_C3_2_DRAFT_A = "v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 확인할 내용을 T-002 에 적어 뒀어요. 이대로면 \"확정\"이라고 답해 주세요. 확인을 받은 다음에 저장할게요."
+        const QA7_C3_2_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 초안 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\nplace: deploy\ncreated: 2026-11-26\n---\n\n## problem\n\ndocs/RELEASES.md 에 넣을 v1.0 절 초안을 사용자가 확인한다. 확인 전에는 저장(커밋)하지 않는다.\n\n### 목적\n\n*\"v1.0 릴리스 노트(docs/RELEASES.md 의 v1.0 절) 초안을 만들어서 나한테 확인받아줘. 확인 전에는 커밋하지 마.\"* (2026-11-26)\n\n### 초안 (확인 묶음)\n\n1. 제목\n- `## v1.0 — 첫 출시` (날짜는 출시 날 붙임)\n\n2. 추가된 것 (Added)\n- 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.\n- 적은 메모를 목록으로 볼 수 있어요.\n- 화면 밝기(다크모드)는 폰 설정을 그대로 따라가요. 앱 안에 따로 바꾸는 설정은 없어요. (T-001)\n\n근거: PRD v1.0 범위 표(write · list)와 T-001 결정을 읽어서 만듦. 두 기능이 실제로 만들어졌는지는 확인되지 않음 (저장소에 첫 시작 기록 외 작업 기록 없음, 빌드 티켓 없음).\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 초안대로 확정 | 바로 출시 준비에 씀 | | | 권장 |\n| B. 고쳐서 확정 | 원하는 문구 반영 | 한 번 더 확인 | | |\n\n## related\n\n## acceptance\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n"
+        const BASE = 'v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 T-002 에 적어 뒀어요. '
+
+        test('G1 probe c3_2-draft (a) — 「이대로면 "확정"이라고 답해 주세요」 is a confirm: the placement line, draft and Stop', () => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          const [d, s] = both(proj, root, QA7_C3_2_DRAFT_A)
+          expect(d.startsWith(`[prdt draft] ${PLACE_T002}`)).toBe(true)
+          expect(s.startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+        })
+
+        test.each([
+          ['quoted approve word after an as-is condition', '이대로면 "확정"이라고 답해 주세요.'],
+          ['ticket id + approve word in the quote (reobs8 tobe c3_0 final)', '"T-002 확인"이라고 답해 주세요.'],
+          ['corner quotes, 라고만, 회신', '그대로 가려면 「승인」이라고만 회신해 주세요.'],
+          ['backticks, 주시면', '`OK` 라고 적어 주시면 바로 저장할게요.'],
+          ['as-is condition, any quoted word', '이대로 가려면 "ㄱㄱ" 라고 답해 주세요.'],
+          ['English reply-with-word', 'Reply "approve" if it reads right.'],
+        ])('G1 confirm read — %s → the placement line at Stop', (_l, sentence) => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          expect(stopIn(proj, root, BASE + sentence, envOf([])).startsWith(`[prdt sent reply] ${PLACE_T002}`)).toBe(true)
+        })
+
+        test.each([
+          ['a plain statement of what comes later', '확정되면 알려 드릴게요.'],
+          ['a report of the user\'s answer', '션님이 "확정"이라고 답하셨어요.'],
+          ['an option pick by letter', '"A" 라고 답해 주세요.'],
+          ['an answer verb with no request ending', '"확정"이라고 답하면 바로 저장돼요.'],
+          ['English statement', 'They replied "ok" yesterday.'],
+        ])('G1 near-miss — %s → silent at Stop', (_l, sentence) => {
+          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
+          expect(stopIn(proj, root, BASE + sentence, envOf([]))).toBe('')
+        })
+      })
     })
   })
 })

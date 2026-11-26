@@ -671,10 +671,13 @@ export function parseReleases(text) {
   return sections.map((s) => ({ version: s.version, title: s.title, date: s.date, body: s.lines.join('\n').trim() }))
 }
 
-export function collectReleases(repoRoot) {
+// T-1085: `codeDir` = the home product's code folder (config `code.dir`, `homeEnvDir`'s answer: relative, never
+// climbing out, '.' for a non-split project) — the file is `<codeDir>/docs/RELEASES.md`; default `code`.
+export function collectReleases(repoRoot, codeDir = 'code') {
   try {
     const realRoot = fs.realpathSync(repoRoot)
-    const abs = path.join(realRoot, RELEASES_REL)
+    const abs = path.join(realRoot, codeDir, 'docs/RELEASES.md')
+    if (path.relative(realRoot, abs).startsWith('..')) return []
     if (fs.realpathSync(abs) !== abs) return []
     if (!fs.statSync(abs).isFile()) return []
     return parseReleases(fs.readFileSync(abs, 'utf8'))
@@ -1064,7 +1067,7 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     features: collectFeatures(repoRoot, layout),
     featureTaxonomy: collectFeatureTaxonomy(repoRoot),
     artifacts: collectAllArtifacts(repoRoot, layout, lineNames),
-    releases: collectReleases(repoRoot),
+    releases: collectReleases(repoRoot, homeCodeDir(repoRoot, cfg)),
     // T-1612: the home product's release notes + tag dates (the 「지난 버전」 lines).
     versionMeta: collectVersionMeta(repoRoot, homeCodeDir(repoRoot, cfg)),
     toolVersion: collectToolVersion(toolRoot),
