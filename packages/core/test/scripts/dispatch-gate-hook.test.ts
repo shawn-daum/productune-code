@@ -195,7 +195,8 @@ function shimBin(m: Machine = {}): string {
   return bin
 }
 
-interface RunEnv { machine?: Machine; home?: string }
+/** `stderr`: the exact stderr expected (T-1613: a skipped marker file is named there); default ''. */
+interface RunEnv { machine?: Machine; home?: string; stderr?: string }
 
 // The under-cap machine and the empty home are built ONCE per file: a run
 // under every cap writes nothing under its home, so the pair is shareable —
@@ -216,7 +217,7 @@ function envFor(r: RunEnv = {}): { env: NodeJS.ProcessEnv; home: string } {
  *  leak a byte of noise, including from a failed redirect. */
 function run(o: EventOpts, r: RunEnv = {}): string {
   const res = spawnSync('bash', [HOOK], { input: eventJson(o), encoding: 'utf8', env: envFor(r).env })
-  expect(res.stderr).toBe('')
+  expect(res.stderr).toBe(r.stderr ?? '')
   expect(res.status).toBe(0)
   return res.stdout
 }
@@ -225,7 +226,7 @@ function run(o: EventOpts, r: RunEnv = {}): string {
  *  (what `prdt dispatch caps` shows); no event, no judgment. */
 function report(r: RunEnv = {}, extra: NodeJS.ProcessEnv = {}): string {
   const res = spawnSync('bash', [HOOK], { input: '', encoding: 'utf8', env: { ...envFor(r).env, PRDT_GATE_CAPS_REPORT: '1', ...extra } })
-  expect(res.stderr).toBe('')
+  expect(res.stderr).toBe(r.stderr ?? '')
   expect(res.status).toBe(0)
   return res.stdout
 }
@@ -238,6 +239,10 @@ function decision(o: EventOpts, r: RunEnv = {}): { deny?: string; warn?: string 
   if (h.permissionDecision === 'deny') return { deny: h.permissionDecisionReason as string }
   return { warn: h.additionalContext as string }
 }
+
+/** T-1613: the stderr line naming the fixture's half-written marker file. */
+const skipped = (home: string) =>
+  `[prdt dispatch gate] dispatch marker skipped (not a JSON object): ${path.join(home, 'run', 'dispatches', 'half-written.json')}\n`
 
 function denyReason(o: EventOpts, r: RunEnv = {}): string {
   const d = decision(o, r)
@@ -1082,7 +1087,7 @@ describe('T-695: the machine resource cap', () => {
     fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 7 }))
     marker(home, 'one', 10)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const r = report({ home })
+    const r = report({ home, stderr: skipped(home) })
     expect(r).toContain('in-flight dispatches: unmeasured')
     expect(r).toContain('cap key: inflight_max (dispatch-caps.json)')
     expect(r).toContain('cap key: suites_max (default)')
@@ -1092,7 +1097,7 @@ describe('T-695: the machine resource cap', () => {
     const home = tmp('prdt-t893-home-')
     marker(home, 'one', 10)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const d = denyReason({ cwd: proj, sessionId: 'sess-T893' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home })
+    const d = denyReason({ cwd: proj, sessionId: 'sess-T893' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr: skipped(home) })
     const [first, second, ...more] = d.split('\n')
     expect(first).toBe('[prdt dispatch gate] WAITING — not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5. Re-dispatch the same prompt once freed — `prdt dispatch wait` (Bash, `run_in_background`) exits when it is; detail: `prdt dispatch caps`.')
     expect(second).toContain('[prdt dispatch gate] resource check: unmeasured dispatches')
@@ -1276,15 +1281,16 @@ describe('T-695: the machine resource cap', () => {
     const home = tmp('prdt-t695-home-')
     marker(home, 'fine', 60)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const d = denyReason({ cwd: proj, sessionId: 'sess-C' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home })
+    const stderr = skipped(home)
+    const d = denyReason({ cwd: proj, sessionId: 'sess-C' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr })
     expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5.')
     expect(d).toContain('unmeasured dispatches')
-    expect(report({ home })).toContain('in-flight dispatches: unmeasured')
-    // under cap: the note once, then silence for that session
-    const w = decision({ cwd: proj, sessionId: 'sess-D' }, { home })
+    expect(report({ home, stderr })).toContain('in-flight dispatches: unmeasured')
+    // under cap: the note once, then silence for that session (the skipped file stays named on stderr)
+    const w = decision({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })
     expect(w.deny).toBeUndefined()
     expect(w.warn).toContain('unmeasured dispatches')
-    expect(run({ cwd: proj, sessionId: 'sess-D' }, { home })).toBe('')
+    expect(run({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })).toBe('')
   })
 
   test('full test suites: only the vitest ENTRY process counts — pnpm shim, pnpm-exe, pool workers, editor helpers and args merely containing "vitest" count 0', () => {
