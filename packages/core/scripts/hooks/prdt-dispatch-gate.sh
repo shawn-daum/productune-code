@@ -1383,7 +1383,8 @@ if [ ${#MARK_FILES[@]} -gt 0 ]; then
            pc: (if .pairing == "confirmed" then "1" else "" end),
            cobad: ((.checkout // null) | type | IN("string", "null") | not)})) as $c
 | ($bad + ($c | map(select(.cobad) | [.p, "`checkout` is not a string"])) | tojson),
-  ($c[] | [.id, .t, (.age | tostring), .model, .persona, .root, .co, .ticket, .did, .pc]
+  # T-1666: `root` travels JSON-encoded — the strip below would drop a newline in it.
+  ($c[] | [.id, .t, (.age | tostring), .model, .persona, (.root | tojson), .co, .ticket, .did, .pc]
     | map(gsub("[\u0000-\u001f]"; "")) | join("\u001f"))
 JQ
   MOUT="$(printf '%s' "$MARK_RAW" | jq -r -R -s --argjson stale_h "$STALE_H" "$MPROG" 2>/dev/null)"
@@ -1558,10 +1559,15 @@ PY
 fi
 # T-1613: a marker's `project_root` names this project whatever its letter case on macOS — the
 # resource program's `same_root` (see there) in bash; `nocasematch` is on only inside this test.
+# T-1666: `$1` is JSON-encoded (marker program); so is PROJ_ROOT_J — a fork only for a root jq escapes.
+case "$PROJ_ROOT" in
+  *[\"\\[:cntrl:]]*) PROJ_ROOT_J="$(jq -rn --arg r "$PROJ_ROOT" '$r | tojson' 2>/dev/null)" ;;
+  *) PROJ_ROOT_J="\"$PROJ_ROOT\"" ;;
+esac
 root_is_proj() {
-  [ -n "$GATE_DARWIN" ] || { [ "$1" = "$PROJ_ROOT" ]; return; }
+  [ -n "$GATE_DARWIN" ] || { [ "$1" = "$PROJ_ROOT_J" ]; return; }
   local rc=1
-  shopt -s nocasematch; [[ "$1" == "$PROJ_ROOT" ]] && rc=0; shopt -u nocasematch
+  shopt -s nocasematch; [[ "$1" == "$PROJ_ROOT_J" ]] && rc=0; shopt -u nocasematch
   return $rc
 }
 if [ -n "$WANT_PERSONA" ]; then
@@ -1682,6 +1688,8 @@ if [ -n "$PRIO_ACTIVE" ] && { [ -n "$WANT_PERSONA" ] || [ -n "$CAPS_REPORT" ]; }
       PRIO_SLUGS=""
       while IFS= read -r PRIO_CWD; do
         [ -n "$PRIO_CWD" ] || continue
+        # T-1666: `lsof -Fn` prints a newline in a name as `\n` — decoded only when the name as printed is no dir.
+        [ -d "$PRIO_CWD" ] || PRIO_CWD="${PRIO_CWD//\\n/$'\n'}"
         PRIO_SLUGS="$PRIO_SLUGS$(prio_slug_of "$PRIO_CWD")"$'\n'
       done < <(lsof -a -d cwd -p "$PRIO_PIDS" -Fn 2>/dev/null | sed -n 's/^n//p')
       PRIO_RUN="$(printf '%s' "$PRIO_SLUGS" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique' 2>/dev/null)"
@@ -1726,7 +1734,9 @@ def meta_only($root; $code_rel; $allow):
 # the letter case it was given) and this project's (`cd -P`, the case on disk)
 # name one project on macOS whatever their case — APFS is case-insensitive, as
 # the checkout keys fold (T-783).
-def same_root($r): if $darwin == "1" then ($r | ascii_downcase) == ($proj_root | ascii_downcase) else $r == $proj_root end;
+# T-1666: `$r` arrives JSON-encoded from the marker program.
+def same_root($r): (try ($r | fromjson | tostring) catch "") as $r
+  | if $darwin == "1" then ($r | ascii_downcase) == ($proj_root | ascii_downcase) else $r == $proj_root end;
 def fill($m): reduce ($m | to_entries[]) as $e (.; gsub("\\{\($e.key)\\}"; $e.value));
 def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
   permissionDecision: "deny", permissionDecisionReason: $why}};

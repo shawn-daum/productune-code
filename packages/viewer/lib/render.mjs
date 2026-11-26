@@ -2146,12 +2146,23 @@ export function specTruthCount(body) {
   return found ? n : null
 }
 
+/** T-1085: the spec body minus its `## 지금 참인 것` heading line — the fold's summary already names it (the file keeps the heading: specTruthCount parses it). Fenced lines are never touched. */
+export function specBodyWithoutTruthHeading(body) {
+  let fence = false
+  return String(body || '').split('\n').filter((line) => {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; return true }
+    if (fence) return true
+    const h = /^##\s+(.*?)\s*$/.exec(line)
+    return !(h && h[1] === FEATURE.specTruthHeading)
+  }).join('\n')
+}
+
 /** T-964: the spec link under 동작 방식 — a fold, collapsed, that opens the spec body in place. */
 function featureSpecFold(e, repoRootHref) {
   if (!e.spec) return ''
   const n = specTruthCount(e.spec.body)
   const label = n === null ? FEATURE.specLinkBare : FEATURE.specLink(n)
-  return `<details class="fd-spec"><summary class="fd-more">${escapeHtml(label)}</summary><div class="v-body">${md(e.spec.body, path.dirname(e.spec.rel), repoRootHref)}</div></details>`
+  return `<details class="fd-spec"><summary class="fd-more">${escapeHtml(label)}</summary><div class="v-body">${md(specBodyWithoutTruthHeading(e.spec.body), path.dirname(e.spec.rel), repoRootHref)}</div></details>`
 }
 
 /**
