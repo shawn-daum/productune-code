@@ -71,26 +71,44 @@ def _effect_git(args, cwd):
     return r.stdout
 
 
+_EFFECT_TAG_CACHE = {}   # source text → its _effect_tag_strings result (a bounded memo, see below)
+
+
 def _effect_tag_strings(src):
     """{string constant: count} of the `[prdt …]` string constants a Python source holds, docstrings and
-    bare string statements excluded (never printed); comments are not in the AST. None when it does not parse."""
+    bare string statements excluded (never printed); comments are not in the AST. None when it does not parse.
+    T-1642: memoized by source text — the ~20k-line CLI body is parsed once per distinct text, not twice per
+    commit (a commit's before side is the previous commit's after side), and one AST walk instead of two."""
+    if src in _EFFECT_TAG_CACHE:
+        return _EFFECT_TAG_CACHE[src]
     import ast
     try:
         tree = ast.parse(src)
     except (SyntaxError, ValueError):
-        return None
-    skip = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
-    out = {}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip and "[prdt " in n.value:
-            out[n.value] = out.get(n.value, 0) + 1
-    return out
+        res = None
+    else:
+        skip, cand = set(), []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+                skip.add(id(n.value))
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and "[prdt " in n.value:
+                cand.append(n)
+        res = {}
+        for n in cand:
+            if id(n) not in skip:
+                res[n.value] = res.get(n.value, 0) + 1
+    if len(_EFFECT_TAG_CACHE) >= 8:
+        _EFFECT_TAG_CACHE.pop(next(iter(_EFFECT_TAG_CACHE)))
+    _EFFECT_TAG_CACHE[src] = res
+    return res
 
 
 def _effect_tag_net_added(old_src, new_src):
     """True when the CLI source after a change holds a printed `[prdt …]` string constant more often than before:
     a comment or docstring line, and a move of unchanged text (T-1170's file split), add nothing. A source that
     does not parse falls back to added non-comment lines naming `[prdt `."""
+    if old_src == new_src:   # the same text holds every string as often as itself
+        return False
     old, new = _effect_tag_strings(old_src), _effect_tag_strings(new_src)
     if old is None or new is None:
         def lines(src):
@@ -158,7 +176,9 @@ def effect_scopes(root, tids):
                 got = set().union(*(_effect_path_classes(f) for f in fl)) if fl else set()
                 # body + parts judged as one text: a string moved between them (T-1585 split) adds nothing
                 clis = [f for f in fl if _effect_is_cli(f)]
-                if clis and _effect_tag_net_added(
+                # T-1642: every named ticket already holds "hook text" → this verdict changes neither its classes nor
+                # its ref (both set by an earlier commit), so the two parses are skipped
+                if clis and any("hook text" not in cls[t] for t in named) and _effect_tag_net_added(
                         "\n".join(_effect_show_or_empty(croot, f"{h}^:{f}") for f in clis),
                         "\n".join(_effect_show_or_empty(croot, f"{h}:{f}") for f in clis)):
                     got.add("hook text")

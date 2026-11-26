@@ -86,6 +86,29 @@ print(json.dumps({'got': {t: [v[0], v[2]] for t, v in got.items()}, 'logs': len(
   })
 })
 
+describe.skipIf(!PY)('T-1642 effect check parses each CLI text once', () => {
+  test('_effect_tag_strings is memoized by source; equal texts add nothing; verdicts as an uncached parse', () => {
+    const r = py(`
+import json, ast, prdt_cli as c
+calls = []
+real = ast.parse
+ast.parse = lambda s, *a, **k: (calls.append(1), real(s, *a, **k))[1]
+a = 'x = "[prdt one]"\\ndef f():\\n    """[prdt doc]"""\\n'
+b = a + 'y = "[prdt two]"\\n'
+v1 = [c._effect_tag_net_added(a, b), c._effect_tag_net_added(b, a), c._effect_tag_net_added(a, a)]
+n1 = len(calls)
+v2 = [c._effect_tag_net_added(a, b), c._effect_tag_net_added(b, a)]
+print(json.dumps({'v1': v1, 'v2': v2, 'first': n1, 'again': len(calls) - n1,
+                  'strings': c._effect_tag_strings(b)}))
+`, sb)
+    expect(r.v1).toEqual([true, false, false])
+    expect(r.v2).toEqual([true, false])
+    expect(r.first).toBe(2)      // a and b parsed once each; a vs a never parsed
+    expect(r.again).toBe(0)
+    expect(r.strings).toEqual({ '[prdt one]': 1, '[prdt two]': 1 })   // the docstring is not printed text
+  })
+})
+
 describe.skipIf(!PY)('R3 compute_schedule reads', () => {
   test('each ticket file once per call, rows as an uncached run', () => {
     const root = path.join(sb, 'r3')
