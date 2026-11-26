@@ -165,7 +165,7 @@ function eventJson(sessionId: string): string {
 
 /** Runs the gate's caps report against the SAME `$PRDT_HOME`. Returns the gate's
  *  in-flight number, or `null` when the gate calls the axis `unmeasured`. */
-function gateInFlight(sessionId = 'sess-gate'): number | null {
+function gateInFlight(sessionId = 'sess-gate', skippedMarkers: string[] = []): number | null {
   const bin = shimBin()
   // T-893: the deny line no longer carries measurements — read the gate's caps report
   // (same measurement code, every axis printed, no event to judge).
@@ -173,7 +173,14 @@ function gateInFlight(sessionId = 'sess-gate'): number | null {
     input: '', encoding: 'utf8',
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PRDT_HOME: machineHome, PRDT_GATE_CAPS_REPORT: '1' },
   })
-  expect(res.stderr).toBe('')
+  // T-1613: the gate names each skipped marker FILE on stderr (one line per file); a clean
+  // fixture (no skipped markers) keeps stderr empty.
+  const errLines = res.stderr.split('\n').filter((l) => l !== '')
+  expect(errLines).toHaveLength(skippedMarkers.length)
+  skippedMarkers.forEach((name, i) => {
+    expect(errLines[i]).toMatch(/^\[prdt dispatch gate\] dispatch marker skipped \([^)]+\): /)
+    expect(errLines[i]).toContain(name)
+  })
   const text: string = res.stdout
   if (/in-flight dispatches: unmeasured/.test(text)) return null
   const m = text.match(/in-flight dispatches: (\d+) \/ cap/)
@@ -235,7 +242,7 @@ describe.skipIf(!PYTHON3)('prdt dispatch ls (T-695 owed test)', () => {
     expect(text).toContain('unreadable marker: half-written.json')
     expect(text).toContain('in flight (what the dispatch gate counts, machine-wide): unmeasured')
 
-    expect(gateInFlight()).toBeNull() // the gate: MARK_BAD → $inflight = null → "unmeasured"
+    expect(gateInFlight('sess-gate', ['half-written.json'])).toBeNull() // the gate: skips the file (named on stderr), MARK_SKIP → $inflight = null → "unmeasured"
   })
 
   test('a stale marker (since past the 4 h window, never stopped) is shown but not counted, on both sides', () => {

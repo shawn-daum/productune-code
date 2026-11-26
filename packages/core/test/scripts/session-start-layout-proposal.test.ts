@@ -282,12 +282,14 @@ describe.skipIf(!READY || !hasBin('git', ['--version']))('killed --apply: the in
   test('a link planted at the marker path is read as the marker, never followed', () => {
     const root = project(['_shared/wiki/a.md', 'proj/tickets/v1/T-1.md'])
     const bait = path.join(tmpDir('prdt-t1105-bait-'), 'x')
-    fs.writeFileSync(bait, '{"count": 99}')
+    const SENTINEL = 'PLANTED-BAIT-ZQXJ'   // cannot occur in a temp path or pid (a digit run like 99 can)
+    const baitBody = `{"count": "${SENTINEL}"}`
+    fs.writeFileSync(bait, baitBody)
     fs.symlinkSync(bait, path.join(root, MARKER_REL))
     const ctx = runHook(root)
     expect(ctx).toContain(HALF)
-    expect(ctx).not.toContain('99')          // the link's target is not read
-    expect(fs.readFileSync(bait, 'utf8')).toBe('{"count": 99}')
+    expect(ctx).not.toContain(SENTINEL)      // the link's target is not read
+    expect(fs.readFileSync(bait, 'utf8')).toBe(baitBody)
   })
 
   /** A bare `prdt init` project, then a real --apply killed by the given hook. */

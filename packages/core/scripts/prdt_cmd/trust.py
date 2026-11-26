@@ -101,12 +101,12 @@ def _legal_remote_name(name):
     return all(c and not c.startswith(".") and not c.endswith(".lock") for c in name.split("/"))
 
 
-def _meta_git(root, args):
+def _meta_git(root, args, timeout=10):
     prob = meta_git_trust_problem(root)
     if prob:
         return subprocess.CompletedProcess(["git", *args], 128, "", meta_git_refusal(prob))
     return _git([*META_GIT_HARDEN, "--git-dir", str(meta_git_dir(root)),
-                 "--work-tree", str(root), *args], root)
+                 "--work-tree", str(root), *args], root, timeout=timeout)
 
 
 def read_meta_allowlist(root):

@@ -482,6 +482,25 @@ describe('T-682 slice 3 — F10: stale markers leave the disk through this hook,
   })
 })
 
+describe('T-1659 — a stopped marker whose project root is gone leaves with the next event', () => {
+  test('stopped + root gone → removed now; stopped + root present, and unstopped + root gone, stay', () => {
+    const dir = path.join(prdtHome, 'run', 'dispatches')
+    fs.mkdirSync(dir, { recursive: true })
+    const gone = path.join(root, 'deleted-scratch-project')
+    const write = (aid: string, body: Record<string, unknown>) =>
+      fs.writeFileSync(markerPath(prdtHome, aid), JSON.stringify({ agent_id: aid, persona: 'developer', dispatch_id: null, ticket_id: 'T-1', tool_use_id: null, project_root: root, since: isoAgo(3600_000), ...body }))
+    write('stopped-gone', { project_root: gone, stopped_at: isoAgo(60_000) })
+    write('stopped-here', { stopped_at: isoAgo(60_000) })
+    write('live-gone', { project_root: gone })
+
+    expectSilent(subagentStart({ agentId: 'agent-trigger-1659' }))
+
+    expect(markerExists(prdtHome, 'stopped-gone')).toBe(false)
+    expect(markerExists(prdtHome, 'stopped-here')).toBe(true)
+    expect(markerExists(prdtHome, 'live-gone')).toBe(true) // may still be running: never judged by root alone
+  })
+})
+
 describe('T-682 — the marker is best-effort: a failing write/stamp never breaks the dispatch', () => {
   test('a failing marker WRITE at SubagentStart is silent (exit 0, no output)', () => {
     // `run` pre-exists as a plain FILE: os.makedirs(".../run/dispatches") raises inside

@@ -22,8 +22,14 @@ def release_notes_gap_warnings(root, code=None):
     tag → silence, same posture as the rest of the doctor. T-1529: `code` = one
     product's code repo; None = the first product's."""
     cr = code if code is not None else code_root(root)
+    budget = _readme_git_timeout_s()
     try:
-        r = _git(["tag", "--list", "v*"], cr)
+        r = _git(["tag", "--list", "v*"], cr, timeout=budget)
+    except subprocess.TimeoutExpired:
+        # T-1340: a timeout is not "no tag" — git never answered; name it. A warning line, not
+        # `Skipped`: a FAMILY_PROJECT check has no "could not look" print path.
+        return [f"release-notes: `git tag --list` did not answer within {budget:g} s — the "
+                f"machine is busy, so the release-notes gap was not checked; re-run prdt doctor later"]
     except (OSError, subprocess.SubprocessError):
         return []
     if r.returncode != 0:
@@ -160,14 +166,17 @@ def _readme_shown_stages(text):
 
 
 def _readme_git_timeout_s():
-    """Per-git-call budget of the README-at-tag check: 10 s (`_git`'s default),
-    or `PRDT_README_GIT_TIMEOUT_S` when set (T-1274 — the test that proves a
-    timeout is named sets it near zero)."""
-    try:
-        v = float(os.environ.get("PRDT_README_GIT_TIMEOUT_S", ""))
-        return v if v > 0 else 10
-    except ValueError:
-        return 10
+    """Per-git-call budget of the tag-reading doctor checks (README-at-tag, release notes):
+    10 s (`_git`'s default), or `PRDT_DOCTOR_GIT_TIMEOUT_S` / `PRDT_README_GIT_TIMEOUT_S` when
+    set (T-1274 / T-1340 — the tests that prove a timeout is named set it near zero)."""
+    for name in ("PRDT_DOCTOR_GIT_TIMEOUT_S", "PRDT_README_GIT_TIMEOUT_S"):
+        try:
+            v = float(os.environ.get(name, ""))
+        except ValueError:
+            continue
+        if v > 0:
+            return v
+    return 10
 
 
 def readme_stale_at_tag_warnings(root, code=None):

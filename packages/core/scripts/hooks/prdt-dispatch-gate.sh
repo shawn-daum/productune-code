@@ -57,6 +57,20 @@
 #         candidate). Neither axis EVER guesses: no worker evidence yet, or a
 #         worktree/model this machine's other candidates cannot resolve, and
 #         that marker counts toward neither.
+#         T-1613 (QA d-v117-t1589-qa2) — ACCEPTED, not closed: an unconfirmed
+#         marker whose worker has not yet written its first record holds no
+#         checkout. The window runs from SubagentStart to that first record —
+#         written at spawn (0 s on this machine, see GRACE_S below). Closing it
+#         means a deny resting on the marker's own `checkout`, which T-780
+#         measured FIFO-swapped between same-persona siblings in 6 of 20
+#         fan-outs: a fan-out of two worktree tracks would then be denied, or
+#         the deny would name the wrong ticket.
+#   T-1613 — one bad file in run/dispatches/ never switches ⑥ off: a file that
+#         is unreadable or not a JSON object (malformed, empty, half-written) is
+#         skipped alone and named on stderr (the dispatches and model_tier axes
+#         stay unmeasured — that file cannot be counted); a live marker whose
+#         `checkout` is not a string is named and left out of ⑥ alone. Every
+#         other marker is still judged.
 #   SET   ⑦ (T-1171) a non-`prdt-` dispatch from the PO (Explore ·
 #         general-purpose · Plan · claude-code-guide · claude · an absent type ·
 #         fork) carries no `[ctx]` and is never judged on one, but it passes ④
@@ -1319,16 +1333,19 @@ GRACE_S=300
 IDLE_MIN=30
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 MARK_BAD=""          # non-empty = the dispatches axis is unmeasured
+MARK_SKIP=""         # T-1613: non-empty = a marker FILE was skipped (count axes unmeasured, checkout rule still runs)
 MARK_CANDS=""        # `<agent_id>US<transcript>US<age-seconds>` per open, fresh marker
 MTIMES=""; TAILS=""  # liveness evidence for the transcripts that exist
 HEADS=""             # T-780: first line of each unconfirmed marker's worker transcript
 MARK_FILES=()
 for f in "$PRDT_ROOT"/run/dispatches/*.json; do
   [ -e "$f" ] || continue
-  [ -r "$f" ] || { MARK_BAD=1; continue; }
+  # T-1613: an unreadable file is skipped ALONE and named — it used to empty the
+  # whole live set, which switched the checkout rule off machine-wide.
+  [ -r "$f" ] || { MARK_SKIP=1; printf '[prdt dispatch gate] dispatch marker skipped (unreadable): %s\n' "$f" >&2; continue; }
   MARK_FILES+=("$f")
 done
-if [ -z "$MARK_BAD" ] && [ ${#MARK_FILES[@]} -gt 0 ]; then
+if [ ${#MARK_FILES[@]} -gt 0 ]; then
   # ONE fork reads every marker: `tail -n +1` prints each file whole behind
   # its own `==> path <==` header (`/dev/null` forces the headers even for a
   # single file — macOS tail has no -v). `$(<f)` per file would fork once per
@@ -1336,7 +1353,10 @@ if [ -z "$MARK_BAD" ] && [ ${#MARK_FILES[@]} -gt 0 ]; then
   MARK_RAW="$(tail -n +1 -- "${MARK_FILES[@]}" /dev/null 2>/dev/null)"
   # Fields are joined with US (0x1f): a TAB is IFS whitespace to `read`, so an
   # empty middle field (a legacy marker's transcript) would collapse away.
-  # Line 1: `<bad-count>`; then one candidate line per open marker whose
+  # Line 1: a JSON array of `[path, reason]` for each marker skipped (T-1613: a
+  # file that is not a JSON object; a candidate whose `checkout` is present but
+  # not a string — named, then left out of the checkout rule alone); then one
+  # candidate line per open marker whose
   # `since` is within STALE_H. Values are our own hook's writes, never payload
   # — still, an id is used below only as a file-name token and a path only
   # when absolute. T-774: a fourth field, `model` — normalized the same way as
@@ -1347,21 +1367,23 @@ if [ -z "$MARK_BAD" ] && [ ${#MARK_FILES[@]} -gt 0 ]; then
 (reduce (split("\n"))[] as $l ({cur: null, files: {}};
    if ($l | test("^==> .* <==$")) then (($l | capture("^==> (?<p>.*) <==$").p) as $p | .cur = $p | .files[$p] = "")
    elif .cur == null then . else .files[.cur] += $l + "\n" end)
- | .files | to_entries | map(select(.key != "/dev/null") | .value | try fromjson catch "BAD")) as $m
-| ($m | map(select(. == "BAD")) | length) as $bad
+ | .files | to_entries | map(select(.key != "/dev/null") | {p: .key, v: (.value | try fromjson catch "BAD")})) as $m
 | (now | floor) as $now
-| ($m | map(select(type == "object" and ((.stopped_at // null) == null))
+| ($m | map(select(.v | type != "object") | [.p, "not a JSON object"])) as $bad
+| ($m | map(.p as $p | .v | select(type == "object" and ((.stopped_at // null) == null))
         | ((.since // "") | try fromdate catch null) as $s
         | select($s != null and ($now - $s) < ($stale_h * 3600))
-        | {id: ((.agent_id // "") | tostring), t: ((.transcript // "") | tostring), age: ($now - $s),
+        | {p: $p, id: ((.agent_id // "") | tostring), t: ((.transcript // "") | tostring), age: ($now - $s),
            persona: ((.persona // "") | tostring), root: ((.project_root // "") | tostring),
            co: (if (.checkout | type) == "string" then .checkout else "" end),
            ticket: ((.ticket_id // "") | tostring | if test("^T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$") then . else "" end),
            model: (((.model // "default") | tostring) as $mm
                    | if ($mm | test("^(sonnet|opus|haiku|fable)$")) then $mm else "default" end),
            did: (if (.dispatch_id | type) == "string" then .dispatch_id else "" end),
-           pc: (if .pairing == "confirmed" then "1" else "" end)})) as $c
-| "\($bad)", ($c[] | [.id, .t, (.age | tostring), .model, .persona, .root, .co, .ticket, .did, .pc]
+           pc: (if .pairing == "confirmed" then "1" else "" end),
+           cobad: ((.checkout // null) | type | IN("string", "null") | not)})) as $c
+| ($bad + ($c | map(select(.cobad) | [.p, "`checkout` is not a string"])) | tojson),
+  ($c[] | [.id, .t, (.age | tostring), .model, .persona, .root, .co, .ticket, .did, .pc]
     | map(gsub("[\u0000-\u001f]"; "")) | join("\u001f"))
 JQ
   MOUT="$(printf '%s' "$MARK_RAW" | jq -r -R -s --argjson stale_h "$STALE_H" "$MPROG" 2>/dev/null)"
@@ -1370,63 +1392,67 @@ JQ
   else
     US=$'\x1f'
     BADN="${MOUT%%$'\n'*}"; CANDS="${MOUT#*$'\n'}"; [ "$CANDS" = "$MOUT" ] && CANDS=""
-    if [ "$BADN" != "0" ]; then
-      MARK_BAD=1
-    else
-      # Legacy markers (no `transcript`): one `find` for all of them. Zero forks
-      # once every open marker carries its path.
-      FIND_ARGS=(); FOUND=""
-      while IFS=$US read -r id t age model rest; do
-        [ -n "$id" ] || continue
-        case "$t" in /*) continue ;; esac
-        case "$id" in *[!A-Za-z0-9_-]*) continue ;; esac
-        if [ ${#FIND_ARGS[@]} -eq 0 ]; then FIND_ARGS=(-name "agent-$id.jsonl")
-        else FIND_ARGS+=(-o -name "agent-$id.jsonl"); fi
-      done <<< "$CANDS"
-      if [ ${#FIND_ARGS[@]} -gt 0 ] && [ -d "$CLAUDE_CFG/projects" ]; then
-        FOUND="$(find "$CLAUDE_CFG/projects" -maxdepth 4 -name 'agent-*.jsonl' -path '*/subagents/*' \( "${FIND_ARGS[@]}" \) 2>/dev/null)"
+    # T-1613: each skipped marker is named on stderr and left out ALONE — a file
+    # that is not a JSON object makes the count axes unmeasured (it cannot be
+    # counted), never the checkout rule; a non-string `checkout` drops only
+    # that marker from the checkout rule (its `co` is "" below).
+    if [ "$BADN" != "[]" ]; then
+      printf '%s' "$BADN" | jq -r '.[] | "[prdt dispatch gate] dispatch marker skipped (\(.[1])): \(.[0] | gsub("[\u0000-\u001f]"; ""))"' >&2 2>/dev/null
+      case "$BADN" in *'"not a JSON object"'*) MARK_SKIP=1 ;; esac
+    fi
+    # Legacy markers (no `transcript`): one `find` for all of them. Zero forks
+    # once every open marker carries its path.
+    FIND_ARGS=(); FOUND=""
+    while IFS=$US read -r id t age model rest; do
+      [ -n "$id" ] || continue
+      case "$t" in /*) continue ;; esac
+      case "$id" in *[!A-Za-z0-9_-]*) continue ;; esac
+      if [ ${#FIND_ARGS[@]} -eq 0 ]; then FIND_ARGS=(-name "agent-$id.jsonl")
+      else FIND_ARGS+=(-o -name "agent-$id.jsonl"); fi
+    done <<< "$CANDS"
+    if [ ${#FIND_ARGS[@]} -gt 0 ] && [ -d "$CLAUDE_CFG/projects" ]; then
+      FOUND="$(find "$CLAUDE_CFG/projects" -maxdepth 4 -name 'agent-*.jsonl' -path '*/subagents/*' \( "${FIND_ARGS[@]}" \) 2>/dev/null)"
+    fi
+    # Resolve every candidate to a path (or none); collect the paths that exist.
+    EXIST=(); UNCONF=()
+    while IFS=$US read -r id t age model rest; do
+      [ -n "$id" ] || continue
+      case "$t" in /*) ;; *) t="" ;; esac
+      if [ -z "$t" ] && [ -n "$FOUND" ]; then
+        case "$id" in *[!A-Za-z0-9_-]*) ;; *)
+          while IFS= read -r fp; do
+            case "$fp" in */"agent-$id.jsonl") t="$fp"; break ;; esac
+          done <<< "$FOUND" ;;
+        esac
       fi
-      # Resolve every candidate to a path (or none); collect the paths that exist.
-      EXIST=(); UNCONF=()
-      while IFS=$US read -r id t age model rest; do
-        [ -n "$id" ] || continue
-        case "$t" in /*) ;; *) t="" ;; esac
-        if [ -z "$t" ] && [ -n "$FOUND" ]; then
-          case "$id" in *[!A-Za-z0-9_-]*) ;; *)
-            while IFS= read -r fp; do
-              case "$fp" in */"agent-$id.jsonl") t="$fp"; break ;; esac
-            done <<< "$FOUND" ;;
-          esac
-        fi
-        [ -n "$t" ] && [ -f "$t" ] && EXIST+=("$t")
-        # T-814: a `qa` marker's worker prompt is read too, confirmed or not —
-        # its `[ctx].change_meta.files` decides whether it occupies a checkout.
-        case "$rest" in *"${US}1") [ "${rest%%"$US"*}" = "qa" ] && [ -n "$t" ] && [ -f "$t" ] && UNCONF+=("$t") ;;
-          *) [ -n "$t" ] && [ -f "$t" ] && UNCONF+=("$t") ;; esac
-        MARK_CANDS="$MARK_CANDS$id$US$t$US$age$US$model$US$rest"$'\n'
-      done <<< "$CANDS"
-      if [ ${#EXIST[@]} -gt 0 ]; then
-        # macOS stat first, GNU second; `/dev/null` forces tail's per-file
-        # headers even for a single transcript. The verdict itself is computed
-        # inside the resource program below (one jq, not two).
-        MTIMES="$(stat -f '%m %N' -- "${EXIST[@]}" 2>/dev/null)"
-        [ -n "$MTIMES" ] || MTIMES="$(stat -c '%Y %n' -- "${EXIST[@]}" 2>/dev/null)"
-        TAILS="$(tail -c 4000 -- "${EXIST[@]}" /dev/null 2>/dev/null)"
-        [ -n "$MTIMES" ] && [ -n "$TAILS" ] || MARK_BAD=1
-      fi
-      # T-780: pairing. SubagentStart pairs a marker with its Agent call before
-      # the worker's transcript exists, so a same-persona fan-out can pair a
-      # marker with a SIBLING's call (QA: 6 of 20 runs; every run in reverse
-      # start order) — `pairing` stays "unconfirmed" until prdt-post-dispatch.sh
-      # proves it. For each such marker whose worker transcript exists, its
-      # FIRST line (the worker's own prompt) is read here: its `[ctx]`
-      # dispatch_id equal to the marker's confirms the pairing (dispatch_id is
-      # one per dispatch, contracts §Dispatch); its `[ctx].worktree` (else
-      # "code") is the checkout rule's input either way — the worker's own
-      # prompt, never the pairing. Unreadable heads = unconfirmed, never a deny.
-      if [ ${#UNCONF[@]} -gt 0 ]; then
-        HEADS="$(head -n 1 -- "${UNCONF[@]}" /dev/null 2>/dev/null)"
-      fi
+      [ -n "$t" ] && [ -f "$t" ] && EXIST+=("$t")
+      # T-814: a `qa` marker's worker prompt is read too, confirmed or not —
+      # its `[ctx].change_meta.files` decides whether it occupies a checkout.
+      case "$rest" in *"${US}1") [ "${rest%%"$US"*}" = "qa" ] && [ -n "$t" ] && [ -f "$t" ] && UNCONF+=("$t") ;;
+        *) [ -n "$t" ] && [ -f "$t" ] && UNCONF+=("$t") ;; esac
+      MARK_CANDS="$MARK_CANDS$id$US$t$US$age$US$model$US$rest"$'\n'
+    done <<< "$CANDS"
+    if [ ${#EXIST[@]} -gt 0 ]; then
+      # macOS stat first, GNU second; `/dev/null` forces tail's per-file
+      # headers even for a single transcript. The verdict itself is computed
+      # inside the resource program below (one jq, not two).
+      MTIMES="$(stat -f '%m %N' -- "${EXIST[@]}" 2>/dev/null)"
+      [ -n "$MTIMES" ] || MTIMES="$(stat -c '%Y %n' -- "${EXIST[@]}" 2>/dev/null)"
+      TAILS="$(tail -c 4000 -- "${EXIST[@]}" /dev/null 2>/dev/null)"
+      [ -n "$MTIMES" ] && [ -n "$TAILS" ] || MARK_BAD=1
+    fi
+    # T-780: pairing. SubagentStart pairs a marker with its Agent call before
+    # the worker's transcript exists, so a same-persona fan-out can pair a
+    # marker with a SIBLING's call (QA: 6 of 20 runs; every run in reverse
+    # start order) — `pairing` stays "unconfirmed" until prdt-post-dispatch.sh
+    # proves it. For each such marker whose worker transcript exists, its
+    # FIRST line (the worker's own prompt) is read here: its `[ctx]`
+    # dispatch_id equal to the marker's confirms the pairing (dispatch_id is
+    # one per dispatch, contracts §Dispatch); its `[ctx].worktree` (else
+    # "code") is the checkout rule's input either way — the worker's own
+    # prompt, never the pairing. Unreadable heads = unconfirmed, never a deny.
+    if [ ${#UNCONF[@]} -gt 0 ]; then
+      HEADS="$(head -n 1 -- "${UNCONF[@]}" /dev/null 2>/dev/null)"
     fi
   fi
 fi
@@ -1530,11 +1556,19 @@ PY
   fi
   [ -n "$PROD_BAD" ] && PROD_T=""
 fi
+# T-1613: a marker's `project_root` names this project whatever its letter case on macOS — the
+# resource program's `same_root` (see there) in bash; `nocasematch` is on only inside this test.
+root_is_proj() {
+  [ -n "$GATE_DARWIN" ] || { [ "$1" = "$PROJ_ROOT" ]; return; }
+  local rc=1
+  shopt -s nocasematch; [[ "$1" == "$PROJ_ROOT" ]] && rc=0; shopt -u nocasematch
+  return $rc
+}
 if [ -n "$WANT_PERSONA" ]; then
   # Each live-candidate developer/qa marker of this project: its own worker's ticket fields and checkout.
   MK_T=()
   while IFS=$'\x1f' read -r id t age model persona root co ticket rest; do
-    [ -n "$id" ] && [ "$root" = "$PROJ_ROOT" ] || continue
+    [ -n "$id" ] && root_is_proj "$root" || continue
     case "$persona" in developer|qa) ;; *) continue ;; esac
     case "$t" in /*) [ -f "$t" ] && MK_T+=("$t") ;; esac
   done <<< "$MARK_CANDS"
@@ -1557,7 +1591,7 @@ if [ -n "$WANT_PERSONA" ]; then
   MK_LINES=""
   T_SAVE_HITS="$T_HITS"; T_SAVE_WHY="$T_WHY"
   while IFS=$'\x1f' read -r id t age model persona root co ticket rest; do
-    [ -n "$id" ] && [ "$root" = "$PROJ_ROOT" ] || continue
+    [ -n "$id" ] && root_is_proj "$root" || continue
     case "$persona" in developer|qa) ;; *) continue ;; esac
     MF=""; MK_CO="$co"
     [ -n "$MK_CO" ] && co_key "$MK_CO"
@@ -1688,6 +1722,11 @@ def meta_doc($root; $code_rel; $allow):
 def meta_only($root; $code_rel; $allow):
   type == "array" and length > 0 and all(.[]; meta_doc($root; $code_rel; $allow));
 # T-1248: fill `{name}` placeholders of an injected-text template.
+# T-1613: a marker's `project_root` (the post-dispatch hook's Python realpath keeps
+# the letter case it was given) and this project's (`cd -P`, the case on disk)
+# name one project on macOS whatever their case — APFS is case-insensitive, as
+# the checkout keys fold (T-783).
+def same_root($r): if $darwin == "1" then ($r | ascii_downcase) == ($proj_root | ascii_downcase) else $r == $proj_root end;
 def fill($m): reduce ($m | to_entries[]) as $e (.; gsub("\\{\($e.key)\\}"; $e.value));
 def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
   permissionDecision: "deny", permissionDecisionReason: $why}};
@@ -1776,7 +1815,10 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
              elif (now - $mt[.t]) > ($idle_min * 60) then false
              else true end)})
      ) catch null end) as $live_cands
-| (if $live_cands == null then null else ($live_cands | map(select(.live)) | length) end) as $inflight
+# T-1613: a skipped marker FILE (`$mark_skip`) cannot be counted, so the count
+# axes (dispatches · model_tier) stay unmeasured as before; the checkout rule
+# still judges every marker that did parse.
+| (if $live_cands == null or $mark_skip != "" then null else ($live_cands | map(select(.live)) | length) end) as $inflight
 # T-780 round 2: `.tier_model` (never `.model` directly) — a confirmed marker's
 # tier_model IS its own model; an unconfirmed one's is the model its OWN
 # worker's dispatch maps to (or null, never guessed, when there is no worker
@@ -1790,7 +1832,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | def src($key): if ($capkeys | index($key)) != null then "dispatch-caps.json" else "default" end;
   def tier_axis($tm):
     $cap["inflight_\($tm)_max"] as $tc
-    | (if $live_cands == null then null else ($live_cands | map(select(.live and .tier_model == $tm)) | length) end) as $ti
+    | (if $live_cands == null or $mark_skip != "" then null else ($live_cands | map(select(.live and .tier_model == $tm)) | length) end) as $ti
     | {k: "model_tier", name: "in-flight dispatches on tier \"\($tm)\"", ok: ($ti != null), over: ($ti != null and $ti > $tc),
        short: "in-flight on tier \"\($tm)\" \($ti) / cap \($tc)",
        val: ($ti | tostring), cap: "cap \($tc)", key: "inflight_\($tm)_max", src: src("inflight_\($tm)_max"),
@@ -1863,7 +1905,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | (if $want_persona == "" or $self_meta or $live_cands == null or $inputs_bad then [] else
      co_of(if $want_co == "" then "code" else $want_co end; $want_prod) as $mine
      | ($live_cands | map(select(.live and (.persona == "developer" or .persona == "qa")
-         and .root == $proj_root and .co != "") | . + {k: co_of(.co; $mark_prod[.id] // "*")})) as $lc
+         and same_root(.root) and .co != "") | . + {k: co_of(.co; $mark_prod[.id] // "*")})) as $lc
      | if $keys_bad or $mine == null or any($lc[]; .k == null) then null
        else $lc | map(select(clash(.k; $mine))) end
    end) as $co_hits
@@ -1901,7 +1943,7 @@ JQ
 RES="$(jq -rn \
   --arg loadavg "$LOADAVG" --arg ncpu "$NCPU" --arg memsize "$MEMSIZE" --arg memp "$MEMP" \
   --arg ps "$PSOUT" --argjson caps "$CAPS" --arg caps_bad "$CAPS_BAD" \
-  --arg mark_bad "$MARK_BAD" --arg cands "$MARK_CANDS" --arg mtimes "$MTIMES" --arg tails "$TAILS" --arg heads "$HEADS" \
+  --arg mark_bad "$MARK_BAD" --arg mark_skip "$MARK_SKIP" --arg cands "$MARK_CANDS" --arg mtimes "$MTIMES" --arg tails "$TAILS" --arg heads "$HEADS" \
   --argjson stale_h "$STALE_H" --argjson idle_min "$IDLE_MIN" --argjson grace "$GRACE_S" \
   --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
