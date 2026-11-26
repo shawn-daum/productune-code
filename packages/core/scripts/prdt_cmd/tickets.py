@@ -382,8 +382,9 @@ def cmd_tickets_new(args, root):
     # regardless of type. A `decision` ticket's `options` is seeded with the
     # annex's empty table shape (TICKET_OPTIONS_TABLE_SCAFFOLD), not a bare
     # heading — the PO fills cells, never recalls the shape from memory.
-    # T-1491: `--options` seeds the same table on a work ticket (R2 of T-1490).
-    with_options = ttype == "decision" or bool(getattr(args, "options", False))
+    # T-1653 (T-1638 rule): `--options` on a work ticket opens a decision ticket for the ask
+    # (after this one is written, below) — a work ticket never gets the table.
+    with_options = ttype == "decision"
     body_keys = [k for k in TICKET_FRAME_KEYS if k != "options" or with_options]
     def _section(k):
         if k == "options" and with_options:
@@ -426,6 +427,9 @@ def cmd_tickets_new(args, root):
         print(viewer_links(root, [tid], labels={tid: str(path.resolve())})[0])
     else:
         print(f"[{tid}](file://{file_url_path(path.resolve())})")
+    if getattr(args, "options", False) and ttype != "decision":
+        _link_decision(root, mt, tid, path, version, getattr(args, "decision", None), args.feature)
+    return tid
 
 
 def split_ticket_header_body(text):
@@ -643,12 +647,21 @@ def cmd_tickets_options(args, root):
         args.ids).fetchall())
     failed = False
     after = TICKET_FRAME_KEYS[TICKET_FRAME_KEYS.index("options") + 1:]
+    rows = {r[0]: (r[1], r[2]) for r in con.execute(
+        "SELECT id, type, version FROM tickets WHERE id IN (%s)" % ",".join("?" * len(args.ids)), args.ids)}
     for tid in args.ids:
         if tid not in hit:
             print(msg(mt, "tickets.not_found", id=tid))
             failed = True
             continue
         path = root / hit[tid]
+        if rows[tid][0] != "decision":
+            # T-1653: a work ticket's ask lives in its own decision ticket — opened (or the
+            # `--decision` one linked), named in `deps` and `## options`, never a table here.
+            if not _link_decision(root, mt, tid, path, rows[tid][1], getattr(args, "decision", None),
+                                  parse_frontmatter(path)[0].get("feature")):
+                failed = True
+            continue
         text = path.read_text(encoding="utf-8")
         header, body = split_ticket_header_body(text)
         spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
@@ -665,6 +678,53 @@ def cmd_tickets_options(args, root):
         print(msg(mt, "tickets.options.added", id=tid))
     if failed:
         sys.exit(1)
+
+
+def _link_decision(root, mt, tid, path, version, dec_id=None, feature=None):
+    """T-1653: the decision ticket for work ticket `tid`'s ask — `dec_id` when given (an open
+    `type: decision` ticket), else a new one opened in the same version folder — added to `tid`'s
+    `deps` (existing ids kept) and as a `- <id>` line in its `## options` (section made after
+    `problem` when absent). An id already in both changes nothing. False when `dec_id` is refused."""
+    if dec_id:
+        row = open_db(root).execute("SELECT type, status FROM tickets WHERE id = ?", (dec_id,)).fetchone()
+        if not row or tuple(row) != ("decision", "open"):
+            print(msg(mt, "tickets.options.not_decision", id=dec_id), file=sys.stderr)
+            return False
+        opened = False
+    else:
+        fm0 = parse_frontmatter(path)[0]
+        ns = argparse.Namespace(type="decision", slug=f"{fm0.get('slug') or tid.lower()}-choice", title=None,
+                                line=None, version=None if version == "backlog" else version,
+                                backlog=version == "backlog", assignee=None, feature=feature, prd_item=None,
+                                deps=None, place=None, dry_run=False, options=False)
+        dec_id = cmd_tickets_new(ns, root)
+        opened = True
+    text = path.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    deps = parse_frontmatter_text(text)[0].get("deps") or []
+    deps = [deps] if isinstance(deps, str) else list(deps)
+    if dec_id not in deps:
+        header = _fm_set_list(header, "deps", deps + [dec_id])
+    spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    after = TICKET_FRAME_KEYS[TICKET_FRAME_KEYS.index("options") + 1:]
+    at = next((pos for pos, k in spans if k == "options"), None)
+    if at is not None:
+        end = next((pos for pos, _k in spans if pos > at), len(body))
+        seg = body[at:end]
+        if not re.search(rf"^\s*-\s+{re.escape(dec_id)}\b", seg, re.M):
+            core = seg.rstrip("\n")
+            body = body[:at] + core + f"\n- {dec_id}\n\n" + body[end:]
+    else:
+        frame = f"## options\n\n- {dec_id}\n\n"
+        at = next((pos for pos, k in spans if k in after), None)
+        body = (body[:at] + frame + body[at:]) if at is not None else \
+            body + ("" if body.endswith("\n\n") else "\n" if body.endswith("\n") else "\n\n") + frame
+    if header + body != text:
+        state_write(root, path, header + body, create_dirs=False)
+        reindex_tickets(root, open_db(root))
+    print(msg(mt, "tickets.options.decision_opened" if opened else "tickets.options.decision_linked",
+              id=tid, dec=dec_id))
+    return True
 
 
 # T-1547 (T-1467 I5): `prdt tickets carry` — a carry-over to the next version is a record, not a

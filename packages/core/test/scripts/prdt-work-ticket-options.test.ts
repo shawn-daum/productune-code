@@ -153,37 +153,80 @@ describe.skipIf(!PYTHON3)('work ticket options waits on the user (T-1491)', () =
   })
 })
 
-describe.skipIf(!PYTHON3)('options table frame for a work ticket (T-1491)', () => {
-  test('tickets new --options seeds the table on an impl ticket; fmt --check passes; default stays bare', () => {
-    const plain = run(['tickets', 'new', '--type', 'impl', '--slug', 'plain-one', '--version', 'v0.1'])
-    expect(plain.status).toBe(0)
-    const withOpt = run(['tickets', 'new', '--type', 'impl', '--slug', 'with-options', '--version', 'v0.1', '--options'])
-    expect(withOpt.status).toBe(0)
-    const dir = path.join(projectDir, 'docs', 'tickets', 'v0.1')
-    const files = fs.readdirSync(dir).sort()
-    const bodies = files.map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
-    expect(bodies[0]).not.toContain('## options')
-    expect(bodies[1]).toContain('## options')
-    expect(bodies[1]).toContain('| 선택지 | pros | cons | trade-off | recommend |')
-    expect(run(['tickets', 'fmt', files[1].replace('.md', ''), '--check']).out).toMatch(/: ok/)
+// T-1653 (T-1638 rule: one waiting ask = one `type: decision` ticket; a work ticket's `deps` · `## options`
+// carry its id only, never a table): the options CLI on a work ticket opens or links a decision ticket.
+describe.skipIf(!PYTHON3)('options CLI on a work ticket opens or links a decision ticket (T-1653)', () => {
+  const dir = () => path.join(projectDir, 'docs', 'tickets', 'v0.1')
+  const read = (id: string) => fs.readFileSync(path.join(dir(), `${id}.md`), 'utf8')
+  const optionsSection = (text: string) => (text.split('## options')[1] ?? '').split('\n## ')[0]
+
+  test('tickets new --type impl --options → work ticket without a table, a decision ticket in its deps and options', () => {
+    const r = run(['tickets', 'new', '--type', 'impl', '--slug', 'with-options', '--version', 'v0.1', '--options'])
+    expect(r.status).toBe(0)
+    expect(fs.readdirSync(dir()).sort()).toEqual(['T-001.md', 'T-002.md'])
+    const work = read('T-001')
+    const dec = read('T-002')
+    expect(dec).toMatch(/^type: decision$/m)
+    expect(dec).toMatch(/^assignee: user$/m)
+    expect(dec).toContain('| 선택지 | pros | cons | trade-off | recommend |')
+    expect(work).toMatch(/^deps: \[T-002\]$/m)
+    expect(work).not.toContain('| 선택지 |')
+    expect(optionsSection(work).trim()).toBe('- T-002')
+    expect(r.out).toContain('T-002')
+    expect(run(['tickets', 'fmt', 'T-001', '--check']).out).toMatch(/T-001: ok/)
   })
 
-  test('tickets options <id> inserts the frame after problem on an existing ticket, once; fmt --check ok', () => {
+  test('tickets new --type decision keeps its own table; no second ticket', () => {
+    expect(run(['tickets', 'new', '--type', 'decision', '--slug', 'pick', '--version', 'v0.1']).status).toBe(0)
+    expect(fs.readdirSync(dir())).toEqual(['T-001.md'])
+    expect(read('T-001')).toContain('| 선택지 | pros | cons | trade-off | recommend |')
+  })
+
+  test('tickets options <work id> opens a decision ticket, adds it to deps (kept) and options after problem; fmt --check ok', () => {
     writeTicket('T-001', {})
+    fs.writeFileSync(path.join(dir(), 'T-001.md'), read('T-001').replace('created: 2026-11-10', 'deps: [T-009]\ncreated: 2026-11-10'))
     const r = run(['tickets', 'options', 'T-001'])
     expect(r.status).toBe(0)
-    const p = path.join(projectDir, 'docs', 'tickets', 'v0.1', 'T-001.md')
-    const text = fs.readFileSync(p, 'utf8')
-    expect(text.indexOf('## problem')).toBeLessThan(text.indexOf('## options'))
-    expect(text.indexOf('## options')).toBeLessThan(text.indexOf('## acceptance'))
-    expect(text).toContain('| 선택지 | pros | cons | trade-off | recommend |')
+    const work = read('T-001')
+    expect(read('T-002')).toMatch(/^type: decision$/m)
+    expect(work).toMatch(/^deps: \[T-009, T-002\]$/m)
+    expect(work.indexOf('## problem')).toBeLessThan(work.indexOf('## options'))
+    expect(work.indexOf('## options')).toBeLessThan(work.indexOf('## acceptance'))
+    expect(optionsSection(work).trim()).toBe('- T-002')
+    expect(work).not.toContain('| 선택지 |')
     expect(run(['tickets', 'fmt', 'T-001', '--check']).out).toMatch(/T-001: ok/)
-    // idempotent: a second run changes nothing
-    const again = run(['tickets', 'options', 'T-001'])
-    expect(again.status).toBe(0)
-    expect(fs.readFileSync(p, 'utf8')).toBe(text)
-    // empty scaffold rows do not make it wait
-    expect(states()['T-001']).toBe('ready')
+  })
+
+  test('tickets options <work id> --decision <open decision> links it, opens none; once', () => {
+    writeTicket('T-001', {})
+    writeTicket('T-002', { type: 'decision', assignee: 'user', options: FILLED })
+    const r = run(['tickets', 'options', 'T-001', '--decision', 'T-002'])
+    expect(r.status).toBe(0)
+    expect(fs.readdirSync(dir()).sort()).toEqual(['T-001.md', 'T-002.md'])
+    const work = read('T-001')
+    expect(work).toMatch(/^deps: \[T-002\]$/m)
+    expect(optionsSection(work).trim()).toBe('- T-002')
+    expect(run(['tickets', 'options', 'T-001', '--decision', 'T-002']).status).toBe(0)
+    expect(read('T-001')).toBe(work)
+  })
+
+  test('--decision naming a work ticket is refused; nothing written', () => {
+    writeTicket('T-001', {})
+    writeTicket('T-002', {})
+    const before = read('T-001')
+    const r = run(['tickets', 'options', 'T-001', '--decision', 'T-002'])
+    expect(r.status).not.toBe(0)
+    expect(read('T-001')).toBe(before)
+  })
+
+  test('tickets options <decision id> with no options section still gets the table frame, once', () => {
+    writeTicket('T-001', { type: 'decision', assignee: 'user' })
+    expect(run(['tickets', 'options', 'T-001']).status).toBe(0)
+    const text = read('T-001')
+    expect(text).toContain('| 선택지 | pros | cons | trade-off | recommend |')
+    expect(run(['tickets', 'options', 'T-001']).status).toBe(0)
+    expect(read('T-001')).toBe(text)
+    expect(fs.readdirSync(dir())).toEqual(['T-001.md'])
   })
 })
 

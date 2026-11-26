@@ -2731,7 +2731,8 @@ def main():
                                        "· fmt <id…> [--check|--dry-run] normalizes/checks H2 headings against "
                                        "the frame (contracts/tickets.md annex) — binds tickets created on/after "
                                        f"{TICKET_FRAME_LANDING_DATE} only, an older ticket is skipped untouched "
-                                       "· options <id…> adds the `## options` table frame to an existing ticket (T-1491) "
+                                       "· options <id…> [--decision T-NNN]: a decision ticket gets the `## options` table frame; "
+                                       "a work ticket gets a decision ticket opened (or the --decision one) in its deps + `## options` (T-1653) "
                                        "· prior <id> lists the other tickets that touched the same file, hook or "
                                        "feature that ticket names (T-1471) "
                                        "· check-place --place <place> --version <v> [--json]: does that version hold a closed "
@@ -2760,7 +2761,10 @@ def main():
                    help="list: open tickets that wait on the user — decision, `assignee: user`, and a design|impl|qa "
                         "ticket whose `## options` holds a filled row with no user quote under `### 확인` (T-1491)")
     p.add_argument("--options", action="store_true",
-                   help="new: seed the `## options` table frame on a work ticket too (decision always has it) (T-1491)")
+                   help="new: a work ticket also opens a decision ticket for its ask, named in its deps + `## options` "
+                        "(decision always has the table) (T-1653)")
+    p.add_argument("--decision", metavar="ID",
+                   help="options · new --options: link this open `type: decision` ticket instead of opening one (T-1653)")
     p.add_argument("--ready", action="store_true"); p.add_argument("--backlog", action="store_true",
                    help="list: backlog only · new: place the ticket in backlog/ (T-1084)")
     p.add_argument("--link", nargs="+", metavar="ID",
