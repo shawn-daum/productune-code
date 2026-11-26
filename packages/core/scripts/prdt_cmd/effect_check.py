@@ -110,7 +110,7 @@ def _effect_tag_strings(src):
 # T-1642: persistent result cache + one-process blob reader. `_effect_tag_strings(text)` is a pure function of the
 # text (and of the Python version's grammar), so its result is also cached on disk, keyed by the git blob sha(s) the
 # text was read from: exact, no heuristic. Bump _EFFECT_TAGS_RULE when the parsing rule above changes. Safe to delete.
-_EFFECT_TAGS_RULE = 1   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
+_EFFECT_TAGS_RULE = 2   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
 _EFFECT_TAGS_MAX = 4096   # entries kept (least recently used dropped first)
 _EFFECT_UNSET = object()
 
@@ -334,60 +334,272 @@ def _effect_show_or_empty(croot, spec):
 # close but a user reply. A hook file's MODEL-TEXT UNITS are collected per file and summed over every hook file of
 # one side (a commit's h^ vs h, or HEAD vs the work tree): units moved → "hook text" (replay form), else "hook"
 # (a `- behavior:` line also closes it). Text moved between hook files of one side moves nothing.
+# The rule leans to text (QA d-v117-t1670-qa1): a wrong "hook text" costs one replay, a wrong "hook" lets model
+# text ship unmeasured. So EVERY non-empty string literal and heredoc body (any language, any length) is a unit;
+# the one exclusion is a literal on a statement that writes only to stderr or a log file, in a source with no
+# `exit 2` / `exit "$…"` path (stderr then never reaches the model) and outside hooks/lib/ (whose caller's exit
+# code is unknown). Comments and Python docstrings are never units.
 # Spec: contracts/definition-of-done.md §Discipline · hook · override changes (designer d-v117-t1670-des1).
 _HOOK_SINK_RE = re.compile(r"additionalContext|permissionDecisionReason|[\"']reason[\"']|\breason:")
 _HOOK_INJ_RE = re.compile(r"discipline|playbooks|moments|overrides|doctrine\.md|_index\.md")
-_HOOK_EXIT2_RE = re.compile(r"\bexit\s+2\b")
-_HOOK_STDERR_RE = re.compile(r"(?<![0-9])>&2")
-_HOOK_SPAN_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'")
-_HOOK_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'’-]*$")
-_HOOK_PUNCT = "[](){}<>`'\".,:;!?*"
-_HOOK_SPAN_WORDS = 6
-_HOOK_DEF_RE = re.compile(r"^\s*(async\s+def|def|class)\b.*:\s*$")
-_HOOK_DOC_OPEN_RE = re.compile(r'^[rbuRBU]?("""|\'\'\')')
+# an exit path that can carry stderr to the model: `exit 2`, or an exit code read from a variable / expansion
+_HOOK_EXIT_SH_RE = re.compile(r"\bexit\s+(?:2\b|[\"']?\$)")
+_HOOK_EXIT_PY_RE = re.compile(r"\b(?:sys\.|os\._)?exit\(\s*(?![01]?\s*\))")
+_HOOK_ERR_SH_RE = re.compile(r"(?<![0-9])>&2|\b1>&2")
+_HOOK_LOG_SH_RE = re.compile(r">>?\s*[\"']?(?:\$\{?\w*log\w*\}?|[^\s\"';|&<>]*\.log\b)", re.I)
+_HOOK_SEP_SH_RE = re.compile(r";;?|&&|\|\||(?<![<>&])&(?![&>])|[{}()]|\b(?:then|do|else|elif)\b")
+_HOOK_ERR_PY_RE = re.compile(r"file\s*=\s*(?:sys\.stderr|\w*log\w*)\b|sys\.stderr\.write\(|\b\w*log\w*\.write\(", re.I)
+_HOOK_HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][\w-]*))")
+_HOOK_ECHO_RE = re.compile(r"(?:^|[\s;&|({])(echo|printf)\b((?:\s+[^\s;&|<>()]+)*)")
 
 
-def _hook_text_units(src):
-    """Ordered model-text units of one hook source (blank · `#` comment lines and Python docstrings skipped):
-    a line naming `[prdt `, a sink key or an injection source, and each same-line quoted span of ≥6 words.
-    A `>&2` line with no sink key, in a source with no `exit 2`, is a debug log no model reads → no units."""
-    no_exit2 = not _HOOK_EXIT2_RE.search(src)
-    lines, out, i, prev = src.splitlines(), [], 0, ""
-    while i < len(lines):
-        st = lines[i].strip()
-        m = _HOOK_DOC_OPEN_RE.match(st)
-        if m and _HOOK_DEF_RE.match(prev):   # a docstring: skip through its closing quotes
-            q = m.group(1)
-            if q not in st[m.end():]:
-                i += 1
-                while i < len(lines) and q not in lines[i]:
-                    i += 1
-            prev = ""
-            i += 1
+_HOOK_PATHLIKE_RE = re.compile(r"[\w./${}:@%#*?=+-]*")
+_HOOK_PY_INTRO_RE = re.compile(r"\bpython3?\b")
+
+
+def _hook_sh_scan(src):
+    """Shell scan → (literals, code). literals = [(first line, last line, body, (line, col) of the command
+    position — a heredoc's `<<`, else the literal's own spot in `code`, heredoc?)] for
+    every '…', $'…', "…" (a `$( … )` · `${ … }` inside it read as code, its own literals listed too) and heredoc
+    body, at any nesting; code = one entry per source line, comments dropped, a literal standing as `''` (or as
+    itself when it is one path-like word, so a redirect target stays readable)."""
+    st = {"i": 0, "line": 0, "buf": [], "pend": []}
+    lits, code, n = [], [], len(src)
+
+    def flush():
+        code.append("".join(st["buf"]))
+        st["buf"] = []
+        st["line"] += 1
+
+    def heredocs():
+        for strip, word, intro in st["pend"]:
+            i, body = st["i"], []
+            while i < n:
+                e = src.find("\n", i)
+                e = n if e < 0 else e
+                ln = src[i:e]
+                i = e + 1
+                if (ln.lstrip("\t") if strip else ln) == word:
+                    break
+                body.append(ln)
+            lits.append((st["line"], st["line"] + max(len(body) - 1, 0), "\n".join(body), intro, True))
+            for _ in range(len(body) + 1):
+                flush()
+            st["i"] = i
+        st["pend"] = []
+
+    def close_lit(first, body):
+        lits.append((first, st["line"], body, (st["line"], len("".join(st["buf"]))), False))
+        st["buf"].append(f'"{body}"' if _HOOK_PATHLIKE_RE.fullmatch(body) else "''")
+
+    def code_until(stop):   # stop: None (top level) · ")" (inside `$(`) · "}" (inside `${` within "…")
+        lvl = 0
+        while st["i"] < n:
+            i, c = st["i"], src[st["i"]]
+            if c == "\n":
+                st["i"] += 1
+                flush()
+                if stop != "}":
+                    heredocs()
+                continue
+            if c == "\\":
+                if src.startswith("\\\n", i):
+                    st["buf"].append("\\")
+                    st["i"] += 2
+                    flush()
+                else:
+                    st["buf"].append(src[i:i + 2])
+                    st["i"] += 2
+                continue
+            if c == "#" and stop != "}" and (not st["buf"] or st["buf"][-1][-1:] in " \t;&|("):
+                e = src.find("\n", i)
+                st["i"] = n if e < 0 else e
+                continue
+            if src.startswith("<<<", i):   # a here-string, not a heredoc
+                st["buf"].append("<<<")
+                st["i"] += 3
+                continue
+            if src.startswith("<<", i):
+                m = _HOOK_HEREDOC_RE.match(src, i)
+                if m:
+                    st["pend"].append((m.group(1) == "-", m.group(2) or m.group(3) or m.group(4),
+                                       (st["line"], len("".join(st["buf"])))))
+                    st["buf"].append(m.group(0))
+                    st["i"] = m.end()
+                    continue
+            if c == "'" and stop != "}":
+                first = st["line"]
+                j = src.find("'", i + 1)
+                j = n if j < 0 else j
+                body = src[i + 1:j]
+                for _ in range(body.count("\n")):
+                    flush()
+                st["i"] = j + 1
+                close_lit(first, body)
+                continue
+            if c == "$" and src.startswith("$'", i):
+                first, j = st["line"], i + 2
+                while j < n and src[j] != "'":
+                    j += 2 if src[j] == "\\" else 1
+                body = src[i + 2:j]
+                for _ in range(body.count("\n")):
+                    flush()
+                st["i"] = j + 1
+                st["buf"].append("$")
+                close_lit(first, body)
+                continue
+            if c == '"':
+                st["i"] += 1
+                dquote()
+                continue
+            if src.startswith("$(", i) and not src.startswith("$((", i):
+                st["buf"].append("$(")
+                st["i"] += 2
+                code_until(")")
+                st["buf"].append(")")
+                continue
+            if stop == ")" and c == "(":
+                lvl += 1
+            elif stop == ")" and c == ")":
+                if lvl == 0:
+                    st["i"] += 1
+                    return
+                lvl -= 1
+            elif stop == "}" and c == "}":
+                st["i"] += 1
+                return
+            st["buf"].append(c)
+            st["i"] += 1
+
+    def dquote():   # st["i"] just past an opening `"`
+        first, start = st["line"], st["i"]
+        while st["i"] < n:
+            i, c = st["i"], src[st["i"]]
+            if c == "\\":
+                if src.startswith("\\\n", i):
+                    flush()
+                st["i"] += 2
+            elif c == '"':
+                break
+            elif c == "\n":
+                st["i"] += 1
+                flush()
+            elif src.startswith("$(", i) and not src.startswith("$((", i):
+                st["i"] += 2
+                code_until(")")
+            elif src.startswith("${", i):
+                st["i"] += 2
+                code_until("}")
+            else:
+                st["i"] += 1
+        body = src[start:st["i"]]
+        st["i"] += 1
+        close_lit(first, body)
+
+    code_until(None)
+    if st["buf"] or not code:
+        code.append("".join(st["buf"]))
+    return lits, code
+
+
+def _hook_sh_seg(cl, col):
+    """The simple-command span of code line `cl` around column `col` (a pipeline stays whole)."""
+    cuts = [0, *[m.end() for m in _HOOK_SEP_SH_RE.finditer(cl) if m.end() <= col], len(cl)]
+    start = max(c for c in cuts if c <= col)
+    m = _HOOK_SEP_SH_RE.search(cl, col)
+    return cl[start:m.start() if m else len(cl)]
+
+
+def _hook_sh_units(src, may_drop):
+    lits, code = _hook_sh_scan(src)
+    raw = src.split("\n")
+
+    def to_err(seg):   # the pipeline's last command writes to stderr or a log file
+        tail = re.split(r"(?<!\|)\|(?!\|)", seg)[-1]
+        return bool(_HOOK_ERR_SH_RE.search(tail) or _HOOK_LOG_SH_RE.search(tail))
+
+    def dropped(line, col):
+        cl = code[line] if line < len(code) else ""
+        return (may_drop and not _HOOK_SINK_RE.search(raw[line] if line < len(raw) else "")
+                and to_err(_hook_sh_seg(cl, col)))
+
+    by_line = {}
+    for a, _b, body, (ln, col), heredoc in lits:
+        if not body.strip() or dropped(ln, col):
             continue
-        i += 1
-        if not st:
-            continue
-        prev = lines[i - 1]
-        if st.startswith("#"):
-            continue
-        sink = _HOOK_SINK_RE.search(st)
-        if no_exit2 and _HOOK_STDERR_RE.search(st) and not sink:
-            continue
-        if "[prdt " in st or sink or _HOOK_INJ_RE.search(st):
+        head = code[ln] if ln < len(code) else ""
+        # a Python program handed to python3 (a heredoc, or `-c '…'`): its own literals are the units
+        sub = (_hook_py_units(body, may_drop)
+               if _HOOK_PY_INTRO_RE.search(head) and (heredoc or "-c" in head) else None)
+        by_line.setdefault(a, []).extend(sub if sub is not None else [body])
+    out = []
+    for k, cl in enumerate(code):
+        st = raw[k].strip() if k < len(raw) else ""
+        outs = [m.start(1) for m in _HOOK_ECHO_RE.finditer(cl)]
+        if ("[prdt " in cl or _HOOK_SINK_RE.search(cl) or _HOOK_INJ_RE.search(cl)) and not (
+                outs and all(dropped(k, c) for c in outs)):
             out.append(st)
-        for sm in _HOOK_SPAN_RE.finditer(st):
-            span = sm.group(1) if sm.group(1) is not None else sm.group(2)
-            if sum(1 for t in span.split() if _HOOK_WORD_RE.match(t.strip(_HOOK_PUNCT))) >= _HOOK_SPAN_WORDS:
-                out.append(span)
+        for m in _HOOK_ECHO_RE.finditer(cl):   # unquoted words an echo / printf prints
+            words = [w for w in m.group(2).split() if not w.startswith(("-", "'", '"'))]
+            if words and not dropped(k, m.start(1)):
+                out.append(f"{m.group(1)} {' '.join(words)}")
+        out += by_line.get(k, [])
     return out
+
+
+def _hook_py_units(src, may_drop):
+    import ast
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    docs, out, lines = set(), [], src.split("\n")
+    offs = [0]
+    for ln in lines:
+        offs.append(offs[-1] + len(ln.encode()) + 1)
+    blob = src.encode()
+
+    def segment(n):   # ast.get_source_segment without its per-call line split (col offsets are UTF-8 bytes)
+        return blob[offs[n.lineno - 1] + n.col_offset:offs[n.end_lineno - 1] + n.end_col_offset].decode("utf-8", "replace")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docs.add(id(first.value))
+    def visit(node, inside_f, s):   # s = the innermost statement holding `node`
+        s = node if isinstance(node, ast.stmt) else s
+        is_f = type(node).__name__ in ("JoinedStr", "TemplateStr")
+        is_s = isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+        if (is_f or (is_s and not inside_f)) and id(node) not in docs:
+            seg = segment(node)
+            a, b = (s.lineno, s.end_lineno) if s is not None and not hasattr(s, "body") else (node.lineno, node.end_lineno)
+            stmt = "\n".join(lines[a - 1:b])   # a simple statement whole; a compound one → the literal's own lines
+            val = node.value if is_s else seg
+            if (val.strip() if isinstance(val, str) else val.strip()) and not (
+                    may_drop and _HOOK_ERR_PY_RE.search(stmt) and not _HOOK_SINK_RE.search(stmt)):
+                out.append((node.lineno, node.col_offset, seg))
+        for ch in ast.iter_child_nodes(node):
+            visit(ch, inside_f or is_f, s)
+    visit(tree, False, None)
+    return [seg for _l, _c, seg in sorted(out)]
+
+
+def _hook_text_units(src, path=""):
+    """Ordered model-text units of one hook source: every non-empty string literal and heredoc body (a Python
+    program handed to python3 → its own literals), plus a code line naming `[prdt `, a sink key or an injection
+    source and the unquoted words of an echo / printf. Comments and Python docstrings are never units. Dropped:
+    a literal on a statement writing only to stderr / a log file, when the source has no `exit 2` / `exit "$…"`
+    path (shell or Python) and is not under hooks/lib/ — when unsure, it counts."""
+    may_drop = "/lib/" not in path and not _HOOK_EXIT_SH_RE.search(src) and not _HOOK_EXIT_PY_RE.search(src)
+    units = _hook_py_units(src, may_drop) if path.endswith(".py") else None
+    return units if units is not None else _hook_sh_units(src, may_drop)
 
 
 def _hook_text_moved(old_srcs, new_srcs):
     """None when the two sides hold the same model-text units (as multisets), else `<basename>: <unit ≤60>` naming
     the first unit added (after side, file order) or else removed. Each side = [(path, text)] of its hook files."""
     def per(side):
-        return [(p, _hook_text_units(t)) for p, t in side]
+        return [(p, _hook_text_units(t, p)) for p, t in side]
     old, new = per(old_srcs), per(new_srcs)
     from collections import Counter
     co, cn = Counter(u for _p, us in old for u in us), Counter(u for _p, us in new for u in us)

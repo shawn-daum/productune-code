@@ -197,8 +197,8 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
     expect(denyOf(close('T-29'))).toContain(`it edits agent stub (${hash['T-29']})`)
     expect(denyOf(close('T-27'))).toContain(`it edits hook text (${hash['T-27']})`)
     // both ids in the trailing `(…)` group are each its own work; a new hook file printing `[prdt …]` is hook text (T-1670)
-    expect(denyOf(close('T-21'))).toContain(`it edits hook text (prdt-x.sh: echo "[prdt x] y") (${hash['T-21']})`)
-    expect(denyOf(close('T-22'))).toContain(`it edits hook text (prdt-x.sh: echo "[prdt x] y") (${hash['T-21']})`)
+    expect(denyOf(close('T-21'))).toContain(`it edits hook text (prdt-x.sh: [prdt x] y) (${hash['T-21']})`)
+    expect(denyOf(close('T-22'))).toContain(`it edits hook text (prdt-x.sh: [prdt x] y) (${hash['T-21']})`)
   }, T)
 
   test('T-1525: comment or docstring lines naming `[prdt ` are not scope; an added printed string is', () => {
@@ -407,7 +407,7 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
     commit('T-71', 'fix: hook python (T-71)', { 'packages/core/scripts/hooks/prdt-z.py': 'x = 1\n' })
     commit('T-72', 'fix: deep hook data (T-72)', { 'packages/core/scripts/hooks/lib/deep/data.json': '{}\n' })
     commit('T-001a', 'feat: lettered id (T-001a)', { 'packages/core/discipline/contracts/b.md': '# b\n' })
-    expect(denyOf(close('T-70'))).toContain(`it edits hook text (helper.sh: echo "[prdt h] y") (${hash['T-70']})`)
+    expect(denyOf(close('T-70'))).toContain(`it edits hook text (helper.sh: [prdt h] y) (${hash['T-70']})`)
     expect(denyOf(close('T-71'))).toContain(`it edits hook (${hash['T-71']})`)
     expect(denyOf(close('T-72'))).toContain(`it edits hook (${hash['T-72']})`)
     expect(close('T-001')).toBe('')
@@ -484,7 +484,7 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
       [H('prdt-d.py')]: 'def f():\n    """Return the old value for the caller to read twice."""\n    # an old comment about the value here today\n    return 1\n\n\nclass K:\n    """\n    Old long doc line with many words in it.\n    """\n',
       [H('prdt-r.sh')]: 'echo "[prdt z] q"\necho done\n',
       [H('prdt-m1.sh')]: 'echo "[prdt m] moved text"\n', [H('prdt-m2.sh')]: 'echo two\n',
-      [H('prdt-dispatch-gate.sh')]: GATE_BEFORE.join('\n'),
+      [H('prdt-dispatch-gate.sh')]: GATE_BEFORE.join('\n'), [H('prdt-gate2.sh')]: GATE_BEFORE.join('\n'),
     })
     commit('T-1701', 'fix: hook logic only (T-1701)', { [H('prdt-b.sh')]: 'x=2\nif [ "$x" = 2 ]; then echo ok; fi\n' })
     commit('T-1702', 'fix: deny reason (T-1702)', { [H('prdt-c.sh')]: 'printf \'{"hookSpecificOutput":{"permissionDecisionReason":"new reason"}}\'\n' })
@@ -494,8 +494,12 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     commit('T-1706', 'fix: five words (T-1706)', { [H('prdt-h.sh')]: 'echo "the marker file skipped now"\n' })
     commit('T-1707', 'fix: doc and comment (T-1707)', { [H('prdt-d.py')]: 'def f():\n    """Return the new value for the caller to read once."""\n    # a new comment about the value here tomorrow\n    return 1\n\n\nclass K:\n    """\n    New long doc line with many words in it.\n    """\n' })
     commit('T-1708', 'fix: drop a line (T-1708)', { [H('prdt-r.sh')]: 'echo done\n' })
-    commit('T-1709', 'fix: move text (T-1709)', { [H('prdt-m1.sh')]: 'echo one\n', [H('prdt-m2.sh')]: 'echo two\necho "[prdt m] moved text"\n' })
+    commit('T-1709', 'fix: move text (T-1709)', { [H('prdt-m1.sh')]: 'x=1\n', [H('prdt-m2.sh')]: 'echo two\necho "[prdt m] moved text"\n' })
     commit('T-1710', 'fix: one bad dispatch marker (T-1710)', { [H('prdt-dispatch-gate.sh')]: GATE_AFTER.join('\n') })
+    commit('T-1712', 'fix: one unreadable dispatch marker (T-1712)', { [H('prdt-gate2.sh')]: GATE_AFTER.slice(0, 11).concat(GATE_BEFORE.slice(8)).join('\n') })
+    commit('hq', 'chore: qa hook bases', Object.fromEntries(QA_CASES.map(([id, , before]) => [H(`prdt-qa-${id}.sh`), before])))
+    for (const [id, , , after] of QA_CASES)
+      commit(`T-17${id.charCodeAt(0) - 87}${id[1]}`, `fix: qa ${id} (T-17${id.charCodeAt(0) - 87}${id[1]})`, { [H(`prdt-qa-${id}.sh`)]: after })
   }, T)
 
   test('a logic-only hook commit: [hook], a behavior line closes it, no line → the behavior refusal', () => {
@@ -510,7 +514,7 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
 
   test('a changed permissionDecisionReason literal is hook text: a behavior line does not close it, a replay does', () => {
     const d = denyOf(close('T-1702', { evidence: BEH }))
-    const unit = 'printf \'{"hookSpecificOutput":{"permissionDecisionReason":"…'
+    const unit = '{"hookSpecificOutput":{"permissionDecisionReason":"new reas…'
     expect(d).toBe(`[prdt effect check] close of T-1702 refused: it edits hook text (prdt-c.sh: ${unit}) (${hash['T-1702']}) ` +
       E2_TAIL.replace(' line. Next:', ' line (a `behavior` line covers a behavior-only hook edit, not this). Next:'))
     expect([...unit].length).toBe(60)
@@ -520,18 +524,17 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
 
   test('`[prdt …]` printed to stderr: behavior without `exit 2`, hook text with it', () => {
     expect(denyOf(close('T-1703'))).toContain(`it edits hook (${hash['T-1703']}), behavior only`)
-    expect(denyOf(close('T-1704'))).toContain('it edits hook text (prdt-f.sh: printf \'[prdt x] skipped: %s\\n\' "$f" >&2)')
+    expect(denyOf(close('T-1704'))).toContain('it edits hook text (prdt-f.sh: [prdt x] skipped: %s\\n)')
   }, T)
 
-  test('a quoted span of six words is text; five words is behavior', () => {
+  test('a quoted literal of any length is text: six words and five words alike (QA d-v117-t1670-qa1)', () => {
     expect(denyOf(close('T-1705'))).toContain('it edits hook text (prdt-g.sh: the marker file is skipped alone now)')
-    expect(denyOf(close('T-1706'))).toContain('it edits hook (')
-    expect(close('T-1706', { evidence: BEH })).toBe('')
+    expect(denyOf(close('T-1706', { evidence: BEH }))).toContain('it edits hook text (prdt-h.sh: the marker file skipped now)')
   }, T)
 
   test('comment and docstring edits are behavior; a removed model-text line is text', () => {
     expect(close('T-1707', { evidence: BEH })).toBe('')
-    expect(denyOf(close('T-1708', { evidence: BEH }))).toContain('it edits hook text (prdt-r.sh: echo "[prdt z] q")')
+    expect(denyOf(close('T-1708', { evidence: BEH }))).toContain('it edits hook text (prdt-r.sh: [prdt z] q)')
   }, T)
 
   test('text moved between two hook files of one commit moves nothing: behavior', () => {
@@ -547,9 +550,36 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     expect(cli(['tickets', 'fmt', 'T-1701', '--check']).out).toBe('T-1701: ok\n')
   }, T)
 
-  test('a commit shaped like 1fa0078e (comments, a stderr-only `[prdt …]` printf, jq logic) is behavior', () => {
-    expect(denyOf(close('T-1710'))).toContain(`it edits hook (${hash['T-1710']}), behavior only`)
-    expect(close('T-1710', { evidence: BEH })).toBe('')
+  test('a commit shaped like 1fa0078e: its changed jq heredoc is text; the same commit minus the heredoc is behavior', () => {
+    // the jq program is a heredoc body: counted whatever it feeds (the rule leans to text; a wrong "text" costs a replay)
+    expect(denyOf(close('T-1710', { evidence: BEH }))).toContain("it edits hook text (prdt-dispatch-gate.sh: $(cat <<'JQ' .files | map({p:")
+    // comments, an empty assignment, a stderr-only `[prdt …]` printf (no `exit 2`) and shell logic: behavior
+    expect(denyOf(close('T-1712'))).toContain(`it edits hook (${hash['T-1712']}), behavior only`)
+    expect(close('T-1712', { evidence: BEH })).toBe('')
+  }, T)
+
+  // QA d-v117-t1670-qa1's shapes that read as behavior on 071cd207 — each must read as hook text
+  const QA_CASES: [string, string, string, string][] = [
+    ['a2', 'a short deny reason', 'jq -n \'{hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:"path blocked"}}\'\n',
+      'jq -n \'{hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:"path refused"}}\'\n'],
+    ['a3', 'a short additionalContext', 'printf \'{"additionalContext":"%s"}\' "check first"\n', 'printf \'{"additionalContext":"%s"}\' "check twice"\n'],
+    ['b1', 'a REASON= variable passed on', 'REASON="blocked by gate"\njq -n --arg r "$REASON" \'{permissionDecisionReason:$r}\'\n',
+      'REASON="refused by gate"\njq -n --arg r "$REASON" \'{permissionDecisionReason:$r}\'\n'],
+    ['b2', 'a MSG= variable printed', 'MSG="skip"\necho "$MSG"\n', 'MSG="stop"\necho "$MSG"\n'],
+    ['c2', 'a message built across lines', 'MSG="first part,\n then the second"\necho "$MSG"\n',
+      'MSG="first part,\n then the third"\necho "$MSG"\n'],
+    ['d1', 'a heredoc into additionalContext', 'CTX="$(cat <<EOF\nread the ticket\nEOF\n)"\njq -n --arg c "$CTX" \'{additionalContext:$c}\'\n',
+      'CTX="$(cat <<EOF\nread the PRD\nEOF\n)"\njq -n --arg c "$CTX" \'{additionalContext:$c}\'\n'],
+    ['d2', 'a heredoc to stdout', "cat <<'EOF'\n[x] old rule\nEOF\n", "cat <<'EOF'\n[x] new rule\nEOF\n"],
+    ['e1', 'a short printf to SessionStart stdout', "printf 'mode: fast\\n'\n", "printf 'mode: slow\\n'\n"],
+    ['f1', 'a Korean string', 'echo "티켓을 먼저 읽기"\n', 'echo "PRD를 먼저 읽기"\n'],
+    ['g1', 'stderr with `exit "$rc"`', 'echo "gate refused" >&2\nexit "$rc"\n', 'echo "gate denied" >&2\nexit "$rc"\n'],
+    ['g2', 'stderr with `exit $rc`', 'rc=2\necho "bad input" >&2\nexit $rc\n', 'rc=2\necho "wrong input" >&2\nexit $rc\n'],
+  ]
+  test.each(QA_CASES)('QA %s (%s) is hook text', (id, _what, _before, after) => {
+    const tid = `T-17${id.charCodeAt(0) - 87}${id[1]}`   // a2 → T-17102 … g2 → T-17162
+    expect(denyOf(close(tid, { evidence: BEH }))).toContain(`it edits hook text (prdt-qa-${id}.sh: `)
+    void after
   }, T)
 
   test('uncommitted work: HEAD vs the work tree by the same rule (E1 notice)', () => {

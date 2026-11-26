@@ -135,7 +135,7 @@ tids = ['T-901', 'T-902', 'T-903', 'T-904']
 r = c.effect_scopes(Path(${JSON.stringify(root)}), tids)
 print(json.dumps({'r': {t: [r[t][0], r[t][2]] for t in tids}, 'parses': len(calls), 'shows': len(shows)}))
 `
-    const cache = path.join(sb, 'home', '.prdt', 'run', 'effect-tags-v1.json')
+    const cache = path.join(sb, 'home', '.prdt', 'run', 'effect-tags-v2.json')   // T-1670: rule 2 (hook text units)
     const cold = py(harness, root)
     expect(cold.r['T-901'][0]).toEqual(['hook text'])
     expect(cold.r['T-902'][0]).toEqual(['hook text'])
@@ -143,7 +143,7 @@ print(json.dumps({'r': {t: [r[t][0], r[t][2]] for t in tids}, 'parses': len(call
     expect(cold.parses).toBeGreaterThan(0)
     expect(fs.existsSync(cache)).toBe(true)
     const doc = JSON.parse(fs.readFileSync(cache, 'utf-8'))
-    expect(doc.rule).toBe(1)
+    expect(doc.rule).toBe(2)
     const warm = py(harness, root)
     expect(warm.r).toEqual(cold.r)
     expect(warm.parses).toBe(0)
