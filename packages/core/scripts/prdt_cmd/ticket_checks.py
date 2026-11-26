@@ -154,7 +154,7 @@ def cross_product_ticket_warnings(root, rows):
     """T-1588 (diagnosis v1.17 §3.3 C4) — a project of two or more products only: a ticket
     in another product's folder, named by id. (1) A per-product id `T-<PREFIX>-<n>` (T-1298)
     whose prefix `.prdt/config.json ticket_prefixes` records for a product other than the
-    folder's. (2) An OPEN ticket whose `also:` names another product — a shared ticket
+    folder's. (2) A ticket whose `prd_item:` names another product (T-1658). (3) An OPEN ticket whose `also:` names another product — a shared ticket
     lives in the shipping product's folder (T-1104), so it is listed for the PO to judge,
     with the folder a ticket of that product alone moves to. The shared backlog
     (`docs/_shared/tickets/`) has no product and is skipped. Over the scan_tickets rows."""
@@ -179,6 +179,17 @@ def cross_product_ticket_warnings(root, rows):
         if named and named != folder:
             out.append(f"ticket {safe_label(tid)} sits in {safe_label(where)} — its id names {safe_label(named)}")
             continue
+        # T-1658: `prd_item: <product>/v<N>#<key>` (a bare `v<N>#<key>` = the home product) names
+        # the product the ticket serves — flagged with no id prefix and no `also:`, open or closed.
+        # An unknown line is E4's form error, not this check's.
+        raw = parse_frontmatter(Path(root) / rel)[0].get("prd_item")
+        pm = PRD_ITEM_RE.match(raw.strip()) if isinstance(raw, str) else None
+        if pm:
+            item_prod = split_line_id(pm.group(1))[0] or home
+            if item_prod in [home] + added and item_prod != folder:
+                out.append(f"ticket {safe_label(tid)} sits in {safe_label(where)} — prd_item: "
+                           f"{safe_label(raw.strip())} names {safe_label(item_prod)}")
+                continue
         others = [a for a in (r.get("also") or []) if a != folder]
         if r.get("status") == "open" and others:
             o = others[0]
