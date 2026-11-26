@@ -1430,7 +1430,8 @@ def _lane_fill(lane, ids, tickets, in_flight, pos):
         return d not in tickets or tickets[d][0]["status"] in ("done", "dropped") or is_jatturi_record(tickets[d][0])
     # T-1158 = B: `ready` = R3's 다음 criteria, shown even while the lane has work running.
     # `next` stays the dispatch-gate-facing value (T-1147): only when nothing is running.
-    ready = [t for t in ids if tickets[t][0]["status"] == "open"
+    # T-1657: `ready` is over this version's tickets, like the counts — a ticket carried to the next version is no `next` here.
+    ready = [t for t in here if tickets[t][0]["status"] == "open"
              and tickets[t][0]["type"] != "decision" and tickets[t][0]["assignee"] != "user"
              and t not in in_flight and not work_ticket_waits_on_options(tickets[t][0]["type"], tickets[t][1]) and all(satisfied(d) for d in tickets[t][0]["deps"])]
     lane["ready"] = sorted(ready, key=lambda t: (pos.get(t, math.inf), _ticket_num_key(t)))

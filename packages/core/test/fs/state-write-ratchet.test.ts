@@ -180,7 +180,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-secret-guard.sh': 3, // T-1109: +1 = embedded Perl `length($n) > length($b)` in is_store_path — a comparison the SH_REDIR scan reads as a redirect, no write
   'core/scripts/hooks/prdt-session-start.sh': 4,
   'core/scripts/hooks/prdt-user-prompt.sh': 6, // T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
-  'core/scripts/hooks/prdt-worktree-guard.sh': 1,
+  'core/scripts/hooks/prdt-worktree-guard.sh': 4, // T-1634: +3 = the close watch's lock file and snapshot (tmp + os.replace) under $PRDT_HOME/run/close-watch/ (home, never .prdt/), and its revert of a ticket's `status:` line (docs/**/tickets/**, never .prdt/; a symlinked ticket is skipped)
   'core/scripts/statusline-prdt.sh': 2, // T-1283: -2 = `<…>` in python docstring prose (the T-1252 comment never counted once tails are skipped)
   'core/src/git-workflow/meta-backup.ts': 2,
   // TypeScript — core src / GUI electron / the generator's direct dev mode; targets not yet audited for .prdt/ (T-848 follow-up)
