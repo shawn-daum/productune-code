@@ -79,6 +79,24 @@ describe('doctor: a ticket in another product\'s folder (T-1588, C4)', () => {
     ])
   })
 
+  test('prd_item naming another product, no id prefix and no also: (T-1658)', () => {
+    const root = project('prditem', 'product')
+    const pm = 'docs/ntf-pm/tickets'
+    const ar = 'docs/ntf-archive/tickets'
+    ticket(root, `${pm}/v2.7/T-203.md`, 'status: open\nassignee: developer\nprd_item: ntf-archive/v1.7#list')   // wrong folder
+    ticket(root, `${pm}/v2.7/T-204.md`, 'status: done\nassignee: developer\nprd_item: ntf-archive/v1.7#list')   // closed too
+    ticket(root, `${pm}/v2.7/T-205.md`, 'status: open\nassignee: developer\nprd_item: v2.7#list')                // home product, no line
+    ticket(root, `${pm}/v2.7/T-206.md`, 'status: open\nassignee: developer\nprd_item: ntf-pm/v2.7#list')         // names own folder
+    ticket(root, `${ar}/v1.7/T-207.md`, 'status: open\nassignee: developer\nprd_item: v2.7#list')                // home item in archive folder
+    ticket(root, `${ar}/v1.7/T-208.md`, 'status: open\nassignee: developer\nprd_item: ntf-archive/v1.7#list')    // right folder
+    ticket(root, `${pm}/v2.7/T-209.md`, 'status: open\nassignee: developer\nprd_item: nowhere/v1.0#list')        // unknown line: E4's form error, not here
+    expect(warnings(root)).toEqual([
+      'ticket T-207 sits in docs/ntf-archive/tickets/v1.7/ — prd_item: v2.7#list names ntf-pm',
+      'ticket T-203 sits in docs/ntf-pm/tickets/v2.7/ — prd_item: ntf-archive/v1.7#list names ntf-archive',
+      'ticket T-204 sits in docs/ntf-pm/tickets/v2.7/ — prd_item: ntf-archive/v1.7#list names ntf-archive',
+    ])
+  })
+
   test('legacy layout with an added product line: same check over docs/tickets/<line>/', () => {
     const root = project('legacy', 'legacy')
     ticket(root, 'docs/tickets/v2.7/T-RCH-030.md', 'status: open\nassignee: developer')
