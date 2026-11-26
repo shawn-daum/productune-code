@@ -7,7 +7,7 @@
  * docs/productune/artifacts/v1.17/update-nudge-c.html table ④).
  *
  * Cache shape (the contract T-1615 · T-1616 read — also documented above
- * `UPDATE_STATE_SHAPE` in prdt_cli.py):
+ * `UPDATE_STATE_SHAPE` in prdt_cmd/update_check.py):
  *   last_check        "YYYY-MM-DD" local day the last check reached a verdict (day spent)
  *   last_check_basis  "local"
  *   last_result       "ok" | "norepo" | "failed"

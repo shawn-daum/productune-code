@@ -326,10 +326,23 @@ DRAFT_MANY_NOTICE = (
     "[prdt draft shape] %d decisions asked at once (lines %s). Ask only the one screen-changing decision; "
     "wording-only ones \u2192 one table (item \u00b7 recommended wording); the rest stay in the decision ticket, unasked."
 )
-# %d = group count; %s = where the body sits ("the draft" or a ticket id).
-DRAFT_GROUPS_NOTICE = (
-    "[prdt draft shape] body to confirm: %d groups with no per-group numbers (%s). "
-    "Put it under the `type: decision` ticket's `### 본문`, each group `**1. heading**`, its lines `1-1.` `1-2.`"
+# T-1431 dev4: the two body-to-confirm lines (body_findings), draft and Stop alike, each only on a hit.
+# First %s = BODY_MOMENT[draft]: the tag names the act it lands on (the draft, or the reply already sent).
+# Wording: T-1431 inject-edit (Designer, 2026-11-26).
+BODY_MOMENT = {True: "draft", False: "sent reply"}
+# %s = moment; %s = "T-002's"; %d = group count.
+BODY_GROUPS_NOTICE = (
+    "[prdt %s] body to confirm under %s `### 본문`: %d groups unnumbered. "
+    "Number them there: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
+)
+# T-1431 dev4 (QA qa4 c3_0 · c3_2, qa5 c3_0 · c3_1 · c3_2): a body to confirm that is not under any
+# cited open decision's `### 본문` — the ticket holds a file link, a pointer sentence or options only,
+# or no decision is cited at all. Printed only on a hit, on the draft (DRAFT_TAIL) and at Stop
+# (SENT_TAIL); the per-group-number line above also runs at Stop once the body is placed.
+# %s = moment; %s = "T-002's" or "a new `type: decision` ticket's".
+BODY_PLACE_NOTICE = (
+    "[prdt %s] body to confirm is not under %s `### 본문`. "
+    "Write it there, not a link: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
 )
 DECISIONS_FIND_TIMEOUT_S = 3
 # T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
@@ -1446,7 +1459,7 @@ def judged_findings(root, lines, reply, tickets, paths, turn_start):
 # T-1431: a body to confirm — group heads (a markdown heading or a bold-line head) each
 # followed by content, read inside fences and blockquotes too (a body is often shown fenced).
 CONFIRM_BODY_RE = re.compile(
-    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행)"
+    r"(?:승인|컨펌|확인|검토|확정)\s*(?:해\s*)?주|괜찮(?:으시면|으면|은지|을까)|이대로[^.?!\n]{0,30}(?:될까|할까|갈까|진행[^.!\n]{0,15}\?)"
     r"|\b(?:please\s+(?:confirm|approve|review)|approve\s+(?:this|the))\b", re.I)
 BODY_SECTION_RE = re.compile(r"^###[ \t]+본문[ \t]*$(.*?)(?=^#{1,3}[ \t]|\Z)", re.M | re.S)
 
@@ -1462,23 +1475,48 @@ def body_lines(text_lines):
     return out
 
 
+def _numbered_head(rows, k):
+    """T-1431 dev4 (qa3 tobe_c3_2): an unindented `1.` line whose next non-blank line is an
+    indented list line heads a group (`1.` · `2.` over inner `1. 2. 3.`)."""
+    raw = rows[k][1]
+    if not re.match(r"^\d{1,3}[.)]\s+\S", raw):
+        return False
+    nxt = next((r for _j, r, _t in rows[k + 1:] if r.strip()), "")
+    return bool(nxt[:1].isspace() and (LIST_ITEM_RE.match(nxt) or NUMBERED_LINE_RE.match(nxt)))
+
+
 def body_groups(text_lines):
     """Number of group heads followed by at least one list line (`-` · `1.` · `1-1`)
-    before the next head — a heading over prose is a reply section, not a body group."""
+    before the next head — a heading over prose is a reply section, not a body group.
+    A head: a markdown heading, a bold line, or an unindented `1.` over indented list lines."""
     rows = body_lines(text_lines)
     n, open_head, filled = 0, False, False
-    for _i, raw, _t in rows:
-        if HEADING_RE.match(raw):
+    for k, (_i, raw, _t) in enumerate(rows):
+        if HEADING_RE.match(raw) or _numbered_head(rows, k):
             n += 1 if open_head and filled else 0
             open_head, filled = True, False
-        elif LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw):
+        elif (LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw)) and not ATTR_LINE_RE.match(raw):
             filled = filled or open_head
     return n + (1 if open_head and filled else 0)
 
 
+# T-1431 dev4 (qa4 c3_2): 「1-1 그대로 확정 / 1-2 수정 후 확정」 option lines ask to confirm the body too.
+BODY_CONFIRM_OPTION_RE = re.compile(r"(?:그대로|이대로|수정\s*(?:한\s*)?(?:후|뒤)|고쳐서)\s*(?:확정|승인)")
+MD_FILE_RE = re.compile(r"[\w.-]+\.md\b")
+# a line about the body, not of it (qa4 c3_0: `### 본문` held a RELEASES.md link, 근거, 주의)
+META_LINE_RE = re.compile(r"^\s*(?:(?:[-*+\u2022]|\d{1,3}[.)])\s+)?(?:\*\*)?(?:근거|주의(?:할\s*점)?|출처|위치|파일|링크|본문|날짜|참고|비고"
+                          r"|note|source|file|link)(?:\*\*)?\s*[:：]", re.I)
+# T-1431 dev5 (qa6 ii-a · ii-b · asis c2_1 t2): a bullet line `- <one word>: <value>` is an attribute
+# of the body or of an option (기준: · 상태: · 결과: · 장점: …), not a body line. By shape, no label list;
+# a numbered line (`1.` · `1-1.`) is never one, so a numbered body keeps such lines.
+ATTR_LINE_RE = re.compile(r"^\s*(?:[-*+\u2022]\s+)?(?:\*\*)?[^\W\d_][^\s:：*`|/()\[\]]{0,11}(?:\*\*)?\s*[:：](?!/)")
+PROBLEM_SECTION_RE = re.compile(r"^##[ \t]+problem[ \t]*$(.*?)(?=^##[ \t]|\Z)", re.M | re.S)
+TITLE_RE = re.compile(r"^title:[ \t]*(.*)$", re.M)
+
+
 def confirm_body_asked(lines):
     for _i, _raw, ln in visible_lines(lines):
-        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln):
+        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln):
             return True
     return False
 
@@ -1494,31 +1532,82 @@ def ticket_body_section(path):
     return m.group(1) if m and m.group(1).strip() else None
 
 
+def ticket_subject(path):
+    """T-1431 dev5: a ticket's title + `## problem` section — what the decision is about."""
+    try:
+        if not path or not stat.S_ISREG(os.stat(path).st_mode):
+            return ""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(K2_TICKET_READ_MAX)
+    except OSError:
+        return ""
+    return " ".join(m.group(1) for r in (TITLE_RE, PROBLEM_SECTION_RE) for m in [r.search(text)] if m)
+
+
+def body_file_named(reply, open_dec, paths):
+    """T-1431 dev5 (qa6 i-a · i-b): the reply names a `.md` file that a cited open decision is about
+    (in its title or `## problem`) — the body sits in that file. Any other `.md` (a rationale path,
+    PRD.md as the basis) is a citation, not the body."""
+    names = set(MD_FILE_RE.findall(reply))
+    return bool(names) and any(n in ticket_subject(paths.get(k)) for k in open_dec for n in names)
+
+
+def body_list_lines(text_lines):
+    """Lines of a body as shown (fences unwrapped): list or numbered lines that are not an
+    option, a table row, a pick (option letter · recommendation · question form) or a line
+    citing a ticket id (a decision named, not body text)."""
+    out = 0
+    for _i, raw, ln in body_lines(text_lines):
+        if not (LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw)):
+            continue
+        if OPTION_LINE_RE.match(raw) or TABLE_ROW_RE.match(raw) or _decision_marked(ln) \
+                or BODY_CONFIRM_OPTION_RE.search(ln) or TICKET_ID_RE.search(raw) \
+                or META_LINE_RE.match(raw) or ATTR_LINE_RE.match(raw) or "](" in raw or MD_FILE_RE.search(raw):
+            continue
+        out += 1
+    return out
+
+
+def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False):
+    """T-1431: [(key, reason)] for a body to confirm (draft and Stop alike), each only on a hit:
+    `body:place` — the reply asks to confirm a body and no cited open decision holds it under
+    `### 본문` (2+ list lines): a decision is cited (its section a link, a pointer, absent), or none
+    is and the reply shows a 2+-group body; `body:groups` — the body sits in the ticket but its 2+
+    groups carry no per-group numbers. The numbered no-ticket body is the question check's."""
+    if "question" in found_keys or not confirm_body_asked(lines):
+        return []
+    cited = list(dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(reply)))
+    if any(k in unknown for k in cited):
+        return []   # fails open: an unreadable cited ticket covers
+    open_dec = [k for k in cited if (tickets.get(k) or (None, None))[:2] == ("decision", "open")]
+    secs = {k: ticket_body_section(paths.get(k)) for k in open_dec}
+    placed = [(k, secs[k].split("\n")) for k in open_dec if secs[k] and body_list_lines(secs[k].split("\n")) >= 2]
+    if placed:
+        if any(numbered_shape(body_lines(b)) for _k, b in placed):
+            return []
+        for k, b in placed:
+            g = body_groups(b)
+            if g >= 2:
+                return [("body:groups", BODY_GROUPS_NOTICE % (BODY_MOMENT[draft], k + "'s", g))]
+        return []
+    if not open_dec and any(GL_RE.search(t) for _i, _r, t in body_lines(lines)):
+        return []   # per-group numbers already, no decision cited: the question check's (T-1495)
+    shown = body_list_lines(lines) >= 2 or body_file_named(reply, open_dec, paths)
+    if open_dec and (shown or any(secs.values())):
+        return [("body:place", BODY_PLACE_NOTICE % (BODY_MOMENT[draft], open_dec[0] + "'s"))]
+    if not open_dec and body_groups(lines) >= 2:
+        return [("body:place", BODY_PLACE_NOTICE % (BODY_MOMENT[draft], "a new `type: decision` ticket's"))]
+    return []
+
+
 def draft_notices(lines, reply, tickets, paths, found_keys):
-    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape and
-    the per-group-number rule, each only on a hit."""
+    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape, only on a hit.
+    The body-to-confirm lines moved to body_findings (T-1431 dev4: draft and Stop)."""
     out = []
     if not any(k.startswith("batch") for k in found_keys):
         units = decision_units(lines)
         if len(units) >= DRAFT_MANY_MIN and any(ASK_SENTENCE_RE.search(ln) for _i, _r, ln in visible_lines(lines)):
             out.append(("draft:many", DRAFT_MANY_NOTICE % (len(units), _shown_lines(units))))
-    if "question" in found_keys or not confirm_body_asked(lines):
-        return out
-    # the body as shown in the draft, then each cited open decision's `### 본문`
-    bodies = [("the draft", lines)]
-    for k in dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(reply)):
-        t = tickets.get(k)
-        if t and t[0] == "decision" and t[1] == "open":
-            sec = ticket_body_section(paths.get(k))
-            if sec:
-                bodies.append((k, sec.split("\n")))
-    if any(numbered_shape(body_lines(b)) for _w, b in bodies):
-        return out
-    for where, b in bodies:
-        g = body_groups(b)
-        if g >= 2:
-            out.append(("draft:groups", DRAFT_GROUPS_NOTICE % (g, where)))
-            break
     return out
 
 
@@ -1538,6 +1627,7 @@ def findings(root, reply, turn_start, draft=False):
         out.append(("question", question))
     if draft:
         out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
+    out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # prdt — worktree guard (T-779) + track-record guard (T-834). Registered (hook-manifest.json) on PreToolUse,
-# matcher `Edit|Write|MultiEdit|NotebookEdit|Bash`; exercised directly by
-# test/scripts/worktree-guard-hook.test.ts spawning it.
+# matcher `Edit|Write|MultiEdit|NotebookEdit|Bash`, and on PostToolUse, matcher `Bash` (the CLOSE WATCH,
+# T-1634); exercised directly by test/scripts/worktree-guard-hook.test.ts · effect-check.test.ts spawning it.
 #
 # WHY (2026-09-28, T-601): a developer dispatched with `[ctx].worktree` =
 # tracks/T-601 wrote code/packages/core/scripts/prdt (+112) and install.sh (+6)
@@ -199,8 +199,33 @@
 #   created before the frame landing (2026-09-24) is skipped; a ticket already `done` is not a close.
 #   Fails OPEN with a `[prdt effect check] … not checked` additionalContext line when the CLI, git or the
 #   ticket cannot be read: a wrong refusal would block the PO from closing ordinary work. No CLI at all →
-#   silent. A Bash write of a ticket is an accepted gap (`fmt --check` · doctor name it later).
+#   silent. T-1634: the gate also refuses a close whose `outcome` is empty (the `fmt --check` rule, judged
+#   by the same CLI call). A Bash write is judged by the CLOSE WATCH below, not here.
 #   Helpers sit ABOVE `if tool != "Bash":` — that branch exits before later definitions run.
+#
+# CLOSE WATCH (T-1634): EVERY session, PostToolUse · matcher `Bash` (its own manifest entry). A Bash call can
+#   write a ticket by any route (sed -i, python, a heredoc, mv/cp over the file, a CLI); parsing the command
+#   cannot see python's or sed's intent, so the watch judges the FILES, not the command: after the call, each
+#   ticket file (`docs/**/tickets/**/<ID>.md` of the project) whose ctime is newer than the last snapshot is
+#   read; one whose status is now `done` and was not (snapshot by path, else by id — a move keeps its status)
+#   goes through the same `prdt tickets effect-check --gate` as an Edit close. A deny → the file is re-read and
+#   only its `status:` line is put back to its last-known value (a `closed:` line the same call added goes too;
+#   a line another session appended meanwhile stays) and the call is answered with `decision: block` carrying
+#   the Edit path's refusal text. Never judged (a git operation, not a hand close): a file the snapshot never
+#   knew (neither path nor id — a merge or checkout bringing it in, recorded only) and, when the Bash command
+#   runs git or `prdt meta` (a coarse word check: it only narrows the exemption), a file whose bytes equal its
+#   blob in HEAD or the index of the repo holding it (meta repo, else the repo around docs/) — a hand re-close
+#   back to the committed bytes runs no git and is judged (QA d-v117-t1634-qa2). Symlinked docs/ and version
+#   dirs are followed (find -L; os.walk followlinks, each real dir once, so a loop ends). No CLI → the
+#   snapshot is still written, a close goes unjudged with one notice per session. Last-known = the watch's own
+#   snapshot ($PRDT_HOME/run/close-watch/<root with / → %>.json, {status: {path: status}, closed: [paths with a
+#   `closed:` line]}; its mtime = the start of the scan that wrote it). Not git or index.db: docs/ is in no git work tree the hook can diff live (meta.git commits
+#   at stage boundaries) and index.db changes only on `prdt index`, so both lag Edit closes and would re-judge
+#   or miss them. Fork-0 cost per Bash call: a bash walk to the project root + one `find -cnewer` (~13 ms on
+#   1.8k tickets); python only when a ticket changed. Accepted gaps: the very first Bash call of a project on
+#   a machine (no snapshot yet → it becomes the baseline, nothing judged); a new ticket file written already
+#   done; a hand close staged or committed in the same Bash call (it then equals the index / HEAD); a Bash write outside the session's
+#   project root (CLAUDE_PROJECT_DIR / the hook's cwd); a file whose ctime was forced back.
 #
 # SHIPPED FOLDER (T-1566, deploy design §3.1 · I5): EVERY session. A version folder
 #   `docs/[<product>/]tickets/<v>/` is shipped when that product's DEPLOY.md `deployed.version` (written only
@@ -218,12 +243,39 @@ LC_ALL=C
 IFS= read -r -d '' EV 2>/dev/null
 [ -n "$EV" ] || exit 0
 
+# T-1634 CLOSE WATCH: a PostToolUse event never takes the PreToolUse routing below. The project root is the
+# OUTERMOST dir holding .prdt/po-state.json above CLAUDE_PROJECT_DIR (else the hook's cwd) — the python
+# find_root rule, walked in bash (no fork). No snapshot yet → python builds the baseline; a snapshot no ticket
+# file is newer than (ctime, so a rename or `cp -p` over a ticket counts) → nothing to judge. The event rides
+# fd 3, not the environment: a PostToolUse payload carries the whole Bash output.
+CW_SNAP=""
+case "$EV" in
+  *'"hook_event_name":"PostToolUse"'*|*'"hook_event_name": "PostToolUse"'*)
+    cw_root=""
+    for cw_d in "$CLAUDE_PROJECT_DIR" "$PWD"; do
+      case "$cw_d" in /*) ;; *) continue ;; esac
+      while [ -n "$cw_d" ] && [ "$cw_d" != / ]; do
+        [ -f "$cw_d/.prdt/po-state.json" ] && cw_root=$cw_d
+        cw_d=${cw_d%/*}
+      done
+      [ -n "$cw_root" ] && break
+    done
+    [ -n "$cw_root" ] && [ -d "$cw_root/docs" ] || exit 0
+    CW_SNAP="${PRDT_HOME:-$HOME/.prdt}/run/close-watch/${cw_root//\//%}.json"
+    if [ -f "$CW_SNAP" ]; then
+      cw_hit=$(find -L "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
+      [ -n "$cw_hit" ] || exit 0
+    fi
+    ;;
+esac
+
 # fork-0 pre-filter: a worker persona's event always goes on; any other event
 # (main session, non-prdt subagent) only when its text could name the runtime
 # root (T-1173 rule 5) or a deploy command (T-1173 rule 3).
 # The deploy words (rule 3 judges Bash commands only) route a Bash event on; in a
 # Write/Edit body they are prose and stay in the pre-filter.
 route=0
+[ -n "$CW_SNAP" ] && route=1
 case "$EV" in
   *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*) route=1 ;;
   *'"agent_type":"prdt-designer"'*|*'"agent_type": "prdt-designer"'*) route=1 ;;
@@ -271,7 +323,12 @@ if [ "$route" = 0 ]; then
 fi
 command -v python3 >/dev/null 2>&1 || exit 0
 
-PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
+EVJ=$EV
+if [ -n "$CW_SNAP" ]; then
+  exec 3<<<"$EV"
+  EVJ=""
+fi
+PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
 import fnmatch, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
@@ -280,8 +337,13 @@ def out_open():
 
 WORKERS = ("prdt-developer", "prdt-qa", "prdt-designer")
 
+CW_SNAP = os.environ.get("PRDT_CW_SNAP", "")   # T-1634: set only for a PostToolUse event (the close watch)
 try:
-    ev = json.loads(os.environ.get("PRDT_EVENT_JSON", ""))
+    if CW_SNAP:
+        with os.fdopen(3, encoding="utf-8", errors="replace") as _f:
+            ev = json.loads(_f.read())
+    else:
+        ev = json.loads(os.environ.get("PRDT_EVENT_JSON", ""))
 except Exception:
     out_open()
 if not isinstance(ev, dict):
@@ -314,7 +376,7 @@ real_home = os.environ.get("HOME") or os.path.expanduser("~")
 tracks_abs = os.path.realpath(os.path.join(prdt_home, "run", "tracks"))
 prdt_home_abs = os.path.realpath(prdt_home)
 # Only the shared-checkout rule (T-779) needs a worktree; it covers dev/qa.
-guard_co = is_worker and atype in ("prdt-developer", "prdt-qa")
+guard_co = is_worker and atype in ("prdt-developer", "prdt-qa") and not CW_SNAP   # the close watch needs no worktree
 
 
 def ctx_worktree(prompt):
@@ -1122,6 +1184,25 @@ def effect_not_checked(tid, why):
     sys.exit(0)
 
 
+def effect_gate_call(cli, proot, rp, content):
+    """(result dict, None) from `prdt tickets effect-check --gate` on the ticket text AFTER the write, else
+    (None, why it did not run)."""
+    try:
+        env = dict(os.environ)
+        env["PRDT_META_BACKUP"] = "0"  # a gate lookup never triggers the meta backup tick
+        r = subprocess.run([cli, "tickets", "effect-check", "--gate"], cwd=proot, capture_output=True, text=True,
+                           timeout=30, env=env,
+                           input=json.dumps({"root": proot, "path": rp, "content": content, "worker": is_worker}))
+        res = json.loads(r.stdout)
+        if not isinstance(res, dict):
+            raise ValueError("not an object")
+        return res, None
+    except subprocess.TimeoutExpired:
+        return None, "the check timed out"
+    except Exception:
+        return None, "the check did not run"
+
+
 def effect_close_gate(target):
     """T-1440: a Write/Edit/MultiEdit that moves a ticket of THE project to `status: done` → the CLI judges the
     ticket AFTER the write (`prdt tickets effect-check --gate`); its deny is printed, its notice rides
@@ -1159,19 +1240,9 @@ def effect_close_gate(target):
         new_text = _apply_edits(old_text, tin.get("edits") if isinstance(tin.get("edits"), list) else [])
     if not isinstance(new_text, str) or _fm_status(new_text, cli) != "done" or _fm_status(old_text, cli) == "done":
         return
-    try:
-        env = dict(os.environ)
-        env["PRDT_META_BACKUP"] = "0"  # a gate lookup never triggers the meta backup tick
-        r = subprocess.run([cli, "tickets", "effect-check", "--gate"], cwd=proot, capture_output=True, text=True,
-                           timeout=30, env=env,
-                           input=json.dumps({"root": proot, "path": rp, "content": new_text, "worker": is_worker}))
-        res = json.loads(r.stdout)
-        if not isinstance(res, dict):
-            raise ValueError("not an object")
-    except subprocess.TimeoutExpired:
-        effect_not_checked(tid, "the check timed out")
-    except Exception:
-        effect_not_checked(tid, "the check did not run")
+    res, why = effect_gate_call(cli, proot, rp, new_text)
+    if res is None:
+        effect_not_checked(tid, why)
     if isinstance(res.get("deny"), str) and res["deny"]:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                  "permissionDecision": "deny",
@@ -1300,6 +1371,263 @@ def shipped_move_gate(srcs, dest, base, how):
         return
     deny_shipped(hit, how)
 
+
+# Appended to the close refusal on the same line; the refusal already names the ticket.
+CLOSE_WATCH_REVERTED = "The hook put `status: {old}` back in {rel}."
+CLOSE_WATCH_NOT_REVERTED = "The hook could not put `status: {old}` back in {rel} ({why}): set it yourself before closing again."
+
+
+def _fm_span(text):
+    """(start, end) of the frontmatter body (after the opening `---\\n`, before the closing `\\n---`), else None."""
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---", 3)
+    return (4, end) if end >= 0 else None
+
+
+def _fm_has_closed(text):
+    sp = _fm_span(text) if isinstance(text, str) else None
+    return bool(sp and re.search(r"^closed:", text[sp[0]:sp[1]], re.M))
+
+
+def _set_fm_status(text, value, drop_closed=False):
+    """`text` with its frontmatter `status:` line set to `value` (and its `closed:` line removed when
+    `drop_closed`), or None when there is no `status:` line."""
+    sp = _fm_span(text)
+    if not sp:
+        return None
+    fm, n = re.subn(r"^status:[^\n]*$", f"status: {value}", text[sp[0]:sp[1]], count=1, flags=re.M)
+    if not n:
+        return None
+    if drop_closed:
+        fm = re.sub(r"^closed:[^\n]*(\n|$)", "", fm, count=1, flags=re.M)
+        if fm.endswith("\n") and not text[sp[0]:sp[1]].endswith("\n"):
+            fm = fm[:-1]
+    return text[:sp[0]] + fm + text[sp[1]:]
+
+
+def _git_repos_holding(root, ap, cli):
+    """git argv prefixes of the repos that may hold `ap`: the meta repo (`.prdt/meta.git`, work tree = root) when
+    present and trusted, then the repo whose work tree contains the file (legacy layout: docs/ in the code repo).
+    Every run pins the hook / fsmonitor knobs and drops inherited GIT_* (the CLI's META_GIT_HARDEN rule)."""
+    harden = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    out = []
+    gd = os.path.join(root, ".prdt", "meta.git")
+    if os.path.isfile(os.path.join(gd, "HEAD")) and _frontmatter_parser(cli) is not None:
+        trust = getattr(_LANES[0], "meta_git_trust_problem", None)
+        try:
+            ok = trust is not None and trust(root) is None
+        except Exception:
+            ok = False
+        if ok:
+            out.append((["git", *harden, "--git-dir", gd, "--work-tree", root], root))
+    try:
+        r = subprocess.run(["git", *harden, "-C", os.path.dirname(ap), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=5, env=env)
+        top = r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        top = ""
+    if top and not (out and os.path.realpath(top) == os.path.realpath(root)):
+        out.append((["git", *harden, "-C", top], top))
+    return out, env
+
+
+def _matches_git(root, ap, data, cli):
+    """True when the file's bytes equal its blob in HEAD or the index of the repo holding it — a git operation
+    (merge · reset · checkout · restore) wrote it, not a hand edit. False on any doubt."""
+    try:
+        repos, env = _git_repos_holding(root, ap, cli)
+    except Exception:
+        return False
+    for argv, top in repos:
+        rel = os.path.relpath(ap, top)
+        if rel.startswith(".."):
+            continue
+        try:
+            r = subprocess.run([*argv, "cat-file", "--batch-check"], input=f"HEAD:{rel}\n:{rel}\n",
+                               capture_output=True, text=True, timeout=5, env=env)
+        except Exception:
+            continue
+        for line in r.stdout.splitlines():
+            oid = line.split(" ", 1)[0]
+            algo = {40: "sha1", 64: "sha256"}.get(len(oid))
+            if not algo or " blob " not in line:
+                continue
+            if hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest() == oid:
+                return True
+    return False
+
+
+def _revert_close(ap, back, drop_closed, cli):
+    """Put `status:` back on the file as it is NOW (re-read right before the write, so a line another session
+    appended meanwhile survives). (True, None) written · (True, None) already not done · (False, why)."""
+    try:
+        with open(ap, encoding="utf-8") as f:
+            cur = f.read()
+    except Exception as e:
+        return False, e.__class__.__name__
+    if _fm_status(cur, cli) != "done":
+        return True, None
+    reverted = _set_fm_status(cur, back, drop_closed)
+    if reverted is None:
+        return False, "no frontmatter `status:` line"
+    if reverted == cur:
+        return True, None
+    try:
+        with open(ap, "w", encoding="utf-8") as f:
+            f.write(reverted)
+    except Exception as e:
+        return False, e.__class__.__name__
+    return True, None
+
+
+# a Bash command that runs git (a word: `git`, `/usr/bin/git`, `"git"`) or `prdt meta` — only such a call may
+# have written a ticket back to its HEAD / index bytes. Coarse on purpose: a false match only restores the
+# exemption the watch had before; it never widens a block.
+_GIT_CMD_RE = re.compile(r"(?:^|[\s;&|(`'\"/])(?:git|prdt\s+meta)(?=$|[\s;&|)`'\"])")
+
+
+def close_watch():
+    """T-1634 (header: CLOSE WATCH): after a Bash call, every ticket file changed since the last snapshot that is
+    now `done` and was not goes through the Edit path's close gate; a deny puts `status:` back and blocks.
+    Not judged: a file new to the snapshot (rel and id), a file whose bytes equal its git HEAD / index blob (a
+    git operation wrote it), every close when no CLI resolves (one notice per session; the snapshot is still
+    written so the no-change path stays fork-free)."""
+    import fcntl, time
+    root = os.path.realpath(os.environ.get("PRDT_CW_ROOT", ""))
+    cli = prdt_cli_bin()
+    if not os.path.isdir(os.path.join(root, ".prdt")):
+        out_open()
+    try:
+        os.makedirs(os.path.dirname(CW_SNAP), exist_ok=True)
+        lock = open(CW_SNAP + ".lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)   # parallel Bash calls of one batch judge each change once
+    except Exception:
+        out_open()
+    prev, since, snap = None, None, {}
+    try:
+        since = os.stat(CW_SNAP).st_mtime
+        with open(CW_SNAP, encoding="utf-8") as f:
+            snap = json.load(f)
+        prev = snap.get("status")
+        if not isinstance(prev, dict):
+            prev = None
+    except Exception:
+        prev = None
+    if not isinstance(snap, dict):
+        snap = {}
+    known = dict(prev or {})
+    closed_l = snap.get("closed") if prev is not None else None
+    closed_known = isinstance(closed_l, list)   # an older snapshot without it: a `closed:` line is never dropped
+    closed = set(c for c in closed_l if isinstance(c, str)) if closed_known else set()
+    noticed = [x for x in snap.get("nocli_noticed", []) if isinstance(x, str)] if isinstance(
+        snap.get("nocli_noticed"), list) else []
+    sid = ev.get("session_id") if isinstance(ev.get("session_id"), str) else ""
+    by_id = {}
+    for rel, st in known.items():
+        by_id.setdefault(os.path.basename(rel)[:-3], (st, rel))
+    t0 = time.time()
+    denies, notices = [], []
+    docs = os.path.join(root, "docs")
+    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    git_cmd = _GIT_CMD_RE.search(cmd) is not None
+    seen = set()
+    for dirpath, dirs, files in os.walk(docs, followlinks=True):
+        try:
+            st = os.stat(dirpath)
+        except Exception:
+            dirs[:] = []
+            continue
+        if (st.st_dev, st.st_ino) in seen:   # a symlink loop or a second link to the same dir
+            dirs[:] = []
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        rdir = os.path.relpath(dirpath, root)
+        if "tickets" not in rdir.split(os.sep)[1:]:
+            continue
+        for fn in files:
+            if not _TICKET_FILE_RE.match(fn):
+                continue
+            ap = os.path.join(dirpath, fn)
+            rel = os.path.join(rdir, fn)
+            try:
+                if os.path.islink(ap):
+                    continue
+                if prev is not None and rel in known and os.lstat(ap).st_ctime <= since:
+                    continue
+                with open(ap, "rb") as f:
+                    data = f.read()
+                text = data.decode("utf-8")
+            except Exception:
+                continue
+            now = _fm_status(text, cli)
+            has_closed = _fm_has_closed(text)
+            tid = fn[:-3]
+            if prev is None or (rel not in known and tid not in by_id):
+                # baseline scan, or a file the snapshot never knew (a merge · checkout · new ticket): recorded only
+                known[rel] = now
+                (closed.add if has_closed else closed.discard)(rel)
+                continue
+            if rel in known:
+                old, old_rel = known[rel], rel
+            else:
+                old, old_rel = by_id[tid]
+            old_closed = old_rel in closed
+            known[rel] = now
+            (closed.add if has_closed else closed.discard)(rel)
+            if now != "done" or old == "done":
+                continue
+            if not cli:
+                if sid not in noticed:
+                    notices.append(EFFECT_NOT_CHECKED.format(tid=tid, why="no prdt CLI was found"))
+                    noticed = (noticed + [sid])[-20:]
+                continue
+            if git_cmd and _matches_git(root, ap, data, cli):
+                continue
+            res, why = effect_gate_call(cli, root, ap, text)
+            if res is None:
+                notices.append(EFFECT_NOT_CHECKED.format(tid=tid, why=why))
+                continue
+            if isinstance(res.get("notice"), str) and res["notice"]:
+                notices.append(res["notice"])
+            if not (isinstance(res.get("deny"), str) and res["deny"]):
+                continue
+            back = old if isinstance(old, str) and old else "open"
+            drop = closed_known and not old_closed and has_closed
+            ok, fail = _revert_close(ap, back, drop, cli)
+            if ok:
+                known[rel] = back
+                if drop:
+                    closed.discard(rel)
+            tail = (CLOSE_WATCH_REVERTED if ok else CLOSE_WATCH_NOT_REVERTED).format(
+                tid=tid, old=back, rel=rel, why=fail)
+            denies.append(res["deny"] + " " + tail)
+    try:
+        tmp = f"{CW_SNAP}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"root": root, "status": known, "closed": sorted(closed), "nocli_noticed": noticed},
+                      f, ensure_ascii=False)
+        os.utime(tmp, (t0, t0))   # a write during this scan stays newer than the snapshot
+        os.replace(tmp, CW_SNAP)
+    except Exception:
+        pass
+    if denies:
+        o = {"decision": "block", "reason": "\n".join(denies)}
+        if notices:
+            o["hookSpecificOutput"] = {"hookEventName": "PostToolUse", "additionalContext": "\n".join(notices)}
+        print(json.dumps(o, ensure_ascii=False))
+    elif notices:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                 "additionalContext": "\n".join(notices)}}, ensure_ascii=False))
+    sys.exit(0)
+
+
+if CW_SNAP:
+    if tool == "Bash":
+        close_watch()
+    out_open()
 
 if tool != "Bash":
     target = tin.get("notebook_path") if tool == "NotebookEdit" else tin.get("file_path")

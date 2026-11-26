@@ -12,7 +12,7 @@
 # into the session transcript. contracts.md §Secrets bars any credential
 # VALUE, in any environment, `.env.local` included — the actual gap was that
 # there was no VALUE-FREE way to check "is the key set" until T-677 S1 landed
-# `prdt env check <.env.dev|.env.local|.env> [KEY]` (packages/core/scripts/prdt `cmd_env`, exit
+# `prdt env check <.env.dev|.env.local|.env> [KEY]` (packages/core/scripts/prdt_cmd/env_store.py `cmd_env`, exit
 # 0/1/2/3, never a character of the value). This hook is the enforcement half:
 # deny the print, name the probe.
 #
