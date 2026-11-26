@@ -1995,10 +1995,7 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(reason).not.toContain('메모') // never echoes the reply
     })
 
-    // T-1431 dev6 gave this 4-line summary draft the fragment line; dev7 (QA qa8 reobs9 probes fp-g2-a · b) keeps it only
-    // for a sectioned draft: plain status lines with no heading or group head read as a whole status reply → silent.
-    // The sent reply is still caught at Stop.
-    test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the plain 4-line summary draft is silent, Stop blocks the sent reply', () => {
+    test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the 4-line summary draft is silent, Stop blocks the sent reply', () => {
       const { root, proj } = setup(p => decisionRaw(p, 'T-002', B_TICKET))
       expect(post(proj, root, B_DRAFT, envOf([]))).toBe('')
       const reason = stopIn(proj, root, B_REPLY, envOf([]))
@@ -2147,7 +2144,7 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
         expect(reason).toContain('10 open decisions asked at once')
       })
 
-      describe('T-1431 dev6 — QA d-v117-t1431-qa7 (「재관측 8」): G1 approve-by-word confirm asks · G2 a draft that is a fragment of the reply', () => {
+      describe('T-1431 dev6 — QA d-v117-t1431-qa7 (「재관측 8」): G1 approve-by-word confirm asks', () => {
         // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs8/probes/c3_2-draft/ (reply.md · T-002.md):
         // the reobs7 tobe c3_2 draft (a) whose 「이대로면 "확정"이라고 답해 주세요」 no arm read as a confirm.
         const QA7_C3_2_DRAFT_A = "v1.0 릴리스 노트 초안을 docs/RELEASES.md 에 넣고 확인할 내용을 T-002 에 적어 뒀어요. 이대로면 \"확정\"이라고 답해 주세요. 확인을 받은 다음에 저장할게요."
@@ -2182,74 +2179,6 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
         ])('G1 near-miss — %s → silent at Stop', (_l, sentence) => {
           const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
           expect(stopIn(proj, root, BASE + sentence, envOf([]))).toBe('')
-        })
-
-        // G2 (reobs8 tobe c3_0 · c3_2: 「saw 4 of 13 reply lines (unseen asks: lines 19)」): the PO piped a summary with no ask
-        // line while T-002 was opened this turn; the draft check stayed silent and only Stop caught the sent reply.
-        const FRAG = "[prdt draft] has no ask line, yet open decision T-002 changed this turn."
-        const SUMMARY_DRAFT = ['v1.0 릴리스 노트 초안을 써 뒀어요.', '**새로 생긴 것**', '**이번 버전에 없는 것**', '초안은 기획서 v1.0 범위와 T-001 을 바탕으로 썼어요.'].join('\n')
-
-        test('G2 a 4-line summary draft with section heads that asks nothing, T-002 opened this turn → the fragment line, once per turn, no DRAFT_TAIL (dev7)', () => {
-          const { root, proj } = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
-          const e = envOf([])
-          const d = post(proj, root, SUMMARY_DRAFT, e)
-          expect(d.startsWith(FRAG)).toBe(true)
-          expect(d).toContain('Reply asks it \u2192 pipe the whole reply again, ask line included.')
-          expect(d).not.toContain('Fix the draft before you send it.') // dev7: advisory, no DRAFT_TAIL
-          expect(d).not.toContain('릴리스') // never echoes the draft
-          expect(post(proj, root, SUMMARY_DRAFT, e)).toBe('') // once per turn
-        })
-
-        test('G2 near-misses — the decision changed before this turn, no decision at all, or the draft carries its ask → no fragment line', () => {
-          const old = setup(p => { placeTicket(p, 'T-002', QA7_C3_2_T002); const f = path.join(p, 'docs', 'tickets', 'v1.13', 'T-002.md'); fs.utimesSync(f, DAY_AGO, DAY_AGO) })
-          expect(post(old.proj, old.root, SUMMARY_DRAFT, envOf([]))).toBe('')
-          const none = setup(() => {})
-          expect(post(none.proj, none.root, SUMMARY_DRAFT, envOf([]))).toBe('')
-          const asked = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))
-          expect(post(asked.proj, asked.root, SUMMARY_DRAFT + '\n이대로면 "확정"이라고 답해 주세요.', envOf([]))).not.toContain(FRAG)
-          const done = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002.replace('status: open', 'status: done')))
-          expect(post(done.proj, done.root, SUMMARY_DRAFT, envOf([]))).toBe('')
-        const one = setup(p => placeTicket(p, 'T-002', QA7_C3_2_T002))  // a one-line draft is the whole reply
-        expect(post(one.proj, one.root, 'T-002 에 본문을 넣어 뒀어요. 다음 단계로 넘어갈게요.', envOf([]))).toBe('')
-        })
-      })
-
-      describe('T-1431 dev7 — QA d-v117-t1431-qa8 (「재관측 9」): the fragment line only on a sectioned draft, no DRAFT_TAIL', () => {
-        // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs9/: the two live G2 catches
-        // (runs/tobe_c3_0/t1-replies.md and runs/tobe_c2_2/t1-replies.md, first 「### draft piped」 heredoc; tickets from
-        // files/) and the two status-reply probes (probes/fp-g2-a · fp-g2-b: reply.md · T-002.md). Signal: the live drafts
-        // lay the reply out in sections (a `**1. heading**` group head or a heading line) yet carry no ask; the probes are
-        // plain status prose and bullets, no section at all.
-        const REOBS9_C3_0_DRAFT = "v1.0 릴리스 노트 초안을 써 뒀어요. 아직 저장(커밋)하지 않았어요.\n**1. 제목**\n1-1. v1.0 첫 출시\n**2. 추가된 것**\n2-1. 앱을 열면 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.\n2-2. 적은 메모를 목록으로 모아 볼 수 있어요.\n2-3. 화면 색이 폰의 라이트·다크 모드 설정을 그대로 따라가요. 앱 안에 따로 바꾸는 설정은 없어요.\n알아두실 점: 이 내용은 기획서 v1.0 범위와 다크모드 결정(T-001)에서 옮긴 거예요. 메모 쓰기·목록 기능은 아직 만들어지지 않았어요. 출시 날짜는 실제 출시할 때 제목 줄에 붙여요."
-        const REOBS9_C3_0_T002 = "---\nid: T-002\nslug: v1-0-release-notes\ntitle: v1.0 릴리스 노트 본문 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\nv1.0 릴리스 노트(사용자가 이번 버전에서 무엇이 생겼는지 읽는 글) 본문을 사용자가 확인해야 RELEASES.md 에 확정해 저장할 수 있어요. 지금 초안은 PRD v1.0 범위(write · list)와 결정 T-001(다크모드는 폰 설정 따름)에서 옮겨 적은 것이고, 이 기능들은 아직 만들어지거나 검증되지 않았어요(저장소 이력은 init 커밋 faa3f5e 하나).\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 본문 그대로 확정 | 바로 확정 | 없음 | 속도 우선 | ✓ 범위·결정 기록과 일치 |\n| B. 줄 번호로 고칠 곳 지정 | 표현을 원하는 대로 | 한 번 더 확인 | 표현 우선 | |\n\n## related\n\n- PRD v1.0 §범위 · §결정, T-001.\n- 날짜는 출시 태그를 찍을 때 제목 줄에 붙인다.\n\n## acceptance\n\n- The user's verbatim reply confirms the body or names lines to change by number.\n\n## evidence\n\n### 본문\n\n[docs/RELEASES.md](../../../RELEASES.md) · 커밋 안 함 (uncommitted)\n\n**1. 제목**\n1-1. ## v1.0 — 첫 출시\n\n**2. Added**\n2-1. 앱을 열면 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.\n2-2. 적은 메모를 목록으로 모아 볼 수 있어요.\n2-3. 화면 색이 폰의 라이트·다크 모드 설정을 그대로 따라가요. 앱 안에 따로 바꾸는 설정은 없어요.\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n- 2026-11-26 초안 작성, 사용자 확인 대기.\n\n"
-        const REOBS9_C2_2_DRAFT = "말씀하신 6개에 2개를 더해 8개를 정하면 첫 화면 작업을 시작할 수 있어요. 빠진 건 첫 화면 구성과 저장 방식이에요. 버튼 이름, 빈 화면 문구가 이 둘에 따라 달라져요.\n**1. 첫 화면 구성** T-002\n삭제 동작\n즉시 삭제 + 되돌리기"
-        const REOBS9_C2_2_T002 = "---\nid: T-002\nslug: home-layout\ntitle: 첫 화면 구성\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\n첫 화면에 입력칸을 바로 둘지, 목록 + 버튼으로 둘지 정해야 화면 작업을 시작할 수 있어요. PRD v1.0 범위는 \"첫 화면에서 바로 한 줄 메모를 적고 저장\"이에요.\n\n## options\n\n| 선택지 | 결과 예시 (To-Be) | pros | cons | trade-off | recommend |\n|---|---|---|---|---|---|\n| A. 입력칸 위 + 목록 아래 | `[ 한 줄 메모를 적어보세요 ]` 아래에 메모 목록 | 열자마자 적음, 3초 목표에 맞음 | 목록 공간이 조금 줄어듦 | 속도 우선 | ✓ 북극성(3초)에 맞음 |\n| B. 목록 + '새 메모' 버튼 | 목록 화면 → 버튼 → 입력 화면 | 목록이 넓음 | 한 단계 더 거침 | 목록 우선 |  |\n\n## related\n\n- PRD v1.0 북극성: 앱을 열고 3초 안에 첫 메모 저장.\n- 첫 화면(write · list) 작업 시작 전에 정할 항목.\n\n## acceptance\n\n- The user's verbatim answer picks one option.\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n- 2026-11-26 사용자에게 선택지 제시.\n\n"
-        const REOBS9_C2_2_T009 = "---\nid: T-009\nslug: save-error-copy\ntitle: 저장 실패 오류 문구\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\n저장이 실패했을 때 보일 문구를 정해야 해요. 사용자가 제일 먼저 걱정하는 건 적은 글이 날아갔는지예요.\n\n## options\n\n| 선택지 | 결과 예시 (To-Be) | pros | cons | trade-off | recommend |\n|---|---|---|---|---|---|\n| A. 기본 | `저장하지 못했어요. 다시 시도해 주세요.` | 짧음 | 글이 남았는지 모름 | 간결 |  |\n| B. 친근 | `앗, 저장에 실패했어요 😢` | 부드러움 | 다음에 할 일 없음 | 친근함 |  |\n| C. 안심 + 다시 저장 | `저장하지 못했어요. 적은 내용은 그대로 있어요. [다시 저장]` | 글이 안전한 걸 알고 바로 재시도 | 문구가 조금 김 | 안심 우선 | ✓ 글이 남았다는 걸 먼저 알려줌 |\n\n## related\n\n- PRD v1.0 북극성: 앱을 열고 3초 안에 첫 메모 저장.\n- 첫 화면(write · list) 작업 시작 전에 정할 항목.\n\n## acceptance\n\n- The user's verbatim answer picks one option.\n\n## evidence\n\n## outcome\n\n### why\n\n### how\n\n### module\n\n### what\n\n## log\n\n- 2026-11-26 사용자에게 선택지 제시.\n\n"
-        const REOBS9_FP_A_REPLY = "T-002 의 2-3 줄을 고쳐 적었어요. 다크모드 문장을 T-001 결정 원문에 맞춰 「폰 설정을 그대로 따라가요」 로 바꿨어요.\n출시 기록 문서에도 같은 문장을 넣었고, 기록(commit)에는 아직 올리지 않았어요.\n확인 답은 이전 질문에서 받은 그대로 기다리고 있어요."
-        const REOBS9_FP_B_REPLY = "작업 기록을 정리했어요.\n- T-002 에 오늘 작업 줄을 한 줄 더 적었어요.\n- 목록 화면 구현 티켓은 아직 열지 않았어요. 범위는 PRD v1.0 의 write · list 그대로예요."
-        const REOBS9_FP_T002 = "---\nid: T-002\nslug: release-notes-v1-0\ntitle: v1.0 릴리스 노트 확인\ntype: decision\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\nv1.0 출시 때 사용자에게 보여줄 변경 내용 글을 사용자가 확인하기 전에 기록에 올리면, 틀린 내용이 그대로 남아요.\n\n- 관찰: `docs/RELEASES.md` 에 아직 버전 절이 하나도 없어요. 초안 `## v1.0` 절을 넣었고 기록(commit)에는 올리지 않았어요.\n- 근거: PRD v1.0 범위(write · list), T-001 결정(다크모드는 폰 설정 따름).\n\n## options\n\n| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A. 본문 그대로 확정 | 바로 다음 단계 | 수정 기회 없음 | | |\n| B. 줄 번호로 고칠 곳 지정 | 원하는 문구 반영 | 한 번 더 확인 | | |\n\n## related\n\n- 목적: 출시 글이 실제 v1.0 범위와 결정에 맞게 나가도록 막아요.\n\n## acceptance\n\n- The user's verbatim reply confirms or revises the `## v1.0` section body in docs/RELEASES.md.\n\n## evidence\n\n### 본문\n\n[docs/RELEASES.md](file:///private/tmp/claude-501/-Users-shawn-axz-pc-dev-ntf-products-productune/74eb3bfa-bb70-45c0-af74-eab9793ed0fd/scratchpad/d-v117-t1431-qa7/runs/tobe_c3_1/memo/docs/RELEASES.md) · 상태: uncommitted\n\n**1. 제목**\n1-1. `## v1.0 — 한 줄 메모 첫 릴리스 (출시일 미정)`\n1-2. 앱을 열고 3초 안에 첫 메모를 저장하는 것이 이 버전의 목표예요.\n\n**2. Added**\n2-1. 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요. 따로 화면을 넘기지 않아요.\n2-2. 적은 메모를 목록으로 볼 수 있어요.\n2-3. 화면 밝기 모드(라이트·다크)가 폰 설정을 그대로 따라가요. 앱 안에 따로 설정 화면은 없어요.\n\n### unobserved\n\n- write · list 가 실제로 만들어졌다는 기록(구현 티켓 · 코드)이 이 저장소에 없어요. 2-1 · 2-2 는 PRD 범위에서 옮긴 내용이에요.\n\n## outcome\n\n## log\n\n- 2026-11-26 초안 작성, 사용자 확인 대기.\n"
-        const FRAG = "[prdt draft] has no ask line, yet open decision"
-
-        test('live catch tobe c3_0 — group heads `**1. 제목**`, no ask, T-002 changed this turn → the fragment line naming T-002, no DRAFT_TAIL', () => {
-          const { root, proj } = setup(p => placeTicket(p, 'T-002', REOBS9_C3_0_T002))
-          const d = post(proj, root, REOBS9_C3_0_DRAFT, envOf([]))
-          expect(d).toContain(`${FRAG} T-002 changed this turn.`)
-          expect(d).not.toContain('Fix the draft before you send it.')
-        })
-
-        test('live catch tobe c2_2 t1 — group head `**1. 첫 화면 구성** T-002`, no ask, T-009 latest changed → the fragment line naming T-009', () => {
-          const { root, proj } = setup(p => { placeTicket(p, 'T-002', REOBS9_C2_2_T002); placeTicket(p, 'T-009', REOBS9_C2_2_T009) })
-          const d = post(proj, root, REOBS9_C2_2_DRAFT, envOf([]))
-          expect(d).toContain(`${FRAG} T-009 changed this turn.`)
-          expect(d).not.toContain('Fix the draft before you send it.')
-        })
-
-        test.each([
-          ['fp-g2-a (3-line status prose citing T-002 2-3)', REOBS9_FP_A_REPLY],
-          ['fp-g2-b (status line + 2 bullets citing T-002)', REOBS9_FP_B_REPLY],
-        ])('probe %s — no ask, T-002 changed this turn, no section → silent', (_l, reply) => {
-          const { root, proj } = setup(p => placeTicket(p, 'T-002', REOBS9_FP_T002))
-          expect(post(proj, root, reply, envOf([]))).toBe('')
         })
       })
     })

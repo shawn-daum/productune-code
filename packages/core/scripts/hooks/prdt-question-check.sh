@@ -344,17 +344,6 @@ BODY_PLACE_NOTICE = (
     "[prdt %s] body to confirm is not under %s `### 본문`. "
     "Write it there, not a link: groups `**1. heading**`, lines `1-1.` `1-2.`; reply cites ticket + group numbers."
 )
-# T-1431 dev6 (QA qa7 G2): the draft is a fragment of the reply being written — it asks nothing
-# (no ask sentence, no confirm, no option line) while an open `type: decision` ticket changed this
-# turn, so the ask and the body the decision carries were left out of the check (reobs8 tobe c3_0:
-# 4 of 13 lines piped, the 「"확인"이라고 답해 주세요」 line not among them; the draft check fired 0
-# times in 15 live turns, Stop caught all). Draft only (PostToolUse of `prdt wordlist check -`),
-# once per turn, only on a hit. Always-on bytes +0. dev7 (QA qa8 reobs9): only on a sectioned draft
-# (group head or heading line), and never closed by DRAFT_TAIL — advisory, the trigger is not certain.
-# %s = the decision id changed this turn. Wording: T-1431 inject-edit (Designer, 2026-11-26) — the
-# command is not restated: the PO just ran it, and the `[prdt reply]` hot line names it.
-DRAFT_FRAGMENT_NOTICE = ("[prdt draft] has no ask line, yet open decision %s changed this turn. "
-                         "Reply asks it \u2192 pipe the whole reply again, ask line included.")
 DECISIONS_FIND_TIMEOUT_S = 3
 # T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
 # to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while
@@ -1632,39 +1621,14 @@ def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False
     return []
 
 
-def draft_fragment(lines, tickets, turn_start):
-    """T-1431 dev6: the open decision id changed this turn (latest first) when the draft asks
-    nothing — no ask sentence, no confirm request, no option line — yet is laid out in sections
-    (dev7: a group head or a heading line); else None. A one-line draft
-    is the whole reply (the `[prdt reply]` line asks for the check only over one line): None."""
-    if sum(1 for ln in lines if ln.strip()) < 2:
-        return None
-    vis = visible_lines(lines)
-    if any(ASK_SENTENCE_RE.search(t) or OPTION_LINE_RE.match(r) for _i, r, t in vis) or confirm_body_asked(lines):
-        return None
-    # T-1431 dev7 (QA qa8 reobs9): only a SECTIONED draft is a fragment — a group head `**1. …**` or a
-    # heading line laid out with no ask (live catches tobe c3_0 · c2_2 t1). A status report in plain
-    # prose or bullets asks nothing by design (probes fp-g2-a · fp-g2-b fired 2/2 before this).
-    if not any(GROUP_HEAD_RE.match(r) or HEADING_RE.match(r) for _i, r, _t in vis):
-        return None
-    changed = sorted(((t[3], k) for k, t in tickets.items()
-                      if t[0] == "decision" and t[1] == "open" and t[3] >= turn_start - 1), reverse=True)
-    return changed[0][1] if changed else None
-
-
-def draft_notices(lines, reply, tickets, paths, found_keys, turn_start=None):
-    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape, and (dev6) the
-    draft that is a fragment of the reply, each only on a hit.
+def draft_notices(lines, reply, tickets, paths, found_keys):
+    """T-1431 (A): [(key, notice)] on the reply DRAFT only — the many-decision shape, only on a hit.
     The body-to-confirm lines moved to body_findings (T-1431 dev4: draft and Stop)."""
     out = []
     if not any(k.startswith("batch") for k in found_keys):
         units = decision_units(lines)
         if len(units) >= DRAFT_MANY_MIN and any(ASK_SENTENCE_RE.search(ln) for _i, _r, ln in visible_lines(lines)):
             out.append(("draft:many", DRAFT_MANY_NOTICE % (len(units), _shown_lines(units))))
-    if turn_start is not None and not found_keys:
-        frag = draft_fragment(lines, tickets, turn_start)
-        if frag:
-            out.append(("draft:fragment", DRAFT_FRAGMENT_NOTICE % frag))
     return out
 
 
@@ -1683,7 +1647,7 @@ def findings(root, reply, turn_start, draft=False):
     if question:
         out.append(("question", question))
     if draft:
-        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out}, turn_start)
+        out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
     out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
     return out
@@ -1910,9 +1874,7 @@ def post_tool_main(ev, root):
     reasons = [r for k, r in found if k in new]
     if reasons:
         # T-1424: a K2 notice alone asks for a ticket edit, not a draft fix — no draft tail.
-        # T-1431 dev7: the fragment line alone is advisory (its trigger is a shape guess) — no draft tail.
-        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") and k != "draft:fragment"
-                                          for k, _ in found if k in new) else ""
+        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") for k, _ in found if k in new) else ""
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(reasons) + tail}}))
 
