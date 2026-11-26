@@ -324,9 +324,12 @@ def _build_entry_date(root, line, version):
     days are local, and a UTC-dated commit read as written lands a day early."""
     if root is None or not (meta_git_dir(root) / "HEAD").exists():
         return None
+    budget = _readme_git_timeout_s()
     try:
         r = _meta_git(root, ["log", "--date=format-local:%Y-%m-%d", "--format=%H%x00%cd",
-                             "--", ".prdt/po-state.json"])
+                             "--", ".prdt/po-state.json"], timeout=budget)
+    except subprocess.TimeoutExpired:
+        raise  # T-1667: not "not recorded" — `_build_gate_met` names it
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -337,8 +340,10 @@ def _build_entry_date(root, line, version):
         if not sha or len(date_iso) < 10:
             break
         try:
-            s = _meta_git(root, ["show", f"{sha}:.prdt/po-state.json"])
+            s = _meta_git(root, ["show", f"{sha}:.prdt/po-state.json"], timeout=budget)
             hist = json.loads(s.stdout) if s.returncode == 0 else None
+        except subprocess.TimeoutExpired:
+            raise
         except (OSError, subprocess.SubprocessError, ValueError):
             hist = None
         stage, ver, _ = line_state(hist, line)
@@ -382,7 +387,14 @@ def _build_gate_met(root, line, ver_tickets, version):
         met = all(ln["finished"] for ln in gate)
         date = _gate_day(gate) if met and all("gate_closed" in ln for ln in gate) else None
         return met, note, date
-    entry = _build_entry_date(root, line, version)
+    try:
+        entry = _build_entry_date(root, line, version)
+    except subprocess.TimeoutExpired:
+        # T-1667: a timeout is not "no record of the stage write" — name it.
+        met = not any(t["status"] == "open" for t in ver_tickets)
+        return met, (f"stage: {version} build-entry slice unreadable (meta `git log` did not answer within "
+                     f"{_readme_git_timeout_s():g} s — the machine is busy) — Ship-entry signal reads every "
+                     f"{version} ticket; re-run prdt doctor later"), None
     if entry:
         # T-1210: a `created` that is not YYYY-MM-DD cannot be compared as a day — it
         # counts inside the slice (errs toward a later signal) and doctor names it.
