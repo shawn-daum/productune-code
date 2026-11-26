@@ -568,7 +568,7 @@ def ticket_from_ctx(ctx_obj):
     dispatch_id = did if isinstance(did, str) and did.strip() else None
     # T-1599: `[ctx].ticket` names the ticket — the dispatch gate denied an id
     # with no ticket file before spawn, so it wins over the slug and every
-    # token heuristic (same order as `schedule_ticket_for_ctx` in prdt_cli.py).
+    # token heuristic (same order as `schedule_ticket_for_ctx` in prdt_cmd/schedule.py).
     tk = ctx_obj.get("ticket")
     if isinstance(tk, str) and (CTX_TICKET_RE.match(tk) or tk == "none"):
         return dispatch_id, tk   # "none" = the PO's explicit ticketless ritual, kept visible
