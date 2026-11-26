@@ -350,9 +350,10 @@ BODY_PLACE_NOTICE = (
 # 4 of 13 lines piped, the 「"확인"이라고 답해 주세요」 line not among them; the draft check fired 0
 # times in 15 live turns, Stop caught all). Draft only (PostToolUse of `prdt wordlist check -`),
 # once per turn, only on a hit; DRAFT_TAIL closes it. Always-on bytes +0.
-# %s = the decision id changed this turn.
-DRAFT_FRAGMENT_NOTICE = ("[prdt draft] asks nothing, yet open decision %s changed this turn. "
-                         "If the reply asks it, pipe the whole reply, ask line included, to `prdt wordlist check -`.")
+# %s = the decision id changed this turn. Wording: T-1431 inject-edit (Designer, 2026-11-26) — the
+# command is not restated: the PO just ran it, and the `[prdt reply]` hot line names it.
+DRAFT_FRAGMENT_NOTICE = ("[prdt draft] has no ask line, yet open decision %s changed this turn. "
+                         "Reply asks it \u2192 pipe the whole reply again, ask line included.")
 DECISIONS_FIND_TIMEOUT_S = 3
 # T-1647: what the draft check did NOT see, named at Stop. The PO pipes what it chooses
 # to `prdt wordlist check -` (QA d-v117-t1431-qa3 (2): a 2-line summary, or nothing, while

@@ -1999,7 +1999,7 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
     // (the gap qa7 measured: draft check 0 fires live); it now gets the fragment line asking for the whole reply.
     test('(b) qa4 c3_2 — no body in T-002, `1-1 그대로 확정` options: the 4-line summary draft gets the fragment line, Stop blocks the sent reply', () => {
       const { root, proj } = setup(p => decisionRaw(p, 'T-002', B_TICKET))
-      expect(post(proj, root, B_DRAFT, envOf([])).startsWith('[prdt draft] asks nothing, yet open decision T-002 changed this turn.')).toBe(true)
+      expect(post(proj, root, B_DRAFT, envOf([])).startsWith('[prdt draft] has no ask line, yet open decision T-002 changed this turn.')).toBe(true)
       const reason = stopIn(proj, root, B_REPLY, envOf([]))
       expect(reason.startsWith(`${SENT_PLACE} T-002's`)).toBe(true)
       expect(post(proj, root, B_REPLY, envOf([]), 'p2').startsWith(`${PLACE} T-002's`)).toBe(true)
@@ -2185,7 +2185,7 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
 
         // G2 (reobs8 tobe c3_0 · c3_2: 「saw 4 of 13 reply lines (unseen asks: lines 19)」): the PO piped a summary with no ask
         // line while T-002 was opened this turn; the draft check stayed silent and only Stop caught the sent reply.
-        const FRAG = "[prdt draft] asks nothing, yet open decision T-002 changed this turn."
+        const FRAG = "[prdt draft] has no ask line, yet open decision T-002 changed this turn."
         const SUMMARY_DRAFT = ['v1.0 릴리스 노트 초안을 써 뒀어요.', '**새로 생긴 것**', '**이번 버전에 없는 것**', '초안은 기획서 v1.0 범위와 T-001 을 바탕으로 썼어요.'].join('\n')
 
         test('G2 a 4-line summary draft that asks nothing, T-002 opened this turn → the fragment line, once per turn, DRAFT_TAIL', () => {
@@ -2193,7 +2193,7 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
           const e = envOf([])
           const d = post(proj, root, SUMMARY_DRAFT, e)
           expect(d.startsWith(FRAG)).toBe(true)
-          expect(d).toContain('pipe the whole reply, ask line included, to `prdt wordlist check -`')
+          expect(d).toContain('Reply asks it \u2192 pipe the whole reply again, ask line included.')
           expect(d.endsWith('\nFix the draft before you send it.')).toBe(true)
           expect(d).not.toContain('릴리스') // never echoes the draft
           expect(post(proj, root, SUMMARY_DRAFT, e)).toBe('') // once per turn
