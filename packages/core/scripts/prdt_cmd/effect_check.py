@@ -103,13 +103,175 @@ def _effect_tag_strings(src):
     return res
 
 
-def _effect_tag_net_added(old_src, new_src):
+# T-1642: persistent result cache + one-process blob reader. `_effect_tag_strings(text)` is a pure function of the
+# text (and of the Python version's grammar), so its result is also cached on disk, keyed by the git blob sha(s) the
+# text was read from: exact, no heuristic. Bump _EFFECT_TAGS_RULE when the parsing rule above changes. Safe to delete.
+_EFFECT_TAGS_RULE = 1
+_EFFECT_TAGS_MAX = 4096   # entries kept (least recently used dropped first)
+_EFFECT_UNSET = object()
+
+
+class _EffectTagDisk:
+    """The on-disk {key: {string: count} | None} map, loaded once, written once (and only when it changed)."""
+
+    def __init__(self):
+        self.path = prdt_home() / "run" / f"effect-tags-v{_EFFECT_TAGS_RULE}.json"
+        self.tags, self.dirty = {}, False
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+            if d.get("rule") == _EFFECT_TAGS_RULE and d.get("py") == list(sys.version_info[:2]) \
+                    and isinstance(d.get("tags"), dict):
+                self.tags = d["tags"]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def get(self, key, text):
+        if key in self.tags:
+            res = self.tags.pop(key)
+        else:
+            res = _effect_tag_strings(text)
+            self.dirty = True
+        self.tags[key] = res   # last = most recently used
+        return res
+
+    def flush(self):
+        """Atomic best-effort write; a failure leaves the old file (a cache is never what breaks a check)."""
+        if not self.dirty:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            keep = dict(list(self.tags.items())[-_EFFECT_TAGS_MAX:])
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"rule": _EFFECT_TAGS_RULE, "py": list(sys.version_info[:2]), "tags": keep},
+                                      ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except (OSError, ValueError):
+            pass
+
+
+class _EffectBlobs:
+    """Reads `<rev>:<path>` texts through two long-lived `git cat-file` processes (--batch-check for the blob sha,
+    --batch for the content of a sha the disk cache lacks) instead of one `git show` spawn per file. Any trouble
+    (spawn failure · timeout · odd reply) turns the reader `broken`: every later read is the plain `git show`."""
+
+    def __init__(self, croot):
+        self.croot, self.broken, self.procs = croot, False, {}
+        self.disk = _EffectTagDisk()
+
+    def _proc(self, mode):
+        if mode not in self.procs:
+            self.procs[mode] = subprocess.Popen(["git", "-C", str(self.croot), "cat-file", mode], cwd=str(self.croot),
+                                                env=_scrubbed_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                stderr=subprocess.DEVNULL, bufsize=0)
+        return self.procs[mode]
+
+    @staticmethod
+    def _read(pr, n=None):
+        """n bytes (or one line when n is None) from the unbuffered stdout; each wait is capped at the git timeout
+        (an idle watchdog, not a total one), a hung or dead git raises OSError."""
+        import select
+        out = b""
+        while n is None or len(out) < n:
+            if not select.select([pr.stdout], [], [], _EFFECT_GIT_TIMEOUT_S)[0]:
+                raise OSError("cat-file timed out")
+            chunk = pr.stdout.read(1 if n is None else min(n - len(out), 1 << 20))
+            if not chunk:
+                raise OSError("cat-file closed")
+            out += chunk
+            if n is None and chunk == b"\n":
+                break
+        return out
+
+    def _ask(self, mode, spec):
+        """(type, sha, bytes) of the object, or None when missing; raises on any protocol trouble."""
+        pr = self._proc(mode)
+        pr.stdin.write(spec.encode("utf-8") + b"\n")
+        pr.stdin.flush()
+        hdr = self._read(pr).split()
+        if len(hdr) == 2 and hdr[1] in (b"missing", b"ambiguous"):
+            return None
+        if len(hdr) != 3:
+            raise OSError("cat-file reply")
+        body = b""
+        if mode == "--batch":
+            size = int(hdr[2])
+            body = self._read(pr, size + 1)[:size]
+        return hdr[1], hdr[0].decode("ascii"), body
+
+    def sha(self, spec):
+        """blob sha of the spec, "" when it does not exist; None when the reader cannot say."""
+        if self.broken:
+            return None
+        try:
+            r = self._ask("--batch-check", spec)
+        except (OSError, ValueError):
+            self.broken = True
+            return None
+        if r is None:
+            return ""
+        if r[0] != b"blob":
+            self.broken = True
+            return None
+        return r[1]
+
+    def text(self, sha):
+        """text of a blob sha as `git show` printed it through text mode (utf-8 replace · universal newlines)."""
+        r = self._ask("--batch", sha)
+        return r[2].decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    def side(self, specs):
+        """(joined text, tag strings) of the specs read as one source. Text is only fetched on a cache miss, so a
+        warm side returns text None."""
+        shas = [self.sha(sp) for sp in specs]
+        if not self.broken and None not in shas:
+            key = hashlib.sha1("\n".join(sh or "-" for sh in shas).encode()).hexdigest()
+            try:
+                if key in self.disk.tags:
+                    return None, self.disk.get(key, None)
+                return None, self.disk.get(key, "\n".join(self.text(sh) if sh else "" for sh in shas))
+            except (OSError, ValueError):
+                self.broken = True
+        text = "\n".join(_effect_show_or_empty(self.croot, sp) for sp in specs)
+        return text, _EFFECT_UNSET
+
+    def net_added(self, old_specs, new_specs):
+        """`_effect_tag_net_added` over the two spec lists, same verdict."""
+        old_src, old = self.side(old_specs)
+        new_src, new = self.side(new_specs)
+        if old is _EFFECT_UNSET or new is _EFFECT_UNSET:   # reader broke part-way: the plain path for both sides
+            if old_src is None:
+                old_src = "\n".join(_effect_show_or_empty(self.croot, sp) for sp in old_specs)
+            if new_src is None:
+                new_src = "\n".join(_effect_show_or_empty(self.croot, sp) for sp in new_specs)
+            return _effect_tag_net_added(old_src, new_src)
+        if old is None or new is None:   # an unparsable side needs the line fallback, which needs the texts
+            return _effect_tag_net_added("\n".join(_effect_show_or_empty(self.croot, sp) for sp in old_specs),
+                                         "\n".join(_effect_show_or_empty(self.croot, sp) for sp in new_specs), old, new)
+        return any(n > old.get(t, 0) for t, n in new.items())
+
+    def close(self):
+        self.disk.flush()
+        for pr in self.procs.values():
+            try:
+                pr.stdin.close()
+                pr.kill()
+                pr.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.procs = {}
+
+
+def _effect_tag_net_added(old_src, new_src, old=_EFFECT_UNSET, new=_EFFECT_UNSET):
     """True when the CLI source after a change holds a printed `[prdt …]` string constant more often than before:
     a comment or docstring line, and a move of unchanged text (T-1170's file split), add nothing. A source that
     does not parse falls back to added non-comment lines naming `[prdt `."""
     if old_src == new_src:   # the same text holds every string as often as itself
         return False
-    old, new = _effect_tag_strings(old_src), _effect_tag_strings(new_src)
+    if old is _EFFECT_UNSET:   # T-1642: a caller holding the cached tag strings passes them
+        old = _effect_tag_strings(old_src)
+    if new is _EFFECT_UNSET:
+        new = _effect_tag_strings(new_src)
     if old is None or new is None:
         def lines(src):
             d = {}
@@ -156,6 +318,7 @@ def effect_scopes(root, tids):
     grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
     cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
     croot = code_root(root)
+    blobs = None   # T-1642: the one cat-file reader + disk cache of this call, opened on first need
     if (croot / ".git").exists():
         try:
             # --no-renames: a rename lists both paths, so the old one's text is in the before side (T-1585)
@@ -178,10 +341,11 @@ def effect_scopes(root, tids):
                 clis = [f for f in fl if _effect_is_cli(f)]
                 # T-1642: every named ticket already holds "hook text" → this verdict changes neither its classes nor
                 # its ref (both set by an earlier commit), so the two parses are skipped
-                if clis and any("hook text" not in cls[t] for t in named) and _effect_tag_net_added(
-                        "\n".join(_effect_show_or_empty(croot, f"{h}^:{f}") for f in clis),
-                        "\n".join(_effect_show_or_empty(croot, f"{h}:{f}") for f in clis)):
-                    got.add("hook text")
+                if clis and any("hook text" not in cls[t] for t in named):
+                    if blobs is None:
+                        blobs = _EffectBlobs(croot)
+                    if blobs.net_added([f"{h}^:{f}" for f in clis], [f"{h}:{f}" for f in clis]):
+                        got.add("hook text")
                 if got:
                     for t in named:
                         cls[t] |= got
@@ -189,6 +353,9 @@ def effect_scopes(root, tids):
         except _EffectGitError as e:
             for t in tids:
                 errors[t].append(f"code repo: {e}")
+        finally:
+            if blobs is not None:
+                blobs.close()
     gd = meta_git_dir(root)
     if gd.is_dir():
         try:

@@ -109,6 +109,54 @@ print(json.dumps({'v1': v1, 'v2': v2, 'first': n1, 'again': len(calls) - n1,
   })
 })
 
+describe.skipIf(!PY)('T-1642 effect check persistent tag cache', () => {
+  test('blob-sha cache: same verdicts cold · warm · corrupt · other rule; warm run parses nothing and spawns no git show', () => {
+    const root = path.join(sb, 'c1642'); const code = path.join(root, 'code')
+    put(root, '.prdt/config.json', '{"slug":"p","code":{"dir":"code"}}\n')
+    fs.mkdirSync(code, { recursive: true })
+    git(code, ['init', '-q', '-b', 'dev'])
+    const cli = 'packages/core/scripts/prdt_cli.py'
+    const c = (subject: string, body: string) => { put(code, cli, body); git(code, ['add', '-A']); git(code, ['commit', '-q', '-m', subject]) }
+    c('feat: base (T-901)', 'x = "[prdt one]"\n')
+    c('fix: adds a tag (T-902)', 'x = "[prdt one]"\ny = "[prdt two]"\n')
+    c('chore: comment only (T-903)', 'x = "[prdt one]"\ny = "[prdt two]"\n# [prdt three]\n')
+    c('fix: unparsable \u00e9 (T-904)', 'x = "[prdt one]"\ndef (:\n')
+    const harness = `
+import json, ast, subprocess, prdt_cli as c
+from pathlib import Path
+calls, shows = [], []
+real, rrun = ast.parse, subprocess.run
+ast.parse = lambda s, *a, **k: (calls.append(1), real(s, *a, **k))[1]
+def spy(cmd, *a, **k):
+    if 'show' in cmd: shows.append(1)
+    return rrun(cmd, *a, **k)
+subprocess.run = spy
+tids = ['T-901', 'T-902', 'T-903', 'T-904']
+r = c.effect_scopes(Path(${JSON.stringify(root)}), tids)
+print(json.dumps({'r': {t: [r[t][0], r[t][2]] for t in tids}, 'parses': len(calls), 'shows': len(shows)}))
+`
+    const cache = path.join(sb, 'home', '.prdt', 'run', 'effect-tags-v1.json')
+    const cold = py(harness, root)
+    expect(cold.r['T-901'][0]).toEqual(['hook text'])
+    expect(cold.r['T-902'][0]).toEqual(['hook text'])
+    expect(cold.r['T-903'][0]).toEqual([])
+    expect(cold.parses).toBeGreaterThan(0)
+    expect(fs.existsSync(cache)).toBe(true)
+    const doc = JSON.parse(fs.readFileSync(cache, 'utf-8'))
+    expect(doc.rule).toBe(1)
+    const warm = py(harness, root)
+    expect(warm.r).toEqual(cold.r)
+    expect(warm.parses).toBe(0)
+    expect(warm.shows).toBeLessThanOrEqual(2)   // only the unparsable pair (T-904) reads its text for the line fallback
+    fs.writeFileSync(cache, '{not json')                       // corrupt → recomputed, same verdicts
+    expect(py(harness, root).r).toEqual(cold.r)
+    fs.writeFileSync(cache, JSON.stringify({ ...doc, rule: 0 })) // another parsing rule → ignored
+    expect(py(harness, root).parses).toBeGreaterThan(0)
+    fs.rmSync(cache)                                           // safe to delete
+    expect(py(harness, root).r).toEqual(cold.r)
+  })
+})
+
 describe.skipIf(!PY)('R3 compute_schedule reads', () => {
   test('each ticket file once per call, rows as an uncached run', () => {
     const root = path.join(sb, 'r3')
