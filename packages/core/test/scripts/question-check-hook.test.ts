@@ -1922,7 +1922,11 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       const lines = reply.split('\n')
       const asks = [3, 4, 5, 6, lines.length]
       const { root, proj } = makeProject(QA4_STORE)
-      expect(post(proj, root, reply, envOf(asks))).toBe('')
+      // T-1653: no batch-ask; the last line lists decisions waiting in dec that the turn's message
+      // ("this turn") never touched → the draft's only notice is the re-append one; Stop stays silent.
+      const n = post(proj, root, reply, envOf(asks))
+      expect(n).not.toContain('batch-ask')
+      expect(n.startsWith(`[prdt re-append check] line ${lines.length} `)).toBe(true)
       expect(stop(QA4_STORE, reply, {}, {}, envOf(asks)).out).toBe('')
     })
   })
@@ -2370,5 +2374,111 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
       '| 항목 | 추천 문구 |', '|---|---|', '| 새 메모 버튼 | 새 메모 |', '', '바꿀 줄만 알려 주세요.'].join('\n')
     expect(turn({ 'T-002': DEC() }, [SUMMARY], right, [3, 9]).out).toBe('')
     expect(turn({ 'T-002': DEC() }, [], right, [3, 9]).out).toBe('')
+  })
+})
+
+// T-1653 (T-1638 QA waiting-ask-prompt-test.md: tobe_3 turn 2 re-appended 「목록 정렬 순서(T-005)는 아직 답을
+// 기다리고 있어요. A, B, C 중 하나로 답해주세요.」 while the state line showed `dec=T-005`; no hook caught it).
+// A reply line that asks or says it waits on a decision ticket open in `dec` — cited by its id, or through a
+// cited work ticket whose `deps` name it — while the user's message of the turn touches it by none of: its id,
+// a ticket whose deps name it, a word of its title → re-append. Draft: a notice; Stop: a log line, and the
+// reason rides only a block another check raised (a sent reply re-sent for this alone is more noise).
+describe('T-1653 — a reply re-appending a question waiting in dec', () => {
+  const RE_TAG = '[prdt re-append check]'
+  const LINE = '목록 정렬 순서(T-005)는 아직 답을 기다리고 있어요. A, B, C 중 하나로 답해주세요.'
+  const REPLY = ['다크모드는 기기 설정을 따르기로 했어요 (T-001).', '', LINE].join('\n')
+  type T = { type: string; title?: string; deps?: string[]; fresh?: boolean }
+  function project(store: Record<string, T>) {
+    const root = tmpDir('prdt-t1653-')
+    roots.push(root)
+    const proj = path.join(root, 'proj')
+    const dir = path.join(proj, 'docs', 'tickets', 'v1.13')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), JSON.stringify({ stage: 'build', version: 'v1.13' }))
+    for (const [id, t] of Object.entries(store)) {
+      const p = path.join(dir, `${id}.md`)
+      fs.writeFileSync(p, ['---', `id: ${id}`, `slug: s-${id.toLowerCase()}`, ...(t.title ? [`title: ${t.title}`] : []),
+        `type: ${t.type}`, 'status: open', `assignee: ${t.type === 'decision' ? 'user' : 'po'}`,
+        ...(t.deps ? [`deps: [${t.deps.join(', ')}]`] : []), '---', '', '## problem', '', '- x', ''].join('\n'))
+      if (!t.fresh) fs.utimesSync(p, DAY_AGO, DAY_AGO)
+    }
+    return { root, proj }
+  }
+  function transcript(root: string, prompt: string, reply: string) {
+    const p = path.join(root, 'session.jsonl')
+    const ts = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
+    fs.writeFileSync(p, [
+      { type: 'user', isSidechain: false, timestamp: ts(60_000), message: { role: 'user', content: prompt } },
+      { type: 'assistant', isSidechain: false, timestamp: ts(1_000), message: { content: [{ type: 'text', text: reply }] } },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n')
+    return p
+  }
+  const STORE: Record<string, T> = {
+    'T-001': { type: 'decision', title: '다크모드' },
+    'T-003': { type: 'impl', title: '목록 화면', deps: ['T-005'] },
+    'T-005': { type: 'decision', title: '목록 정렬 순서' },
+  }
+  const UNRELATED = '그건 그렇고, 다크모드는 어떻게 하기로 했었지?'
+  let turnNo = 0
+  function draft(store: Record<string, T>, prompt: string, reply: string, e: NodeJS.ProcessEnv = J([])) {
+    const { root, proj } = project(store)
+    const out = runHook({
+      // a fresh turn per call: a finding is reported once per turn (T-1389)
+      session_id: 's1', prompt_id: `t1653-${++turnNo}`, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${reply}\nEOF` }, tool_response: { stdout: '' },
+      cwd: proj, transcript_path: transcript(root, prompt, reply),
+    }, e)
+    return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
+  }
+  function stopOut(store: Record<string, T>, prompt: string, reply: string, home: string) {
+    const { root, proj } = project(store)
+    return runHook({
+      session_id: 's1', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
+      cwd: proj, transcript_path: transcript(root, prompt, reply), last_assistant_message: reply,
+    }, { ...J([]), PRDT_HOME: home })
+  }
+
+  test('tobe_3 turn 2 — the waiting ask re-appended on an unrelated turn → draft notice naming the line and T-005', () => {
+    const n = draft(STORE, UNRELATED, REPLY)
+    expect(n.startsWith(RE_TAG)).toBe(true)
+    expect(n).toContain('line 3 ')
+    expect(n).toContain('T-005')
+    expect(n).not.toContain('T-001')
+    expect(n).not.toContain('정렬')   // line numbers, never reply text
+    expect(n.endsWith('Fix the draft before you send it.')).toBe(true)
+  })
+
+  test('cited through a work ticket whose deps name the open decision → names the decision', () => {
+    const n = draft(STORE, UNRELATED, '목록 정렬 순서는 아직 답을 기다리고 있어요 (T-003).')
+    expect(n).toContain(RE_TAG)
+    expect(n).toContain('T-005')
+  })
+
+  test('the user touched it — its id, a ticket depending on it, a word of its title → silent', () => {
+    expect(draft(STORE, 'T-005 는 B 로 할게', REPLY)).toBe('')
+    expect(draft(STORE, 'T-003 어디까지 됐어?', REPLY)).toBe('')
+    expect(draft(STORE, '목록 화면은 지금 어디까지 됐어?', REPLY)).toBe('')
+  })
+
+  test('a decision opened or changed this turn is a new ask, not a re-append → silent', () => {
+    expect(draft({ ...STORE, 'T-005': { type: 'decision', title: '목록 정렬 순서', fresh: true } }, UNRELATED, REPLY)).toBe('')
+  })
+
+  test('a citation with no ask or waiting cue, or a closed / non-decision ticket → silent', () => {
+    expect(draft(STORE, UNRELATED, '목록 정렬은 T-005 결과를 따라 정해요.')).toBe('')
+    expect(draft({ 'T-005': { type: 'impl', title: '목록 정렬 순서' } }, UNRELATED, REPLY)).toBe('')
+  })
+
+  test('Stop: a re-append alone blocks nothing and leaves one log line; beside another block it rides the reason', () => {
+    const home = tmpDir('qc-t1653-home-')
+    roots.push(home)
+    expect(stopOut(STORE, UNRELATED, REPLY, home)).toBe('')
+    expect(fs.readFileSync(path.join(home, 'run', 'question-check.log'), 'utf8')).toMatch(/reappend=T-005/)
+    // another block: a body to confirm the cited decision does not hold under `### 본문` (T-1431 dev4)
+    const both = JSON.parse(stopOut(STORE, UNRELATED, `${SHAPED}\n\n${LINE}`, home))
+    expect(both.decision).toBe('block')
+    expect(both.reason.startsWith('[prdt sent reply] body to confirm')).toBe(true)
+    expect(both.reason).toContain(`${RE_TAG} line ${SHAPED_ASK_LINE + 2} `)
   })
 })

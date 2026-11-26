@@ -460,17 +460,28 @@ def _epoch(ts):
         return None
 
 
-def scan_transcript(path):
-    """(turn_start_epoch | None, last main-session assistant text | None), read
+def _prompt_text(rec):
+    """T-1653: the text of a main-session prompt record (string content, else its text blocks)."""
+    content = rec.get("message", {}).get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                     and isinstance(b.get("text"), str))
+
+
+def scan_transcript(path, with_prompt=False):
+    """(turn_start_epoch | None, last main-session assistant text | None) — plus, with
+    `with_prompt` (T-1653), the turn's prompt text | None as a third value — read
     from the END in chunks. turn start = the last main-session user PROMPT record
     (string content or a text block — never a tool_result). No prompt within
     TAIL_MAX → the oldest record time in the window (see TRANSCRIPT BUDGET)."""
+    res = (lambda ts, txt, prompt=None: (ts, txt, prompt)) if with_prompt else (lambda ts, txt, prompt=None: (ts, txt))
     try:
         if not (isinstance(path, str) and os.path.isfile(path)):
-            return None, None
+            return res(None, None)
         size = os.path.getsize(path)
         if size <= 0:
-            return None, None
+            return res(None, None)
         total = min(size, TAIL_CHUNK)
         while True:
             with open(path, "rb") as f:
@@ -497,14 +508,14 @@ def scan_transcript(path):
                 if ts is not None:
                     oldest = ts if oldest is None else min(oldest, ts)
                 if _is_prompt_record(rec):
-                    return ts, last_text
+                    return res(ts, last_text, _prompt_text(rec))
             if total >= size:
-                return None, last_text
+                return res(None, last_text)
             if total >= TAIL_MAX:
-                return oldest, last_text
+                return res(oldest, last_text)
             total = min(total + TAIL_CHUNK, TAIL_MAX, size)
     except Exception:
-        return None, None
+        return res(None, None)
 
 
 def ticket_index(root):
@@ -1632,7 +1643,83 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
     return out
 
 
-def findings(root, reply, turn_start, draft=False):
+# T-1653 (T-1638 QA waiting-ask-prompt-test.md: 1/9 replies re-appended a question the state line
+# already showed in `dec`): a reply line that asks (ASK_SENTENCE_RE) or says it waits (WAIT_CUE_RE) and
+# cites a decision ticket open in `dec` — by its id, or through a cited ticket whose `deps` name it —
+# re-appends that question unless the decision changed this turn (mtime >= turn start: a new ask) or the
+# user's message of the turn touches it: its id, the id of a ticket whose deps name it, or a word
+# (2+ letters) of its title — of those tickets' titles when it has none. No model call. Draft: a notice;
+# Stop: a log line, and the reason only beside a block another check raised (main()).
+WAIT_CUE_RE = re.compile(r"기다리|대기|답(?:을|이)?\s*(?:주시면|필요)|\bwaiting\b|\bawaiting\b|\bpending\b", re.I)
+TITLE_WORD_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]{2,}")
+# Wording: T-1653 draft (Designer pass pending). %s = line numbers; %s = decision ids.
+REAPPEND_REASON = (
+    "[prdt re-append check] line %s re-appends %s: waiting in `dec`, untouched by the user's message. "
+    "Drop that line; the state line already shows it."
+)
+
+
+def _head_of(path, n=1600):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read(n)
+    except (OSError, TypeError):
+        return ""
+
+
+def _head_deps(head):
+    fm = head.split("\n---", 1)[0] if head.startswith("---") else ""
+    m = re.search(r"^deps:[ \t]*(.*(?:\n[ \t]+-[^\n]*)*)", fm, re.M)
+    return set(TICKET_ID_RE.findall(m.group(1))) if m else set()
+
+
+def _head_title(head):
+    fm = head.split("\n---", 1)[0] if head.startswith("---") else ""
+    m = TITLE_RE.search(fm)
+    return m.group(1).strip() if m else ""
+
+
+def reappend_findings(lines, tickets, paths, turn_start, prompt):
+    """T-1653: [(key, reason)] for decision questions waiting in `dec` re-appended on a turn whose
+    user message never touched them; [] when no prompt text is known."""
+    if not isinstance(prompt, str) or turn_start is None:
+        return []
+    open_dec = {k for k, v in tickets.items() if v[:2] == ("decision", "open")}
+    if not open_dec:
+        return []
+    heads = {}
+    head = lambda k: heads.setdefault(k, _head_of(paths.get(k)))
+    hits = {}
+    for i, _raw, text in visible_lines(lines):
+        if not (ASK_SENTENCE_RE.search(text) or WAIT_CUE_RE.search(text)):
+            continue
+        for k in TICKET_ID_RE.findall(text):
+            decs = {k} if k in open_dec else (_head_deps(head(k)) & open_dec if (tickets.get(k) or (None, None))[1] == "open" else set())
+            for d in decs:
+                hits.setdefault(d, i + 1)
+    if not hits:
+        return []
+    said = set(TICKET_ID_RE.findall(prompt))
+    users = {}   # decision → open tickets whose deps name it
+    for k, v in tickets.items():
+        if v[1] == "open" and k not in open_dec:
+            for d in _head_deps(head(k)) & set(hits):
+                users.setdefault(d, set()).add(k)
+    out = []
+    for d, ln in sorted(hits.items(), key=lambda x: x[1]):
+        if tickets[d][3] >= turn_start or d in said or users.get(d, set()) & said:
+            continue
+        title = _head_title(head(d)) or " ".join(_head_title(head(u)) for u in users.get(d, ()))
+        if any(w in prompt for w in TITLE_WORD_RE.findall(title)):
+            continue
+        out.append((d, ln))
+    if not out:
+        return []
+    ids = [d for d, _ln in out]
+    return [("reappend:" + ",".join(ids), REAPPEND_REASON % (_shown_lines(sorted({ln for _d, ln in out})), ", ".join(ids)))]
+
+
+def findings(root, reply, turn_start, draft=False, prompt=None):
     """[(key, reason)] — every check that applies to `reply`, in block order
     (re-ask, batch-ask, question). `key` names the violation for the once-per-turn
     PostToolUse report (T-1389). [] when nothing applies or anything fails open.
@@ -1650,6 +1737,7 @@ def findings(root, reply, turn_start, draft=False):
         out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
     out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
+    out += reappend_findings(lines, tickets, paths, turn_start, prompt)  # T-1653, key `reappend:…`
     return out
 
 
@@ -1866,10 +1954,10 @@ def post_tool_main(ev, root):
     if not draft:
         return
     record_draft(ev, draft)  # T-1647: Stop compares the sent reply with what was checked
-    turn_start, _ = scan_transcript(ev.get("transcript_path"))
+    turn_start, _, prompt = scan_transcript(ev.get("transcript_path"), with_prompt=True)
     if turn_start is None:
         return
-    found = findings(root, draft, turn_start, draft=True)
+    found = findings(root, draft, turn_start, draft=True, prompt=prompt)
     new = set(unreported(ev, [k for k, _ in found]))
     reasons = [r for k, r in found if k in new]
     if reasons:
@@ -1901,7 +1989,7 @@ def main():
         return
     if ev.get("stop_hook_active") is True:
         return
-    turn_start, transcript_text = scan_transcript(ev.get("transcript_path"))
+    turn_start, transcript_text, prompt = scan_transcript(ev.get("transcript_path"), with_prompt=True)
     reply = ev.get("last_assistant_message")
     if not (isinstance(reply, str) and reply.strip()):
         reply = transcript_text
@@ -1911,13 +1999,16 @@ def main():
         return
     # Stop is the last resort (T-1389): the final reply is judged in full, and a
     # reply that complies gets no output whatever was reported on PostToolUse.
-    found = findings(root, reply, turn_start)
+    found = findings(root, reply, turn_start, prompt=prompt)
     # T-1424 K2: every Stop hit leaves one log line; it blocks only when K2_MODE is "block".
     for k, _r in found:
         if k.startswith("k2:"):
             judge_log("k2=%s %s" % (K2_MODE, k[3:]))
-    reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
+        elif k.startswith("reappend:"):
+            judge_log("reappend=%s" % k[9:])   # T-1653: the sent line stays; the log is the Stop record
+    reasons = [r for k, r in found if (K2_MODE == "block" or not k.startswith("k2:")) and not k.startswith("reappend:")]
     if reasons:
+        reasons += [r for k, r in found if k.startswith("reappend:")]   # T-1653: rides another block only
         partial = partial_draft_notice(ev, reply)  # T-1647: only beside a block
         if partial:
             reasons.append(partial)
