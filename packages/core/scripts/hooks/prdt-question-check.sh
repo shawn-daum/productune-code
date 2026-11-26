@@ -349,7 +349,8 @@ BODY_PLACE_NOTICE = (
 # turn, so the ask and the body the decision carries were left out of the check (reobs8 tobe c3_0:
 # 4 of 13 lines piped, the 「"확인"이라고 답해 주세요」 line not among them; the draft check fired 0
 # times in 15 live turns, Stop caught all). Draft only (PostToolUse of `prdt wordlist check -`),
-# once per turn, only on a hit; DRAFT_TAIL closes it. Always-on bytes +0.
+# once per turn, only on a hit. Always-on bytes +0. dev7 (QA qa8 reobs9): only on a sectioned draft
+# (group head or heading line), and never closed by DRAFT_TAIL — advisory, the trigger is not certain.
 # %s = the decision id changed this turn. Wording: T-1431 inject-edit (Designer, 2026-11-26) — the
 # command is not restated: the PO just ran it, and the `[prdt reply]` hot line names it.
 DRAFT_FRAGMENT_NOTICE = ("[prdt draft] has no ask line, yet open decision %s changed this turn. "
@@ -1633,12 +1634,18 @@ def body_findings(lines, reply, tickets, unknown, paths, found_keys, draft=False
 
 def draft_fragment(lines, tickets, turn_start):
     """T-1431 dev6: the open decision id changed this turn (latest first) when the draft asks
-    nothing — no ask sentence, no confirm request, no option line; else None. A one-line draft
+    nothing — no ask sentence, no confirm request, no option line — yet is laid out in sections
+    (dev7: a group head or a heading line); else None. A one-line draft
     is the whole reply (the `[prdt reply]` line asks for the check only over one line): None."""
     if sum(1 for ln in lines if ln.strip()) < 2:
         return None
     vis = visible_lines(lines)
     if any(ASK_SENTENCE_RE.search(t) or OPTION_LINE_RE.match(r) for _i, r, t in vis) or confirm_body_asked(lines):
+        return None
+    # T-1431 dev7 (QA qa8 reobs9): only a SECTIONED draft is a fragment — a group head `**1. …**` or a
+    # heading line laid out with no ask (live catches tobe c3_0 · c2_2 t1). A status report in plain
+    # prose or bullets asks nothing by design (probes fp-g2-a · fp-g2-b fired 2/2 before this).
+    if not any(GROUP_HEAD_RE.match(r) or HEADING_RE.match(r) for _i, r, _t in vis):
         return None
     changed = sorted(((t[3], k) for k, t in tickets.items()
                       if t[0] == "decision" and t[1] == "open" and t[3] >= turn_start - 1), reverse=True)
@@ -1903,7 +1910,9 @@ def post_tool_main(ev, root):
     reasons = [r for k, r in found if k in new]
     if reasons:
         # T-1424: a K2 notice alone asks for a ticket edit, not a draft fix — no draft tail.
-        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") for k, _ in found if k in new) else ""
+        # T-1431 dev7: the fragment line alone is advisory (its trigger is a shape guess) — no draft tail.
+        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") and k != "draft:fragment"
+                                          for k, _ in found if k in new) else ""
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(reasons) + tail}}))
 
