@@ -300,6 +300,11 @@ def cmd_tickets_new(args, root):
     place = getattr(args, "place", None)
     if place is not None and ttype != "decision":
         sys.exit(msg(mt, "tickets.new.error.place_not_decision"))
+    # T-1653 (QA qa1 D): a `--decision` that is not an open decision ticket is refused before
+    # anything is written — the work ticket included.
+    dec_arg = getattr(args, "decision", None)
+    if getattr(args, "options", False) and ttype != "decision" and dec_arg and not _open_decision(root, dec_arg):
+        sys.exit(msg(mt, "tickets.options.not_decision", id=dec_arg))
     # T-1276: `title` is optional free text in the project's user_lang — any
     # language, never matched against a script or wordlist; only the
     # frontmatter's one-line shape is enforced.
@@ -680,16 +685,33 @@ def cmd_tickets_options(args, root):
         sys.exit(1)
 
 
+def _open_decision(root, dec_id):
+    """True when `dec_id` is an open `type: decision` ticket in the index."""
+    row = open_db(root).execute("SELECT type, status FROM tickets WHERE id = ?", (dec_id,)).fetchone()
+    return bool(row) and tuple(row) == ("decision", "open")
+
+
+def _linked_open_decision(root, path):
+    """T-1653: the first id in the work ticket's `deps` that is an open decision ticket, else None."""
+    deps = parse_frontmatter(path)[0].get("deps") or []
+    deps = [deps] if isinstance(deps, str) else list(deps)
+    return next((d for d in deps if isinstance(d, str) and _open_decision(root, d)), None)
+
+
 def _link_decision(root, mt, tid, path, version, dec_id=None, feature=None):
     """T-1653: the decision ticket for work ticket `tid`'s ask — `dec_id` when given (an open
-    `type: decision` ticket), else a new one opened in the same version folder — added to `tid`'s
+    `type: decision` ticket), else an open decision already in `tid`'s `deps`, else a new one
+    opened in the same version folder — added to `tid`'s
     `deps` (existing ids kept) and as a `- <id>` line in its `## options` (section made after
     `problem` when absent). An id already in both changes nothing. False when `dec_id` is refused."""
     if dec_id:
-        row = open_db(root).execute("SELECT type, status FROM tickets WHERE id = ?", (dec_id,)).fetchone()
-        if not row or tuple(row) != ("decision", "open"):
+        if not _open_decision(root, dec_id):
             print(msg(mt, "tickets.options.not_decision", id=dec_id), file=sys.stderr)
             return False
+        opened = False
+    elif _linked_open_decision(root, path):
+        # T-1653 (QA qa1 C): a second run reuses the open decision already linked — never a second one.
+        dec_id = _linked_open_decision(root, path)
         opened = False
     else:
         fm0 = parse_frontmatter(path)[0]

@@ -1644,13 +1644,21 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
 
 
 # T-1653 (T-1638 QA waiting-ask-prompt-test.md: 1/9 replies re-appended a question the state line
-# already showed in `dec`): a reply line that asks (ASK_SENTENCE_RE) or says it waits (WAIT_CUE_RE) and
-# cites a decision ticket open in `dec` — by its id, or through a cited ticket whose `deps` name it —
-# re-appends that question unless the decision changed this turn (mtime >= turn start: a new ask) or the
-# user's message of the turn touches it: its id, the id of a ticket whose deps name it, or a word
-# (2+ letters) of its title — of those tickets' titles when it has none. No model call. Draft: a notice;
-# Stop: a log line, and the reason only beside a block another check raised (main()).
-WAIT_CUE_RE = re.compile(r"기다리|대기|답(?:을|이)?\s*(?:주시면|필요)|\bwaiting\b|\bawaiting\b|\bpending\b", re.I)
+# already showed in `dec`): a reply line that itself asks the user to answer or choose (ASK_SENTENCE_RE ·
+# REAPPEND_CHOOSE_RE) and cites a decision ticket open in `dec` BY ITS ID re-appends that question unless
+# the decision changed this turn (mtime >= turn start: a new ask) or the user's message of the turn
+# touches it: its id, the id of a ticket whose deps name it, a word (2+ letters) of its title — of those
+# tickets' titles when it has none — or a status / what-is-waiting ask (REAPPEND_STATUS_PROMPT_RE: the
+# reply then answers it). Leans to silence (QA d-v117-t1653-qa1: 6/11 right status replies noticed, the
+# T-1431 G2 lesson): a status line with no ask cue (`**대기:** T-005`, a table row) and a work ticket
+# whose deps hold the decision are never read. No model call. Draft: a notice; Stop: a log line, and the
+# reason only beside a block another check raised (main()).
+# a choose cue in request form only: "골라요" (a plan) · "고르시면" (a condition) never count
+REAPPEND_CHOOSE_RE = re.compile(r"골라\s*주|고르(?:세요|실래|시겠|면\s*(?:돼|됩))|선택해\s*주|\b(?:choose|pick)\b", re.I)
+REAPPEND_STATUS_PROMPT_RE = re.compile(
+    r"남은|남았|대기|기다리|골라야|고를|정해야|결정해야|상태|어디까지|진행\s*상황|뭐\s*(?:해야|하면|할)|할\s*(?:거|게|일)"
+    r"|\b(?:waiting|awaiting|blocking|blocked|pending|status|remaining|outstanding)\b|what'?s\s+left|on\s+me\b"
+    r"|need\s+(?:from\s+)?me", re.I)
 TITLE_WORD_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]{2,}")
 # %s = line numbers; %s = decision ids.
 REAPPEND_REASON = (
@@ -1680,26 +1688,25 @@ def _head_title(head):
 
 
 def reappend_findings(lines, tickets, paths, turn_start, prompt):
-    """T-1653: [(key, reason)] for decision questions waiting in `dec` re-appended on a turn whose
-    user message never touched them; [] when no prompt text is known."""
-    if not isinstance(prompt, str) or turn_start is None:
+    """T-1653: [(key, reason)] for decision questions waiting in `dec` re-asked on a turn whose
+    user message never touched them; [] when no prompt text is known or the prompt asks for status."""
+    if not isinstance(prompt, str) or turn_start is None or REAPPEND_STATUS_PROMPT_RE.search(prompt):
         return []
     open_dec = {k for k, v in tickets.items() if v[:2] == ("decision", "open")}
     if not open_dec:
         return []
-    heads = {}
-    head = lambda k: heads.setdefault(k, _head_of(paths.get(k)))
     hits = {}
     for i, _raw, text in visible_lines(lines):
-        if not (ASK_SENTENCE_RE.search(text) or WAIT_CUE_RE.search(text)):
+        if not (ASK_SENTENCE_RE.search(text) or REAPPEND_CHOOSE_RE.search(text)):
             continue
         for k in TICKET_ID_RE.findall(text):
-            decs = {k} if k in open_dec else (_head_deps(head(k)) & open_dec if (tickets.get(k) or (None, None))[1] == "open" else set())
-            for d in decs:
-                hits.setdefault(d, i + 1)
+            if k in open_dec:
+                hits.setdefault(k, i + 1)
     if not hits:
         return []
     said = set(TICKET_ID_RE.findall(prompt))
+    heads = {}
+    head = lambda k: heads.setdefault(k, _head_of(paths.get(k)))
     users = {}   # decision → open tickets whose deps name it
     for k, v in tickets.items():
         if v[1] == "open" and k not in open_dec:

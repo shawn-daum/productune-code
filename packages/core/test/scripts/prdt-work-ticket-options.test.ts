@@ -219,6 +219,25 @@ describe.skipIf(!PYTHON3)('options CLI on a work ticket opens or links a decisio
     expect(read('T-001')).toBe(before)
   })
 
+  test('T-1653 qa1 C: tickets options <work id> run twice reuses the linked open decision; no second one', () => {
+    writeTicket('T-001', {})
+    expect(run(['tickets', 'options', 'T-001']).status).toBe(0)
+    const work = read('T-001')
+    const r = run(['tickets', 'options', 'T-001'])
+    expect(r.status).toBe(0)
+    expect(fs.readdirSync(dir()).sort()).toEqual(['T-001.md', 'T-002.md'])
+    expect(read('T-001')).toBe(work)
+    expect(r.out).toContain('T-002')
+  })
+
+  test('T-1653 qa1 D: tickets new --type impl --options --decision <non-decision> refuses before writing, exit 1', () => {
+    writeTicket('T-001', {})
+    const r = run(['tickets', 'new', '--type', 'impl', '--slug', 'refused', '--version', 'v0.1', '--options', '--decision', 'T-001'])
+    expect(r.status).toBe(1)
+    expect(r.err).toContain('--decision T-001')
+    expect(fs.readdirSync(dir())).toEqual(['T-001.md'])
+  })
+
   test('tickets options <decision id> with no options section still gets the table frame, once', () => {
     writeTicket('T-001', { type: 'decision', assignee: 'user' })
     expect(run(['tickets', 'options', 'T-001']).status).toBe(0)
@@ -362,6 +381,17 @@ describe.skipIf(!PYTHON3)('request read-back waiting under ### 확인 shows as w
     writeTicket('T-001', { type: 'qa', problem: ASKED })
     writeTicket('T-002', { problem: 'x', confirm: '*"바로 진행"*', confirmHeading: '확인 (바로 진행)' })
     expect(hook()).toMatch(/ · req=none/)
+  })
+
+  test('T-1653 qa1 B: a 「…」-only problem (a PO label, QA-started) does not wait; 「…」 still answers under ### 확인', () => {
+    writeTicket('T-001', { problem: '- QA 관찰: 「목록 정렬」 화면에서 「확인」 버튼이 안 눌림' })
+    writeTicket('T-002', { problem: ASKED, confirm: '「응 그렇게」' })
+    writeTicket('T-003', { problem: '- 사용자 “정렬이 이상해”' })
+    expect(hook()).toMatch(/ · req=T-003\b/)
+    const T105 = '## problem\n\n- 「목록 정렬」 QA 재현\n\n## acceptance\n\n- x\n'
+    expect(ticketBodyWaitsOnReadback(T105)).toBe(false)
+    expect(workTicketWaitsOnOptions('impl', T105)).toBe(false)
+    expect(ticketBodyWaitsOnReadback(`## problem\n\n${ASKED}\n\n### 확인\n\n「응」\n`)).toBe(false)
   })
 
   test('viewer twin follows the python rule', () => {

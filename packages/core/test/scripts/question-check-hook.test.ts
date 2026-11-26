@@ -2451,10 +2451,29 @@ describe('T-1653 — a reply re-appending a question waiting in dec', () => {
     expect(n.endsWith('Fix the draft before you send it.')).toBe(true)
   })
 
-  test('cited through a work ticket whose deps name the open decision → names the decision', () => {
-    const n = draft(STORE, UNRELATED, '목록 정렬 순서는 아직 답을 기다리고 있어요 (T-003).')
-    expect(n).toContain(RE_TAG)
+  // T-1653 qa1 (6/11 right status replies noticed): fire only on a line that itself asks to answer or
+  // choose and cites the decision id; the prompt asking what is waiting / status silences it too.
+  test('qa1 F1b — an ask line citing the decision id on an unrelated turn still fires', () => {
+    const n = draft(STORE, UNRELATED, '**대기:** T-005 — A, B, C 중 골라 주세요.')
+    expect(n.startsWith(RE_TAG)).toBe(true)
     expect(n).toContain('T-005')
+  })
+
+  test('qa1 F1 F2 F3 — status lines with no ask cue stay silent', () => {
+    expect(draft(STORE, '지금 어디까지 됐어?', '**대기:** T-005 — dec 에 있어요.')).toBe('')
+    expect(draft(STORE, UNRELATED, '**대기:** T-005 — dec 에 있어요.')).toBe('')
+    expect(draft(STORE, UNRELATED, ['| 티켓 | 상태 |', '|---|---|', '| T-003 | 대기 (T-005) |'].join('\n'))).toBe('')
+    expect(draft(STORE, UNRELATED, '· T-003 은 T-005 결정 대기')).toBe('')
+  })
+
+  test('qa1 F5b F5c — the prompt asks what is pending / blocking → the ask answers it, silent', () => {
+    expect(draft(STORE, '내가 골라야 할 거 남은 거 있어?', 'T-005 목록 정렬 순서: A, B, C 중 골라 주세요.')).toBe('')
+    expect(draft(STORE, 'what am I blocking?', 'T-005 — pick A, B or C?')).toBe('')
+  })
+
+  test('qa1 F7 — an ask citing a work ticket whose deps hold the decision is not read → silent', () => {
+    expect(draft(STORE, UNRELATED, 'T-003 목록 화면 먼저 진행할까요?')).toBe('')
+    expect(draft(STORE, UNRELATED, '목록 정렬 순서는 아직 답을 기다리고 있어요 (T-003).')).toBe('')
   })
 
   test('the user touched it — its id, a ticket depending on it, a word of its title → silent', () => {
