@@ -406,3 +406,26 @@ describe('T-1048 As-Is → To-Be meaning groups', () => {
     expect(html).toContain('As-Is → To-Be')
   })
 })
+
+// T-1282: at 360 the 264px outline column left the doc column 40px. Vitest cannot launch a
+// browser, so this pins the phone rules; the measured render (360/700/1280) was a Playwright run.
+describe('PRD reading screen at phone width (T-1282)', () => {
+  const css = PRD_READING_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  const phone = /@media \(max-width: 700px\) \{([\s\S]*)\}\s*$/.exec(css)?.[1] ?? ''
+  const decl = (sel: string) => [...phone.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => m[1].trim() === sel)?.[2] ?? ''
+
+  it('stacks to one full-width column with the outline above the doc', () => {
+    expect(decl('.pr-wrap')).toContain('grid-template-columns: minmax(0, 1fr)')
+    expect(decl('.pr-outline')).toContain('order: -1')
+    expect(decl('.pr-outline')).toContain('position: static')
+    expect(decl('.pr-doc')).toContain('max-width: none')
+  })
+
+  it('keeps the outline a short scroll box so the doc starts near the top', () => {
+    expect(Number(/max-height:\s*(\d+)px/.exec(decl('.pr-outline'))?.[1])).toBeLessThanOrEqual(200)
+  })
+
+  it('desktop two-column rule is unchanged', () => {
+    expect(PRD_READING_CSS).toContain('.pr-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 264px;')
+  })
+})

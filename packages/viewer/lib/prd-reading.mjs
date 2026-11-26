@@ -631,6 +631,13 @@ export const PRD_READING_CSS = `
 .pr-card.is-target, .pr-sec.is-target > summary { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 li.is-target { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: var(--radius-4); }
 .pr-doc h2, .pr-doc h3, .pr-doc h4, .pr-doc h5 { margin-top: var(--space-12); }
+/* T-1282: phone width — the fixed 264px outline column left the doc column 40px at 360 (「결정할 것」 text one glyph a line). Same 700px breakpoint as the shell's phone stack: one column, the outline above the doc as a short scroll box (same as .sidebar's max-height pattern), the doc column takes the full width. */
+@media (max-width: 700px) {
+  .pr-wrap { grid-template-columns: minmax(0, 1fr); gap: var(--space-16); }
+  .pr-outline { order: -1; position: static; max-height: 180px; border-left: 0; border-bottom: 1px solid var(--border-item); padding: 0 0 var(--space-8); }
+  .pr-doc { max-width: none; }
+  .pr-decide { padding: var(--space-12); }
+}
 `
 
 // ---------- browser side (spliced into INTERACTION_SCRIPT; ES5, no labels, no inline handlers) ----------
