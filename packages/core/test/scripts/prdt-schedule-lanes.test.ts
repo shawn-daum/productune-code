@@ -588,6 +588,20 @@ describe.skipIf(!PYTHON3)('자투리 record and the 레인 미배정 rest (T-151
     expect(t).not.toContain('T-020')
   })
 
+  test('T-1657: a carried 자투리 ticket (now in the next version) is in no next, text or --json; the record keeps its deps', () => {
+    writePrd([])
+    gate(); jat(); chosenAndRest()
+    expect(run(['tickets', 'carry', 'T-021', '--when', 'intake']).status).toBe(0)
+    const s = sched()
+    const j = s.lanes.find((l: any) => l.besteffort)
+    expect(j.total).toBe(1)
+    expect(j.next).toEqual([])
+    expect(j.ready).toEqual([])
+    const t = run(['schedule']).out
+    expect(t).toMatch(/^자투리 1\/1\b/m)
+    expect(t).not.toMatch(/^자투리 .*T-021/m)
+  })
+
   test('records, no 자투리 record: open tickets in no record are 레인 미배정 (never 자투리, never a 기본 bucket)', () => {
     writePrd([])
     gate(); chosenAndRest()

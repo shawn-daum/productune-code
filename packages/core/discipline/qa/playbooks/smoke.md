@@ -26,6 +26,7 @@ Three checks, in order. Report what you ran, not what you assume.
     - Open = scroll-back: `iph read` on open, `iph scroll` down then back up, `iph read` again; every shown value (range · count · date) equal.
     - Test-only values: Release-configuration build (non-production backend); `iph read --raw` holds no accessibility value or identifier the app sets only for tests (grep the source's test hooks); one found → `fail`.
     - Photo in cell: real photos loaded, never placeholders; each image frame inside its cell frame, same frame source and fallback as tab-bar occlusion. Pinch feel: not checkable by run → `unverified` naming it.
+    - Dead control: tap each control the mock or product `design.md` makes tappable (button · toggle · link · mode switch; an already-active tab excepted), coordinate tap included when the element tap shows no change; `screen_changed: false` or `iph read` + screenshot after = before → `fail`, a mock-vs-device difference naming the control, never `unverified`. Never-tap buttons above stay `unverified`.
 - `smoke: null` · driver / device missing → habit *Commands come from config* · *Env fail ≠ product fail*.
 - Smoke that moves OS window focus, sends synthesized key events, or switches IME/input sources runs in an isolated environment, never on the host — a host run pollutes the user's live session. Which environment: the machine override; none named → `blocked` (env gap), the host is never the fallback. Everything else here stays local.
 
