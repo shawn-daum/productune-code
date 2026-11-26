@@ -278,7 +278,7 @@ PRDT_HOME="${PRDT_HOME:-$HOME/.prdt}"
 # typos included — no line is ever lost). KEEP IN SYNC across
 # prdt-overrides-inject.sh and prdt-project-overrides-inject.sh (this block is
 # byte-identical in both; the tests pin it). The `prdt doctor` twin of the mark
-# grammar is mark_re in prdt_cli.py.
+# grammar is OVERRIDE_MARK_RE in prdt_cmd/moment.py.
 PRDT_MARK_PY='import sys, os, re, json, subprocess
 f, persona, hook, out = sys.argv[1:5]
 PERSONAS = ("po", "designer", "developer", "qa")

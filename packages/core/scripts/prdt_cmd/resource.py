@@ -54,6 +54,14 @@ def cmd_resource(args):
                       f"`prdt resource down {safe_label(n)} --dispatch <id>`")
         return
 
+    if action == "sweep":
+        removed = _dispatch_markers_sweep()
+        for name, root in removed:
+            print(msg(load_messages(), "resource.sweep.marker", name=safe_label(name[:12]),
+                      root=safe_label(root, limit=1024, ellipsis=True)))
+        print(msg(load_messages(), "resource.sweep.total", n=len(removed)))
+        return
+
     if action == "register-stop":
         rest = list(args.rest or [])
         if len(rest) != 2:

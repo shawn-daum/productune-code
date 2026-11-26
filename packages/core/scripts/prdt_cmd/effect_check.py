@@ -549,6 +549,28 @@ def effect_report(root, fm, body, tid, scopes=None):
     return probs, notes
 
 
+# T-1634: `outcome present` is a close check too — the same rule `tickets fmt --check` holds (`status: done
+# requires outcome`; a decision's bare `### why|how|module|what` scaffold is not a filled outcome), judged at
+# the close write so a ticket cannot reach `done` with an empty outcome by Write, Edit or Bash (the
+# worktree guard's PostToolUse close watch calls this same gate). Pre-frame tickets are skipped like fmt.
+CLOSE_TAG = "[prdt close check]"
+
+
+def close_outcome_missing(fm, body):
+    """True when a `done` ticket's `outcome` is empty (a decision scaffold of bare headings counts as empty)."""
+    if fm.get("status") != "done":
+        return False
+    created = fm.get("created")
+    if isinstance(created, str) and TICKET_CREATED_DATE_RE.match(created) and created < TICKET_FRAME_LANDING_DATE:
+        return False
+    return not _DECISION_OUTCOME_HEADING_RE.sub("", _ticket_frame_sections(body).get("outcome", "")).strip()
+
+
+def close_outcome_deny_text(tid, worker=False):
+    nxt = "return `blocked` naming this close." if worker else "write what the work changed into `outcome`; then close again."
+    return f"{CLOSE_TAG} close of {one_line(tid)} refused: `outcome` is empty. Next: {nxt}"
+
+
 def cmd_tickets_effect_gate():
     """`prdt tickets effect-check --gate` — prdt-worktree-guard.sh's close refusal. stdin JSON
     {root, path, content (the ticket AFTER the write), worker} → stdout JSON {deny, notice}. Exits 0 always;
@@ -562,12 +584,18 @@ def cmd_tickets_effect_gate():
             raise ValueError("bad request")
         fm, _ = parse_frontmatter_text(content)
         tid = fm["id"] if isinstance(fm.get("id"), str) and fm.get("id") else tid
+        _hdr, body = split_ticket_header_body(content)
+        denies = []
+        if close_outcome_missing(fm, body):
+            denies.append(close_outcome_deny_text(tid, worker=bool(req.get("worker"))))
         if effect_gate_due(fm):
-            _hdr, body = split_ticket_header_body(content)
             res = effect_check_problems(root, fm, body, tid)
-            out["deny"] = effect_deny_text(tid, res, worker=bool(req.get("worker")))
+            d = effect_deny_text(tid, res, worker=bool(req.get("worker")))
+            if d:
+                denies.append(d)
             if not res["classes"] and res["errors"]:
                 out["notice"] = EFFECT_NOT_CHECKED.format(tid=one_line(tid), why=one_line("; ".join(res["errors"])))
+        out["deny"] = " ".join(denies) or None
     except Exception as e:
         out = {"deny": None, "notice": EFFECT_NOT_CHECKED.format(tid=one_line(tid), why=f"check failed: {e.__class__.__name__}")}
     print(json.dumps(out, ensure_ascii=False))

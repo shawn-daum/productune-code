@@ -13,12 +13,13 @@ const MANIFEST = path.join(CORE_ROOT, 'scripts', 'hook-manifest.json')
 const GUARD = 'prdt-worktree-guard.sh'
 const MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash'
 
-test('the manifest carries the guard on PreToolUse with the write-tool matcher, as its own entry', () => {
+test('the manifest carries the guard on PreToolUse with the write-tool matcher, and (T-1634 close watch) on PostToolUse · Bash, each its own entry', () => {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
-  expect(manifest.basenames).toContain(GUARD)
+  expect(manifest.basenames.filter((b: string) => b === GUARD)).toHaveLength(1)
   const regs = manifest.registrations.filter((r: any) => (r.hooks ?? []).includes(GUARD))
-  expect(regs).toHaveLength(1)
-  expect(regs[0]).toEqual({ event: 'PreToolUse', matcher: MATCHER, hooks: [GUARD] })
+  expect(regs).toHaveLength(2)
+  expect(regs).toContainEqual({ event: 'PreToolUse', matcher: MATCHER, hooks: [GUARD] })
+  expect(regs).toContainEqual({ event: 'PostToolUse', matcher: 'Bash', hooks: [GUARD] })
 })
 
 test.skipIf(!hasJq())('install.sh mirrors it executable and registers it at the mirrored path', () => {

@@ -113,6 +113,60 @@ IFS= read -r -d '' EV 2>/dev/null
 
 STR=""
 
+# Decode the JSON escapes in $1 into $UNESC (T-1353). Used for `cwd` ONLY: it is
+# the one value this hook turns into a filesystem path, and str_take above leaves
+# every escape as written (it even keeps the `\` in front of a `\"`), so a cwd
+# holding a newline, backslash, quote or non-ASCII char reached the up-walk as
+# `a\nb` and missed the marker: silent exit 0.
+# str_take is a byte-copy shared with prdt-dispatch-gate.sh (drift-tested), so the
+# decode is a separate step here, never an edit to it. Builtins only, no fork,
+# bash 3.2-safe. An unknown escape or a malformed `\u` is kept as written, which
+# only ever misses the marker: the same fail-open direction as the rest.
+UNESC=""
+json_unescape() {
+  local in="$1" out="" c hex cp lo b
+  while :; do
+    case "$in" in *\\*) ;; *) break ;; esac
+    out="$out${in%%\\*}"
+    in="${in#*\\}"
+    c="${in:0:1}"
+    in="${in:1}"
+    case "$c" in
+      n) out="$out"$'\n' ;;
+      t) out="$out"$'\t' ;;
+      r) out="$out"$'\r' ;;
+      b) out="$out"$'\b' ;;
+      f) out="$out"$'\f' ;;
+      '"'|'\'|'/') out="$out$c" ;;
+      u)
+        hex="${in:0:4}"
+        case "$hex" in
+          [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+          *) out="$out\\u"; continue ;;
+        esac
+        in="${in:4}"
+        cp=$(( 16#$hex ))
+        if [ "$cp" -ge 55296 ] && [ "$cp" -le 56319 ]; then   # high surrogate
+          lo="${in:0:6}"
+          case "$lo" in
+            \\[uU][dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])
+              cp=$(( 65536 + ((cp - 55296) << 10) + (16#${lo:2} - 56320) ))
+              in="${in:6}" ;;
+          esac
+        fi
+        if   [ "$cp" -lt 128 ];   then printf -v b '\\%03o' "$cp"
+        elif [ "$cp" -lt 2048 ];  then printf -v b '\\%03o\\%03o' $(( 192 | (cp >> 6) )) $(( 128 | (cp & 63) ))
+        elif [ "$cp" -lt 65536 ]; then printf -v b '\\%03o\\%03o\\%03o' $(( 224 | (cp >> 12) )) $(( 128 | ((cp >> 6) & 63) )) $(( 128 | (cp & 63) ))
+        else printf -v b '\\%03o\\%03o\\%03o\\%03o' $(( 240 | (cp >> 18) )) $(( 128 | ((cp >> 12) & 63) )) $(( 128 | ((cp >> 6) & 63) )) $(( 128 | (cp & 63) ))
+        fi
+        printf -v b "$b"
+        out="$out$b" ;;
+      *) out="$out\\$c" ;;
+    esac
+  done
+  UNESC="$out$in"
+}
+
 # Skip JSON insignificant whitespace at the head of $SCAN (T-561).
 #
 # WHY THIS EXISTS — do not "simplify" it away: the walk below decides structure
@@ -236,7 +290,7 @@ while :; do
       str_take || break
       case "$K" in
         session_id)      SID="$STR" ;;
-        cwd)             DIR="$STR" ;;
+        cwd)             json_unescape "$STR"; DIR="$UNESC" ;;
         agent_id)        AID="$STR" ;;
         agent_type)      ATYPE="$STR" ;;
         hook_event_name) EVENT="$STR" ;;
