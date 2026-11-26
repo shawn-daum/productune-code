@@ -16,7 +16,7 @@ Continues `contracts.md` §Definition of Done; binds every persona the same way,
 
 ## Discipline · hook · override changes
 - A discipline-file change is never done on a clean check alone: committed/applied ≠ effective — `discipline_root()` prefers `~/.prdt/discipline` over the repo, so it binds no persona until that mirror is resynced; verify effective with `prdt doctor`'s mirror-drift warning, not by re-reading the diff (T-507).
-- Scope: the change edits `discipline/**` · `doctrine.md` · `agents/*.md` · `scripts/hooks/*.sh` · a `[prdt …]` line of `scripts/prdt_cli.py` · `.prdt/overrides/**` · `~/.prdt/overrides/**`. Done only with one ticket `evidence` line per observed case it targets:
+- Scope: the change edits `discipline/**` · `doctrine.md` · `agents/*.md` · `scripts/hooks/*.sh` · a `[prdt …]` line of `scripts/prdt_cli.py` or `scripts/prdt_cmd/*.py` · `.prdt/overrides/**` · `~/.prdt/overrides/**`. Done only with one ticket `evidence` line per observed case it targets:
 - `- replay: <case> · before <k>/<n> · after <k>/<n>` — `<case>` = a string copied from `problem` · k = runs showing the problem · old text then new, same input · real path: every model call live (stubbed model or judge = no replay) · n ≥ 3 per arm.
 - Effect shown = before k ≥ 1 and after k < before k. Else the line ends `· user 「<reply>」`: the PO puts the result to the user before close; the reply decides adoption. No replay run → `- effect not shown: <reason> · user 「<reply>」`.
 - Worker: the line rides `results[]` `evidence`; the PO copies it into the ticket. A close write without it is refused (`[prdt effect check]`); `prdt tickets fmt --check` names it too.
