@@ -1783,12 +1783,51 @@ def ticket_body_waits_on_options(text):
     return filled and not quoted
 
 
+# T-1653: a request read-back waits on the user too. A user-started design|impl ticket (a user quote
+# in `## problem`, outside its `### 확인` slice — contracts/tickets.md) with no user quote under that
+# `## problem` → `### 확인` / `### confirm` slice yet is waiting for the reply to the PO's read-back;
+# the dispatch gate denies it until then. Same quote shapes; fences are not read.
+READBACK_TICKET_TYPES = ("design", "impl")
+
+
+def ticket_body_waits_on_readback(text):
+    """True when `## problem` holds a user quote outside its `### 확인` / `### confirm` slice and none inside it."""
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        text = text[end + 4:] if end >= 0 else text
+    in_fence = in_problem = in_confirm = False
+    asked = answered = False
+    for ln in text.splitlines():
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.match(r"^##[ \t]", ln):
+            in_problem = bool(re.match(r"^##[ \t]+(problem|문제)[ \t]*$", ln.rstrip(), re.I))
+            in_confirm = False
+            continue
+        if re.match(r"^###[ \t]", ln):
+            in_confirm = bool(_CONFIRM_H3_RE.match(ln))
+            continue
+        if in_problem and _line_holds_user_quote(ln):
+            if in_confirm:
+                answered = True
+            else:
+                asked = True
+    return asked and not answered
+
+
 def work_ticket_waits_on_options(ttype, path):
-    """The schedule's read of `ticket_body_waits_on_options` for one ticket file."""
+    """The schedule's read of one work ticket file: an unanswered `## options` fork
+    (`ticket_body_waits_on_options`) or, for design|impl, a request read-back awaiting its
+    `### 확인` reply (`ticket_body_waits_on_readback`, T-1653)."""
     if ttype not in WORK_TICKET_TYPES:
         return False
     try:
-        return ticket_body_waits_on_options(read_ticket_text(path))
+        text = read_ticket_text(path)
+        return ticket_body_waits_on_options(text) or (
+            ttype in READBACK_TICKET_TYPES and ticket_body_waits_on_readback(text))
     except (OSError, UnicodeDecodeError):
         return False
 

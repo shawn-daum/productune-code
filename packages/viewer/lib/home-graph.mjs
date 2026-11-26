@@ -291,9 +291,29 @@ export function ticketBodyWaitsOnOptions(body) {
   return filled && !quoted
 }
 
-/** An open work ticket (design|impl|qa) whose options fork is unanswered; `body` = the ticket's markdown body. */
+// JS twin of prdt_lanes.ticket_body_waits_on_readback (T-1653): a user-started design|impl ticket (a user
+// quote in `## problem` outside its `### 확인` slice) with no user quote under that slice yet waits on the
+// user's reply to the request read-back.
+const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
+const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
+
+export function ticketBodyWaitsOnReadback(body) {
+  let inFence = false, inProblem = false, inConfirm = false, asked = false, answered = false
+  for (const ln of String(body || '').split(/\r?\n/)) {
+    if (/^[ \t]*(```|~~~)/.test(ln)) { inFence = !inFence; continue }
+    if (inFence) continue
+    if (/^##[ \t]/.test(ln)) { inProblem = PROBLEM_H2_RE.test(ln.trimEnd()); inConfirm = false; continue }
+    if (/^###[ \t]/.test(ln)) { inConfirm = CONFIRM_H3_RE.test(ln); continue }
+    if (inProblem && lineHoldsUserQuote(ln)) { if (inConfirm) answered = true; else asked = true }
+  }
+  return asked && !answered
+}
+
+/** An open work ticket (design|impl|qa) whose options fork is unanswered, or (design|impl) whose request
+ *  read-back awaits its `### 확인` reply (T-1653); `body` = the ticket's markdown body. */
 export function workTicketWaitsOnOptions(type, body) {
-  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' && ticketBodyWaitsOnOptions(body)
+  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' &&
+    (ticketBodyWaitsOnOptions(body) || (READBACK_TICKET_TYPES.has(type) && ticketBodyWaitsOnReadback(body)))
 }
 
 // ---------- waiting on the user now (T-1583) ----------

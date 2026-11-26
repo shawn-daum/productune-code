@@ -12,7 +12,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
-import { buildHomeGraph, waitLists, ticketBodyWaitsOnOptions } from '../../../viewer/lib/home-graph.mjs'
+import { buildHomeGraph, waitLists, ticketBodyWaitsOnOptions, ticketBodyWaitsOnReadback, workTicketWaitsOnOptions } from '../../../viewer/lib/home-graph.mjs'
 import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -51,11 +51,11 @@ const EMPTY = '| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---
 
 // `confirm` = the user's quote under `## problem` → `### 확인` (the request read-back);
 // `optConfirm` = a `### 확인` slice INSIDE `## options` (the fork's answer, T-1491).
-function writeTicket(id: string, o: { type?: string; assignee?: string; options?: string; confirm?: string; confirmHeading?: string; optConfirm?: string; optConfirmHeading?: string }) {
+function writeTicket(id: string, o: { problem?: string; type?: string; assignee?: string; options?: string; confirm?: string; confirmHeading?: string; optConfirm?: string; optConfirmHeading?: string }) {
   const dir = path.join(projectDir, 'docs', 'tickets', 'v0.1')
   fs.mkdirSync(dir, { recursive: true })
   const lines = ['---', `id: ${id}`, `slug: s-${id.toLowerCase()}`, `type: ${o.type ?? 'impl'}`,
-    'status: open', `assignee: ${o.assignee ?? 'developer'}`, 'created: 2026-11-10', '---', '', '## problem', '', 'x', '']
+    'status: open', `assignee: ${o.assignee ?? 'developer'}`, 'created: 2026-11-10', '---', '', '## problem', '', o.problem ?? 'x', '']
   if (o.confirm !== undefined) lines.push(`### ${o.confirmHeading ?? '확인'}`, '', o.confirm, '')
   if (o.options !== undefined) {
     lines.push('## options', '', o.options)
@@ -323,5 +323,56 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
     expect(states()['T-001']).toBe('ready')
     expect(ticketBodyWaitsOnOptions(`## options\n\n${two}`)).toBe(false)
     expect(ticketBodyWaitsOnOptions(`## options\n\n${FILLED}`)).toBe(true)
+  })
+})
+
+// T-1653: a request read-back waiting under `## problem` → `### 확인` (a user-started design|impl
+// ticket — a user quote in `## problem` — with no user quote under its `### 확인` yet, contracts/tickets.md)
+// waits on the user like the options fork: `[prdt state] req`, `tickets --waiting`, schedule, viewer twin.
+describe.skipIf(!PYTHON3)('request read-back waiting under ### 확인 shows as waiting (T-1653)', () => {
+  const ASKED = '사용자: *"목록 정렬을 바꿔줘"*'
+  const hook = (): string => {
+    fs.mkdirSync(path.join(projectDir, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(projectDir, '.prdt', 'po-state.json'),
+      JSON.stringify({ schema_version: 1, stage: 'build', version: 'v0.1', current_task: null }))
+    const out = execFileSync('bash', [path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 't1653', cwd: projectDir, prompt: 'hi' }),
+      encoding: 'utf8', env: { ...process.env, PRDT_HOME: prdtHome, PRDT_HOOK_DIR: path.join(CORE_ROOT, 'scripts', 'hooks') },
+    })
+    return (JSON.parse(out).hookSpecificOutput.additionalContext as string).split('\n').find((l) => l.startsWith('[prdt state] ')) as string
+  }
+
+  test('user-started impl with no quote under ### 확인 → req, waiting-user, --waiting; a quoted reply releases it', () => {
+    writeTicket('T-001', { problem: ASKED })
+    writeTicket('T-002', { problem: ASKED, confirm: '*"응 그렇게"*' })
+    writeTicket('T-003', { problem: ASKED, confirm: '(읽어 드림, 답 기다림)' })
+    writeTicket('T-004', {})
+    expect(hook()).toMatch(/ · req=T-001,T-003\b/)
+    const st = states()
+    expect(st['T-001']).toBe('waiting-user')
+    expect(st['T-002']).toBe('ready')
+    expect(st['T-004']).toBe('ready')
+    const w = run(['tickets', '--waiting']).out
+    expect(w).toContain('T-001')
+    expect(w).not.toContain('T-002')
+    expect(w).not.toContain('T-004')
+  })
+
+  test('qa / ops tickets and a quote only under ### 확인 (no other user quote) do not wait on a read-back', () => {
+    writeTicket('T-001', { type: 'qa', problem: ASKED })
+    writeTicket('T-002', { problem: 'x', confirm: '*"바로 진행"*', confirmHeading: '확인 (바로 진행)' })
+    expect(hook()).toMatch(/ · req=none/)
+  })
+
+  test('viewer twin follows the python rule', () => {
+    const b = (problem: string) => `## problem\n\n${problem}\n\n## acceptance\n\n- x\n`
+    expect(ticketBodyWaitsOnReadback(b(ASKED))).toBe(true)
+    expect(ticketBodyWaitsOnReadback(b(`${ASKED}\n\n### 확인\n\n*"응"*`))).toBe(false)
+    expect(ticketBodyWaitsOnReadback(b(`${ASKED}\n\n### 확인\n\n(답 기다림)`))).toBe(true)
+    expect(ticketBodyWaitsOnReadback(b('x'))).toBe(false)
+    expect(ticketBodyWaitsOnReadback(`## problem\n\nx\n\n## log\n\n- 사용자 *"a"*\n`)).toBe(false)
+    expect(ticketBodyWaitsOnReadback(b('```\n*"a"*\n```'))).toBe(false)
+    expect(workTicketWaitsOnOptions('impl', b(ASKED))).toBe(true)
+    expect(workTicketWaitsOnOptions('qa', b(ASKED))).toBe(false)
   })
 })
