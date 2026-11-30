@@ -398,7 +398,12 @@
     "cases.error.failed_samples": "prdt cases record: {id} {arm} 의 실행 {samples} 가 실패했거나 끝나지 않아 채점하지 않았어요. 쓴 것이 없어요\n다음: {dir} 에서 그 실행 폴더를 지우고 다시 돌리세요",
     "cases.run.failed": "{id} · {arm} #{i} 턴 {turn} 실패 ({reason}). 실패한 표본으로 적었어요. 오류 출력: {err}",
     "cases.run.stopped": "실패한 표본이 있어 실행을 멈췄어요. 이 실행 묶음은 prdt cases record 가 채점하지 않아요",
-    "cases.run.denied": "{id} · {arm} #{i}: 도구 호출 {n}건이 권한으로 거절됐어요 (권한 모드 {mode}). 실제 세션과 다르게 돈 표본이라 채점하지 않아요. 기록: {err}"
+    "cases.run.denied": "{id} · {arm} #{i}: 도구 호출 {n}건이 권한으로 거절됐어요 (권한 모드 {mode}). 실제 세션과 다르게 돈 표본이라 채점하지 않아요. 기록: {err}",
+    "cases.run.vm": "VM {name} 안에서 돌려요 (claude {version}, 게스트 작업 폴더 {path})",
+    "cases.run.vm_left": "VM {name} 의 게스트 작업 폴더 {path} 를 지우지 못했어요. VM 이 켜져 있을 때 지우세요",
+    "cases.error.vm_down": "prdt cases run: VM {name} 이 켜져 있지 않거나 IP 가 없어요. 실행한 세션이 없어요\n다음: prdt resource up {name} --dispatch <id> 로 표식을 남기고 VM 을 켜세요",
+    "cases.error.vm_claude": "prdt cases run: VM {name} 에서 claude 를 찾지 못했어요 ({err}). 실행한 세션이 없어요",
+    "cases.error.vm_put": "prdt cases run: VM {name} 의 {path} 로 보내지 못했어요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -799,6 +804,11 @@
     "cases.error.failed_samples": "prdt cases record: {id} {arm} sample(s) {samples} failed or never finished, so the set is not graded; nothing written\nnext: delete those sample dirs under {dir} and run again",
     "cases.run.failed": "{id} · {arm} #{i} turn {turn} failed ({reason}); written as a failed sample; stderr: {err}",
     "cases.run.stopped": "run stopped on a failed sample; prdt cases record will not grade this run set",
-    "cases.run.denied": "{id} · {arm} #{i}: {n} tool call(s) denied a permission (permission mode {mode}); the sample did not run as a real session would and is not gradable; transcripts: {err}"
+    "cases.run.denied": "{id} · {arm} #{i}: {n} tool call(s) denied a permission (permission mode {mode}); the sample did not run as a real session would and is not gradable; transcripts: {err}",
+    "cases.run.vm": "running inside VM {name} (claude {version}, guest work dir {path})",
+    "cases.run.vm_left": "could not remove the guest work dir {path} in VM {name}; remove it while the VM is up",
+    "cases.error.vm_down": "prdt cases run: VM {name} is not running or has no IP; no session ran\nnext: leave a marker with prdt resource up {name} --dispatch <id> and boot the VM",
+    "cases.error.vm_claude": "prdt cases run: claude not found in VM {name} ({err}); no session ran",
+    "cases.error.vm_put": "prdt cases run: could not send to {path} in VM {name}"
   }
 }

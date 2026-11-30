@@ -280,6 +280,8 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
 // logs a probe to <bin>/../probe.log — the token as a sha8 only.
 const FAKE_CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, hashlib
+if sys.argv[1:] == ["--version"]:
+    print("9.9.9 (Claude Code fake)"); sys.exit(0)
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
 def marker(n):
     p = os.path.join(here, n)
@@ -797,4 +799,96 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       `Read(/${real}/Library/Keychains/**)`, 'Read(//Library/Keychains/**)', `Read(/${real}/.prdt/env/**)`]))
     expect(p.settings.permissions.allow).toBeUndefined()
   }, T * 2)
+  // ── --vm: the fake transport runs every ssh remote command locally under a fake guest home (no network), so the
+  // real put/exec/close command strings run; a fake `lume get` says where the guest is ──
+  const VM_DRIVER = `
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+guest, log = sys.argv[2], sys.argv[3]
+def fake_ssh(self, remote, data=b"", timeout=120):
+    open(log, "a").write(json.dumps({"ip": self.ip, "remote": remote}) + "\\n")
+    return subprocess.run(["/bin/sh", "-c", remote], input=data, capture_output=True, timeout=timeout,
+                          env={"HOME": guest, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+m.CasesLumeVm._ssh = fake_ssh
+sys.argv = ["prdt", "cases"] + sys.argv[4:]
+m.main()
+`
+  function runVm(args: string[], guest: string, sshLog: string): { out: string; err: string; code: number } {
+    const r = spawnSync('python3', ['-c', VM_DRIVER, CLI, guest, sshLog, ...args], { cwd: proj, encoding: 'utf-8', input: '',
+      env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${process.env.PATH}`,
+        PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' },
+      timeout: subprocessTimeout('cli') * 4 })
+    return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
+  }
+
+  test('--vm: each sample runs in the guest — sample dir sent in, transcript back, same runs/ layout; the token only on the ssh stdin; guest work dir removed', () => {
+    const guest = path.join(sb, 'guest', 'Users', 'lume')
+    const gbin = path.join(guest, '.local', 'bin')
+    fs.mkdirSync(gbin, { recursive: true })
+    put(path.join(gbin, 'claude'), FAKE_CLAUDE)
+    fs.chmodSync(path.join(gbin, 'claude'), 0o755)
+    const glog = path.join(guest, '.local', 'probe.log')
+    const sshLog = path.join(sb, 'ssh.log')
+    put(path.join(bin, 'lume'), '#!/bin/sh\n[ -f "$(dirname "$0")/vm-down" ] && { echo \'[{"status":"stopped"}]\'; exit 0; }\n'
+      + 'echo \'[{"name":"cua","status":"running","ipAddress":"10.0.0.9"}]\'\n')
+    fs.chmodSync(path.join(bin, 'lume'), 0o755)
+    const before = snapshot(real)
+    const w = work + '-vm'
+    const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--vm', 'cua', '--work', w], guest, sshLog)
+    expect(r.code, r.err).toBe(0)
+    expect(r.out).toContain('running inside VM cua (claude 9.9.9 (Claude Code fake)')
+    const gw = path.join(guest, 'prdt-cases', path.basename(w))
+    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string   // this run's sample
+    const ps = fs.readFileSync(glog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+    expect(ps).toHaveLength(2)                                       // 1 sample × 2 turns, both in the guest
+    for (const p of ps) {
+      expect(p.home).toBe(path.join(gw, 'C-001', `${today()}-as-is`, s1, 'home'))
+      expect(p.cwd).toBe(path.join(gw, 'C-001', `${today()}-as-is`, s1, 'project'))
+      expect(p.hook_text).toBe('A')
+      expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF') && !['PWD', 'OLDPWD', 'SHLVL', '_'].includes(k))).toEqual([])   // PWD · OLDPWD · SHLVL · _: the guest sh's own
+      expect(p.env_keys).not.toContain('SSH_CONNECTION')
+      expect(p.token_sha).toBe(sha8(TOKEN))
+      expect(p.scrub).toBe('1')
+      expect(p.path.split(':')[0]).toBe(path.join(p.home, '.prdt', 'bin'))
+      expect(p.settings.hooks.Stop[0].hooks[0].command).toBe(`bash ${p.home}/.prdt/hooks/q.sh`)   // the guest copy
+      expect(p.settings.permissions.deny).toEqual(expect.arrayContaining([`Read(/${guest}/Library/Keychains/**)`, 'Bash(security *)']))
+    }
+    expect(ps[1].argv).toContain('--resume')
+    // runs/ layout and usage as on the host, plus where it ran
+    expect(fs.readFileSync(path.join(ad, s1, 't1-reply.md'), 'utf-8')).toContain('FIRST first turn hook=A')
+    expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua', claude_version: '9.9.9 (Claude Code fake)',
+      turns: 2, denied: 0, arm_home: '~/.prdt' })
+    expect(fs.existsSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.jsonl'))).toBe(true)   // raw transcript came back
+    // the token: never in an ssh command line, never in a file on either side; the guest work dir is gone
+    const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+    expect(remotes.every((x: any) => x.ip === '10.0.0.9')).toBe(true)
+    expect(remotes.filter((x: any) => x.remote.includes(TOKEN))).toEqual([])
+    expect(remotes.filter((x: any) => /^\/usr\/bin\/env -i \/bin\/sh /.test(x.remote))).toHaveLength(2)
+    expect(holding(w, TOKEN)).toEqual([])
+    expect(holding(path.join(sb, 'guest'), TOKEN)).toEqual([])
+    expect(fs.existsSync(gw)).toBe(false)
+    expect(fs.readFileSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.sh'), 'utf-8')).toMatch(/^IFS= read -r CLAUDE_CODE_OAUTH_TOKEN/)
+    expect(snapshot(real)).toEqual(before)
+    // a guest that is down: refused before any session, nothing sent
+    put(path.join(bin, 'vm-down'), '1')
+    fs.rmSync(sshLog)
+    try {
+      const d = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--vm', 'cua', '--work', w + '-down'], guest, sshLog)
+      expect(d.code).toBe(2)
+      expect(d.err).toContain('VM cua is not running')
+      expect(fs.existsSync(sshLog)).toBe(false)
+    } finally {
+      fs.rmSync(path.join(bin, 'vm-down'))
+    }
+  }, T * 2)
+
+  test('help states what the VM isolates and what it still does not', () => {
+    const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
+    const h = help.stdout.replace(/\s+/g, ' ')
+    expect(h).toContain('the host keychain and host home are out of its reach')
+    expect(h).toContain('still not covered there: network access, the guest\'s own home by absolute path')
+  }, T)
 })

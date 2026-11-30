@@ -478,11 +478,11 @@ def cases_session_deny(real_home):
             + [f"Read(/{real}/Library/Keychains/**)", "Read(//Library/Keychains/**)", f"Read(/{real}/.prdt/env/**)"])
 
 
-def cases_session_settings(settings_src, real_home, scratch_home, arm_src=None):
+def cases_session_settings(settings_src, real_home, scratch_home, arm_src=None, deny_home=None):
     """({"hooks": …, "permissions": {"deny": …}}, dropped count): the source's hook registrations, each command
     pointed at the scratch home — the real home's `.prdt` and the arm source (as given and resolved) both map to
-    `<scratch>/.prdt` — plus `cases_session_deny`. Only commands naming a prdt home are kept; one still naming the
-    real home after the rewrite is dropped."""
+    `<scratch>/.prdt` — plus `cases_session_deny` of `deny_home` (default: the real home; in the VM: the guest's
+    home). Only commands naming a prdt home are kept; one still naming the real home after the rewrite is dropped."""
     try:
         hooks = (json.loads(Path(settings_src).read_text(encoding="utf-8")) or {}).get("hooks")
     except (OSError, ValueError):
@@ -512,7 +512,7 @@ def cases_session_settings(settings_src, real_home, scratch_home, arm_src=None):
                 keep_groups.append({**g, "hooks": keep})
         if keep_groups:
             out[ev] = keep_groups
-    return {"hooks": out, "permissions": {"deny": cases_session_deny(real_home)}}, dropped
+    return {"hooks": out, "permissions": {"deny": cases_session_deny(deny_home or real_home)}}, dropped
 
 
 def cases_copy_tree(src, dst, top_skip=None):
@@ -544,11 +544,14 @@ def cases_copy_tree(src, dst, top_skip=None):
     return links
 
 
-def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home):
-    """Build one sample's scratch HOME; returns (hooks dropped from the settings source, symlinks skipped)."""
+def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, session_home=None, deny_home=None):
+    """Build one sample's scratch HOME at `home`; returns (hooks dropped from the settings source, symlinks skipped).
+    `session_home` = the path the session will see it at (default `home`; in the VM, its copy in the guest) — the
+    settings and agent stubs name that path."""
     home = Path(home)
+    seen = str(session_home or home)
     links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
-    settings, dropped = cases_session_settings(settings_src, real_home, home, arm_src)
+    settings, dropped = cases_session_settings(settings_src, real_home, seen, arm_src, deny_home)
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
     for stub in sorted(Path(agents_src).glob("prdt-*.md")) if Path(agents_src).is_dir() else []:
@@ -557,7 +560,7 @@ def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home):
             continue
         t = stub.read_text(encoding="utf-8")
         for f in sorted({str(arm_src).rstrip("/"), os.path.realpath(arm_src), str(real_home) + "/.prdt"}, key=len, reverse=True):
-            t = re.sub(re.escape(f) + _CASES_PATH_END, lambda _m: str(home) + "/.prdt", t)
+            t = re.sub(re.escape(f) + _CASES_PATH_END, lambda _m: seen + "/.prdt", t)
         (home / ".claude" / "agents" / stub.name).write_text(t, encoding="utf-8")
     return dropped, links
 
@@ -612,18 +615,137 @@ def cases_mask_jsonl(text, secrets=()):
     return "\n".join(out)
 
 
-def cases_session_env(home, tmp, real_home, token):
-    """The session's environment, built from nothing: the `CASES_ENV_PASS` names present in the runner's env, HOME ·
+def cases_session_env(home, tmp, real_home, token, base=None):
+    """The session's environment, built from nothing: the `CASES_ENV_PASS` names present in `base` (default: the
+    runner's env; in the VM, `CasesLumeVm.base_env`), HOME ·
     PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH, the login token and
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the session's hooks and Bash get no credential). DISABLE_AUTOUPDATER=1: an
     update would write the real install, outside the scratch HOME."""
     real_bin = str(Path(real_home) / ".prdt" / "bin")
-    env = {k: os.environ[k] for k in CASES_ENV_PASS if os.environ.get(k)}
+    base = os.environ if base is None else base
+    env = {k: base[k] for k in CASES_ENV_PASS if base.get(k)}
     path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p.rstrip("/") != real_bin]
     env.update(HOME=str(home), PRDT_HOME=str(Path(home) / ".prdt"), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
                PATH=os.pathsep.join([str(Path(home) / ".prdt" / "bin")] + path), DISABLE_AUTOUPDATER="1",
-               CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1", **{CASES_TOKEN_KEY: token})
+               CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1", **({CASES_TOKEN_KEY: token} if token else {}))
     return env
+
+
+# ── the VM runner (T-1517, user's choice C 2026-11-30): each sample's claude runs inside a lume guest ──
+# Why: on the host, a session's `security` lookup reaches the login keychain over IPC whatever HOME or the sandbox
+# says (dev7, observed). The guest is another machine: no shared folder, its own (empty) keychain, its own home.
+# What it still does not cover: the session reaches the network, and the guest's own home (`/Users/lume`, a
+# throwaway) by absolute path; the token is in the guest claude's process env for the turn (as on the host).
+
+CASES_VM_GUEST_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+CASES_VM_ENV_PASS = ("LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ")   # host values that mean the same there
+
+
+def cases_vm_turn_script(gwd, env, argv, pidfile):
+    """The /bin/sh script one turn runs in the guest (no secret in it): the token is read from stdin — the ssh
+    channel — into the env, never a file or an argument; the rest of the env is set from nothing (`env -i` runs it),
+    then claude replaces the shell with stdin closed."""
+    q = shlex.quote
+    lines = ["IFS= read -r %s || exit 96" % CASES_TOKEN_KEY, "export %s" % CASES_TOKEN_KEY]
+    lines += ["export %s=%s" % (k, q(v)) for k, v in sorted(env.items()) if k != CASES_TOKEN_KEY]
+    lines += ["cd %s || exit 97" % q(str(Path(gwd) / "project")), "echo $$ > %s" % q(pidfile),
+              "exec " + " ".join(q(a) for a in argv) + " </dev/null", ""]
+    return "\n".join(lines)
+
+
+class CasesLumeVm:
+    """`prdt cases run --vm <name>`: the lume guest as the sessions' machine. ssh to lume@<ip> (`lume get`), the
+    password given by an askpass script in the host work dir (the guest's documented login `lume`, not a credential
+    of the user); host keys pinned to a known_hosts file there. Files go as the ssh channel's stdin — a tar of a
+    sample dir, a turn script — and so does the token, per turn; no command line carries it. Guest work dir:
+    `~/prdt-cases/<host work dir name>`, removed by `close()`."""
+    USER = "lume"
+
+    def __init__(self, name, work):
+        self.name, self.work = name, Path(work)
+        self.ip = self.gwork = self.home = self.claude = self.version = None
+
+    def _ssh_cmd(self, remote):
+        return ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.work / '.vm-known_hosts'}",
+                "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
+                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
+                f"{self.USER}@{self.ip}", remote]
+
+    def _ssh(self, remote, data=b"", timeout=120):
+        ask = self.work / ".vm-askpass"
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force",
+               "DISPLAY": ":0", "HOME": str(Path.home())}
+        return subprocess.run(self._ssh_cmd(remote), input=data, capture_output=True, timeout=timeout, env=env)
+
+    def open(self):
+        """Find the guest, check claude there; returns {home, claude, version, work}. Refuses when it is down."""
+        try:
+            r = subprocess.run(["lume", "get", self.name, "--format", "json"], capture_output=True, text=True, timeout=30,
+                               stdin=subprocess.DEVNULL)
+            info = json.loads(r.stdout or "null")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            info = None
+        info = info[0] if isinstance(info, list) and info else info
+        if not isinstance(info, dict) or info.get("status") != "running" or not info.get("ipAddress"):
+            raise CasesError("cases.error.vm_down", name=self.name)
+        self.ip = info["ipAddress"]
+        self.work.mkdir(parents=True, exist_ok=True)
+        ask = self.work / ".vm-askpass"
+        ask.write_text("#!/bin/sh\necho %s\n" % self.USER, encoding="utf-8")
+        ask.chmod(0o700)
+        self.gwork = None
+        probe = ('export PATH="$HOME/.local/bin:%s"; echo "$HOME"; command -v claude || echo -; '
+                 'claude --version 2>/dev/null | head -1 || echo -' % CASES_VM_GUEST_PATH)
+        r = self._ssh(probe, timeout=60)
+        out = r.stdout.decode("utf-8", errors="replace").splitlines() if r.returncode == 0 else []
+        if len(out) < 3 or not out[1].startswith("/"):
+            raise CasesError("cases.error.vm_claude", name=self.name, err=f"exit {r.returncode}" if r.returncode else "claude not found")
+        self.home, self.claude, self.version = out[0], out[1], out[2].strip()
+        self.gwork = f"{self.home}/prdt-cases/{self.work.name}"
+        if self._ssh("umask 077 && mkdir -p %s" % shlex.quote(self.gwork)).returncode != 0:
+            raise CasesError("cases.error.vm_claude", name=self.name, err="mkdir")
+        return {"home": self.home, "claude": self.claude, "version": self.version, "work": self.gwork}
+
+    def base_env(self):
+        env = {k: os.environ[k] for k in CASES_VM_ENV_PASS if os.environ.get(k)}
+        env.update(PATH=str(Path(self.claude).parent) + ":" + CASES_VM_GUEST_PATH, USER=self.USER, LOGNAME=self.USER,
+                   SHELL="/bin/zsh")
+        return env
+
+    def put_tree(self, local, guest):
+        """Send dir `local` to `guest` (created) as a tar on stdin: regular files and dirs only."""
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            tf.add(str(local), arcname=".", filter=lambda ti: ti if (ti.isfile() or ti.isdir()) else None)
+        q = shlex.quote(guest)
+        r = self._ssh(f"umask 077 && mkdir -p {q} && tar -xf - -C {q}", buf.getvalue(), timeout=300)
+        if r.returncode != 0:
+            raise CasesError("cases.error.vm_put", name=self.name, path=guest)
+
+    def put_file(self, guest, data):
+        r = self._ssh("umask 077 && cat > %s" % shlex.quote(guest), data)
+        if r.returncode != 0:
+            raise CasesError("cases.error.vm_put", name=self.name, path=guest)
+
+    def exec(self, script, stdin, pidfile, timeout):
+        """Run a turn script in the guest under `env -i`; (rc | "timeout", stdout, stderr). On timeout the guest
+        process the script wrote to `pidfile` is killed — that one only."""
+        try:
+            r = self._ssh("/usr/bin/env -i /bin/sh %s" % shlex.quote(script), stdin, timeout=timeout)
+            return r.returncode, r.stdout, r.stderr
+        except subprocess.TimeoutExpired as e:
+            self._ssh('kill "$(cat %s)" 2>/dev/null' % shlex.quote(pidfile), timeout=60)
+            return "timeout", e.stdout or b"", e.stderr or b""
+
+    def close(self):
+        """Remove the guest work dir (scratch homes, transcripts there). Returns whether it is gone."""
+        if not self.gwork:
+            return True
+        try:
+            return self._ssh("rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
 
 def cases_parse_stream(text):
@@ -756,9 +878,11 @@ def _cases_shown_home(src, real_home):
 
 
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent="prdt-po",
-                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None):
+                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None):
     """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
-    (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed."""
+    (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed.
+    `vm` (an opened `CasesLumeVm`): each sample's dir is built here, sent to the guest, and claude runs there; the
+    transcript comes back to the same place, so masking, failure flags and runs/ are the same either way."""
     say = say or (lambda key, **kw: None)
     cid, arm, n = run["id"], run["arm"], run["n"]
     if not token:
@@ -787,26 +911,39 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         home, proj, tmp = wd / "home", wd / "project", wd / "tmp"
         home.mkdir(parents=True)
         tmp.mkdir()
-        dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home)
+        gwd = f"{vm.gwork}/{rel}" if vm else None
+        dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home,
+                                            session_home=f"{gwd}/home" if vm else None, deny_home=vm.home if vm else None)
         if fixture.is_dir():
             links += cases_copy_tree(fixture, proj)
         else:
             proj.mkdir()
-        env = cases_session_env(home, tmp, real_home, token)
+        if vm:
+            env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env())
+            vm.put_tree(wd, gwd)
+        else:
+            env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
         sid, failed, modes, denied = None, None, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
-            argv = [claude, "-p", req] + (["--resume", sid] if sid else []) + [
+            argv = [vm.claude if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
                 "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
                 "--allowedTools", CASES_TOOLS,
                 "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "auto",
                 "--output-format", "stream-json", "--verbose", "--include-hook-events"]
             try:
-                r = subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                   timeout=CASES_TURN_TIMEOUT_S)
-                rc, out, err = r.returncode, r.stdout, r.stderr
+                if vm:
+                    script = cases_vm_turn_script(gwd, env, argv, f"{gwd}/t{k}.pid")
+                    (wd / f"t{k}.sh").write_text(script, encoding="utf-8")
+                    vm.put_file(f"{gwd}/t{k}.sh", script.encode("utf-8"))
+                    rc, out, err = vm.exec(f"{gwd}/t{k}.sh", (token + "\n").encode("utf-8"), f"{gwd}/t{k}.pid",
+                                           CASES_TURN_TIMEOUT_S)
+                else:
+                    r = subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                       timeout=CASES_TURN_TIMEOUT_S)
+                    rc, out, err = r.returncode, r.stdout, r.stderr
             except subprocess.TimeoutExpired as e:
                 rc, out, err = "timeout", e.stdout or b"", e.stderr or b""
             except (OSError, subprocess.SubprocessError) as e:
@@ -830,6 +967,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
+            **({"vm": vm.name, "claude_version": vm.version} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
         tot["sessions"] += 1
@@ -1080,16 +1218,25 @@ def _cases_cmd_run(args, root, mt, say):
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="prdt-cases-"))
     say("cases.run.work", path=str(work))
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
-    for r in runs:
-        if r["runner"] != "session":
-            say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
-            continue
-        t = cases_replay(root, r, homes, work, args.settings_src, args.agents_src, args.model, args.agent,
-                         args.max_turns, args.max_budget_usd, say=say, token=token)
-        for k in tot:
-            tot[k] += t[k]
-        if t["failed"]:
-            break                      # a failed sample stops the run: no further spend on a likely shared cause
+    vm = None
+    if args.vm and sessions:
+        vm = CasesLumeVm(args.vm, work)
+        info = vm.open()
+        say("cases.run.vm", name=args.vm, version=info["version"], path=info["work"])
+    try:
+        for r in runs:
+            if r["runner"] != "session":
+                say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
+                continue
+            t = cases_replay(root, r, homes, work, args.settings_src, args.agents_src, args.model, args.agent,
+                             args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm)
+            for k in tot:
+                tot[k] += t[k]
+            if t["failed"]:
+                break                  # a failed sample stops the run: no further spend on a likely shared cause
+    finally:
+        if vm and not vm.close():
+            say("cases.run.vm_left", name=args.vm, path=vm.gwork)
     say("cases.run.total", sessions=tot["sessions"], cost="%.2f" % tot["cost_usd"], inp=tot["input"], out=tot["output"],
         cr=tot["cache_read"], cw=tot["cache_write"])
     if tot["failed"]:
