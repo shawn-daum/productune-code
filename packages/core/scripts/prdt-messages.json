@@ -342,7 +342,19 @@
     "wordlist.summary.many": "wordlist: 적중 {total}건 · 파일 {files}개 검사 ({langs})",
     "track.map.note_none": "아직 없어요. 테스트는 import, 이름, 정해진 목록으로 골라요",
     "track.map.note_unreadable": "읽을 수 없어요. 테스트는 import, 이름, 정해진 목록으로 골라요",
-    "track.map.note_ok": "테스트 파일 {n}개, 갱신 {updated}"
+    "track.map.note_ok": "테스트 파일 {n}개, 갱신 {updated}",
+    "cases.error.no_ledger": "prdt cases: 사례 장부가 없어요 ({path})",
+    "cases.error.no_file": "prdt cases: {path} 를 읽지 못했어요",
+    "cases.error.git": "prdt cases: git {args} 실패: {err}",
+    "cases.plan.none": "돌릴 사례 없음",
+    "cases.plan.ledger": "장부 {ledger}",
+    "cases.plan.changed": "바뀐 줄 사례 (옛 문구 · 새 문구 각 3회): {ids}",
+    "cases.plan.impact": "영향 사례 (새 문구 1회, 옛 문구는 `last`): {ids}",
+    "cases.plan.reduced": "줄인 판 (바뀐 줄 사례를 줄인 문구로 각 3회): {ids}",
+    "cases.plan.stale": "인용이 없어진 사례: {id} `{path}` 「{quote}」 가 새 {file} 에 없어요. 장부의 guards 를 고치세요",
+    "cases.plan.cost": "세션 {sessions}회 · ${lo} ~ ${hi} · 약 {minutes}분 (세션당 ${rlo} ~ ${rhi}, 동시 3개, 설계 §실측 단가)",
+    "cases.plan.script_runs": "제품 스크립트 실행 {n}회 (비용 계산에서 뺌)",
+    "cases.plan.impact_no_last": "그중 `last` 가 비어 옛 문구도 1회 돌릴 사례: {ids}"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -687,6 +699,18 @@
     "wordlist.summary.many": "wordlist: {total} hits · {files} files checked ({langs})",
     "track.map.note_none": "none yet: tests are chosen by import, name and the declared lists",
     "track.map.note_unreadable": "unreadable: tests are chosen by import, name and the declared lists",
-    "track.map.note_ok": "{n} test file(s), updated {updated}"
+    "track.map.note_ok": "{n} test file(s), updated {updated}",
+    "cases.error.no_ledger": "prdt cases: no case ledger ({path})",
+    "cases.error.no_file": "prdt cases: cannot read {path}",
+    "cases.error.git": "prdt cases: git {args} failed: {err}",
+    "cases.plan.none": "no cases to run",
+    "cases.plan.ledger": "ledger {ledger}",
+    "cases.plan.changed": "changed-line cases (as-is · to-be, 3 each): {ids}",
+    "cases.plan.impact": "impact cases (to-be once, as-is from `last`): {ids}",
+    "cases.plan.reduced": "reduced arm (changed-line cases on the reduced text, 3 each): {ids}",
+    "cases.plan.stale": "stale guard: {id} `{path}` 「{quote}」 is not in the new {file}; fix the ledger's guards",
+    "cases.plan.cost": "sessions {sessions} · ${lo} ~ ${hi} · about {minutes} min (${rlo} ~ ${rhi} per session, 3 concurrent, design §실측 rates)",
+    "cases.plan.script_runs": "product-script runs {n} (not priced)",
+    "cases.plan.impact_no_last": "of those, no `last` recorded, so as-is once too: {ids}"
   }
 }

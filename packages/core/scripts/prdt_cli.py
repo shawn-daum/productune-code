@@ -129,7 +129,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
 
 
 def _cli_part(name):
@@ -2495,6 +2495,7 @@ _cli_part("deploy_target")  # T-1585: deploy target (T-1562) · deploy config (T
 
 
 _cli_part("effect_check")  # T-1585: effect check (T-1440) → prdt_cmd/effect_check.py
+_cli_part("cases")  # T-1517: case ledger · run list a wording diff yields → prdt_cmd/cases.py
 
 
 _cli_part("viewer")  # T-1585: viewer (T-746) · state writes (T-842) → prdt_cmd/viewer.py
@@ -3048,6 +3049,16 @@ def main():
     p.add_argument("action", choices=("check", "set", "unset", "ls", "run", "use"))
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="ARG")
     p.set_defaults(fn=cmd_env)
+    p = sub.add_parser("cases", help="case ledger (T-1517, read-only): plan [REV | A..B] [--diff-file F|-] [--repo DIR] "
+                                     "[--json] — from a wording diff, the cases to run: changed-line (3 per arm) · impact "
+                                     "(1 on the new text) · reduced arm (3), the cost line and the evidence-line skeleton; "
+                                     "exit 1 when a guard's quote is gone from the new text")
+    p.add_argument("action", choices=("plan",))
+    p.add_argument("rev", nargs="?", default=None, metavar="REV")
+    p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
+    p.add_argument("--repo", default=None, metavar="DIR")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "
                                         "exit 1 on any hit · export [--lang L] [--format json|lines] — the merged "
