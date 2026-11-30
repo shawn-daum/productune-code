@@ -461,16 +461,17 @@ def _epoch(ts):
 
 
 def scan_transcript(path):
-    """(turn_start_epoch | None, last main-session assistant text | None), read
+    """(turn_start_epoch | None, last main-session assistant text | None) — read
     from the END in chunks. turn start = the last main-session user PROMPT record
     (string content or a text block — never a tool_result). No prompt within
     TAIL_MAX → the oldest record time in the window (see TRANSCRIPT BUDGET)."""
+    res = lambda ts, txt: (ts, txt)
     try:
         if not (isinstance(path, str) and os.path.isfile(path)):
-            return None, None
+            return res(None, None)
         size = os.path.getsize(path)
         if size <= 0:
-            return None, None
+            return res(None, None)
         total = min(size, TAIL_CHUNK)
         while True:
             with open(path, "rb") as f:
@@ -497,14 +498,14 @@ def scan_transcript(path):
                 if ts is not None:
                     oldest = ts if oldest is None else min(oldest, ts)
                 if _is_prompt_record(rec):
-                    return ts, last_text
+                    return res(ts, last_text)
             if total >= size:
-                return None, last_text
+                return res(None, last_text)
             if total >= TAIL_MAX:
-                return oldest, last_text
+                return res(oldest, last_text)
             total = min(total + TAIL_CHUNK, TAIL_MAX, size)
     except Exception:
-        return None, None
+        return res(None, None)
 
 
 def ticket_index(root):
@@ -1514,9 +1515,30 @@ PROBLEM_SECTION_RE = re.compile(r"^##[ \t]+problem[ \t]*$(.*?)(?=^##[ \t]|\Z)", 
 TITLE_RE = re.compile(r"^title:[ \t]*(.*)$", re.M)
 
 
+# T-1431 dev6 (QA qa7 G1, reobs7 tobe c3_2): approve-by-word asks — 「이대로면 "확정"이라고 답해 주세요」,
+# 「"T-002 확인"이라고 답해 주세요」, `Reply "approve" if it reads right`. The quoted word is blanked in the
+# visible text, so CONFIRM_BODY_RE never saw it. Two shapes: (1) a quoted approve word, then (이)라고 + an
+# answer verb + 주- (read on the raw line, URLs blanked); (2) a this-as-is condition (이대로면 · 그대로 가려면 …),
+# then (이)라고 + an answer verb + 주-, whatever word is quoted. Silent: a statement (「"확정"이라고 답하셨어요」,
+# 「확정되면 알려 드릴게요」), an option pick by letter (「"A" 라고 답해 주세요」), an answer verb with no 주-.
+_ANSWER_ASK = (r"(?:(?:답|회신|말씀|입력)\s*(?:을\s*)?(?:해\s*)?|(?:적어|보내|써|남겨)\s*)"
+               r"(?:주세요|주시면|주시겠어요|주실래요|주셔도|줘)")
+_APPROVE_WORD = (r"(?<![가-힣A-Za-z])(?:확정|승인|확인|컨펌|동의|진행|좋아요|좋아|괜찮아요|괜찮아|네|예|ㅇㅇ|ㅇㅋ|오케이"
+                 r"|ok|okay|yes|approved?|confirm(?:ed)?|lgtm|go)(?![가-힣A-Za-z])")
+APPROVE_WORD_ASK_RE = re.compile(
+    r"[\"“'‘「『`][^\"”'’」』`\n]{0,20}?" + _APPROVE_WORD + r"[^\"”'’」』`\n]{0,8}[\"”'’」』`]\s*"
+    r"(?:이?라고|하고)?\s*(?:만\s*)?" + _ANSWER_ASK
+    + r"|\b(?:reply|answer|respond|say|type|write)\s+(?:back\s+)?(?:with\s+)?[\"“'‘`][^\"”'’`\n]{0,20}?" + _APPROVE_WORD,
+    re.I)
+ASIS_KEYWORD_ASK_RE = re.compile(
+    r"(?:이대로|그대로|이렇게)\s*(?:면|라면|가면|가려면|두려면|진행하려면|확정하려면|좋으면|좋다면)"
+    r"[^.?!\n]{0,40}?(?:이?라고|하고)\s*(?:만\s*)?" + _ANSWER_ASK)
+
+
 def confirm_body_asked(lines):
-    for _i, _raw, ln in visible_lines(lines):
-        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln):
+    for _i, raw, ln in visible_lines(lines):
+        if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln) \
+                or ASIS_KEYWORD_ASK_RE.search(ln) or APPROVE_WORD_ASK_RE.search(URL_RE.sub(" ", raw)):
             return True
     return False
 
@@ -1895,7 +1917,7 @@ def main():
     for k, _r in found:
         if k.startswith("k2:"):
             judge_log("k2=%s %s" % (K2_MODE, k[3:]))
-    reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
+    reasons = [r for k, r in found if (K2_MODE == "block" or not k.startswith("k2:"))]
     if reasons:
         partial = partial_draft_notice(ev, reply)  # T-1647: only beside a block
         if partial:

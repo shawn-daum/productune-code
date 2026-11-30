@@ -1720,6 +1720,7 @@ _CONFIRM_H3_RE = re.compile(r"^###[ \t]+(확인|confirm)([ \t(:,./?-]|$)", re.I)
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-+:?$")
 _QUOTE_RE = re.compile("\x01[^\x01\x02]*[^ \t\x01\x02][^\x01\x02]*\x02"
                        "|\x03[^\x03\x04]*[^ \t\x03\x04][^\x03\x04]*\x04")
+_STARTED_QUOTE_RE = re.compile("\x01[^\x01\x02]*[^ \t\x01\x02][^\x01\x02]*\x02")
 
 
 def _line_holds_user_quote(line):
@@ -1727,6 +1728,14 @@ def _line_holds_user_quote(line):
     l = l.replace('*"', "\x01").replace('"*', "\x02").replace("\u201c", "\x01").replace("\u201d", "\x02")
     l = l.replace("\u300c", "\x03").replace("\u300d", "\x04")
     return bool(_QUOTE_RE.search(l))
+
+
+def _line_holds_user_started_quote(line):
+    """T-1653: the dispatch gate's user-started test — `*"…"*` or “…” only; a PO label in 「…」 alone
+    is not one (prdt-dispatch-gate.sh T-1151 SCOPE). 「…」 still counts as an answer under `### 확인`."""
+    l = re.sub(r"`[^`]*`", " ", line)
+    l = l.replace('*"', "\x01").replace('"*', "\x02").replace("\u201c", "\x01").replace("\u201d", "\x02")
+    return bool(_STARTED_QUOTE_RE.search(l))
 
 
 def ticket_body_waits_on_options(text):
@@ -1783,12 +1792,52 @@ def ticket_body_waits_on_options(text):
     return filled and not quoted
 
 
+# T-1653: a request read-back waits on the user too. A user-started design|impl ticket (a user quote
+# in `## problem`, outside its `### 확인` slice — contracts/tickets.md) with no user quote under that
+# `## problem` → `### 확인` / `### confirm` slice yet is waiting for the reply to the PO's read-back;
+# the dispatch gate denies it until then. Quote shapes are the gate's: user-started = `*"…"*` or “…”
+# (「…」 alone is a PO label), an answer under `### 확인` = any of the three. Fences are not read.
+READBACK_TICKET_TYPES = ("design", "impl")
+
+
+def ticket_body_waits_on_readback(text):
+    """True when `## problem` holds a `*"…"*` / “…” user quote outside its `### 확인` / `### confirm` slice
+    and no user quote (「…」 too) inside it."""
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        text = text[end + 4:] if end >= 0 else text
+    in_fence = in_problem = in_confirm = False
+    asked = answered = False
+    for ln in text.splitlines():
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.match(r"^##[ \t]", ln):
+            in_problem = bool(re.match(r"^##[ \t]+(problem|문제)[ \t]*$", ln.rstrip(), re.I))
+            in_confirm = False
+            continue
+        if re.match(r"^###[ \t]", ln):
+            in_confirm = bool(_CONFIRM_H3_RE.match(ln))
+            continue
+        if in_problem and in_confirm and _line_holds_user_quote(ln):
+            answered = True
+        elif in_problem and not in_confirm and _line_holds_user_started_quote(ln):
+            asked = True
+    return asked and not answered
+
+
 def work_ticket_waits_on_options(ttype, path):
-    """The schedule's read of `ticket_body_waits_on_options` for one ticket file."""
+    """The schedule's read of one work ticket file: an unanswered `## options` fork
+    (`ticket_body_waits_on_options`) or, for design|impl, a request read-back awaiting its
+    `### 확인` reply (`ticket_body_waits_on_readback`, T-1653)."""
     if ttype not in WORK_TICKET_TYPES:
         return False
     try:
-        return ticket_body_waits_on_options(read_ticket_text(path))
+        text = read_ticket_text(path)
+        return ticket_body_waits_on_options(text) or (
+            ttype in READBACK_TICKET_TYPES and ticket_body_waits_on_readback(text))
     except (OSError, UnicodeDecodeError):
         return False
 

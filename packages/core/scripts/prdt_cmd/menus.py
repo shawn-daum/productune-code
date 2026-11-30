@@ -35,8 +35,26 @@ def write_menu(path, text):
     atomic_write_text(path, text, mode=mode)
 
 
+def menus_root():
+    """T-1087: the folder `prdt menus` writes. An explicit PRDT_DISCIPLINE (install.sh
+    names the mirror it just copied) wins; otherwise the repo checkout beside this script.
+    Never the installed mirror by default — a worker running it from there rewrote the
+    live runtime menus. Returns (root, refused_root)."""
+    env = os.environ.get("PRDT_DISCIPLINE")
+    if env and Path(env).is_dir():
+        return Path(env), None
+    repo = Path(__file__).resolve().parent.parent / "discipline"
+    if not repo.is_dir():
+        return None, None
+    if repo.resolve() == (prdt_home() / "discipline").resolve():
+        return None, repo
+    return repo, None
+
+
 def cmd_menus(_args):
-    droot = discipline_root()
+    droot, refused = menus_root()
+    if refused:
+        sys.exit(msg(load_messages(), "menus.error.mirror", root=refused))
     if not droot:
         sys.exit(msg(load_messages(), "menus.error.noroot"))
     for persona in ("po", "designer", "developer", "qa"):

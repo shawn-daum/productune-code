@@ -2343,3 +2343,55 @@ describe('T-1248: priority slot order', () => {
     expect(run({ cwd: lo, subagentType: 'prdt-designer' }, { machine: suiteIn(hi), home })).toBe('')
   })
 })
+
+describe('T-1666: a project root with a newline is still matched', () => {
+  // A newline-named project with a code checkout and an explicit slug, under a per-run parent.
+  const oddProject = (slug: string) => {
+    const parent = tmp('prdt-t1666-nl-')
+    const root = path.join(parent, 'line1\nline2')
+    fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'code'))
+    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.7', current_task: null }))
+    fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug, code: { dir: 'code' } }))
+    return { parent, root }
+  }
+
+  test('checkout clash rule: a live developer marker whose `project_root` has a newline holds a second developer dispatch', () => {
+    const { parent, root } = oddProject('x')
+    try {
+      const home = tmp('prdt-t1666-home-')
+      const dir = path.join(home, 'run', 'dispatches')
+      const tdir = path.join(home, 'transcripts', 'sess', 'subagents')
+      fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(tdir, { recursive: true })
+      const t = path.join(tdir, 'agent-ag1.jsonl')
+      fs.writeFileSync(t, '{"type":"assistant","message":{"model":"claude-sonnet-5","role":"assistant","content":[{"type":"text","text":"Working."}]}}\n')
+      const since = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      fs.writeFileSync(path.join(dir, 'ag1.json'), JSON.stringify({
+        agent_id: 'ag1', persona: 'developer', ticket_id: 'T-7', since, transcript: t, project_root: root,
+        model: 'default', pairing: 'confirmed', checkout: 'code',
+      }))
+      expect(denyReason({ cwd: root }, { home })).toContain('the shared code checkout already has a live developer dispatch (T-7)')
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true })
+    }
+  })
+
+  test('priority yield: a running suite whose cwd lsof prints with `\\n` is attributed to its project', () => {
+    const { parent, root } = oddProject('naro-proto')
+    try {
+      const lo = makeProject()
+      fs.writeFileSync(path.join(lo, '.prdt', 'config.json'), JSON.stringify({ slug: 'productune' }))
+      const home = tmp('prdt-t1666-home-')
+      fs.writeFileSync(path.join(home, 'priority-projects'), 'naro-proto,productune')
+      const machine: Machine = {
+        ps: [PS_QUIET, VITEST_ROOT].join('\n'),
+        psPid: ` 4200 ${VITEST_ROOT}`,
+        // real `lsof -Fn` prints a newline inside a name as the two characters `\n`
+        lsof: `p4200\nfcwd\nn${root.replace(/\n/g, '\\n')}/code`,
+      }
+      expect(denyReason({ cwd: lo }, { machine, home })).toContain('full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it.')
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true })
+    }
+  })
+})

@@ -19,11 +19,37 @@
 import path from 'path'
 import fs from 'fs'
 import { execFileSync } from 'child_process'
-import { test, expect, describe } from 'vitest'
-import { CORE_ROOT, makeSandbox, runInstall, hasJq } from '../helpers/install-fixture'
+import { test, expect, describe, beforeAll, afterAll } from 'vitest'
+import { CORE_ROOT as REAL_CORE_ROOT, makeSandbox, hasJq, type InstallSandbox } from '../helpers/install-fixture'
+import { tmpDir } from '../helpers/tmp-dir'
 
-const BRIDGE = path.join(CORE_ROOT, 'dist', 'bin', 'meta-cli.cjs')
-const SRC_ENTRY = path.join(CORE_ROOT, 'src', 'bin', 'meta-cli.ts')
+/**
+ * T-1087: these tests age dist/bin/meta-cli.cjs and touch src/ · package.json ·
+ * tsconfig.json to force a rebuild. Against the real checkout that aged a live
+ * bridge mid-suite for every other file. They now run install.sh from a SCRATCH
+ * copy of packages/core (own src/, scripts/, dist/, build lock; node_modules
+ * symlinked, read-only use), so the real checkout is never touched.
+ */
+let CORE_ROOT = REAL_CORE_ROOT
+let SCRATCH: string | undefined
+function copyCore(): string {
+  const base = fs.realpathSync(tmpDir('core-bridge-scratch-'))
+  const dst = path.join(base, 'packages', 'core')
+  fs.mkdirSync(dst, { recursive: true })
+  fs.cpSync(REAL_CORE_ROOT, dst, {
+    recursive: true,
+    filter: (src) => !['node_modules', 'dist', 'test'].includes(path.basename(src)) || src !== path.join(REAL_CORE_ROOT, path.basename(src)),
+  })
+  fs.symlinkSync(path.join(REAL_CORE_ROOT, 'node_modules'), path.join(dst, 'node_modules'))
+  SCRATCH = base
+  return dst
+}
+function runInstall(sb: InstallSandbox): void {
+  execFileSync('bash', [path.join(CORE_ROOT, 'scripts', 'install.sh')], { env: sb.env, stdio: 'ignore' })
+}
+
+let BRIDGE = ''
+let SRC_ENTRY = ''
 
 function hasNpm(): boolean {
   try { execFileSync('npm', ['--version'], { stdio: 'ignore' }); return true } catch { return false }
@@ -65,6 +91,13 @@ function expectInstallDidNotFail(out: string): void {
 }
 
 describe.skipIf(!hasJq() || !hasNpm())('install.sh rebuilds the node bridge (T-731)', () => {
+  beforeAll(() => {
+    CORE_ROOT = copyCore()
+    BRIDGE = path.join(CORE_ROOT, 'dist', 'bin', 'meta-cli.cjs')
+    SRC_ENTRY = path.join(CORE_ROOT, 'src', 'bin', 'meta-cli.ts')
+  }, 60000)
+  afterAll(() => { if (SCRATCH) fs.rmSync(SCRATCH, { recursive: true, force: true }) })
+
   test('a bridge older than the newest src file is rebuilt newer by install', () => {
     // Bring the bridge to a KNOWN-fresh state first (skip if this machine
     // cannot build at all — same posture as the rest of this suite: a

@@ -60,7 +60,10 @@ def _meta_status_done_times(root):
     if not (gd / "HEAD").exists():
         return {}
     try:
-        r = _meta_git(root, ["log", "--date=iso-strict", "--format=%cI%x00%s"])
+        r = _meta_git(root, ["log", "--date=iso-strict", "--format=%cI%x00%s"],
+                      timeout=_readme_git_timeout_s())
+    except subprocess.TimeoutExpired:
+        raise  # T-1667: not "no meta history" — the caller names it
     except (OSError, subprocess.SubprocessError):
         return {}
     if r.returncode != 0:
@@ -86,10 +89,20 @@ def _meta_status_done_times(root):
 def ticket_close_drift_warnings(root, tickets):
     """W7 — one line per DONE ticket with >=1 code-git commit whose subject
     trailer `(T-NNN…)` names it strictly after its close time."""
-    done_at = _meta_status_done_times(root)
+    budget = _readme_git_timeout_s()
+    try:
+        done_at = _meta_status_done_times(root)
+    except subprocess.TimeoutExpired:
+        # T-1667: a timeout is not "no meta history" (which falls back to `closed:`) — git never
+        # answered; name it. A warning line: a FAMILY_PROJECT check has no Skipped print path.
+        return [f"close-drift: meta `git log` did not answer within {budget:g} s — the machine is busy, "
+                f"so commits after a ticket's close were not checked; re-run prdt doctor later"]
     cr = code_root(root)
     try:
-        r = _git(["log", "--date=iso-strict", "--format=%H%x00%cI%x00%s"], cr)
+        r = _git(["log", "--date=iso-strict", "--format=%H%x00%cI%x00%s"], cr, timeout=budget)
+    except subprocess.TimeoutExpired:
+        return [f"close-drift: code `git log` did not answer within {budget:g} s — the machine is busy, "
+                f"so commits after a ticket's close were not checked; re-run prdt doctor later"]
     except (OSError, subprocess.SubprocessError):
         return []
     if r.returncode != 0:
