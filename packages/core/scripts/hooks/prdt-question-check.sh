@@ -172,10 +172,7 @@ case "$EVENT_JSON" in
   *'"tool_name":"AskUserQuestion"'*|*'"tool_name": "AskUserQuestion"'*) ;;
   *) exit 0 ;;
 esac
-# T-1389: a PostToolUse leaves here unless it can carry a reply draft.
-case "$EVENT_JSON" in
-  *'"PostToolUse"'*) case "$EVENT_JSON" in *'wordlist'*) ;; *) exit 0 ;; esac ;;
-esac
+# T-1598: a PO PostToolUse (Bash) reaches python3 too — it carries the chat-answer reminder as well as a reply draft.
 [ "${PRDT_QUESTION_CHECK:-on}" != "off" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 # T-1445: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or the source
@@ -1633,6 +1630,274 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
     return out
 
 
+# ---- T-1598: the ticket slot of a chat ask, and the slot of the user's answer ----
+# The waiting list and the statusline `req` read two places only: the ticket's `## options`
+# table and the user's quote under `### 확인` (prdt_lanes.ticket_body_waits_on_options /
+# _on_readback). An ask put to the user in chat that is not in that table is invisible there,
+# and an answer given in chat that never reaches `### 확인` leaves the ask standing. Both
+# checks read STRUCTURE only — the reply's last visible line, the ticket ids on it, the ticket
+# file's sections, the user's letter token — never a phrase list (T-1653 QA: 9 of 13 hits of the
+# keyword re-append notice were false).
+# STOP/DRAFT (`slot:<ids>`): the final visible line is a question and names an open ticket
+# that is not a `type: decision`, holds no unanswered `## options` table and is no unanswered
+# request read-back → one finding naming the line and the ticket.
+SLOT_REASON = (
+    "[prdt options slot] line %d asks about %s, which has no open `## options` table. "
+    "`prdt tickets options <id>` opens it; ask after. The user's answer goes under `### 확인`."
+)
+# POSTTOOLUSE (`[prdt answer]`): the user's last message answers an open `## options` — a ticket
+# id + option letter ("1560-a", "T-1493 3차 b"), or a bare letter run ("a", "AA") right after a
+# PO reply whose question lines name exactly that many waiting tickets. The pair is kept per
+# session (run/question-check/answers/<session>.json) and reported on every PO Bash call until
+# the ticket's `### 확인` holds a quote.
+ANSWER_REASON = (
+    "[prdt answer] answered in chat, not yet under `### 확인`: %s. "
+    "Write the user's words verbatim there, in each ticket's `## options` section."
+)
+READBACK_TYPES = ("design", "impl")
+SLOT_Q_END_RE = re.compile(r"(?:[?？]|(?:까요|인가요|나요|죠))[\s.!*_()\[\]（）」』\"'~]*\Z")
+ANSWER_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:T-)?(\d{2,5})(?:\s*\d{1,2}차)?\s*(?:은|는|에는|에|:|-|·|,)?\s*([A-Ha-h])(?=\s*(?:\n|$)|[^A-Za-z0-9가-힣\s]|안|\s*로)")
+BARE_ANSWER_RE = re.compile(r"\A[A-Ha-h](?:[\s,./·]*[A-Ha-h]){0,3}\Z")
+OPTION_ROW_RE = re.compile(r"^\s*\|\s*(?:\*\*)?([A-Ha-h])(?:안)?(?:\*\*)?(?=[\s.:·)|]|$)")
+PENDING_MAX = 8
+_LANES = []
+
+
+def load_lanes():
+    """prdt_lanes (beside prdt_safe_fs.py: the mirror bin/ or the source scripts/), or None."""
+    if not _LANES:
+        mod = None
+        sd = os.environ.get("PRDT_SAFE_DIR")
+        try:
+            if sd and os.path.isfile(os.path.join(sd, "prdt_lanes.py")):
+                if sd not in sys.path:
+                    sys.path.append(sd)
+                import prdt_lanes
+                mod = prdt_lanes
+        except Exception:
+            mod = None
+        _LANES.append(mod)
+    return _LANES[0]
+
+
+def _ticket_text(path):
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(400000)
+    except OSError:
+        return None
+
+
+def ticket_slot_open(lanes, ttype, text):
+    """The ticket shows the user an open ask: an unanswered `## options` table, or (design|impl) an
+    unanswered request read-back — the two things the waiting list reads."""
+    return bool(lanes.ticket_body_waits_on_options(text)
+                or (ttype in READBACK_TYPES and lanes.ticket_body_waits_on_readback(text)))
+
+
+def last_visible_line(lines):
+    for i, _raw, text in reversed(visible_lines(lines)):
+        if text.strip():
+            return i, text
+    return None
+
+
+def slot_findings(lines, tickets, paths):
+    last = last_visible_line(lines)
+    if not last:
+        return []
+    i, text = last
+    # the question may close with its ticket id in parentheses ("…할까요? (T-1597)"): ids are not read as words
+    if text.lstrip().startswith("|") or not SLOT_Q_END_RE.search(TICKET_ID_RE.sub("", text).rstrip()):
+        return []
+    lanes = load_lanes()
+    if lanes is None:
+        return []
+    missing = []
+    for tid in dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(text)):
+        row, path = tickets.get(tid), paths.get(tid)
+        if not row or not path or row[1] != "open" or row[0] == "decision":
+            continue
+        body = _ticket_text(path)
+        if body is not None and not ticket_slot_open(lanes, row[0], body):
+            missing.append(tid)
+    return [("slot:" + ",".join(missing), SLOT_REASON % (i + 1, ", ".join(missing)))] if missing else []
+
+
+def option_letters(text):
+    """Letters of the option rows under the ticket's `## options`."""
+    out, in_opt, fence = set(), False, False
+    for ln in text.splitlines():
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        if re.match(r"^##[ \t]", ln):
+            in_opt = bool(re.match(r"^##[ \t]+(options|대안)[ \t]*$", ln.rstrip(), re.I))
+            continue
+        if in_opt:
+            m = OPTION_ROW_RE.match(ln)
+            if m:
+                out.add(m.group(1).upper())
+    return out
+
+
+def _waiting_options(lanes, tickets, paths, tid, letter=None):
+    row, path = tickets.get(tid), paths.get(tid)
+    if not row or not path or row[1] != "open":
+        return False
+    body = _ticket_text(path)
+    if body is None or not lanes.ticket_body_waits_on_options(body):
+        return False
+    return letter is None or letter in option_letters(body)
+
+
+def asked_waiting_tickets(reply, lanes, tickets, paths):
+    """Ids of tickets with an unanswered `## options` named on the reply's question lines (or the
+    top-level items of a waiting-list section), in order of appearance."""
+    out, fence, waiting = [], False, False
+    for ln in reply.split("\n"):
+        if FENCE_RE.match(ln):
+            fence = not fence
+            continue
+        if fence or ln.lstrip().startswith(">"):
+            continue
+        if HEADING_RE.match(ln):
+            waiting = bool(WAITING_HEADING_RE.search(ln))
+        text = TIED_RE.sub(" ", URL_RE.sub(" ", QUOTED_RE.sub(" ", ln)))
+        item = waiting and LIST_ITEM_RE.match(ln) and not ln[:1].isspace()
+        if not (QUESTION_FORM_RE.search(text) or item):
+            continue
+        for m in TICKET_ID_RE.finditer(text):
+            if m.group(1) not in out and _waiting_options(lanes, tickets, paths, m.group(1)):
+                out.append(m.group(1))
+    return out
+
+
+def detect_answers(lanes, prompt, prev_reply, tickets, paths):
+    """{ticket id: letter} the user's message answers: explicit id + letter, else a bare letter run
+    mapped in order onto the previous reply's waiting asks when the counts are equal."""
+    found = {}
+    for m in ANSWER_REF_RE.finditer(prompt):
+        tid, letter = "T-" + m.group(1), m.group(2).upper()
+        if _waiting_options(lanes, tickets, paths, tid, letter):
+            found[tid] = letter
+    bare = re.sub(r"[「」『』\"'`*_]", "", prompt).strip()
+    if not found and BARE_ANSWER_RE.match(bare) and isinstance(prev_reply, str):
+        letters = re.findall(r"[A-Ha-h]", bare)
+        ids = asked_waiting_tickets(prev_reply, lanes, tickets, paths)
+        if len(ids) == len(letters):
+            for tid, lt in zip(ids, letters):
+                if _waiting_options(lanes, tickets, paths, tid, lt.upper()):
+                    found[tid] = lt.upper()
+    return found
+
+
+_SYSREM_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def _prompt_text(rec):
+    msg = rec.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                            and isinstance(b.get("text"), str))
+    return _SYSREM_RE.sub("", content).strip() if isinstance(content, str) else ""
+
+
+def scan_last_prompt(path):
+    """(key, prompt text, the PO reply text sent just before it | None) of the last main-session
+    user prompt record, read from the transcript's end; None when unreadable."""
+    try:
+        size = os.path.getsize(path)
+        total = min(size, TAIL_CHUNK)
+        while True:
+            with open(path, "rb") as f:
+                f.seek(max(0, size - total))
+                raw = f.read()
+            lines = raw.decode("utf-8", "replace").split("\n")
+            if size - total > 0:
+                lines = lines[1:]
+            hit, prev = None, None
+            for jl in reversed(lines):
+                jl = jl.strip()
+                if not jl:
+                    continue
+                try:
+                    rec = json.loads(jl)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if hit is None:
+                    if _is_prompt_record(rec):
+                        hit = (("t:" + hashlib.sha256(jl.encode("utf-8")).hexdigest()[:16]), _prompt_text(rec))
+                    continue
+                prev = _text_of(rec)
+                if prev is not None:
+                    break
+            if hit and (prev is not None or total >= size or total >= TAIL_MAX):
+                return hit[0], hit[1], prev
+            if total >= size or total >= TAIL_MAX:
+                return None
+            total = min(total + TAIL_CHUNK, TAIL_MAX, size)
+    except Exception:
+        return None
+
+
+def _answers_path(ev):
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(ev.get("session_id") or "nosession"))[:80]
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    d = os.path.join(home, "run", "question-check", "answers")
+    return d, os.path.join(d, sid + ".json")
+
+
+def answer_reminder(ev, root):
+    """The `[prdt answer]` line for the user's chat answers still missing under `### 확인`, or None."""
+    lanes = load_lanes()
+    idx = ticket_index(root)
+    if lanes is None or idx is None:
+        return None
+    tickets, _unknown, paths = idx
+    d, p = _answers_path(ev)
+    try:
+        with open(p, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    st = st if isinstance(st, dict) else {}
+    pending = {k: v for k, v in (st.get("pending") or {}).items() if isinstance(k, str) and isinstance(v, str)} \
+        if isinstance(st.get("pending"), dict) else {}
+    seen = st.get("eval")
+    pid = ev.get("prompt_id")
+    key = "p:" + pid if isinstance(pid, str) and pid else None
+    if key is None or key != seen:
+        got = scan_last_prompt(ev.get("transcript_path"))
+        if got:
+            if key is None:
+                key = got[0]
+            if key != seen:
+                pending.update(detect_answers(lanes, got[1], got[2], tickets, paths))
+                seen = key
+    live = {t: l for t, l in pending.items() if _waiting_options(lanes, tickets, paths, t)}
+    live = dict(list(live.items())[-PENDING_MAX:])
+    if live != st.get("pending") or seen != st.get("eval"):
+        try:
+            os.makedirs(d, exist_ok=True)
+            tmp = "%s.tmp%d" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"eval": seen, "pending": live}, f)
+            os.replace(tmp, p)
+            prune_turn_files(d)
+        except OSError:
+            pass
+    return ANSWER_REASON % ", ".join("%s %s" % kv for kv in live.items()) if live else None
+
+
 def findings(root, reply, turn_start, draft=False):
     """[(key, reason)] — every check that applies to `reply`, in block order
     (re-ask, batch-ask, question). `key` names the violation for the once-per-turn
@@ -1651,6 +1916,7 @@ def findings(root, reply, turn_start, draft=False):
         out += draft_notices(lines, reply, tickets, paths, {k for k, _ in out})
     out += body_findings(lines, reply, tickets, unknown, paths, {k for k, _ in out}, draft)  # T-1431 dev4
     out += artifact_link_findings(reply, tickets, paths)  # T-1424 K2, key `k2:…`
+    out += slot_findings(lines, tickets, paths)  # T-1598, key `slot:<ids>`
     return out
 
 
@@ -1858,26 +2124,34 @@ def partial_draft_notice(ev, reply):
 
 
 def post_tool_main(ev, root):
-    """T-1389: the checks on the draft a `prdt wordlist check -` call read,
-    reported once per finding per turn as PostToolUse additionalContext."""
+    """T-1389: the checks on the draft a `prdt wordlist check -` call read, reported once per
+    finding per turn as PostToolUse additionalContext. T-1598: plus the `[prdt answer]` line while a
+    chat answer is not yet under `### 확인` (every call, until it is)."""
     if ev.get("tool_name") != "Bash":
         return
+    parts = []
+    try:
+        note = answer_reminder(ev, root)
+    except Exception:
+        note = None
+    if note:
+        parts.append(note)
     ti = ev.get("tool_input")
     draft = wordlist_draft(ti.get("command") if isinstance(ti, dict) else None)
-    if not draft:
-        return
-    record_draft(ev, draft)  # T-1647: Stop compares the sent reply with what was checked
-    turn_start, _ = scan_transcript(ev.get("transcript_path"))
-    if turn_start is None:
-        return
-    found = findings(root, draft, turn_start, draft=True)
-    new = set(unreported(ev, [k for k, _ in found]))
-    reasons = [r for k, r in found if k in new]
-    if reasons:
-        # T-1424: a K2 notice alone asks for a ticket edit, not a draft fix — no draft tail.
-        tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") for k, _ in found if k in new) else ""
+    if draft:
+        record_draft(ev, draft)  # T-1647: Stop compares the sent reply with what was checked
+        turn_start, _ = scan_transcript(ev.get("transcript_path"))
+        if turn_start is not None:
+            found = findings(root, draft, turn_start, draft=True)
+            new = set(unreported(ev, [k for k, _ in found]))
+            reasons = [r for k, r in found if k in new]
+            if reasons:
+                # T-1424: a K2 notice alone asks for a ticket edit, not a draft fix — no draft tail.
+                tail = "\n" + DRAFT_TAIL if any(not k.startswith("k2:") for k, _ in found if k in new) else ""
+                parts.append("\n\n".join(reasons) + tail)
+    if parts:
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(reasons) + tail}}))
+            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(parts)}}))
 
 
 def main():
