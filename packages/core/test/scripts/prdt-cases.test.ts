@@ -393,7 +393,9 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     walk(dir)
     return out
   }
+  /** host-path runs: `run` defaults to the VM (cua), so these name `--host`; the VM tests use `runVm`. */
   function run2(args: string[], extra: Record<string, string> = {}): { out: string; err: string; code: number } {
+    if (args[0] === 'run' && !args.includes('--vm') && !args.includes('--host')) args = [...args, '--host']
     const r = spawnSync('python3', [CLI, 'cases', ...args], { cwd: proj, encoding: 'utf-8', input: '',
       env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${process.env.PATH}`,
         PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1', ...extra },
@@ -884,6 +886,90 @@ m.main()
       fs.rmSync(path.join(bin, 'vm-down'))
     }
   }, T * 2)
+
+  /** a fake guest whose claude answers `--version` with `version` (default: FAKE_CLAUDE's own 9.9.9). */
+  function fakeGuest(tag: string, version?: string): { guest: string; glog: string } {
+    const guest = path.join(sb, 'guest-' + tag, 'Users', 'lume')
+    const gbin = path.join(guest, '.local', 'bin')
+    fs.mkdirSync(gbin, { recursive: true })
+    put(path.join(gbin, version ? 'claude-fake' : 'claude'), FAKE_CLAUDE)
+    if (version) put(path.join(gbin, 'claude'), `#!/bin/sh\n[ "$1" = --version ] && { echo "${version}"; exit 0; }\nexec python3 "$(dirname "$0")/claude-fake" "$@"\n`)
+    for (const f of fs.readdirSync(gbin)) fs.chmodSync(path.join(gbin, f), 0o755)
+    put(path.join(bin, 'lume'), '#!/bin/sh\n[ -f "$(dirname "$0")/vm-down" ] && { echo \'[{"status":"stopped"}]\'; exit 0; }\n'
+      + 'echo \'[{"name":"cua","status":"running","ipAddress":"10.0.0.9"}]\'\n')
+    fs.chmodSync(path.join(bin, 'lume'), 0o755)
+    return { guest, glog: path.join(guest, '.local', 'probe.log') }
+  }
+
+  test('default path: no --vm and no --host runs in VM cua; usage.json keeps the guest and host claude versions; cua down → exit 2 naming how to boot it, nothing sent', () => {
+    const { guest, glog } = fakeGuest('default')
+    const sshLog = path.join(sb, 'ssh-default.log')
+    const w = work + '-vmdef'
+    const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--work', w], guest, sshLog)
+    expect(r.code, r.err).toBe(0)
+    expect(r.out).toContain('running inside VM cua (claude 9.9.9 (Claude Code fake)')
+    expect(r.err).not.toContain('--host')
+    expect(fs.readFileSync(glog, 'utf-8').trim().split('\n')).toHaveLength(2)   // both turns ran in the guest
+    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
+    expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua',
+      claude_version: '9.9.9 (Claude Code fake)', host_claude_version: '9.9.9 (Claude Code fake)' })
+    put(path.join(bin, 'vm-down'), '1')
+    fs.rmSync(sshLog)
+    try {
+      const d = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--work', w + '-down'], guest, sshLog)
+      expect(d.code).toBe(2)
+      expect(d.err).toContain('VM cua is not running')
+      expect(d.err).toContain('prdt resource up cua --dispatch <id>')
+      expect(d.err).toContain('lume run cua --no-display')
+      expect(fs.existsSync(sshLog)).toBe(false)
+    } finally {
+      fs.rmSync(path.join(bin, 'vm-down'))
+    }
+  }, T * 2)
+
+  test('--host: runs on this machine with a one-line keychain warning; --host with --vm is refused by the parser', () => {
+    fs.rmSync(plog, { force: true })
+    const r = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--host', '--work', work + '-host'])
+    expect(r.code, r.err).toBe(0)
+    const warn = r.err.split('\n').filter((l) => l.startsWith('warning: --host'))
+    expect(warn).toEqual(["warning: --host runs the sessions on this machine; a session can reach this machine's keychain service (the default runs them in VM cua)"])
+    expect(r.out).not.toContain('running inside VM')
+    expect(probes()).toHaveLength(2)                                 // the host fake claude ran both turns
+    const both = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--host', '--vm', 'cua', '--dry-run'])
+    expect(both.code).toBe(2)
+    expect(both.err).toContain('not allowed with argument')
+  }, T * 2)
+
+  test('version gate: guest claude ≠ host claude → exit 2 naming both, no turn ran, guest work dir removed; --allow-version-mismatch runs and keeps both versions', () => {
+    const { guest, glog } = fakeGuest('old', '2.1.220 (Claude Code)')
+    const sshLog = path.join(sb, 'ssh-old.log')
+    const w = work + '-vmold'
+    const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--work', w], guest, sshLog)
+    expect(r.code, r.out + r.err).toBe(2)
+    expect(r.err).toContain('claude in VM cua is 2.1.220 (Claude Code), claude on this machine is 9.9.9 (Claude Code fake)')
+    expect(r.err).toContain('claude install 9.9.9')
+    expect(r.err).toContain('--allow-version-mismatch')
+    expect(fs.existsSync(glog)).toBe(false)                          // no session, no spend
+    const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+    expect(remotes.filter((x: any) => /env -i/.test(x.remote))).toEqual([])
+    expect(fs.existsSync(path.join(guest, 'prdt-cases', path.basename(w)))).toBe(false)
+    const ok = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--allow-version-mismatch', '--work', w + '-ok'], guest, sshLog)
+    expect(ok.code, ok.err).toBe(0)
+    expect(ok.err).toContain('warning: claude in the VM (2.1.220 (Claude Code)) is not this machine\'s (9.9.9 (Claude Code fake))')
+    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
+    expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua',
+      claude_version: '2.1.220 (Claude Code)', host_claude_version: '9.9.9 (Claude Code fake)' })
+  }, T * 2)
+
+  test('version gate (logic): equal numbers pass whatever the suffix; a differing or unknown side refuses', () => {
+    const gate = (g: string | null, h: string | null) => call('cases_version_gate(G, H)', { G: g, H: h })
+    expect(gate('2.1.332 (Claude Code)', '2.1.332')).toBeNull()
+    expect(gate('2.1.220 (Claude Code)', '2.1.332 (Claude Code)')).toEqual(['2.1.220 (Claude Code)', '2.1.332 (Claude Code)'])
+    expect(gate('2.1.332 (Claude Code)', null)).toEqual(['2.1.332 (Claude Code)', '-'])
+    expect(gate(null, null)).toEqual(['-', '-'])
+  }, T)
 
   test('help states what the VM isolates and what it still does not', () => {
     const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })

@@ -401,7 +401,10 @@
     "cases.run.denied": "{id} · {arm} #{i}: 도구 호출 {n}건이 권한으로 거절됐어요 (권한 모드 {mode}). 실제 세션과 다르게 돈 표본이라 채점하지 않아요. 기록: {err}",
     "cases.run.vm": "VM {name} 안에서 돌려요 (claude {version}, 게스트 작업 폴더 {path})",
     "cases.run.vm_left": "VM {name} 의 게스트 작업 폴더 {path} 를 지우지 못했어요. VM 이 켜져 있을 때 지우세요",
-    "cases.error.vm_down": "prdt cases run: VM {name} 이 켜져 있지 않거나 IP 가 없어요. 실행한 세션이 없어요\n다음: prdt resource up {name} --dispatch <id> 로 표식을 남기고 VM 을 켜세요",
+    "cases.error.vm_down": "prdt cases run: VM {name} 이 켜져 있지 않거나 IP 가 없어요. 실행한 세션이 없어요\n다음: prdt resource up {name} --dispatch <id> 로 표식을 남기고 lume run {name} --no-display 로 VM 을 켜세요",
+    "cases.error.vm_version": "prdt cases run: VM {name} 의 claude 가 {guest}, 이 기기의 claude 가 {host} 예요. 버전이 달라 실제 세션과 같은 재생이 아니라 돌리지 않았어요. 실행한 세션이 없어요\n다음: 게스트에서 claude install {want} 로 맞추세요. 다른 버전으로 돌려야 하면 --allow-version-mismatch 를 주세요",
+    "cases.warn.version_mismatch": "경고: VM 의 claude {guest} 와 이 기기의 claude {host} 가 달라요. --allow-version-mismatch 로 그대로 돌려요",
+    "cases.warn.host": "경고: --host 로 이 기기에서 돌려요. 재생 세션이 이 기기의 키체인 서비스에 닿을 수 있어요 (기본은 VM {name})",
     "cases.error.vm_claude": "prdt cases run: VM {name} 에서 claude 를 찾지 못했어요 ({err}). 실행한 세션이 없어요",
     "cases.error.vm_put": "prdt cases run: VM {name} 의 {path} 로 보내지 못했어요"
   },
@@ -807,7 +810,10 @@
     "cases.run.denied": "{id} · {arm} #{i}: {n} tool call(s) denied a permission (permission mode {mode}); the sample did not run as a real session would and is not gradable; transcripts: {err}",
     "cases.run.vm": "running inside VM {name} (claude {version}, guest work dir {path})",
     "cases.run.vm_left": "could not remove the guest work dir {path} in VM {name}; remove it while the VM is up",
-    "cases.error.vm_down": "prdt cases run: VM {name} is not running or has no IP; no session ran\nnext: leave a marker with prdt resource up {name} --dispatch <id> and boot the VM",
+    "cases.error.vm_down": "prdt cases run: VM {name} is not running or has no IP; no session ran\nnext: leave a marker with prdt resource up {name} --dispatch <id> and boot the VM with lume run {name} --no-display",
+    "cases.error.vm_version": "prdt cases run: claude in VM {name} is {guest}, claude on this machine is {host}; a replay on another version is not a replay of real sessions, so none ran\nnext: run claude install {want} in the guest; to run on another version anyway, pass --allow-version-mismatch",
+    "cases.warn.version_mismatch": "warning: claude in the VM ({guest}) is not this machine's ({host}); running anyway (--allow-version-mismatch)",
+    "cases.warn.host": "warning: --host runs the sessions on this machine; a session can reach this machine's keychain service (the default runs them in VM {name})",
     "cases.error.vm_claude": "prdt cases run: claude not found in VM {name} ({err}); no session ran",
     "cases.error.vm_put": "prdt cases run: could not send to {path} in VM {name}"
   }

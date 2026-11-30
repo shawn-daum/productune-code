@@ -637,7 +637,36 @@ def cases_session_env(home, tmp, real_home, token, base=None):
 # What it still does not cover: the session reaches the network, and the guest's own home (`/Users/lume`, a
 # throwaway) by absolute path; the token is in the guest claude's process env for the turn (as on the host).
 
+CASES_VM_DEFAULT = "cua"          # the default replay machine (user's choice C); `--vm NAME` names another, `--host` none
 CASES_VM_GUEST_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+CASES_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+
+
+def cases_version_number(text):
+    """`2.1.332` of a `claude --version` line (`2.1.332 (Claude Code)`), or None."""
+    m = CASES_VERSION_RE.search(text or "")
+    return m.group(0) if m else None
+
+
+def cases_host_claude_version(claude="claude"):
+    """The host claude's `--version` line, or None when it is not on PATH or does not answer. Env: PATH · HOME only."""
+    exe = shutil.which(claude)
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(Path.home())})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    line = (r.stdout or "").strip().splitlines()
+    return line[0].strip() if r.returncode == 0 and line else None
+
+
+def cases_version_gate(guest, host):
+    """None when the guest claude is the host's version, else (guest, host) as shown. An unknown side never matches:
+    a replay on another claude than the user's sessions run is not a replay of them."""
+    g, h = cases_version_number(guest), cases_version_number(host)
+    return None if g and g == h else (guest or "-", host or "-")
 CASES_VM_ENV_PASS = ("LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ")   # host values that mean the same there
 
 
@@ -663,7 +692,7 @@ class CasesLumeVm:
 
     def __init__(self, name, work):
         self.name, self.work = name, Path(work)
-        self.ip = self.gwork = self.home = self.claude = self.version = None
+        self.ip = self.gwork = self.home = self.claude = self.version = self.host_version = None
 
     def _ssh_cmd(self, remote):
         return ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.work / '.vm-known_hosts'}",
@@ -967,7 +996,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
-            **({"vm": vm.name, "claude_version": vm.version} if vm else {}),
+            **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
         tot["sessions"] += 1
@@ -1192,6 +1221,10 @@ def _cases_cmd_run(args, root, mt, say):
             r["runner"] = cases_find(root, r["id"])[2].get("runner") or "session"
     homes = cases_arm_homes(args.as_is, args.to_be, args.reduced)
     sessions = [r for r in runs if r["runner"] == "session"]
+    vm_name = None if args.host else (args.vm or CASES_VM_DEFAULT)
+    warn = lambda key, **kw: print(msg(mt, key, **kw), file=sys.stderr)
+    if args.host and sessions:
+        warn("cases.warn.host", name=CASES_VM_DEFAULT)
     if not runs:
         say("cases.plan.none")
         return 0
@@ -1219,11 +1252,19 @@ def _cases_cmd_run(args, root, mt, say):
     say("cases.run.work", path=str(work))
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     vm = None
-    if args.vm and sessions:
-        vm = CasesLumeVm(args.vm, work)
+    if vm_name and sessions:
+        vm = CasesLumeVm(vm_name, work)
         info = vm.open()
-        say("cases.run.vm", name=args.vm, version=info["version"], path=info["work"])
     try:
+        if vm:
+            vm.host_version = cases_host_claude_version()
+            off = cases_version_gate(vm.version, vm.host_version)
+            if off and not args.allow_version_mismatch:
+                raise CasesError("cases.error.vm_version", name=vm_name, guest=off[0], host=off[1],
+                                 want=cases_version_number(vm.host_version) or "<version>")
+            if off:
+                warn("cases.warn.version_mismatch", guest=off[0], host=off[1])
+            say("cases.run.vm", name=vm_name, version=info["version"], path=info["work"])
         for r in runs:
             if r["runner"] != "session":
                 say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
@@ -1236,7 +1277,7 @@ def _cases_cmd_run(args, root, mt, say):
                 break                  # a failed sample stops the run: no further spend on a likely shared cause
     finally:
         if vm and not vm.close():
-            say("cases.run.vm_left", name=args.vm, path=vm.gwork)
+            say("cases.run.vm_left", name=vm_name, path=vm.gwork)
     say("cases.run.total", sessions=tot["sessions"], cost="%.2f" % tot["cost_usd"], inp=tot["input"], out=tot["output"],
         cr=tot["cache_read"], cw=tot["cache_write"])
     if tot["failed"]:

@@ -3058,15 +3058,19 @@ def main():
                                      "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
                                      "project .env.local or the machine store (prdt env set; T-1675), child env = an "
                                      "allowlist + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1, tools = --allowedTools of the PO tool list; "
-                                     "on the host, isolation is HOME redirection only: a session writing or reading an absolute path "
-                                     "into the real home (the login keychain included) is not stopped by it; the session's "
-                                     "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
-                                     "keychain dirs, which stops the plain call form only (not sh -c) · --vm NAME (e.g. cua; "
-                                     "boot and hold it with prdt resource up first) runs each session's claude inside that lume "
-                                     "guest: the host keychain and host home are out of its reach (no shared folder, the guest "
+                                     "by default each session's claude runs inside the lume guest cua (--vm NAME for another; "
+                                     "hold it with prdt resource up and boot it with lume run NAME --no-display first; down → "
+                                     "exit 2, nothing spent): the host keychain and host home are out of its reach (no shared folder, the guest "
                                      "keychain is its own), the token goes over the ssh channel's stdin per turn (no file, no "
                                      "command line); still not covered there: network access, the guest's own home by absolute "
-                                     "path, and the token in the guest claude's env during the turn; a failed sample or "
+                                     "path, and the token in the guest claude's env during the turn; the guest claude must be "
+                                     "the host claude's version (else exit 2 naming both; --allow-version-mismatch runs anyway), "
+                                     "usage.json keeps both · --host runs the sessions on this machine instead and warns that "
+                                     "they can reach the host keychain service: on the host, isolation is HOME redirection only: "
+                                     "a session writing or reading an absolute path "
+                                     "into the real home (the login keychain included) is not stopped by it; the session's "
+                                     "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
+                                     "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
                                      "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
                                      "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
@@ -3083,7 +3087,11 @@ def main():
     p.add_argument("--reduced", default=None, metavar="HOME")
     p.add_argument("--dry-run", dest="dry_run", action="store_true")
     p.add_argument("--work", default=None, metavar="DIR", help="scratch dir for HOMEs, projects, raw transcripts")
-    p.add_argument("--vm", default=None, metavar="NAME", help="run each session in this lume guest (T-1517 option C)")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--vm", default=None, metavar="NAME", help="the lume guest the sessions run in (default cua; T-1517 option C)")
+    where.add_argument("--host", action="store_true", help="run the sessions on this machine (warned: the host keychain service is reachable)")
+    p.add_argument("--allow-version-mismatch", dest="allow_version_mismatch", action="store_true",
+                   help="run even when the guest claude is not the host claude's version")
     p.add_argument("--settings-src", dest="settings_src", default=None, metavar="FILE")
     p.add_argument("--agents-src", dest="agents_src", default=None, metavar="DIR")
     p.add_argument("--model", default="opus")
