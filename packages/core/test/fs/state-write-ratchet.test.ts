@@ -136,7 +136,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::_cases_build_source': 1, // copies the arm source into a scratch build dir
   'core/scripts/prdt::cases_build_arm': 1, // settings.json inside the scratch home
   'core/scripts/prdt::cases_copy_tree': 1, // arm copy into the scratch home, follow_symlinks=False
-  'core/scripts/prdt::cases_scratch_home': 2, // scratch home settings.json + agent stubs
+  'core/scripts/prdt::cases_scratch_home': 3, // scratch home settings.json + agent stubs + the arm's doctrine.md over the as-is user settings (qa12 F2)
   'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
   'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
   'core/scripts/prdt::cases_replay': 5, // per-turn script, jsonl, err, reply, usage in the work/output dirs
