@@ -172,28 +172,24 @@ case "$EVENT_JSON" in
   *'"tool_name":"AskUserQuestion"'*|*'"tool_name": "AskUserQuestion"'*) ;;
   *) exit 0 ;;
 esac
-# T-1598: a PO PostToolUse (Bash) reaches python3 too — it carries the chat-answer reminder as well as a reply draft.
+# T-1598: a PO PostToolUse (Bash) reaches python3 too — it carries the open-asks reminder as well as a reply draft.
 [ "${PRDT_QUESTION_CHECK:-on}" != "off" ] || exit 0
-# T-1598: ...but only when it has work: the call is the wordlist draft check, or the state file
-# (run/question-check/answers/<session>.json) was not yet written for this user message (`prompt_id`)
-# or still holds something to report. Bash builtins + one grep, so a plain PO Bash call inside an idle turn
-# never starts python. No `prompt_id` → python only while the state holds pending answers.
+# T-1598: ...but only when it has work: the call is the wordlist draft check, or it is the first PO
+# Bash call of this user message (`prompt_id` not yet in run/question-check/answers/<session>.json).
+# Bash builtins + one grep, so every later plain PO Bash call never starts python. No `prompt_id` → no reminder.
 case "$EVENT_JSON" in
   *'"hook_event_name":"PostToolUse"'*|*'"hook_event_name": "PostToolUse"'*)
     case "$EVENT_JSON" in
       *wordlist*) ;;
       *)
         # bash builtins only (no fork): the ids, made file-name safe the way python makes them
-        _re='"session_id": *"([^"]*)"'; _sid=nosession
-        [[ $EVENT_JSON =~ $_re ]] && _sid="${BASH_REMATCH[1]//[^A-Za-z0-9_-]/_}" && _sid="${_sid:0:80}"
         _re='"prompt_id": *"([^"]*)"'; _pid=""
         [[ $EVENT_JSON =~ $_re ]] && _pid="${BASH_REMATCH[1]//[^A-Za-z0-9_-]/_}" && _pid="${_pid:0:80}"
+        [ -n "$_pid" ] || exit 0
+        _re='"session_id": *"([^"]*)"'; _sid=nosession
+        [[ $EVENT_JSON =~ $_re ]] && _sid="${BASH_REMATCH[1]//[^A-Za-z0-9_-]/_}" && _sid="${_sid:0:80}"
         _st="${PRDT_HOME:-$HOME/.prdt}/run/question-check/answers/${_sid:-nosession}.json"
-        if [ -n "$_pid" ]; then
-          grep -qF "{\"eval\": \"p:$_pid\", \"idle\": true," "$_st" 2>/dev/null && exit 0
-        else
-          grep -qF '"idle": false' "$_st" 2>/dev/null || exit 0
-        fi ;;
+        grep -qF "{\"eval\": \"p:$_pid\"}" "$_st" 2>/dev/null && exit 0 ;;
     esac ;;
 esac
 command -v python3 >/dev/null 2>&1 || exit 0
@@ -1652,37 +1648,35 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
     return out
 
 
-# ---- T-1598: the ticket slot of a chat ask, and the slot of the user's answer ----
+# ---- T-1598: the ticket slot of a chat ask, and the open asks a user message may answer ----
 # The waiting list and the statusline `req` read two places only: the ticket's `## options`
 # table and the user's quote under its `### 확인` (prdt_lanes.ticket_body_waits_on_options). An
 # ask put to the user in chat that is not in that table is invisible there, and an answer given
 # in chat that never reaches `### 확인` leaves the ask standing. Both checks read ticket files and
-# fixed structural markers only — never the reply's prose for what was asked (T-1598 qa1: prose
-# reading missed the real 「AA」 and blocked yes/no asks under another ticket's table; same class
-# as T-1653, where 9 of 13 keyword hits were false).
+# fixed structural markers only — never the reply's prose for what was asked, never the user's
+# message for what was answered (T-1598 qa1/qa2: prose reading missed the real 「AA」, blocked yes/no
+# asks under another ticket's table, read 'DB 먼저 확인해줘' as D · B; same class as T-1653).
 # STOP/DRAFT (`slot:<ids>`): the last visible line is a question naming option letters (A–H) that
-# match letter-led rows (`| A …`, `- A:`, `· A:`, `**A …**`; 2+ rows) directly above it — 2+ letters,
-# or one row letter (a recommend-led ask) — and a ticket id on that line the rows are about
-# (table_is_about) is open, not a `type: decision`, with no unanswered `## options` → one finding.
-# Wording: T-1598 inject-edit (Designer, 2026-11-30) — this line and the two `[prdt answer]` lines.
+# match the nearest block of letter-led rows above it (`| A …`, `- A:`, `· A:`, `**A …**`; a block =
+# contiguous rows holding 2+ letters — a lone row such as `**A 권장 이유:**` is not a block and never
+# hides the one above it) — 2+ separate letters, or one row letter as a choice (`A로`), never a term
+# (`A/B 테스트`) — and a ticket id on that line the rows are about (table_is_about) is open, not a
+# `type: decision`, with neither an unanswered `## options` nor a linked open decision whose own
+# table is filled (an empty `prdt tickets options` scaffold is no slot) → one finding.
+# Wording: T-1598 inject-edit (Designer, 2026-11-30) — this line and the `[prdt answer]` line.
 SLOT_REASON = (
     "[prdt options slot] line %d asks about %s, which has no open options table. "
     "`prdt tickets options <id>` names its decision ticket: the rows go there, the ask cites that id."
 )
-# POSTTOOLUSE (`[prdt answer]`): candidates = ticket ids in the PO's previous final reply (order of
-# first appearance) whose file has an unanswered `## options`. The user's message maps onto them by
-# id + letter ("1560-a", "1653 A 1674 B"), or by bare letters in order when their count equals the
-# candidate count; otherwise the candidates and the letters are named, unmapped. A mapped pair is kept
-# per session (run/question-check/answers/<session>.json) and reported on every PO Bash call until the
-# ticket's `### 확인` holds a quote; an unmapped note lasts the turn of that message.
+# POSTTOOLUSE (`[prdt answer]`, T-1598 = B): on the first PO Bash call after a user message, the
+# tickets the PO's previous final reply named (order of first appearance) that still wait on the
+# user — an open `type: decision`, or a work ticket with an unanswered in-ticket `## options` (one
+# linking an open decision is named by that decision) — get one line. The message itself is never
+# read for letters: whether it answers them is the PO's call. Once per user message (`prompt_id`,
+# kept in run/question-check/answers/<session>.json); a ticket no longer open is not named.
 ANSWER_REASON = (
-    "[prdt answer] answered in chat, not yet recorded: %s. "
-    "Quote the user verbatim: decision \u2192 `outcome` + close; else `### 확인` in its `## options`."
-)
-ANSWER_UNMAPPED_REASON = (
-    "[prdt answer] letter(s) %s in the user's message do not pair by count with %s (open options in your "
-    "last reply). If they answer, pair them yourself and quote the user verbatim: decision \u2192 `outcome` "
-    "+ close; else `### 확인` in its `## options`."
+    "[prdt answer] your last reply left open: %s. If this message answers one, quote the user "
+    "verbatim: decision → `outcome` + close; else `### 확인` in its `## options`."
 )
 SLOT_Q_END_RE = re.compile(r"(?:[?？]|(?:까요|인가요|나요|죠))[\s.!*_()\[\]（）」』\"'~]*\Z")
 # A letter-led option row: a table row, a list item (`-` `*` `+` `•` `·`) or a bold lead, then ONE
@@ -1691,17 +1685,11 @@ SLOT_Q_END_RE = re.compile(r"(?:[?？]|(?:까요|인가요|나요|죠))[\s.!*_()
 LETTER_ROW_RE = re.compile(
     r"^\s*(?:\|\s*(?:\*\*)?|[-*+•·]\s+(?:\*\*)?|\*\*)([A-H])(?:안)?(?:\*\*)?(?=[\s.:)|]|$)")
 OPTION_ROW_RE = re.compile(r"^\s*\|\s*(?:\*\*)?([A-Ha-h])(?:안)?(?:\*\*)?(?=[\s.:·)|]|$)")
-# The user's message: id + letter. The letter ends at end, punctuation, a Hangul particle, or
-# whitespace before a digit / ticket id / non-Latin text — never before a Latin word ("a bug").
-ANSWER_PAIR_RE = re.compile(
-    r"(?<![A-Za-z0-9/._])(?:T-)?(\d{2,6})(?:\s*\d{1,2}차)?\s*(?:은|는|에는|에|:|-|·|,|=)?\s*([A-Ha-h])(?:안)?"
-    r"(?![A-Za-z0-9_])(?=\s*(?:$|[^A-Za-z\s]|T-\d))")
-BARE_LETTER_RE = re.compile(r"(?<![A-Za-z0-9_\-/.])([A-H]{2,8}|[A-Ha-h])(?![A-Za-z0-9_\-])")
-LATIN_BEFORE_RE = re.compile(r"([A-Za-z]+)\s*\Z")
-LATIN_AFTER_RE = re.compile(r"\A\s*([A-Za-z]+)")
-CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
-PATHISH_RE = re.compile(r"\S*/\S*|[\w.-]+\.(?:md|sh|ts|tsx|js|mjs|json|jsonl|py|ya?ml|txt|html|css|toml)\b")
-PENDING_MAX = 8
+# `A/B 테스트`: slash-joined letters then a word other than a choice word are one term, not options.
+LETTER_TERM_RE = re.compile(r"(?<![A-Za-z0-9])[A-H](?:/[A-H])+(?=\s+(?!중|어느|가운데)[^\s?？])")
+# One letter as a choice: `A로` · `A 로` · `A안으로` · `A (결정마다 …) 로` (the particle that picks).
+ONE_LETTER_PICK_RE = re.compile(r"(?<![A-Za-z0-9])[A-H](?:안)?\s?(?:\([^()\n]*\)\s?)?(?:으)?로(?!그)")
+ANSWER_IDS_MAX = 8
 _LANES = []
 
 
@@ -1740,35 +1728,50 @@ def last_visible_line(lines):
 
 
 def _line_letters(raw):
-    """Option letters named on one line: standalone capitals A–H (`A · B · C 중`, `B와 C`), ids,
-    code, quotes and links blanked first."""
+    """Option letters the line offers as a choice: 2+ standalone capitals A–H (`A · B · C 중`, `B와 C`),
+    or one capital with the picking particle (`A로`); a slash term (`A/B 테스트`) is no letter. Ids,
+    code, quotes and links are blanked first."""
     t = TICKET_ID_RE.sub(" ", URL_RE.sub(" ", QUOTED_RE.sub(" ", raw)))
-    return {m.group(0)[0] for m in OPTION_REF_RE.finditer(t)}
+    t = LETTER_TERM_RE.sub(" ", t)
+    letters = {m.group(0)[0] for m in OPTION_REF_RE.finditer(t)}
+    if len(letters) == 1 and not ONE_LETTER_PICK_RE.search(t):
+        return set()
+    return letters
 
 
 def letter_block(lines, qi):
-    """(start, end, letters) of the letter-led rows nearest above line `qi`: the last letter row and the
-    contiguous table / list lines around it (outside fences and blockquotes); None when no row."""
+    """(start, end, letters) of the nearest block of letter-led rows above line `qi`: a run of contiguous
+    letter rows / table lines (outside fences and blockquotes) whose rows hold 2+ letters; `end` = its
+    last letter row. A run with fewer letters (a lone `**A 권장 이유:**`) is passed over. None when none."""
     vis = [(i, r) for i, r, _t in visible_lines(lines) if i < qi]
-    k = max((n for n, (_i, r) in enumerate(vis) if LETTER_ROW_RE.match(r)), default=-1)
-    if k < 0:
-        return None
-    lo = k
-    while lo > 0 and vis[lo - 1][0] == vis[lo][0] - 1 \
-            and (LETTER_ROW_RE.match(vis[lo - 1][1]) or vis[lo - 1][1].lstrip().startswith("|")):
-        lo -= 1
-    letters = {m.group(1) for m in (LETTER_ROW_RE.match(r) for _i, r in vis[lo:k + 1]) if m}
-    return vis[lo][0], vis[k][0], letters
+    runs, cur = [], []
+    for i, r in vis:
+        if LETTER_ROW_RE.match(r) or r.lstrip().startswith("|"):
+            if cur and cur[-1][0] != i - 1:
+                runs.append(cur)
+                cur = []
+            cur.append((i, r))
+        elif cur:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    for run in reversed(runs):
+        rows = [(i, m.group(1)) for i, r in run for m in (LETTER_ROW_RE.match(r),) if m]
+        letters = {lt for _i, lt in rows}
+        if len(letters) >= 2:
+            return run[0][0], rows[-1][0], letters
+    return None
 
 
 def offered_letters(lines, qi):
-    """The letters the question on line `qi` offers from the letter rows directly above it (2+ rows):
-    2+ letters on the line with one of them a row letter, or one letter that is a row letter (a
+    """The letters the question on line `qi` offers from the letter block directly above it: 2+ letters
+    on the line with one of them a row letter, or one picked letter that is a row letter (a
     recommend-led ask, `T-1674를 A로 진행할까요?`); else an empty set."""
     raw = lines[qi] if 0 <= qi < len(lines) else ""
     letters = _line_letters(raw)
     blk = letter_block(lines, qi)
-    if not letters or blk is None or len(blk[2]) < 2 or not (letters & blk[2]):
+    if not letters or blk is None or not (letters & blk[2]):
         return set()
     return letters if len(letters) >= 2 or letters <= blk[2] else set()
 
@@ -1808,7 +1811,7 @@ def slot_findings(lines, tickets, paths):
             continue
         body = _ticket_text(path)
         if body is not None and not lanes.ticket_body_waits_on_options(body) \
-                and _linked_decision(lanes, tickets, body) is None:
+                and _linked_decision(lanes, tickets, paths, body) is None:
             missing.append(tid)
     return [("slot:" + ",".join(missing), SLOT_REASON % (i + 1, ", ".join(missing)))] if missing else []
 
@@ -1832,104 +1835,43 @@ def option_letters(text):
     return out
 
 
-def _linked_decision(lanes, tickets, body):
+def _linked_decision(lanes, tickets, paths, body):
     """T-1598: the first open `type: decision` ticket a work ticket's own `## options` links
-    (`- T-<dec>`, prdt_lanes.options_linked_ids — the reader `prdt tickets options` uses), or None."""
+    (`- T-<dec>`, prdt_lanes.options_linked_ids — the reader `prdt tickets options` uses) whose own
+    `## options` table is filled (an unanswered table, or lettered rows), or None. The empty table
+    `prdt tickets options` scaffolds is no slot (T-1598 qa2)."""
     for dec in lanes.options_linked_ids(body):
         row = tickets.get(dec)
-        if row and row[0] == "decision" and row[1] == "open":
+        if not (row and row[0] == "decision" and row[1] == "open" and paths.get(dec)):
+            continue
+        dbody = _ticket_text(paths[dec])
+        if dbody is not None and (lanes.ticket_body_waits_on_options(dbody) or option_letters(dbody)):
             return dec
     return None
 
 
-def _answer_target(lanes, tickets, paths, tid):
-    """The ticket an answer against `tid` is recorded on: its linked open decision, else `tid`."""
-    row, path = tickets.get(tid), paths.get(tid)
-    if row and path and row[1] == "open" and row[0] != "decision":
-        body = _ticket_text(path)
-        dec = _linked_decision(lanes, tickets, body) if body is not None else None
-        if dec and paths.get(dec):
-            return dec
-    return tid
-
-
-def _waiting_letters(lanes, tickets, paths, tid):
-    """The option letters of an open ticket whose `## options` is unanswered (possibly empty), or None.
-    A work ticket linking an open decision is read through that decision (T-1598)."""
-    tid = _answer_target(lanes, tickets, paths, tid)
-    row, path = tickets.get(tid), paths.get(tid)
-    if not row or not path or row[1] != "open":
-        return None
-    body = _ticket_text(path)
-    if body is None or not lanes.ticket_body_waits_on_options(body):
-        return None
-    return option_letters(body)
-
-
-def _fits(letters, letter):
-    return letters is not None and (not letters or letter in letters)
-
-
-def reply_candidates(reply, lanes, tickets, paths):
-    """Ticket ids in the reply, in order of first appearance, whose `## options` is unanswered."""
+def open_asks(reply, lanes, tickets, paths):
+    """Ticket ids in the reply, in order of first appearance, that wait on the user: an open
+    `type: decision`, or an open work ticket whose own `## options` is unanswered; a work ticket
+    linking an open decision with a filled table is named by that decision."""
     out = []
     for m in TICKET_ID_RE.finditer(reply or ""):
-        tid = _answer_target(lanes, tickets, paths, m.group(1))
-        if tid not in out and _waiting_letters(lanes, tickets, paths, tid) is not None:
+        tid = m.group(1)
+        row, path = tickets.get(tid), paths.get(tid)
+        if not row or not path or row[1] != "open":
+            continue
+        if row[0] != "decision":
+            body = _ticket_text(path)
+            if body is None:
+                continue
+            dec = _linked_decision(lanes, tickets, paths, body)
+            if dec:
+                tid = dec
+            elif not lanes.ticket_body_waits_on_options(body):
+                continue
+        if tid not in out:
             out.append(tid)
-    return out
-
-
-def _answer_text(prompt):
-    """The user's words with code (fenced or inline), quoted lines, links and file paths blanked."""
-    keep, fence = [], False
-    for ln in prompt.split("\n"):
-        if FENCE_RE.match(ln):
-            fence = not fence
-            continue
-        if fence or ln.lstrip().startswith(">"):
-            continue
-        ln = URL_RE.sub(" ", CODE_SPAN_RE.sub(" ", ln))
-        ln = PATHISH_RE.sub(lambda m: m.group(0) if re.fullmatch(r"[A-Ha-h](?:/[A-Ha-h])+", m.group(0)) else " ", ln)
-        keep.append(ln)
-    return "\n".join(keep)
-
-
-def _bare_letters(text):
-    out = []
-    for m in BARE_LETTER_RE.finditer(text):
-        # a letter beside a Latin word ("a lot", "vm a") is that word's article or initial, not a pick
-        b = LATIN_BEFORE_RE.search(text[:m.start()])
-        a = LATIN_AFTER_RE.match(text[m.end():])
-        if any(x and not BARE_LETTER_RE.fullmatch(x.group(1)) for x in (b, a)):
-            continue
-        out.extend(m.group(1))
-    return [c.upper() for c in out]
-
-
-def detect_answers(lanes, prompt, prev_reply, tickets, paths):
-    """({ticket id: letter}, unmapped (letters, candidates) | None) for the user's message."""
-    text = _answer_text(prompt or "")
-    found, rest = {}, []
-    last = 0
-    for m in ANSWER_PAIR_RE.finditer(text):
-        tid, letter = _answer_target(lanes, tickets, paths, "T-" + m.group(1)), m.group(2).upper()
-        if _fits(_waiting_letters(lanes, tickets, paths, tid), letter):
-            found[tid] = letter
-            rest.append(text[last:m.start()])
-            last = m.end()
-    rest.append(text[last:])
-    letters = _bare_letters(" ".join(rest))
-    if not letters:
-        return found, None
-    cands = [t for t in reply_candidates(prev_reply, lanes, tickets, paths) if t not in found]
-    if not cands:
-        return found, None
-    if len(letters) == len(cands) and all(
-            _fits(_waiting_letters(lanes, tickets, paths, t), lt) for t, lt in zip(cands, letters)):
-        found.update(zip(cands, letters))
-        return found, None
-    return found, ("".join(letters), cands)
+    return out[:ANSWER_IDS_MAX]
 
 
 _SYSREM_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
@@ -1992,48 +1934,23 @@ def _answers_path(ev):
 
 
 def answer_reminder(ev, root):
-    """The `[prdt answer]` lines for the user's chat answers still missing under `### 확인`, or None.
-    The state file is written on the first PO tool call of each user message, with `idle` true when
-    nothing is to be reported — the shell pre-filter reads exactly that to skip python (T-1598)."""
+    """The `[prdt answer]` line for the asks the PO's previous final reply left open, or None — once per
+    user message. The state file is written on the first PO Bash call of each message (`prompt_id`);
+    the shell pre-filter reads exactly that to skip python on the later calls (T-1598)."""
+    pid = ev.get("prompt_id")
+    if not (isinstance(pid, str) and pid):
+        return None
+    key = "p:" + re.sub(r"[^A-Za-z0-9_-]", "_", pid)[:80]
     d, p = _answers_path(ev)
     try:
         with open(p, encoding="utf-8") as f:
             st = json.load(f)
     except (OSError, ValueError):
         st = {}
-    st = st if isinstance(st, dict) else {}
-    pending = {k: v for k, v in (st.get("pending") or {}).items() if isinstance(k, str) and isinstance(v, str)} \
-        if isinstance(st.get("pending"), dict) else {}
-    um = st.get("unmapped")
-    unmapped = um if isinstance(um, dict) and isinstance(um.get("letters"), str) \
-        and isinstance(um.get("candidates"), list) else None
-    seen = st.get("eval")
-    pid = ev.get("prompt_id")
-    key = "p:" + re.sub(r"[^A-Za-z0-9_-]", "_", pid)[:80] if isinstance(pid, str) and pid else None
-    lanes = load_lanes()
-    idx = ticket_index(root) if lanes is not None else None
-    if idx is not None:
-        tickets, _unknown, paths = idx
-        if key is None or key != seen:
-            got = scan_last_prompt(ev.get("transcript_path"))
-            if got:
-                key = key or got[0]
-                if key != seen:
-                    pairs, um = detect_answers(lanes, got[1], got[2], tickets, paths)
-                    pending.update(pairs)
-                    unmapped = {"letters": um[0], "candidates": um[1]} if um else None
-        live = {t: l for t, l in pending.items() if _waiting_letters(lanes, tickets, paths, t) is not None}
-        live = dict(list(live.items())[-PENDING_MAX:])
-        if unmapped:
-            still = [t for t in unmapped["candidates"] if isinstance(t, str) and t not in live
-                     and _waiting_letters(lanes, tickets, paths, t) is not None]
-            unmapped = dict(unmapped, candidates=still) if still else None
-    else:
-        live, unmapped = {}, None
-    seen = key or seen
-    new = {"eval": seen, "idle": not (live or unmapped), "pending": live, "unmapped": unmapped}
+    if isinstance(st, dict) and st.get("eval") == key:
+        return None
     sd = os.environ.get("PRDT_SAFE_DIR")
-    if new != st and sd:
+    if sd:
         try:
             if sd not in sys.path:
                 sys.path.append(sd)
@@ -2041,18 +1958,20 @@ def answer_reminder(ev, root):
             home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
             dfd = prdt_safe_fs.open_dir(home, ("run", "question-check", "answers"), create=True, mode=0o700)
             try:
-                prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps(new, ensure_ascii=False), 0o600)
+                prdt_safe_fs.write_atomic(dfd, os.path.basename(p), json.dumps({"eval": key}), 0o600)
             finally:
                 os.close(dfd)
             prune_turn_files(d)
         except Exception:
             pass
-    out = []
-    if live:
-        out.append(ANSWER_REASON % ", ".join("%s %s" % kv for kv in live.items()))
-    if unmapped:
-        out.append(ANSWER_UNMAPPED_REASON % (unmapped["letters"], ", ".join(unmapped["candidates"])))
-    return "\n".join(out) or None
+    lanes = load_lanes()
+    idx = ticket_index(root) if lanes is not None else None
+    got = scan_last_prompt(ev.get("transcript_path")) if idx is not None else None
+    if not got or not got[2]:
+        return None
+    tickets, _unknown, paths = idx
+    ids = open_asks(got[2], lanes, tickets, paths)
+    return ANSWER_REASON % ", ".join(ids) if ids else None
 
 
 def findings(root, reply, turn_start, draft=False):
@@ -2282,8 +2201,8 @@ def partial_draft_notice(ev, reply):
 
 def post_tool_main(ev, root):
     """T-1389: the checks on the draft a `prdt wordlist check -` call read, reported once per
-    finding per turn as PostToolUse additionalContext. T-1598: plus the `[prdt answer]` line while a
-    chat answer is not yet under `### 확인` (every call, until it is)."""
+    finding per turn as PostToolUse additionalContext. T-1598: plus the `[prdt answer]` line on the
+    first PO Bash call of a user message, while the previous reply named a ticket still waiting on the user."""
     if ev.get("tool_name") != "Bash":
         return
     parts = []
