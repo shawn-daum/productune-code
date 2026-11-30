@@ -461,16 +461,17 @@ def _epoch(ts):
 
 
 def scan_transcript(path):
-    """(turn_start_epoch | None, last main-session assistant text | None), read
+    """(turn_start_epoch | None, last main-session assistant text | None) — read
     from the END in chunks. turn start = the last main-session user PROMPT record
     (string content or a text block — never a tool_result). No prompt within
     TAIL_MAX → the oldest record time in the window (see TRANSCRIPT BUDGET)."""
+    res = lambda ts, txt: (ts, txt)
     try:
         if not (isinstance(path, str) and os.path.isfile(path)):
-            return None, None
+            return res(None, None)
         size = os.path.getsize(path)
         if size <= 0:
-            return None, None
+            return res(None, None)
         total = min(size, TAIL_CHUNK)
         while True:
             with open(path, "rb") as f:
@@ -497,14 +498,14 @@ def scan_transcript(path):
                 if ts is not None:
                     oldest = ts if oldest is None else min(oldest, ts)
                 if _is_prompt_record(rec):
-                    return ts, last_text
+                    return res(ts, last_text)
             if total >= size:
-                return None, last_text
+                return res(None, last_text)
             if total >= TAIL_MAX:
-                return oldest, last_text
+                return res(oldest, last_text)
             total = min(total + TAIL_CHUNK, TAIL_MAX, size)
     except Exception:
-        return None, None
+        return res(None, None)
 
 
 def ticket_index(root):
@@ -1916,7 +1917,7 @@ def main():
     for k, _r in found:
         if k.startswith("k2:"):
             judge_log("k2=%s %s" % (K2_MODE, k[3:]))
-    reasons = [r for k, r in found if K2_MODE == "block" or not k.startswith("k2:")]
+    reasons = [r for k, r in found if (K2_MODE == "block" or not k.startswith("k2:"))]
     if reasons:
         partial = partial_draft_notice(ev, reply)  # T-1647: only beside a block
         if partial:

@@ -470,14 +470,21 @@ def _wordlist_kind(name):
 
 
 def _wordlist_project_root(start):
-    """Nearest ancestor holding `.prdt/` (the meta root in a split project)."""
+    """The meta root in a split project. T-1087: the same answer as `find_project_root`
+    where a project has one — the OUTERMOST ancestor holding `.prdt/po-state.json` — so
+    the hook and the CLI never pick different roots in a nested layout (an inner
+    `.prdt/` under the code dir used to win here). No po-state marker on the chain →
+    the nearest ancestor holding a bare `.prdt/` (a project not yet initialised)."""
     p = Path(start).resolve()
+    outer = nearest = None
     for d in (p, *p.parents):
         if _is_track_worktree(d):
             return None   # T-1112: track worktree boundary
-        if (d / ".prdt").is_dir():
-            return d
-    return None
+        if (d / ".prdt" / "po-state.json").is_file():
+            outer = d
+        if nearest is None and (d / ".prdt").is_dir():
+            nearest = d
+    return outer or nearest
 
 
 def _wordlist_label(h):

@@ -269,6 +269,15 @@ function lineHoldsUserQuote(line) {
   return QUOTE_RE.test(l)
 }
 
+// T-1653: the gate's user-started test — `*"…"*` or curly quotes only; 「…」 alone is a PO label.
+const STARTED_QUOTE_RE = /\x01[^\x01\x02]*[^ \t\x01\x02][^\x01\x02]*\x02/
+function lineHoldsUserStartedQuote(line) {
+  const l = line
+    .replace(/`[^`]*`/g, ' ')
+    .replaceAll('*"', '\x01').replaceAll('"*', '\x02').replaceAll('\u201c', '\x01').replaceAll('\u201d', '\x02')
+  return STARTED_QUOTE_RE.test(l)
+}
+
 export function ticketBodyWaitsOnOptions(body) {
   let inFence = false, inOptions = false, inConfirm = false, seenSep = false, pending = null, filled = false, quoted = false
   // `pending` = the last table row, not yet known to be a header (a separator right after makes it one)
@@ -291,9 +300,30 @@ export function ticketBodyWaitsOnOptions(body) {
   return filled && !quoted
 }
 
-/** An open work ticket (design|impl|qa) whose options fork is unanswered; `body` = the ticket's markdown body. */
+// JS twin of prdt_lanes.ticket_body_waits_on_readback (T-1653): a user-started design|impl ticket (a `*"…"*`
+// or curly user quote in `## problem` outside its `### 확인` slice — 「…」 alone is a PO label) with no user
+// quote (「…」 too) under that slice yet waits on the user's reply to the request read-back.
+const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
+const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
+
+export function ticketBodyWaitsOnReadback(body) {
+  let inFence = false, inProblem = false, inConfirm = false, asked = false, answered = false
+  for (const ln of String(body || '').split(/\r?\n/)) {
+    if (/^[ \t]*(```|~~~)/.test(ln)) { inFence = !inFence; continue }
+    if (inFence) continue
+    if (/^##[ \t]/.test(ln)) { inProblem = PROBLEM_H2_RE.test(ln.trimEnd()); inConfirm = false; continue }
+    if (/^###[ \t]/.test(ln)) { inConfirm = CONFIRM_H3_RE.test(ln); continue }
+    if (inProblem && inConfirm && lineHoldsUserQuote(ln)) answered = true
+    else if (inProblem && !inConfirm && lineHoldsUserStartedQuote(ln)) asked = true
+  }
+  return asked && !answered
+}
+
+/** An open work ticket (design|impl|qa) whose options fork is unanswered, or (design|impl) whose request
+ *  read-back awaits its `### 확인` reply (T-1653); `body` = the ticket's markdown body. */
 export function workTicketWaitsOnOptions(type, body) {
-  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' && ticketBodyWaitsOnOptions(body)
+  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' &&
+    (ticketBodyWaitsOnOptions(body) || (READBACK_TICKET_TYPES.has(type) && ticketBodyWaitsOnReadback(body)))
 }
 
 // ---------- waiting on the user now (T-1583) ----------

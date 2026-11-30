@@ -1922,7 +1922,9 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       const lines = reply.split('\n')
       const asks = [3, 4, 5, 6, lines.length]
       const { root, proj } = makeProject(QA4_STORE)
-      expect(post(proj, root, reply, envOf(asks))).toBe('')
+      // T-1653: no batch-ask, and the re-append notice is gone (clause 1 moved to T-1500) → the draft is silent too.
+      const n = post(proj, root, reply, envOf(asks))
+      expect(n).toBe('')
       expect(stop(QA4_STORE, reply, {}, {}, envOf(asks)).out).toBe('')
     })
   })

@@ -35,15 +35,19 @@ _EFFECT_PATH_CLASS = (
     (re.compile(r"^packages/core/agents/[^/]+\.md$"), "agent stub"),
     (re.compile(r"^packages/core/scripts/hooks/.+$"), "hook"),   # any depth, any extension (lib/*.sh · *.py)
 )
+_EFFECT_HOOK_RE = _EFFECT_PATH_CLASS[2][0]
 _EFFECT_COMMIT_TYPES = ("feat", "fix", "docs", "chore", "perf")
 _EFFECT_TRAIL_RE = re.compile(r"\(([^()]*)\)\s*$")
 EFFECT_REPLAY_RE = re.compile(r"^- replay: (?P<case>.+?) · before (?P<kb>\d+)/(?P<nb>\d+) · after (?P<ka>\d+)/(?P<na>\d+)(?P<tail>.*)$", re.M)
 EFFECT_NOSHOW_RE = re.compile(r"^- effect not shown: (?P<reason>.+)$", re.M)
+EFFECT_BEHAVIOR_RE = re.compile(r"^- behavior: (?P<case>.+?) · before (?P<before>.+?) · after (?P<after>.+?) \((?P<src>[^()]+)\)\s*$", re.M)
 EFFECT_QUOTE_RE = re.compile(r"「[^」]+」|\*\"[^\"]+\"\*|“[^”]+”")
 EFFECT_REFUSING = ("E2", "E4", "E5", "E6")
 _EFFECT_ACTS = {
     "E2": "copy the worker's replay line into `evidence`, else dispatch the replay, else put the result "
           "to the user and write the not-shown line with their reply",
+    "E2b": "copy the QA or live before/after observation into a `- behavior:` line, else dispatch QA to observe "
+           "both arms on the real hook",
     "E4": "re-run to n ≥ 3, or write the not-shown line with the user's reply",
     "E5": "put the result to the user and append their reply",
     "E6": "ask the user and append their reply",
@@ -106,7 +110,7 @@ def _effect_tag_strings(src):
 # T-1642: persistent result cache + one-process blob reader. `_effect_tag_strings(text)` is a pure function of the
 # text (and of the Python version's grammar), so its result is also cached on disk, keyed by the git blob sha(s) the
 # text was read from: exact, no heuristic. Bump _EFFECT_TAGS_RULE when the parsing rule above changes. Safe to delete.
-_EFFECT_TAGS_RULE = 1
+_EFFECT_TAGS_RULE = 3   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
 _EFFECT_TAGS_MAX = 4096   # entries kept (least recently used dropped first)
 _EFFECT_UNSET = object()
 
@@ -234,6 +238,40 @@ class _EffectBlobs:
         text = "\n".join(_effect_show_or_empty(self.croot, sp) for sp in specs)
         return text, _EFFECT_UNSET
 
+    def plain_text(self, spec):
+        """T-1670: one `<rev>:<path>` text through cat-file (empty when the path does not exist there); the plain
+        `git show` once the reader is broken."""
+        sh = self.sha(spec)
+        if sh is not None and not self.broken:
+            try:
+                return self.text(sh) if sh else ""
+            except (OSError, ValueError):
+                self.broken = True
+        return _effect_show_or_empty(self.croot, spec)
+
+    def hook_moved(self, old_specs, new_specs, paths):
+        """T-1670: `_hook_text_moved` of the two sides, its verdict cached on disk under `h:` + the blob shas of
+        both sides (exact: the verdict is a pure function of those texts). A broken reader → the plain path."""
+        shas = [self.sha(sp) for sp in [*old_specs, *new_specs]]
+        if not self.broken and None not in shas:
+            key = "h:" + hashlib.sha1("\n".join(sh or "-" for sh in shas).encode()).hexdigest()
+            if key in self.disk.tags:
+                v = self.disk.tags.pop(key)
+                self.disk.tags[key] = v
+                return v or None
+            try:
+                txt = [self.text(sh) if sh else "" for sh in shas]
+            except (OSError, ValueError):
+                self.broken = True
+            else:
+                n = len(old_specs)
+                v = _hook_text_moved(list(zip(paths, txt[:n])), list(zip(paths, txt[n:])))
+                self.disk.tags[key] = v or ""
+                self.disk.dirty = True
+                return v
+        return _hook_text_moved([(p, self.plain_text(sp)) for p, sp in zip(paths, old_specs)],
+                                [(p, self.plain_text(sp)) for p, sp in zip(paths, new_specs)])
+
     def net_added(self, old_specs, new_specs):
         """`_effect_tag_net_added` over the two spec lists, same verdict."""
         old_src, old = self.side(old_specs)
@@ -291,6 +329,481 @@ def _effect_show_or_empty(croot, spec):
         return ""
 
 
+# ── T-1670: a hook edit is "hook text" only when it moves text the model reads ──
+# WHY: every hook diff used to ask for a live-model replay, so a logic-only fix (1fa0078e, T-1613) had no way to
+# close but a user reply. A hook file's MODEL-TEXT UNITS are collected per file and summed over every hook file of
+# one side (a commit's h^ vs h, or HEAD vs the work tree): units moved → "hook text" (replay form), else "hook"
+# (a `- behavior:` line also closes it). Text moved between hook files of one side moves nothing.
+# The rule leans to text (QA d-v117-t1670-qa1): a wrong "hook text" costs one replay, a wrong "hook" lets model
+# text ship unmeasured. So EVERY non-empty string literal and heredoc body (any language, any length) is a unit;
+# the one exclusion is a literal on a statement that writes only to stderr or a log file, in a source with no
+# `exit 2` / `exit "$…"` path (stderr then never reaches the model) and outside hooks/lib/ (whose caller's exit
+# code is unknown). Comments and Python docstrings are never units.
+# T-1670 dev3 (user "B"): three non-sentence exceptions, defined above `_hook_wordless` — expansion-only literals ·
+# dictionary / JSON keys · stderr-only text; a jq program counts as its string literals.
+# Spec: contracts/definition-of-done.md §Discipline · hook · override changes (designer d-v117-t1670-des1).
+_HOOK_SINK_RE = re.compile(r"additionalContext|permissionDecisionReason|[\"']reason[\"']|\breason:")
+_HOOK_INJ_RE = re.compile(r"discipline|playbooks|moments|overrides|doctrine\.md|_index\.md")
+# an exit path that can carry stderr to the model: `exit 2`, or an exit code read from a variable / expansion
+_HOOK_EXIT_SH_RE = re.compile(r"\bexit\s+(?:2\b|[\"']?\$)")
+_HOOK_EXIT_PY_RE = re.compile(r"\b(?:sys\.|os\._)?exit\(\s*(?![01]?\s*\))")
+_HOOK_ERR_SH_RE = re.compile(r"(?<![0-9])>&2|\b1>&2")
+_HOOK_LOG_SH_RE = re.compile(r">>?\s*[\"']?(?:\$\{?\w*log\w*\}?|[^\s\"';|&<>]*\.log\b)", re.I)
+_HOOK_SEP_SH_RE = re.compile(r";;?|&&|\|\||(?<![<>&])&(?![&>])|[{}()]|\b(?:then|do|else|elif)\b")
+_HOOK_ERR_PY_RE = re.compile(r"file\s*=\s*(?:sys\.stderr|\w*log\w*)\b|sys\.stderr\.write\(|\b\w*log\w*\.write\(", re.I)
+_HOOK_HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][\w-]*))")
+_HOOK_ECHO_RE = re.compile(r"(?:^|[\s;&|({`])(echo|printf)\b((?:\s+[^\s;&|<>()]+)*)")
+
+
+# T-1670 dev3 (user 2026-11-26 "B"): the strict floor above has exactly three non-sentence exceptions — a literal is
+# NOT model-read text when it is (1) only variable expansion(s) with no words (`"$1"` · `"${x}"` · f"{a}{b}"), (2) a
+# dictionary / JSON key (a dict-display key, a constant subscript, the first argument of `.get` / `.pop` /
+# `.setdefault`, a jq object key) — and only a key that is not a sentence (2+ words or sentence punctuation = text),
+# (3) only ever written to stderr — a literal on a stderr-only statement, or a jq program's literal whose statement
+# writes to stderr — and only when that stderr is never captured (`2>&1` · `exec 2>…` · `sys.stderr = sys.stdout` ·
+# `set -e` with a command after the stderr line: `_hook_stderr_captured`). A word = a run of two or more letters
+# (any script's single letter counts only when it is not ASCII; `\xHH` / octal / `\u` escapes are decoded first);
+# a sentence with an expansion in it (`failed: $1`) stays text.
+_HOOK_EXP_RE = re.compile(r"\$\{[#!]?(?:[A-Za-z_]\w*|[0-9@*#?!$-])(?:\[[^\]]*\])?[^{}]*\}|\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])")
+_HOOK_WORD_RE = re.compile(r"[A-Za-z]{2,}|[^\W\d_a-zA-Z]")
+
+
+_HOOK_ESC_RE = re.compile(r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3})")
+
+
+def _hook_unescape(body):
+    """`\\xHH` · `\\u…` · octal escapes decoded (a sentence spelled in escapes is still a sentence)."""
+    def one(m):
+        t = m.group(0)[1:]
+        try:
+            return chr(int(t[1:], 16) if t[0] in "xuU" else int(t, 8))
+        except (ValueError, OverflowError):
+            return ""
+    return _HOOK_ESC_RE.sub(one, body)
+
+
+def _hook_key_sentence(body):
+    """A dictionary / JSON key that reads as a sentence (2+ words, or sentence punctuation) is hook text, not a key."""
+    b = body.strip()
+    return len(b.split()) >= 2 or bool(re.search(r"[.!?;:,]\s|[.!?;:]$", b))
+
+
+def _hook_wordless(body):
+    """True when `body`, its variable expansions taken out, holds no word and no `$(` / backtick command
+    substitution (exception 1). `${x:-fallback}` keeps its default's letters as words."""
+    if "$(" in body or "`" in body:
+        return False
+    body = _hook_unescape(body)
+    def keep(m):   # `${…}` stays a pure expansion only when nothing past the name reads as a word
+        t = m.group(0)
+        return "" if not t.startswith("${") or not _HOOK_WORD_RE.search(re.sub(r"^\$\{[#!]?[A-Za-z_]\w*", "", t)) else t
+    return not _HOOK_WORD_RE.search(_HOOK_EXP_RE.sub(keep, body))
+
+
+def _hook_jq_strings(prog):
+    """Units of a jq program text: its string literals (an interpolation's inner strings listed too), minus a
+    literal that is an object key (`"k":` · `.["k"]` · `has("k")`) — exception 2. Text outside a string is
+    program logic, never a unit."""
+    out, n = [], len(prog)
+
+    def string(i):   # prog[i] == '"' → (end index, body)
+        j, parts = i + 1, []
+        while j < n and prog[j] != '"':
+            if prog[j] == "\\" and prog.startswith("\\(", j):
+                d, k = 1, j + 2
+                while k < n and d:
+                    if prog[k] == '"':
+                        k, _b = string(k)
+                        continue
+                    d += prog[k] == "("
+                    d -= prog[k] == ")"
+                    k += 1
+                j = k
+            else:
+                j += 2 if prog[j] == "\\" else 1
+        return min(j, n - 1) + 1, prog[i + 1:j]
+
+    i = 0
+    while i < n:
+        c = prog[i]
+        if c == "#":
+            i = prog.find("\n", i)
+            i = n if i < 0 else i
+        elif c == '"':
+            j, body = string(i)
+            after = prog[j:j + 40].lstrip()
+            before = prog[max(0, i - 12):i]
+            # `["k"]` indexes only after `.` / a name / `]` / `)`; a bare `["sentence"]` is an array literal
+            index = before.endswith("[") and after.startswith("]") and (i < 2 or bool(re.match(r"[\w.\])?]", prog[i - 2])))
+            key = (after.startswith(":") or index or before.rstrip().endswith("has(")) and not _hook_key_sentence(body)
+            if body.strip() and not key:
+                out.append(body)
+            # inner strings of an interpolation are their own units
+            for m in re.finditer(r"\\\(", body):
+                out.extend(_hook_jq_strings(body[m.end():]))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+_HOOK_PATHLIKE_RE = re.compile(r"[\w./${}:@%#*?=+-]*")
+_HOOK_PY_INTRO_RE = re.compile(r"\bpython3?\b")
+
+
+def _hook_sh_scan(src):
+    """Shell scan → (literals, code). literals = [(first line, last line, body, (line, col) of the command
+    position — a heredoc's `<<`, else the literal's own spot in `code`, heredoc?)] for
+    every '…', $'…', "…" (a `$( … )` · `${ … }` inside it read as code, its own literals listed too) and heredoc
+    body, at any nesting; code = one entry per source line, comments dropped, a literal standing as `''` (or as
+    itself when it is one path-like word, so a redirect target stays readable)."""
+    st = {"i": 0, "line": 0, "buf": [], "pend": []}
+    lits, code, n = [], [], len(src)
+
+    def flush():
+        code.append("".join(st["buf"]))
+        st["buf"] = []
+        st["line"] += 1
+
+    def heredocs():
+        for strip, word, intro in st["pend"]:
+            i, body = st["i"], []
+            while i < n:
+                e = src.find("\n", i)
+                e = n if e < 0 else e
+                ln = src[i:e]
+                i = e + 1
+                if (ln.lstrip("\t") if strip else ln) == word:
+                    break
+                body.append(ln)
+            lits.append((st["line"], st["line"] + max(len(body) - 1, 0), "\n".join(body), intro, True))
+            for _ in range(len(body) + 1):
+                flush()
+            st["i"] = i
+        st["pend"] = []
+
+    def close_lit(first, body):
+        lits.append((first, st["line"], body, (st["line"], len("".join(st["buf"]))), False))
+        st["buf"].append(f'"{body}"' if _HOOK_PATHLIKE_RE.fullmatch(body) else "''")
+
+    def code_until(stop):   # stop: None (top level) · ")" (inside `$(`) · "}" (inside `${` within "…")
+        lvl = 0
+        while st["i"] < n:
+            i, c = st["i"], src[st["i"]]
+            if c == "\n":
+                st["i"] += 1
+                flush()
+                if stop != "}":
+                    heredocs()
+                continue
+            if c == "\\":
+                if src.startswith("\\\n", i):
+                    st["buf"].append("\\")
+                    st["i"] += 2
+                    flush()
+                else:
+                    st["buf"].append(src[i:i + 2])
+                    st["i"] += 2
+                continue
+            if c == "#" and stop != "}" and (not st["buf"] or st["buf"][-1][-1:] in " \t;&|("):
+                e = src.find("\n", i)
+                st["i"] = n if e < 0 else e
+                continue
+            if src.startswith("<<<", i):   # a here-string, not a heredoc
+                st["buf"].append("<<<")
+                st["i"] += 3
+                continue
+            if src.startswith("<<", i):
+                m = _HOOK_HEREDOC_RE.match(src, i)
+                if m:
+                    st["pend"].append((m.group(1) == "-", m.group(2) or m.group(3) or m.group(4),
+                                       (st["line"], len("".join(st["buf"])))))
+                    st["buf"].append(m.group(0))
+                    st["i"] = m.end()
+                    continue
+            if c == "'" and stop != "}":
+                first = st["line"]
+                j = src.find("'", i + 1)
+                j = n if j < 0 else j
+                body = src[i + 1:j]
+                for _ in range(body.count("\n")):
+                    flush()
+                st["i"] = j + 1
+                close_lit(first, body)
+                continue
+            if c == "$" and src.startswith("$'", i):
+                first, j = st["line"], i + 2
+                while j < n and src[j] != "'":
+                    j += 2 if src[j] == "\\" else 1
+                body = src[i + 2:j]
+                for _ in range(body.count("\n")):
+                    flush()
+                st["i"] = j + 1
+                st["buf"].append("$")
+                close_lit(first, body)
+                continue
+            if c == '"':
+                st["i"] += 1
+                dquote()
+                continue
+            if src.startswith("$(", i) and not src.startswith("$((", i):
+                st["buf"].append("$(")
+                st["i"] += 2
+                code_until(")")
+                st["buf"].append(")")
+                continue
+            if stop == ")" and c == "(":
+                lvl += 1
+            elif stop == ")" and c == ")":
+                if lvl == 0:
+                    st["i"] += 1
+                    return
+                lvl -= 1
+            elif stop == "}" and c == "}":
+                st["i"] += 1
+                return
+            st["buf"].append(c)
+            st["i"] += 1
+
+    def dquote():   # st["i"] just past an opening `"`
+        first, start = st["line"], st["i"]
+        while st["i"] < n:
+            i, c = st["i"], src[st["i"]]
+            if c == "\\":
+                if src.startswith("\\\n", i):
+                    flush()
+                st["i"] += 2
+            elif c == '"':
+                break
+            elif c == "\n":
+                st["i"] += 1
+                flush()
+            elif src.startswith("$(", i) and not src.startswith("$((", i):
+                st["i"] += 2
+                st["buf"].append("$(")
+                code_until(")")
+                st["buf"].append(")")
+            elif src.startswith("${", i):
+                st["i"] += 2
+                code_until("}")
+            else:
+                st["i"] += 1
+        body = src[start:st["i"]]
+        st["i"] += 1
+        close_lit(first, body)
+
+    code_until(None)
+    if st["buf"] or not code:
+        code.append("".join(st["buf"]))
+    return lits, code
+
+
+def _hook_sh_seg(cl, col):
+    """The simple-command span of code line `cl` around column `col` (a pipeline stays whole)."""
+    cuts = [0, *[m.end() for m in _HOOK_SEP_SH_RE.finditer(cl) if m.end() <= col], len(cl)]
+    start = max(c for c in cuts if c <= col)
+    m = _HOOK_SEP_SH_RE.search(cl, col)
+    return cl[start:m.start() if m else len(cl)]
+
+
+
+_HOOK_JQ_HEREDOC_RE = re.compile(r"<<-?\s*['\"\\]?\w*JQ\w*", re.I)
+_HOOK_JQ_ARG_RE = re.compile(r"--(?:arg|argjson|slurpfile|rawfile|args|jsonargs)\s+\S+\s*$")
+
+
+def _hook_is_jq_program(head, col, heredoc):
+    """The literal at `col` of code line `head` is a jq program: a heredoc named `…JQ…`, or a quoted literal of
+    a `jq` command that is not the value of an `--arg`-style option (that one is data a program prints)."""
+    if heredoc:
+        return bool(_HOOK_JQ_HEREDOC_RE.search(head))
+    col = min(col, len(head))
+    before = head[:col]
+    # the pipeline command holding the literal must itself be `jq …`: `printf … | jq …` makes the printf literal
+    # DATA, and so is a `<<< '…'` here-string
+    start = max([0, *[m.end() for m in _HOOK_SEP_SH_RE.finditer(head) if m.end() <= col]])
+    cmd = re.split(r"(?<!\|)\|(?!\|)", head[start:col])[-1]
+    return bool(re.match(r"\s*(?:\w+=\S*\s+)*(?:\S*/)?jq\b", cmd) and not _HOOK_JQ_ARG_RE.search(before)
+                and not re.search(r"<<<\s*$", before))
+
+
+def _hook_pure_subst(body):
+    """`$( … )` as the whole literal: code, its inner literals are listed on their own."""
+    b = body.strip()
+    if not (b.startswith("$(") and b.endswith(")")):
+        return False
+    d = 0
+    for i, c in enumerate(b[1:], 1):
+        d += c == "("
+        d -= c == ")"
+        if d == 0:
+            return i == len(b) - 1
+    return False
+
+
+def _hook_exempt(u):
+    return _hook_wordless(u) or _hook_pure_subst(u)
+
+
+def _hook_sh_units(src, may_drop):
+    lits, code = _hook_sh_scan(src)
+    raw = src.split("\n")
+
+    def to_err(seg):   # the pipeline's last command writes to stderr or a log file
+        tail = re.split(r"(?<!\|)\|(?!\|)", seg)[-1]
+        return bool(_HOOK_ERR_SH_RE.search(tail) or _HOOK_LOG_SH_RE.search(tail))
+
+    def dropped(line, col):
+        cl = code[line] if line < len(code) else ""
+        return (may_drop and not _HOOK_SINK_RE.search(raw[line] if line < len(raw) else "")
+                and to_err(_hook_sh_seg(cl, col)))
+
+    by_line = {}
+    for a, _b, body, (ln, col), heredoc in lits:
+        if not body.strip() or dropped(ln, col):
+            continue
+        head = code[ln] if ln < len(code) else ""
+        # a Python program handed to python3 (a heredoc, or `-c '…'`): its own literals are the units
+        sub = (_hook_py_units(body, may_drop)
+               if _HOOK_PY_INTRO_RE.search(head) and (heredoc or "-c" in head) else None)
+        if sub is None:
+            if _hook_is_jq_program(head, col, heredoc):   # a jq program: its string literals are the units
+                sub = _hook_jq_strings(body)
+            else:
+                sub = [body]
+            sub = [u for u in sub if not _hook_exempt(u)]
+        by_line.setdefault(a, []).extend(sub)
+    out = []
+    for k, cl in enumerate(code):
+        st = raw[k].strip() if k < len(raw) else ""
+        outs = [m.start(1) for m in _HOOK_ECHO_RE.finditer(cl)]
+        if ("[prdt " in cl or _HOOK_SINK_RE.search(cl) or _HOOK_INJ_RE.search(cl)) and not (
+                outs and all(dropped(k, c) for c in outs)):
+            out.append(st)
+        for m in _HOOK_ECHO_RE.finditer(cl):   # unquoted words an echo / printf prints
+            args = m.group(2).split()
+            if m.group(1) == "printf" and args[:1] == ["-v"]:
+                args = args[2:]   # `printf -v VAR words` assigns the words to VAR: the words stay, the name goes
+            words = [w for w in args if not w.startswith(("-", "'", '"')) and not _hook_wordless(w)]
+            if words and not dropped(k, m.start(1)):
+                out.append(f"{m.group(1)} {' '.join(words)}")
+        out += by_line.get(k, [])
+    return out
+
+
+def _hook_py_units(src, may_drop):
+    import ast
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    docs, out, lines = set(), [], src.split("\n")
+    offs = [0]
+    for ln in lines:
+        offs.append(offs[-1] + len(ln.encode()) + 1)
+    blob = src.encode()
+
+    def segment(n):   # ast.get_source_segment without its per-call line split (col offsets are UTF-8 bytes)
+        return blob[offs[n.lineno - 1] + n.col_offset:offs[n.end_lineno - 1] + n.end_col_offset].decode("utf-8", "replace")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docs.add(id(first.value))
+    keys = set()   # exception 2: ids of the str constants standing as a dict key / subscript / `.get(…)` key
+    def key(k):   # a key that reads as a sentence is hook text, not a key
+        if k is not None and not (isinstance(k, ast.Constant) and isinstance(k.value, str) and _hook_key_sentence(k.value)):
+            keys.add(id(k))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for k in node.keys:
+                key(k)
+        elif isinstance(node, ast.Subscript):
+            key(node.slice)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
+              and node.func.attr in ("get", "pop", "setdefault")):
+            key(node.args[0])
+
+    def wordless_f(node):   # f"{a}{b}": every literal part wordless, no quote inside a placeholder
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                if _hook_wordless(v.value) is False:
+                    return False
+            elif '"' in segment(v) or "'" in segment(v):
+                return False
+        return True
+
+    def visit(node, inside_f, s):   # s = the innermost statement holding `node`
+        s = node if isinstance(node, ast.stmt) else s
+        is_f = type(node).__name__ in ("JoinedStr", "TemplateStr")
+        is_s = isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+        if (is_f or (is_s and not inside_f)) and id(node) not in docs and id(node) not in keys and not (
+                (is_f and wordless_f(node)) or (is_s and isinstance(node.value, str) and _hook_exempt(node.value))):
+            seg = segment(node)
+            a, b = (s.lineno, s.end_lineno) if s is not None and not hasattr(s, "body") else (node.lineno, node.end_lineno)
+            stmt = "\n".join(lines[a - 1:b])   # a simple statement whole; a compound one → the literal's own lines
+            val = node.value if is_s else seg
+            if (val.strip() if isinstance(val, str) else val.strip()) and not (
+                    may_drop and _HOOK_ERR_PY_RE.search(stmt) and not _HOOK_SINK_RE.search(stmt)):
+                out.append((node.lineno, node.col_offset, seg))
+        for ch in ast.iter_child_nodes(node):
+            visit(ch, inside_f or is_f, s)
+    visit(tree, False, None)
+    return [seg for _l, _c, seg in sorted(out)]
+
+
+_HOOK_CAPTURE_RE = re.compile(r"2>&1|\bexec\s+2>|sys\.stderr\s*=\s*sys\.stdout|stderr\s*=\s*(?:subprocess\.)?STDOUT")
+_HOOK_DEVNULL_RE = re.compile(r">\s*/dev/null\s+2>&1|&>\s*/dev/null")
+_HOOK_SETE_RE = re.compile(r"^\s*set\s+(?:-[A-Za-z]*e|-o\s+errexit)", re.M)
+
+
+def _hook_stderr_captured(src):
+    """True when stderr text of `src` may reach a reader anyway: `2>&1` (a call or a group; `>/dev/null 2>&1`
+    discards it), `exec 2>…`, `sys.stderr = sys.stdout` · `stderr=STDOUT`, or `set -e` with a command after an
+    `>&2` line (that command may fail, and a failure is an exit the caller reads)."""
+    if _HOOK_CAPTURE_RE.search(_HOOK_DEVNULL_RE.sub("", src)):
+        return True
+    if _HOOK_SETE_RE.search(src):
+        code = [t for t in (ln.strip() for ln in src.split("\n")) if t and not t.startswith("#")]
+        errs = [k for k, t in enumerate(code) if _HOOK_ERR_SH_RE.search(t)]
+        return bool(errs) and any(t not in ("fi", "done", "}", "esac", ")") for t in code[errs[0] + 1:])
+    return False
+
+
+def _hook_text_units(src, path=""):
+    """Ordered model-text units of one hook source: every non-empty string literal and heredoc body (a Python
+    program handed to python3 → its own literals), plus a code line naming `[prdt `, a sink key or an injection
+    source and the unquoted words of an echo / printf. Comments and Python docstrings are never units. Dropped:
+    a literal on a statement writing only to stderr / a log file, when the source has no `exit 2` / `exit "$…"`
+    path (shell or Python), is not under hooks/lib/ and whose stderr is never captured (`_hook_stderr_captured`) —
+    when unsure, it counts."""
+    may_drop = ("/lib/" not in path and not _HOOK_EXIT_SH_RE.search(src) and not _HOOK_EXIT_PY_RE.search(src)
+                and not _hook_stderr_captured(src))
+    units = _hook_py_units(src, may_drop) if path.endswith(".py") else None
+    return units if units is not None else _hook_sh_units(src, may_drop)
+
+
+def _hook_text_moved(old_srcs, new_srcs):
+    """None when the two sides hold the same model-text units (as multisets), else `<basename>: <unit ≤60>` naming
+    the first unit added (after side, file order) or else removed. Each side = [(path, text)] of its hook files."""
+    def per(side):
+        return [(p, _hook_text_units(t, p)) for p, t in side]
+    old, new = per(old_srcs), per(new_srcs)
+    from collections import Counter
+    co, cn = Counter(u for _p, us in old for u in us), Counter(u for _p, us in new for u in us)
+    if co == cn:
+        return None
+    for side, other in ((new, co), (old, cn)):
+        left = Counter(other)
+        for p, us in side:
+            for u in us:
+                if left[u] > 0:
+                    left[u] -= 1
+                    continue
+                u = one_line(u)
+                return f"{p.rsplit('/', 1)[-1]}: {u if len(u) <= 60 else u[:59] + '…'}"
+    return "?"   # unreachable: unequal multisets always leave one unit unmatched
+
+
 def _effect_path_classes(p):
     return {c for rx, c in _EFFECT_PATH_CLASS if rx.match(p)}
 
@@ -300,12 +813,13 @@ def _effect_order(cls):
 
 
 def effect_scope(root, tid):
-    """(classes, ref, errors) of ticket `tid` — `effect_scopes` for one id."""
+    """(classes, ref, errors, hook_text_detail) of ticket `tid` — `effect_scopes` for one id."""
     return effect_scopes(root, [tid])[tid]
 
 
 def effect_scopes(root, tids):
-    """T-1526 R2: {tid: (classes, ref, errors)} for every id in `tids`, from ONE git log per repo.
+    """T-1526 R2: {tid: (classes, ref, errors, detail)} for every id in `tids`, from ONE git log per repo.
+    `detail` (T-1670) = `<basename>: <first moved unit>` when a hook-file commit moved model text, else None.
     Per ticket: the classes of scope text its own COMMITS changed (code repo: every ref, merges excluded;
     meta repo: `.prdt/overrides`), `ref` = the newest such commit's short hash, `errors` = one line per repo
     git could not read. An uncommitted change is never scope (whoever's it is): it is the E1 notice
@@ -316,6 +830,7 @@ def effect_scopes(root, tids):
     idres = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])") for t in tids}   # `(T-001a)` is not T-001
     grep = [a for t in tids for a in ("--grep", t)]   # several --grep are OR'd; -F makes each a plain string
     cls, ref, errors = {t: set() for t in tids}, {t: None for t in tids}, {t: [] for t in tids}
+    detail = {t: None for t in tids}   # T-1670: `<basename>: <unit>` of the newest hook-file commit that moved model text
     croot = code_root(root)
     blobs = None   # T-1642: the one cat-file reader + disk cache of this call, opened on first need
     if (croot / ".git").exists():
@@ -345,10 +860,24 @@ def effect_scopes(root, tids):
                         blobs = _EffectBlobs(croot)
                     if blobs.net_added([f"{h}^:{f}" for f in clis], [f"{h}:{f}" for f in clis]):
                         got.add("hook text")
+                # T-1670: every hook file of the commit judged as one side; model text moved → "hook text", not "hook"
+                hooks = [f for f in fl if _EFFECT_HOOK_RE.match(f)]
+                moved = None
+                if hooks:
+                    got.discard("hook")
+                    if all({"hook", "hook text"} <= cls[t] and detail[t] for t in named):
+                        pass   # this verdict changes neither classes, ref nor detail of any named ticket
+                    else:
+                        if blobs is None:
+                            blobs = _EffectBlobs(croot)
+                        moved = blobs.hook_moved([f"{h}^:{f}" for f in hooks], [f"{h}:{f}" for f in hooks], hooks)
+                        got.add("hook text" if moved else "hook")
                 if got:
                     for t in named:
                         cls[t] |= got
                         ref[t] = ref[t] or h
+                        if moved and detail[t] is None:
+                            detail[t] = moved
         except _EffectGitError as e:
             for t in tids:
                 errors[t].append(f"code repo: {e}")
@@ -379,7 +908,7 @@ def effect_scopes(root, tids):
             except _EffectGitError as e:
                 for t in tids:
                     errors[t].append(f"meta repo: {e}")
-    return {t: (_effect_order(cls[t]), ref[t], errors[t]) for t in tids}
+    return {t: (_effect_order(cls[t]), ref[t], errors[t], detail[t]) for t in tids}
 
 
 def effect_uncommitted_overrides(root):
@@ -407,13 +936,21 @@ def effect_uncommitted_classes(root):
     croot = code_root(root)
     if not (croot / ".git").exists():
         return _effect_order(cls)
-    clis = []
+    clis, hooks = [], []
     for line in _effect_git(["-C", str(croot), "status", "--porcelain", "-uall", "--", *EFFECT_CODE_PATHS],
                             croot).splitlines():
         old, _, new = line[3:].partition(" -> ")
         p = (new or old).strip().strip('"')
         cls |= _effect_path_classes(p)
         clis += [q.strip().strip('"') for q in (old, new) if q and _effect_is_cli(q.strip().strip('"'))]
+        hooks += [q.strip().strip('"') for q in (old, new) if q and _EFFECT_HOOK_RE.match(q.strip().strip('"'))]
+    if hooks:   # T-1670: HEAD vs the work tree, every changed hook file as one side
+
+        def wt(p):
+            return (croot / p).read_text(encoding="utf-8", errors="replace") if (croot / p).is_file() else ""
+        cls.discard("hook")
+        cls.add("hook text" if _hook_text_moved([(p, _effect_show_or_empty(croot, f"HEAD:{p}")) for p in hooks],
+                                                [(p, wt(p)) for p in hooks]) else "hook")
     # body + parts judged as one text: a string moved between them (T-1585 split) adds nothing
     if clis and _effect_tag_net_added(
             "\n".join(_effect_show_or_empty(croot, f"HEAD:{p}") for p in clis),
@@ -435,15 +972,25 @@ def _ticket_frame_sections(body):
     return out
 
 
-def effect_line_findings(body):
-    """The closed finding list over the `evidence` lines (scope not judged here):
-    E2 no line · E3 case not in `problem` · E4 n < 3 · E5 no effect, no user quote · E6 not shown, no quote."""
+def effect_behavior_only(classes):
+    """T-1670: the scope is hook behavior alone — a `- behavior:` line can close it."""
+    return bool(classes) and set(classes) <= {"hook"}
+
+
+def effect_line_findings(body, classes=None):
+    """The closed finding list over the `evidence` lines (scope judged only for which lines count):
+    E2 no line · E3 case not in `problem` · E4 n < 3 · E5 no effect, no user quote · E6 not shown, no quote.
+    T-1670: when `classes` is hook behavior only, a `- behavior:` line counts too (no user quote; E3 applies)."""
     sec = _ticket_frame_sections(body)
     ev, prob = sec.get("evidence", ""), sec.get("problem", "")
     reps, nos = list(EFFECT_REPLAY_RE.finditer(ev)), list(EFFECT_NOSHOW_RE.finditer(ev))
-    if not reps and not nos:
-        return [{"code": "E2"}]
+    behs = list(EFFECT_BEHAVIOR_RE.finditer(ev))
+    beh_only = effect_behavior_only(classes)
+    if not reps and not nos and not (beh_only and behs):
+        return [{"code": "E2", "behavior_only": beh_only, "behavior_lines": bool(behs)}]
     out = []
+    if beh_only:
+        out += [{"code": "E3", "case": m.group("case")} for m in behs if m.group("case") not in prob]
     for m in reps:
         case = m.group("case")
         kb, nb, ka, na = (int(m.group(k)) for k in ("kb", "nb", "ka", "na"))
@@ -464,17 +1011,24 @@ def effect_line_findings(body):
 def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
     out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
-    cls, ref, errors = scope if scope is not None else effect_scope(root, tid)
-    return {"classes": cls, "ref": ref, "findings": effect_line_findings(body) if cls else [], "errors": errors}
+    cls, ref, errors, detail = scope if scope is not None else effect_scope(root, tid)
+    return {"classes": cls, "ref": ref, "findings": effect_line_findings(body, cls) if cls else [], "errors": errors,
+            "detail": detail}
 
 
 def effect_finding_text(f, res):
     c = f["code"]
     case = one_line(f.get("case", ""))
     if c == "E2":
-        return (f"it edits {' · '.join(res['classes'])} ({res['ref']}) and `evidence` has no "
+        if f.get("behavior_only"):
+            return (f"it edits {' · '.join(res['classes'])} ({res['ref']}), behavior only, and `evidence` has no "
+                    "`- behavior: <case from problem> · before <observed> · after <observed> "
+                    "(<QA dispatch id | live measure>)` line (or a replay / not-shown line)")
+        names = [f"hook text ({res['detail']})" if k == "hook text" and res.get("detail") else k for k in res["classes"]]
+        return (f"it edits {' · '.join(names)} ({res['ref']}) and `evidence` has no "
                 "`- replay: <case from problem> · before k/n · after k/n` (n≥3, live, no stub) or "
-                "`- effect not shown: <reason> · user 「<reply>」` line")
+                "`- effect not shown: <reason> · user 「<reply>」` line"
+                + (" (a `behavior` line covers a behavior-only hook edit, not this)" if f.get("behavior_lines") else ""))
     if c == "E3":
         return f"replay case `{case}` is not a string from problem"
     if c == "E4":
@@ -495,7 +1049,7 @@ def effect_deny_text(tid, res, worker=False):
     if worker:
         nxt = "return `blocked` naming this close."
     else:
-        acts = list(dict.fromkeys(_EFFECT_ACTS[f["code"]] for f in refs))
+        acts = list(dict.fromkeys(_EFFECT_ACTS["E2b" if f.get("behavior_only") else f["code"]] for f in refs))
         nxt = "; ".join(acts) + "; then close again."
     return f"{EFFECT_TAG} close of {one_line(tid)} refused: {finding}. Next: {nxt}"
 
