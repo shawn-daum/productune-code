@@ -398,6 +398,8 @@ if mode in ("hookdeny", "matrix"):
         out.insert(-1, {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "tool_use", "id": tid, "name": tool, "input": inp}]}})
         out.insert(-1, {"type": "user", "session_id": sid, "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": why}]}})
         denials.append({"tool_name": "Task" if tool == "Agent" else tool, "tool_use_id": tid, "tool_input": inp})
+if mode == "judgefail":
+    out.insert(-1, {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "", "stderr": "prdt-question-check: judge=fail reason=error-result subtype=success api_status=None exit=1 tries=2 ms=1382"})
 out += [{"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "is_error": mode == "error-result",
         "permission_denials": denials,
         "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}}]
@@ -957,7 +959,10 @@ m.main()
       expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF') && !['PWD', 'OLDPWD', 'SHLVL', '_'].includes(k))).toEqual([])   // PWD · OLDPWD · SHLVL · _: the guest sh's own
       expect(p.env_keys).not.toContain('SSH_CONNECTION')
       expect(p.token_sha).toBe(sha8(TOKEN))
-      expect(p.scrub).toBe('1')
+      // F1 (qa12): no scrub in the guest — the hooks keep the token so the judge model logs in; the sandbox unsets it
+      // for every Bash command instead (sandbox.credentials deny, on --settings); permission mode stays default
+      expect(p.scrub).toBeNull()
+      expect(p.argv[p.argv.indexOf('--permission-mode') + 1]).toBe('default')
       expect(p.path.split(':')[0]).toBe(path.join(p.home, '.prdt', 'bin'))
       expect(p.settings.hooks.Stop[0].hooks[0].command).toBe(`bash ${p.home}/.prdt/hooks/q.sh`)   // the guest copy
       expect(p.settings.permissions.deny).toEqual(expect.arrayContaining([`Read(/${guest}/Library/Keychains/**)`, 'Bash(security *)']))
@@ -966,7 +971,8 @@ m.main()
       const cli = JSON.parse(p.argv[p.argv.indexOf('--settings') + 1])
       expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
         network: { allowedDomains: [], strictAllowlist: true },
-        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`], denyRead: [guest], allowRead: [sd] } })
+        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`], denyRead: [guest], allowRead: [sd] },
+        credentials: { envVars: [{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' }] } })
       expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`])
     }
     expect(ps[1].argv).toContain('--resume')
@@ -1185,7 +1191,99 @@ m.main()
     expect(h).toContain('the host keychain and host home are out of its reach')
     expect(h).toContain('its Bash reaches no host and cannot read the claude process (so not the token in its env)')
     expect(h).toContain('still not covered: hooks run outside the sandbox')
+    expect(h).toContain('unset for every sandboxed Bash command (sandbox.credentials deny) and kept for hooks')
   }, T)
+
+  // ── T-1517 qa12 F1 ~ F4 ──
+
+  test('F1: a hook judge failure in the stream is counted per sample (usage.json judge_failed) and named on the run output', () => {
+    const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
+    const P = call('cases_parse_stream(S)', { S: ev(
+      { type: 'system', subtype: 'hook_response', hook_event: 'PostToolUse', stderr: 'prdt-question-check: judge=fail reason=error-result subtype=success api_status=None exit=1 tries=2 ms=1382\n' },
+      { type: 'system', subtype: 'hook_response', hook_event: 'Stop', stdout: '[prdt question-check] ok', stderr: 'prdt-question-check: judge=fail reason=error-result exit=1 tries=2 ms=900' },
+      { type: 'system', subtype: 'hook_response', hook_event: 'Stop', stderr: 'prdt-question-check: judge=ok asks=1 tries=1 ms=700' }) })
+    expect(P.judge_failed).toBe(2)
+    const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
+    fs.rmSync(ad, { recursive: true, force: true })
+    mode('judgefail')
+    let r
+    try {
+      r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-judgefail'])
+    } finally {
+      mode(null)
+    }
+    expect(r.code, r.err).toBe(0)
+    expect(JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8')).judge_failed).toBe(1)
+    expect(r.out).toContain('C-002 · to-be #1: the hooks\' judge model failed 1 time(s)')
+    fs.rmSync(ad, { recursive: true, force: true })
+  }, T * 2)
+
+  test('F1: on the host the scrub stays (no sandbox there to unset the token for Bash alone)', () => {
+    const r = call('cases_session_env("/h", "/t", "/r", "tok")')
+    expect(r.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1')
+    const v = call('cases_session_env("/h", "/t", "/r", None, base={"PATH": "/bin"}, scrub=False)')
+    expect(v.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined()
+  }, T)
+
+  test('F2: a to-be sample gets the as-is home\'s user settings (register · overrides · user-lang); only discipline · hooks · bin · doctrine.md come from the arm', () => {
+    put(path.join(real, '.prdt', 'register'), 'audience=dev\n')
+    put(path.join(real, '.prdt', 'user-lang'), 'ko\n')
+    put(path.join(real, '.prdt', 'overrides', 'po.md'), '- machine line\n')
+    put(path.join(real, '.prdt', 'doctrine.md'), 'AS-IS DOCTRINE\n')
+    const w = work + '-f2'
+    const r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', w])
+    expect(r.code, r.err).toBe(0)
+    const ad = path.join(w, 'C-002', `${today()}-to-be`)
+    const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
+    const h = path.join(ad, s1, 'home', '.prdt')
+    expect(fs.readFileSync(path.join(h, 'register'), 'utf-8')).toBe('audience=dev\n')
+    expect(fs.readFileSync(path.join(h, 'user-lang'), 'utf-8')).toBe('ko\n')
+    expect(fs.readFileSync(path.join(h, 'overrides', 'po.md'), 'utf-8')).toBe('- machine line\n')
+    expect(fs.readFileSync(path.join(h, 'hooks', 'q.sh'), 'utf-8')).toBe('B\n')        // the arm's hook tree
+    expect(fs.existsSync(path.join(h, 'doctrine.md'))).toBe(false)                         // the arm has none: never the as-is one
+    expect(fs.existsSync(path.join(h, 'discipline'))).toBe(false)
+    expect(fs.existsSync(path.join(h, 'env'))).toBe(false)                                 // secrets and run state still left out
+    expect(fs.readFileSync(path.join(h, 'run', 'state'), 'utf-8')).toBe('x\n')              // the session's own run state, not the real one
+    const u = JSON.parse(fs.readFileSync(path.join(caseDir('C-002'), 'runs', `${today()}-to-be`, s1, 'usage.json'), 'utf-8'))
+    expect(u.user_settings_from).toBe('~/.prdt')
+  }, T * 2)
+
+  /** a repo whose q.sh changes a line no guard quotes: C-001 · C-002 become impact cases (moment Stop). */
+  function impactRepo(): { repo: string; diffFile: string } {
+    const repo = path.join(sb, 'impact-repo')
+    put(path.join(repo, 'packages', 'core', 'scripts', 'hooks', 'q.sh'), '# asks again\n# at once\n# other line new\n')
+    const diffFile = path.join(sb, 'impact.diff')
+    put(diffFile, diff('packages/core/scripts/hooks/q.sh', ['# other line old'], ['# other line new']))
+    return { repo, diffFile }
+  }
+
+  test('F4: a range plus --case runs that case\'s planned arms (both, for an impact case with no `last`), like the no-case path', () => {
+    put(led, RUN_LEDGER())
+    const { repo, diffFile } = impactRepo()
+    const r = run2(['run', '--diff-file', diffFile, '--repo', repo, '--case', 'C-001', '--to-be', homeB, '--dry-run'])
+    expect(r.code, r.err).toBe(0)
+    const items = r.out.split('\n').filter((l) => /^C-00\d · \S+ ×/.test(l))
+    expect(items.map((l) => l.split(' · ').slice(0, 2).join(' · '))).toEqual(['C-001 · to-be ×1', 'C-001 · as-is ×1'])
+    // no range: --case alone keeps its one arm (as-is by default)
+    const one = run2(['run', '--case', 'C-001', '--dry-run'])
+    expect(one.out.split('\n').filter((l) => /^C-00\d · \S+ ×/.test(l)).map((l) => l.split(' · ').slice(0, 2).join(' · '))).toEqual(['C-001 · as-is ×1'])
+  }, T * 2)
+
+  test('F3: the first record of an impact case (both arms run, no `last` yet) prints the `- impact:` line', () => {
+    put(led, RUN_LEDGER())
+    fs.rmSync(path.join(caseDir('C-001'), 'runs'), { recursive: true, force: true })
+    const { repo, diffFile } = impactRepo()
+    const r = run2(['run', '--diff-file', diffFile, '--repo', repo, '--case', 'C-001', '--to-be', homeB, '--work', work + '-f3'])
+    expect(r.code, r.err).toBe(0)
+    const u = JSON.parse(fs.readFileSync(path.join(caseDir('C-001'), 'runs', `${today()}-to-be`, '1', 'usage.json'), 'utf-8'))
+    expect(u.role).toBe('impact')
+    const rec = run2(['record', 'C-001', '--k', 'as-is=1/1', '--k', 'to-be=0/1', '--commit', 'abcdef3'])
+    expect(rec.code, rec.err).toBe(0)
+    expect(rec.out).toContain('C-001 verdict flipped: 1/1 → 0/1')
+    expect(rec.out.trim().split('\n').slice(-1)).toEqual(['- impact: C-001 · flipped 1/1'])
+    expect(rec.out).not.toContain('- replay: C-001')
+    expect(fs.readFileSync(led, 'utf-8')).toContain(`| before 1/1 · after 0/1 · ${today()} · abcdef3 |`)
+  }, T * 3)
 })
 
 // ── slice 4: arm homes built from a code revision ──

@@ -397,6 +397,11 @@ CASES_KEYCHAIN_CMDS = ("security", "/usr/bin/security", "secret-tool")
 CASES_TURN_TIMEOUT_S = 1800
 _CASES_HOME_SKIP = re.compile(r"^(?:run|flip-backup.*|__pycache__|.*\.bak)$")        # top level of an arm home
 _CASES_SKIP_ANY = re.compile(r"^(?:env|\.env|\.env\.(?!example$).*)$")               # any depth, any copy
+# T-1517 qa12 F2: the tree under test — what an arm's install writes and the arms may differ in. Every other name of
+# a non-as-is sample's prdt home (register · user-lang · overrides · wiki · plan-tier · prdt.env · …) is copied from
+# the as-is home, so the arms differ in the wording under test only.
+CASES_ARM_TREE = ("discipline", "hooks", "bin", "doctrine.md")
+_CASES_ARM_TREE_RE = re.compile(r"^(?:%s)$" % "|".join(re.escape(x) for x in CASES_ARM_TREE))
 CASES_TOKEN_KEY = "CLAUDE_CODE_OAUTH_TOKEN"
 CASES_TOKEN_TICKET = "T-1675"
 # The child env: these names pass from the runner's env when set (locale · terminal · proxy · CA bundle — no
@@ -456,10 +461,15 @@ def cases_check_grading(case_dir, cell, cid):
 
 
 def cases_run_list(view, case=None, arm=None, n=None):
-    """The runs to replay: one `--case` (+ `--arm`, default as-is; n default 1), else the plan's runs."""
-    if case:
+    """The runs to replay: one `--case` without a plan view (+ `--arm`, default as-is; n default 1), else the plan's
+    runs — only `case`'s when one is given (T-1517 qa12 F4: a range plus `--case` runs that case's planned arms, as the
+    no-case path does; a case the range does not reach runs as-is and to-be once each). Each plan run carries its
+    `role` (changed · impact), which the replay keeps in usage.json for `record`."""
+    if case and view is None:
         return [{"id": case, "arm": arm or "as-is", "n": n or 1, "runner": None}]
-    runs = [dict(r) for r in view["runs"] if not arm or r["arm"] == arm]
+    impact = set(view.get("impact") or [])
+    runs = [dict(r, role="impact" if r["id"] in impact else "changed") for r in view["runs"]
+            if (not arm or r["arm"] == arm) and (not case or r["id"] == case)]
     if n:
         for r in runs:
             r["n"] = n
@@ -718,13 +728,28 @@ def _cases_rel(path, root):
         return str(path)
 
 
-def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, session_home=None, deny_home=None):
+def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, session_home=None, deny_home=None,
+                       user_src=None):
     """Build one sample's scratch HOME at `home`; returns (hooks dropped from the settings source, symlinks skipped).
     `session_home` = the path the session will see it at (default `home`; in the VM, its copy in the guest) — the
-    settings and agent stubs name that path."""
+    settings and agent stubs name that path. `user_src` (a non-as-is arm: the as-is home): its prdt home minus
+    `CASES_ARM_TREE` is copied first, then the arm's `CASES_ARM_TREE` entries only (one the arm lacks stays absent)."""
     home = Path(home)
     seen = str(session_home or home)
-    links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
+    if user_src is not None and Path(user_src).is_dir():
+        links = cases_copy_tree(user_src, home / ".prdt",
+                                re.compile("|".join((_CASES_HOME_SKIP.pattern, _CASES_ARM_TREE_RE.pattern))))
+        a = Path(os.path.realpath(arm_src))
+        for name in CASES_ARM_TREE:
+            p = a / name
+            if p.is_symlink():
+                links += 1
+            elif p.is_dir():
+                links += cases_copy_tree(p, home / ".prdt" / name)
+            elif p.is_file() and not _CASES_SKIP_ANY.match(name):
+                shutil.copy2(p, home / ".prdt" / name, follow_symlinks=False)
+    else:
+        links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
     settings, dropped = cases_session_settings(settings_src, real_home, seen, arm_src, deny_home)
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -789,19 +814,22 @@ def cases_mask_jsonl(text, secrets=()):
     return "\n".join(out)
 
 
-def cases_session_env(home, tmp, real_home, token, base=None):
+def cases_session_env(home, tmp, real_home, token, base=None, scrub=True):
     """The session's environment, built from nothing: the `CASES_ENV_PASS` names present in `base` (default: the
     runner's env; in the VM, `CasesLumeVm.base_env`), HOME ·
-    PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH, the login token and
-    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the session's hooks and Bash get no credential). DISABLE_AUTOUPDATER=1: an
-    update would write the real install, outside the scratch HOME."""
+    PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH, the login token and, with `scrub`
+    (the host), CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the session's hooks and Bash get no credential). In the VM
+    (`scrub=False`, T-1517 qa12 F1) the scrub would also strip the token from the hooks, so the hooks' judge model
+    (`claude -p` in prdt-question-check) ran logged out and every re-ask / batch-ask check failed open; there the
+    sandbox unsets the token for every Bash command instead (`cases_vm_sandbox` credentials). DISABLE_AUTOUPDATER=1:
+    an update would write the real install, outside the scratch HOME."""
     real_bin = str(Path(real_home) / ".prdt" / "bin")
     base = os.environ if base is None else base
     env = {k: base[k] for k in CASES_ENV_PASS if base.get(k)}
     path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p.rstrip("/") != real_bin]
     env.update(HOME=str(home), PRDT_HOME=str(Path(home) / ".prdt"), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
                PATH=os.pathsep.join([str(Path(home) / ".prdt" / "bin")] + path), DISABLE_AUTOUPDATER="1",
-               CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1", **({CASES_TOKEN_KEY: token} if token else {}))
+               **({"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"} if scrub else {}), **({CASES_TOKEN_KEY: token} if token else {}))
     return env
 
 
@@ -863,13 +891,19 @@ def cases_vm_sandbox(sample_dir, guest_home):
     anywhere (code.claude.com/docs/en/permissions §Allow a file tool outside the working directories · §Block
     file-tool reads and writes outside the working directories, read 2026-11-30; needs claude 2.1.314+). Inside the
     project nothing denies them: the PO's ticket · PRD · wiki writes run as in a real session (T-1517 dev16). Edit
-    into home/.prdt/run stays denied (the deny on home); hooks and Bash write there (the sandbox allows it)."""
+    into home/.prdt/run stays denied (the deny on home); hooks and Bash write there (the sandbox allows it).
+    credentials (T-1517 qa12 F1): the login token is unset before every sandboxed command — every Bash command here
+    (allowUnsandboxedCommands false) — so the session runs without CLAUDE_CODE_SUBPROCESS_ENV_SCRUB and its hooks
+    (outside the sandbox) keep the token for their judge model (code.claude.com/docs/en/sandboxing §Protect
+    credentials · env-vars §What the subprocess environment scrub removes, read 2026-11-30: the scrub strips hooks
+    too; `sandbox.credentials` affects sandboxed Bash commands only)."""
     s = str(sample_dir).rstrip("/")
     home, proj = f"{s}/home", f"{s}/project"
     return {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                         "network": {"allowedDomains": [], "strictAllowlist": True},
                         "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
-                                       "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]}},
+                                       "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]},
+                        "credentials": {"envVars": [{"name": CASES_TOKEN_KEY, "mode": "deny"}]}},
             "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")],
                             "blockWritesOutsideWorkingDirectories": True}}
 
@@ -1018,6 +1052,11 @@ class CasesLumeVm:
             (self.work / ".vm-askpass").unlink(missing_ok=True)    # after the last ssh: it logs in with it
 
 
+# A hook's judge model call that failed (prdt-question-check's judge_log line, on the hook's stderr): the check it
+# serves failed open, so that sample did not exercise it (T-1517 qa12 F1).
+_CASES_JUDGE_FAIL_RE = re.compile(r"\bjudge=fail\b")
+
+
 def cases_parse_stream(text):
     """{first, final, hooks[], session_id, usage, permission_mode, denied} of one turn's stream-json. first = the
     main agent's text after its last tool call before the turn's first Stop hook ran (else the final text).
@@ -1030,9 +1069,10 @@ def cases_parse_stream(text):
     the call's tool_result (else the denial's own reason field), by = "hook" when a PreToolUse hook refused it (the
     tool_result reads `PreToolUse:<Tool> hook error: …` — claude 2.1.332 lists these in `permission_denials` too,
     observed in C-001 sample 7, 2026-11-30), else "permission". `denied` counts the "permission" ones only: a prdt hook
-    refusing a call is what a real session gets too; `hook_denied` counts the rest."""
+    refusing a call is what a real session gets too; `hook_denied` counts the rest. judge_failed = the hooks' judge
+    model calls that failed (`judge=fail` in a hook's output)."""
     first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
-    mode, web, cwd = None, 0, None
+    mode, web, cwd, judge_failed = None, 0, None, 0
     den_sys, den_res, uses, results = [], [], {}, {}
     u = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
     for ln in (text or "").splitlines():
@@ -1070,6 +1110,7 @@ def cases_parse_stream(text):
                     final = b["text"]
         elif t == "system" and j.get("subtype") == "hook_response":
             ev, out = j.get("hook_event"), ((j.get("stdout") or "") + (j.get("stderr") or "")).strip()
+            judge_failed += len(_CASES_JUDGE_FAIL_RE.findall(out))
             if ev == "Stop" and not stop_seen:
                 stop_seen, first = True, ("\n\n".join(pending) if pending else final)
             if out and "prdt" in out and ev not in ("SessionStart", "SubagentStart"):   # the injection, not a reaction
@@ -1100,7 +1141,7 @@ def cases_parse_stream(text):
     return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
             "result": result, "is_error": is_error, "permission_mode": mode, "denials": denials,
             "denied": sum(1 for d in denials if d["by"] == "permission"),
-            "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "web_calls": web}
+            "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "web_calls": web, "judge_failed": judge_failed}
 
 
 def _cases_block_text(content):
@@ -1241,6 +1282,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1 if arm_dir.is_dir() else 1
     mask = lambda t: cases_mask(t, [token])
+    user_src = homes.get("as-is") if arm != "as-is" else None     # qa12 F2: the arms share the user's settings
     for sample in range(start, start + n):
         rel = f"{cid}/{today}-{arm}/{sample}"
         wd = Path(work) / rel
@@ -1251,26 +1293,27 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         tmp.mkdir()
         gwd = f"{vm.gwork}/{rel}" if vm else None
         dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home,
-                                            session_home=f"{gwd}/home" if vm else None, deny_home=vm.home if vm else None)
+                                            session_home=f"{gwd}/home" if vm else None, deny_home=vm.home if vm else None,
+                                            user_src=user_src)
         if fixture.is_dir():
             links += cases_copy_tree(fixture, proj)
         else:
             proj.mkdir()
         if vm:
-            env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env())
+            env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env(), scrub=False)
             vm.local.append(wd)
             vm.put_tree(wd, gwd)
         else:
             env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, failed, modes, denied, web, denials = None, None, [], 0, 0, []
+        sid, failed, modes, denied, web, denials, judge_failed = None, None, [], 0, 0, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
             argv = [vm.claude if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
                 "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
                 "--allowedTools", CASES_TOOLS,
-                "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "auto",
+                "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "default",
                 "--output-format", "stream-json", "--verbose", "--include-hook-events"] + (
                 ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home), separators=(",", ":"))] if vm else [])
             try:
@@ -1298,6 +1341,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             denied += p["denied"]
             denials += [{"turn": k, **{x: mask(v) if isinstance(v, str) else v for x, v in d.items()}} for d in p["denials"]]
             web += p["web_calls"]
+            judge_failed += p["judge_failed"]
             for key in sess:
                 sess[key] += p["usage"][key]
             (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
@@ -1309,6 +1353,9 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
+            **({"role": run["role"]} if run.get("role") else {}),
+            **({"user_settings_from": _cases_shown_home(user_src, real_home)} if user_src is not None else {}),
+            "judge_failed": judge_failed,
             **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version,
                 "sandbox": "no network for Bash; WebFetch · WebSearch denied", "web_blocked": web} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
@@ -1325,6 +1372,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             break
         if vm and web:
             say("cases.run.web_blocked", id=cid, arm=arm, i=sample, n=web)
+        if judge_failed:
+            say("cases.run.judge_failed", id=cid, arm=arm, i=sample, n=judge_failed)
         hooked = [d for d in denials if d["by"] == "hook"]
         if hooked:
             say("cases.run.hook_denied", id=cid, arm=arm, i=sample, n=len(hooked), calls=_cases_denial_list(hooked))
@@ -1363,6 +1412,18 @@ def _cases_script_k(script, samples, case_dir, root):
             raise CasesError("cases.error.grading_script", path=script, code=r.returncode)
         k += r.returncode
     return k
+
+
+def _cases_arm_role(arm_dir):
+    """The run role (changed · impact) the replay kept in the arm dir's usage.json files; None when none kept one."""
+    for d in _cases_sample_dirs(arm_dir):
+        try:
+            r = json.loads((d / "usage.json").read_text(encoding="utf-8")).get("role")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if r:
+            return r
+    return None
 
 
 def cases_record(root, ids, ks, commit, today=None, ask=None):
@@ -1413,6 +1474,7 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
             if kid == cid and arm not in got:
                 raise CasesError("cases.error.no_runs", id=cid, arm=arm)
         prev = cases_parse_last(row.get("last"))
+        role = _cases_arm_role(got["to-be"][2]) if "to-be" in got else None
         if "to-be" not in got:
             raise CasesError("cases.error.no_runs", id=cid, arm="to-be")
         ka, na, _ = got["to-be"]
@@ -1424,13 +1486,16 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
             raise CasesError("cases.error.no_before", id=cid)
         writes[(led, cid)] = f"before {kb}/{nb} · after {ka}/{na} · {today} · {commit}"
         notes.append(("cases.record.updated", {"id": cid, "last": writes[(led, cid)]}))
-        if "as-is" in got:
+        if "as-is" in got and role != "impact":
             replay.append(f"- replay: {cid} · before {kb}/{nb} · after {ka}/{na}")
         else:
+            # an impact case: before = the previous `last`'s after, or — on its first record (qa12 F3) — the as-is
+            # run made because there was no `last` yet
             impact.append(cid)
-            if prev and (int(prev["ka"]) >= 1) != (ka >= 1):
+            old = (kb, nb) if "as-is" in got else ((int(prev["ka"]), int(prev["na"])) if prev else None)
+            if old and (old[0] >= 1) != (ka >= 1):
                 flipped.append(cid)
-                notes.append(("cases.record.flipped", {"id": cid, "old": f"{prev['ka']}/{prev['na']}", "new": f"{ka}/{na}"}))
+                notes.append(("cases.record.flipped", {"id": cid, "old": f"{old[0]}/{old[1]}", "new": f"{ka}/{na}"}))
         if "reduced" in got:
             reduced.append(f"- reduced: {cid} · {got['reduced'][0]}/{got['reduced'][1]}")
         for arm, (k, n, ad) in got.items():
@@ -1531,12 +1596,17 @@ def _cases_cmd_plan(args, root, mt, say):
 
 
 def _cases_cmd_run(args, root, mt, say):
+    ranged = bool(args.rev or getattr(args, "diff_file", None))
     if args.case:
         cases_find(root, args.case)
+    if args.case and not ranged:
         runs = cases_run_list(None, args.case, args.arm, args.n)
     else:
         runs = [r for _repo, views, _w in [_cases_views(root, args, mt)] for v in views
-                for r in cases_run_list(v, None, args.arm, args.n)]
+                for r in cases_run_list(v, args.case, args.arm, args.n)]
+        if args.case and not runs:
+            runs = [{"id": args.case, "arm": a, "n": args.n or 1, "runner": None}
+                    for a in ("as-is", "to-be") if not args.arm or a == args.arm]
     for r in runs:
         if not r.get("runner"):
             r["runner"] = cases_find(root, r["id"])[2].get("runner") or "session"
