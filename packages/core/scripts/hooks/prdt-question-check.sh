@@ -189,7 +189,29 @@ case "$EVENT_JSON" in
         _re='"session_id": *"([^"]*)"'; _sid=nosession
         [[ $EVENT_JSON =~ $_re ]] && _sid="${BASH_REMATCH[1]//[^A-Za-z0-9_-]/_}" && _sid="${_sid:0:80}"
         _st="${PRDT_HOME:-$HOME/.prdt}/run/question-check/answers/${_sid:-nosession}.json"
-        grep -qF "{\"eval\": \"p:$_pid\"}" "$_st" 2>/dev/null && exit 0 ;;
+        grep -qF "{\"eval\": \"p:$_pid\"}" "$_st" 2>/dev/null && exit 0
+        # T-1598: the latest prompt record of the transcript tail is not the user's (task-notification, peer
+        # message, caveat: `isMeta` / `origin.kind` / `promptSource` system) → no reminder, no python. One tail
+        # read; no prompt record in the tail, or a shape this does not know → python decides.
+        _re='"transcript_path": *"([^"]*)"'
+        if [[ $EVENT_JSON =~ $_re && -r "${BASH_REMATCH[1]}" ]]; then
+          _tail="$(tail -c 65536 "${BASH_REMATCH[1]}" 2>/dev/null)"
+          while [ -n "$_tail" ]; do
+            _ln="${_tail##*$'\n'}"
+            [ "$_ln" = "$_tail" ] && _tail="" || _tail="${_tail%$'\n'*}"
+            case "$_ln" in
+              *'"type":"user"'*'"isSidechain":false'*|*'"isSidechain":false'*'"type":"user"'*) ;;
+              *) continue ;;
+            esac
+            case "$_ln" in *'"type":"tool_result"'*) continue ;; esac
+            _re='"origin":\{"kind":"([^"]*)"'
+            case "$_ln" in
+              *'"isMeta":true'*|*'"promptSource":"system"'*) exit 0 ;;
+            esac
+            [[ $_ln =~ $_re && "${BASH_REMATCH[1]}" != human ]] && exit 0
+            break
+          done
+        fi ;;
     esac ;;
 esac
 command -v python3 >/dev/null 2>&1 || exit 0
@@ -452,6 +474,20 @@ def _is_prompt_record(rec):
     if isinstance(content, list):
         return any(isinstance(b, dict) and b.get("type") == "text" for b in content)
     return False
+
+
+def _is_human_record(rec):
+    """T-1598: a prompt record the user typed. A task-notification, a peer message
+    (`Another Claude session sent a message`), a local-command caveat, an auto-continuation
+    each get their own promptId but are not the user: `isMeta`, an `origin.kind` other than
+    `human`, `promptSource: system`, or a `turnOrigin` other than `human` marks them. Older
+    transcripts carry none of these keys: those records count as human."""
+    if rec.get("isMeta") is True or rec.get("promptSource") == "system":
+        return False
+    origin = rec.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return False
+    return rec.get("turnOrigin") in (None, "human")
 
 
 def _text_of(rec):
@@ -1665,8 +1701,8 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
 # table is filled (an empty `prdt tickets options` scaffold is no slot) → one finding.
 # Wording: T-1598 inject-edit (Designer, 2026-11-30) — this line and the `[prdt answer]` line.
 SLOT_REASON = (
-    "[prdt options slot] line %d asks about %s, which has no open options table. "
-    "`prdt tickets options <id>` names its decision ticket: the rows go there, the ask cites that id."
+    "[prdt options slot] line %d asks about %s, which %s no open options table. "
+    "`prdt tickets options <id>` opens or links a decision ticket for it: the rows go there, the ask cites that id."
 )
 # POSTTOOLUSE (`[prdt answer]`, T-1598 = B): on the first PO Bash call after a user message, the
 # tickets the PO's previous final reply named (order of first appearance) that still wait on the
@@ -1813,7 +1849,7 @@ def slot_findings(lines, tickets, paths):
         if body is not None and not lanes.ticket_body_waits_on_options(body) \
                 and _linked_decision(lanes, tickets, paths, body) is None:
             missing.append(tid)
-    return [("slot:" + ",".join(missing), SLOT_REASON % (i + 1, ", ".join(missing)))] if missing else []
+    return [("slot:" + ",".join(missing), SLOT_REASON % (i + 1, ", ".join(missing), "has" if len(missing) == 1 else "have"))] if missing else []
 
 
 def option_letters(text):
@@ -1912,6 +1948,8 @@ def scan_last_prompt(path):
                     continue
                 if hit is None:
                     if _is_prompt_record(rec):
+                        if not _is_human_record(rec):
+                            return None
                         hit = (("t:" + hashlib.sha256(jl.encode("utf-8")).hexdigest()[:16]), _prompt_text(rec))
                     continue
                 prev = _text_of(rec)
@@ -1966,7 +2004,7 @@ def answer_reminder(ev, root):
             pass
     lanes = load_lanes()
     idx = ticket_index(root) if lanes is not None else None
-    got = scan_last_prompt(ev.get("transcript_path")) if idx is not None else None
+    got = scan_last_prompt(ev.get("transcript_path")) if idx is not None else None  # None too when the latest prompt is not the user's
     if not got or not got[2]:
         return None
     tickets, _unknown, paths = idx

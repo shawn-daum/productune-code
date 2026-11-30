@@ -2435,7 +2435,8 @@ describe('T-1598 — a chat ask lands in the ticket `## options`; a user message
       const j = JSON.parse(stopOn(proj => ticket(proj, 'T-1597'), REPLY))
       expect(j.decision).toBe('block')
       expect(j.reason.startsWith(`${SLOT} line 8 asks about T-1597`)).toBe(true)
-      expect(j.reason).toContain('`prdt tickets options <id>` names its decision ticket')
+      expect(j.reason).toContain('asks about T-1597, which has no open options table')
+      expect(j.reason).toContain('`prdt tickets options <id>` opens or links a decision ticket for it')
       expect(j.reason).toContain('the ask cites that id')
     })
     test('the loop guard: a second Stop is silent', () => {
@@ -2662,6 +2663,63 @@ describe('T-1598 — a chat ask lands in the ticket `## options`; a user message
       expect(postOut(runHook(plainBash(proj, tp, 'q2'), env))).toBe(openLine('T-1560'))
       expect(runHook(plainBash(proj, tp, 'q2'), env)).toBe('')
       expect(starts()).toBe(2)
+    })
+    describe('only a human prompt gets the reminder (record shapes of a real transcript)', () => {
+      const HUMAN = { origin: { kind: 'human' }, promptSource: 'typed', turnOrigin: 'human' }
+      const KINDS: Record<string, Record<string, unknown>> = {
+        'task-notification': { origin: { kind: 'task-notification', producer: 'session-task', runId: 'r1' }, promptSource: 'system', turnOrigin: 'task_notification' },
+        'peer message': { isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock', name: 'bot-a3' }, promptSource: 'system', turnOrigin: 'peer' },
+        'local-command caveat': { isMeta: true, rowSource: 'harness' },
+      }
+      const lastPromptAs = (root: string, extra: Record<string, unknown>, text: string) => {
+        const p = path.join(root, 'kind.jsonl')
+        const ts = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
+        const recs = [
+          { type: 'user', isSidechain: false, timestamp: ts(900_000), message: { role: 'user', content: 'start' } },
+          { type: 'assistant', isSidechain: false, timestamp: ts(800_000), message: { content: [{ type: 'text', text: 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?' }] } },
+          { type: 'user', isSidechain: false, timestamp: ts(60_000), message: { role: 'user', content: text }, ...extra },
+          { type: 'assistant', isSidechain: false, timestamp: ts(50_000), message: { content: [{ type: 'tool_use', id: 'x', name: 'Bash', input: {} }] } },
+          { type: 'user', isSidechain: false, timestamp: ts(40_000), message: { content: [{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }] } },
+        ]
+        fs.writeFileSync(p, recs.map(r => JSON.stringify(r)).join('\n') + '\n')
+        return p
+      }
+      const withPyMarker = () => {
+        const bin = tmpDir('qc-nopy-')
+        roots.push(bin)
+        const marker = path.join(bin, 'py-started')
+        fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/bash\necho x >> "${marker}"\nexec ${execFileSync('which', ['python3'], { encoding: 'utf8' }).trim()} "$@"\n`, { mode: 0o755 })
+        const home = tmpDir('qc-kind-')
+        roots.push(home)
+        return { marker, env: { ...ON, PRDT_HOME: home, PATH: `${bin}:${ON.PATH}` } }
+      }
+      for (const [kind, extra] of Object.entries(KINDS)) {
+        test(`${kind} → no reminder, python never starts`, () => {
+          const { marker, env } = withPyMarker()
+          const { root, proj } = makeProject({})
+          ticket(proj, 'T-1560', { body: OPTIONS })
+          const tp = lastPromptAs(root, extra, kind === 'task-notification' ? '<task-notification>\n<task-id>b1</task-id>\n</task-notification>' : 'Another Claude session sent a message:\nhi')
+          expect(runHook(plainBash(proj, tp, 'k1'), env)).toBe('')
+          expect(fs.existsSync(marker)).toBe(false)
+        })
+      }
+      test('a typed human prompt (origin human, or an older record with no origin) → the reminder', () => {
+        for (const extra of [HUMAN, {}]) {
+          const { marker, env } = withPyMarker()
+          const { root, proj } = makeProject({})
+          ticket(proj, 'T-1560', { body: OPTIONS })
+          expect(postOut(runHook(plainBash(proj, lastPromptAs(root, extra, 'a'), 'k2'), env))).toBe(openLine('T-1560'))
+          expect(fs.existsSync(marker)).toBe(true)
+        }
+      })
+      test('the python body alone also skips a non-human latest prompt (a tail the shell could not read)', () => {
+        const { root, proj } = makeProject({})
+        ticket(proj, 'T-1560', { body: OPTIONS })
+        const tp = lastPromptAs(root, KINDS['peer message'], 'Another Claude session sent a message:\nhi')
+        const big = fs.readFileSync(tp, 'utf8') + JSON.stringify({ type: 'assistant', isSidechain: false, message: { content: [{ type: 'text', text: 'x'.repeat(70_000) }] } }) + '\n'
+        fs.writeFileSync(tp, big)
+        expect(runHook(plainBash(proj, tp, 'k3'), { ...ON, PRDT_HOME: tmpDir('qc-k3-') })).toBe('')
+      })
     })
     test('a non-PO event → silent', () => {
       const { root, proj } = makeProject({})
