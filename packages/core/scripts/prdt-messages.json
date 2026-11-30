@@ -416,7 +416,16 @@
     "cases.error.vm_shared": "prdt cases run: VM {name} 에 공유 폴더가 있어요 ({shares}). 재생 세션이 그 폴더로 이 기기에 닿을 수 있어 돌리지 않았어요. 실행한 세션이 없어요\n다음: 공유 폴더 없이 VM 을 다시 켜세요 (lume run {name} --no-display)",
     "cases.error.vm_hostkey": "prdt cases run: VM {name} 의 호스트 키가 고정해 둔 키와 달라요 ({path}). 아무것도 보내지 않았어요. 실행한 세션이 없어요\n다음: VM 을 새로 만들었다면 {path} 에서 prdt-cases-{name} 줄을 지우고 다시 돌리세요. 아니라면 그 IP 에 다른 기기가 있는지 확인하세요",
     "cases.run.interrupted": "중단됨: 이 묶음이 VM 에서 띄운 claude {n}개 중 아직 돌던 것을 기록한 PID 로 끄고 게스트 작업 폴더를 지웠어요. 이 실행 묶음은 채점하지 않아요",
-    "cases.run.web_blocked": "{id} · {arm} #{i}: WebFetch · WebSearch 호출 {n}건을 VM 의 네트워크 규칙이 막았어요 (usage.json web_blocked). 웹을 쓰는 사례면 실제 세션과 다르게 돈 표본이에요"
+    "cases.run.web_blocked": "{id} · {arm} #{i}: WebFetch · WebSearch 호출 {n}건을 VM 의 네트워크 규칙이 막았어요 (usage.json web_blocked). 웹을 쓰는 사례면 실제 세션과 다르게 돈 표본이에요",
+    "cases.run.src_installed": "설치된 {path} (복사)",
+    "cases.run.src_home": "주어진 홈 {path}",
+    "cases.run.src_rev": "commit {rev} ({sha}) 를 임시 HOME 에 설치",
+    "cases.run.src_worktree": "작업 트리 {repo} 를 임시 HOME 에 설치",
+    "cases.run.src_patch": "{patch} 를 적용한 판: {on}",
+    "cases.run.building": "{arm} 갈래 홈을 만드는 중: {src}",
+    "cases.error.build_home": "prdt cases run: 갈래 홈을 만들 곳 {path} 가 {real} 와 겹쳐요. 실제 홈에는 설치하지 않아요. 다른 --work 를 주세요",
+    "cases.error.install": "prdt cases run: {arm} 갈래 홈 설치가 실패했어요 ({err}). 실행한 세션이 없어요",
+    "cases.error.patch": "prdt cases run: {patch} 를 적용하지 못했어요 ({err}). 실행한 세션이 없어요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -835,6 +844,15 @@
     "cases.error.vm_shared": "prdt cases run: VM {name} has shared folders ({shares}); a replayed session could reach this machine through them, so none ran\nnext: boot the VM again without shared folders (lume run {name} --no-display)",
     "cases.error.vm_hostkey": "prdt cases run: the host key of VM {name} is not the one pinned in {path}; nothing was sent and no session ran\nnext: if the VM was recreated, delete the prdt-cases-{name} line in {path} and run again; otherwise check what answers at that IP",
     "cases.run.interrupted": "interrupted: of the {n} guest claude processes this batch started, any still running was killed by its recorded PID and the guest work dir removed; this batch is not graded",
-    "cases.run.web_blocked": "{id} · {arm} #{i}: {n} WebFetch · WebSearch call(s) blocked by the VM's network rule (usage.json web_blocked); for a case that needs the web, this sample ran unlike a real session"
+    "cases.run.web_blocked": "{id} · {arm} #{i}: {n} WebFetch · WebSearch call(s) blocked by the VM's network rule (usage.json web_blocked); for a case that needs the web, this sample ran unlike a real session",
+    "cases.run.src_installed": "installed {path} (copied)",
+    "cases.run.src_home": "given home {path}",
+    "cases.run.src_rev": "commit {rev} ({sha}) installed into a scratch HOME",
+    "cases.run.src_worktree": "work tree {repo} installed into a scratch HOME",
+    "cases.run.src_patch": "{patch} applied onto: {on}",
+    "cases.run.building": "building the {arm} arm's home: {src}",
+    "cases.error.build_home": "prdt cases run: the arm build dir {path} overlaps {real}. Nothing is installed into the real home; give another --work",
+    "cases.error.install": "prdt cases run: installing the {arm} arm's home failed ({err}). No session ran",
+    "cases.error.patch": "prdt cases run: cannot apply {patch} ({err}). No session ran"
   }
 }

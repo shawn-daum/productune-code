@@ -1102,3 +1102,44 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
     expect(statusOf('T-86')).toBe('done')
   }, T)
 })
+
+// ── T-1517: the case-ledger impact line ──────────────────────────────────────
+// A ticket whose commits change model-read text and whose ledger has impact cases for those commits (the same
+// `cases_plan` `prdt cases plan` runs) needs `- impact: <ids> · flipped n/m` (as `prdt cases record` prints it) or a
+// quoted `- effect not shown` line; no ledger hit → no line (contracts/definition-of-done.md, f8460b92).
+describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
+  const LED = () => path.join(root, 'docs', 'cases', 'ledger.md')
+  const REPLAY = `- replay: ${PROBLEM} · before 3/3 · after 0/3`
+  beforeAll(() => {
+    commit('T-1700', 'docs: habit wording (T-1700)', { 'packages/core/discipline/po/habit.md': '# po habit\n- a new line\n' })
+    put('docs/cases/ledger.md', ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |',
+      '|---|---|---|---|---|---|---|',
+      '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |',
+      '| C-011 | `scripts/hooks/q.sh` 「other」 | `Stop` | r | rule · abcd1234 · human | session |  |', ''].join('\n'), root)
+  }, T)
+  afterAll(() => { fs.rmSync(LED(), { force: true }) })
+
+  test('E7: the ledger has an impact case for the commits and evidence has no impact line → refused, naming only that case', () => {
+    const d = denyOf(close('T-1700', { evidence: REPLAY }))
+    expect(d).toContain('the case ledger has impact cases for its commits and `evidence` has no `- impact: <case ids> · flipped n/m` line naming C-010')
+    expect(d).not.toContain('C-011')                                  // Stop does not meet session-start:po
+    expect(d).toContain('Next: run the impact cases on the new text')
+  }, T)
+
+  test('the line as `prdt cases record` prints it passes; a flip needs the user\'s reply; a quoted not-shown line stands in', () => {
+    expect(close('T-1700', { evidence: `${REPLAY}\n- impact: C-010 · flipped 0/1` })).toBe('')
+    expect(denyOf(close('T-1700', { evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1` })))
+      .toContain('impact line flipped 1/1 and has no `· user 「<reply>」`')
+    expect(denyOf(close('T-1700', { evidence: `${REPLAY}\n- impact: C-010 · flipped 2/1` }))).toContain('impact line has flipped 2 > 1 cases run')
+    expect(close('T-1700', { evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 · user 「그대로 채택」` })).toBe('')
+    expect(close('T-1700', { evidence: '- effect not shown: 사례 실행 예산 없음 · user 「나중에 돌려요」' })).toBe('')
+    // fmt --check reads the same finding
+    ticket('T-1700', { status: 'done', closed: '2026-11-12', evidence: REPLAY })
+    expect(cli(['tickets', 'fmt', 'T-1700', '--check']).out).toContain('effect check — the case ledger has impact cases')
+    fs.rmSync(tpath('T-1700'), { force: true })
+  }, T)
+
+  test('no ledger hit → no impact line required (a part file arrives at no moment)', () => {
+    expect(close('T-1590', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
+  }, T)
+})

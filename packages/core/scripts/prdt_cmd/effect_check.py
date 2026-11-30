@@ -42,7 +42,10 @@ EFFECT_REPLAY_RE = re.compile(r"^- replay: (?P<case>.+?) · before (?P<kb>\d+)/(
 EFFECT_NOSHOW_RE = re.compile(r"^- effect not shown: (?P<reason>.+)$", re.M)
 EFFECT_BEHAVIOR_RE = re.compile(r"^- behavior: (?P<case>.+?) · before (?P<before>.+?) · after (?P<after>.+?) \((?P<src>[^()]+)\)\s*$", re.M)
 EFFECT_QUOTE_RE = re.compile(r"「[^」]+」|\*\"[^\"]+\"\*|“[^”]+”")
-EFFECT_REFUSING = ("E2", "E4", "E5", "E6")
+# T-1517: the case-ledger impact line (contracts/definition-of-done.md), as `prdt cases record` prints it
+EFFECT_IMPACT_RE = re.compile(r"^- impact: (?P<ids>.+?) · flipped (?P<n>\d+)/(?P<m>\d+)(?P<tail>.*)$", re.M)
+EFFECT_CASE_ID_RE = re.compile(r"[\w.-]+")
+EFFECT_REFUSING = ("E2", "E4", "E5", "E6", "E7", "E8")
 _EFFECT_ACTS = {
     "E2": "copy the worker's replay line into `evidence`, else dispatch the replay, else put the result "
           "to the user and write the not-shown line with their reply",
@@ -51,6 +54,10 @@ _EFFECT_ACTS = {
     "E4": "re-run to n ≥ 3, or write the not-shown line with the user's reply",
     "E5": "put the result to the user and append their reply",
     "E6": "ask the user and append their reply",
+    # T-1517 E7 · E8 (here and in effect_finding_text): placeholder wording, designer `inject-edit` owns it
+    "E7": "run the impact cases on the new text (`prdt cases run <ticket commits>`), record them (`prdt cases "
+          "record`) and copy its `- impact:` line into `evidence`, else write the not-shown line with the user's reply",
+    "E8": "re-run each flipped case to n ≥ 3 per arm, put the result to the user and append their reply",
 }
 _EFFECT_GIT_TIMEOUT_S = 5
 # Placeholder wording (designer `inject-edit` owns it): the gate could not run, the close goes through.
@@ -1008,12 +1015,88 @@ def effect_line_findings(body, classes=None):
     return out
 
 
+def effect_impact_findings(body, impact):
+    """T-1517: findings over the `- impact:` lines, given the ledger's impact case ids for the ticket's commits
+    (`effect_impact_cases`). None → none required. A `- effect not shown: … · user 「…」` line stands in for it.
+    E7 the impact lines leave an impact case out · E8 a line with n > m, or flipped n ≥ 1 without
+    `· user 「<reply>」` (contracts/definition-of-done.md: each flipped case re-runs, the user decides)."""
+    if not impact:
+        return []
+    ev = _ticket_frame_sections(body).get("evidence", "")
+    ms = list(EFFECT_IMPACT_RE.finditer(ev))
+    out = []
+    for m in ms:
+        n, mm = int(m.group("n")), int(m.group("m"))
+        if n > mm or (n >= 1 and not EFFECT_QUOTE_RE.search(m.group("tail"))):
+            out.append({"code": "E8", "n": n, "m": mm})
+    if any(EFFECT_QUOTE_RE.search(m.group("reason")) for m in EFFECT_NOSHOW_RE.finditer(ev)):
+        return out
+    named = {c for m in ms for c in EFFECT_CASE_ID_RE.findall(m.group("ids"))}
+    missing = [c for c in impact if c not in named]
+    return ([{"code": "E7", "missing": missing}] if missing else []) + out
+
+
+def _effect_ticket_commits(croot, tid):
+    """Short hashes of ticket `tid`'s own scope commits in the code repo, newest first — the same subject rule as
+    `effect_scopes` (a commit type, the id in the trailing parenthesis, merges excluded)."""
+    idre = re.compile(r"(?<![\w-])" + re.escape(tid) + r"(?![\w-])")
+    out = _effect_git(["-C", str(croot), "log", "--no-merges", "--all", "-F", "--grep", tid, "--format=%h%x1f%s"], croot)
+    hs = []
+    for ln in out.splitlines():
+        h, _, subj = ln.partition("\x1f")
+        trail = _EFFECT_TRAIL_RE.search(subj)
+        if trail and idre.search(trail.group(1)) and subj.split(":")[0].split("(")[0].strip() in _EFFECT_COMMIT_TYPES:
+            hs.append(h)
+    return hs
+
+
+def effect_impact_cases(root, tid):
+    """T-1517: (impact case ids, errors) — the ids `prdt cases plan` lists as impact cases for the changes of
+    ticket `tid`'s own commits, over every case ledger. No ledger, or no commit → ([], [])."""
+    ledgers = cases_ledger_paths(root)
+    croot = code_root(root)
+    if not ledgers or not (croot / ".git").exists():
+        return [], []
+    try:
+        hs = _effect_ticket_commits(croot, tid)
+        if not hs:
+            return [], []
+        changes = {}
+        for h in reversed(hs):
+            diff = _effect_git(["-C", str(croot), "show", "--no-renames", "--no-color", "--no-ext-diff", "--format=", h], croot)
+            for path, lines in cases_diff_changes(diff).items():
+                changes.setdefault(path, []).extend(lines)
+    except _EffectGitError as e:
+        return [], [f"case ledger: {e}"]
+
+    def read_new(path):
+        try:
+            return _effect_git(["-C", str(croot), "show", f"{hs[0]}:{path}"], croot)
+        except _EffectGitError:
+            return None
+    hooks = cases_hook_moments(cases_hook_registrations(croot))
+    ids, errors = [], []
+    for led in ledgers:
+        try:
+            rows = cases_parse_ledger(led.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, CasesError) as e:
+            errors.append(f"case ledger {led.name}: unreadable ({getattr(e, 'key', e.__class__.__name__)})")
+            continue
+        ids += [c for c in cases_plan(rows, changes, read_new, hooks)["impact"] if c not in ids]
+    return ids, errors
+
+
 def effect_check_problems(root, fm, body, tid, scope=None):
     """T-1440: the one effect check → {classes, ref, findings, errors}. `findings` is empty for a ticket
-    out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2)."""
+    out of scope. `scope` = this ticket's `effect_scopes()` entry a caller already holds (T-1526 R2).
+    T-1517: in scope, the ledger's impact cases for the ticket's commits need the `- impact:` line too."""
     cls, ref, errors, detail = scope if scope is not None else effect_scope(root, tid)
-    return {"classes": cls, "ref": ref, "findings": effect_line_findings(body, cls) if cls else [], "errors": errors,
-            "detail": detail}
+    findings, impact = [], []
+    if cls:
+        impact, ierr = effect_impact_cases(root, tid)
+        errors = list(errors) + ierr
+        findings = effect_line_findings(body, cls) + effect_impact_findings(body, impact)
+    return {"classes": cls, "ref": ref, "findings": findings, "errors": errors, "detail": detail, "impact": impact}
 
 
 def effect_finding_text(f, res):
@@ -1037,6 +1120,13 @@ def effect_finding_text(f, res):
         return f"replay `{case}` has n < 3 per arm"
     if c == "E5":
         return f"replay `{case}` shows no effect (before {f['kb']}, after {f['ka']}) and has no `· user 「<reply>」`"
+    if c == "E7":
+        return (f"the case ledger has impact cases for its commits and `evidence` has no `- impact: <case ids> · "
+                f"flipped n/m` line naming {', '.join(f['missing'])} (or `- effect not shown: <reason> · user 「<reply>」`)")
+    if c == "E8":
+        if f["n"] > f["m"]:
+            return f"impact line has flipped {f['n']} > {f['m']} cases run"
+        return f"impact line flipped {f['n']}/{f['m']} and has no `· user 「<reply>」`"
     return "`effect not shown` has no `· user 「<reply>」`"
 
 

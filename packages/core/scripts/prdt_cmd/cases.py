@@ -470,12 +470,162 @@ def cases_arm_homes(as_is=None, to_be=None, reduced=None):
             "to-be": Path(to_be) if to_be else None, "reduced": Path(reduced) if reduced else None}
 
 
+# ── arm homes built from a code revision (slice 4) ──
+#
+# to-be = the diff's target revision (`A..B` → B; one REV, a diff file or none → the work tree), reduced = `--reduced-rev
+# REV` or `--reduced-patch FILE` (applied onto the to-be source). Each is built by running THAT revision's own
+# install.sh into a scratch HOME under the work dir: HOME · PRDT_HOME · CLAUDE_DIR all point inside it, the env is the
+# CASES_ENV_PASS allowlist, so the real ~/.prdt and ~/.claude are never written. The source is the install payload
+# only (discipline/ · agents/ · scripts/ · doctrine.md — no src/ or package.json, so install.sh builds nothing; the
+# shape install-fixture-contract.test.ts installs). The arm's settings and agent stubs are its own built ones.
+CASES_BUILD_PATHS = ("packages/core/discipline", "packages/core/agents", "packages/core/scripts", "packages/core/doctrine.md")
+CASES_INSTALL_TIMEOUT_S = 600
+
+
+def cases_target_rev(rev, diff_file):
+    """The to-be revision of a diff: `A..B` / `A...B` → B (empty → HEAD); a single REV, a diff file or none → None
+    (= the work tree, the diff's new side)."""
+    if diff_file or not rev or ".." not in rev:
+        return None
+    return re.split(r"\.\.\.?", rev, maxsplit=1)[1] or "HEAD"
+
+
+def _cases_rev_spec(repo, rev):
+    sha = _cases_git(repo, ["rev-parse", "--verify", "--quiet", "--short", f"{rev}^{{commit}}"]).strip()
+    return {"kind": "rev", "rev": rev, "sha": sha, "repo": str(repo)}
+
+
+def cases_arm_sources(repo, rev=None, diff_file=None, as_is=None, to_be=None, reduced=None, reduced_rev=None,
+                      reduced_patch=None):
+    """{arm: source spec}: kind `installed` (the real ~/.prdt, copied per sample) · `home` (a given prdt home) ·
+    `rev` (built from a commit) · `worktree` (built from the repo's work tree) · `patch` (built from the to-be source
+    with a patch applied) · None (no source: the arm cannot run)."""
+    out = {"as-is": {"kind": "home", "path": str(as_is)} if as_is else {"kind": "installed"}}
+    if to_be:
+        out["to-be"] = {"kind": "home", "path": str(to_be)}
+    else:
+        tr = cases_target_rev(rev, diff_file)
+        out["to-be"] = _cases_rev_spec(repo, tr) if tr else {"kind": "worktree", "repo": str(repo)}
+    if reduced:
+        out["reduced"] = {"kind": "home", "path": str(reduced)}
+    elif reduced_rev:
+        out["reduced"] = _cases_rev_spec(repo, reduced_rev)
+    elif reduced_patch:
+        if not Path(reduced_patch).is_file():
+            raise CasesError("cases.error.no_file", path=str(reduced_patch))
+        out["reduced"] = {"kind": "patch", "patch": str(Path(reduced_patch).resolve()), "on": out["to-be"],
+                          "repo": str(repo)}
+    else:
+        out["reduced"] = None
+    return out
+
+
+def cases_arm_desc(mt, spec, flag):
+    """One line naming where an arm's home comes from (dry-run shows it)."""
+    if spec is None:
+        return msg(mt, "cases.run.no_home", flag=flag)
+    k = spec["kind"]
+    if k == "installed":
+        return msg(mt, "cases.run.src_installed", path=str(Path.home() / ".prdt"))
+    if k == "home":
+        return msg(mt, "cases.run.src_home", path=spec["path"])
+    if k == "rev":
+        return msg(mt, "cases.run.src_rev", rev=spec["rev"], sha=spec["sha"])
+    if k == "worktree":
+        return msg(mt, "cases.run.src_worktree", repo=spec["repo"])
+    return msg(mt, "cases.run.src_patch", patch=spec["patch"], on=cases_arm_desc(mt, spec["on"], flag))
+
+
+def _cases_under(p, base):
+    p, base = os.path.realpath(p), os.path.realpath(base)
+    return p == base or p.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _cases_build_source(spec, dst):
+    """Lay the install payload of `spec` (rev · worktree · patch) out under `dst` at its repo-relative paths."""
+    repo = Path(spec["repo"])
+    if spec["kind"] == "rev":
+        import tarfile, io
+        try:
+            r = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", spec["sha"], "--", *CASES_BUILD_PATHS],
+                               env=_scrubbed_git_env(), capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise CasesError("cases.error.git", args="archive " + spec["sha"], err=e.__class__.__name__)
+        if r.returncode != 0:
+            raise CasesError("cases.error.git", args="archive " + spec["sha"],
+                             err=(r.stderr.decode("utf-8", "replace").strip().splitlines() or [""])[-1])
+        dst.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+            for m in tf.getmembers():
+                parts = Path(m.name).parts
+                if m.name.startswith("/") or ".." in parts or not (m.isfile() or m.isdir()):
+                    continue           # a link or an escaping name is never written
+                tf.extract(m, dst, set_attrs=False)
+                if m.isfile():
+                    os.chmod(dst / m.name, 0o755 if m.mode & 0o111 else 0o644)
+    elif spec["kind"] == "worktree":
+        dst.mkdir(parents=True)
+        for rel in CASES_BUILD_PATHS:
+            s = repo / rel
+            if s.is_dir() and not s.is_symlink():
+                cases_copy_tree(s, dst / rel, _CASES_HOME_SKIP)
+            elif s.is_file() and not s.is_symlink():
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(s, dst / rel)
+    else:   # patch: the base source, then the patch applied to it (git apply outside any repo)
+        _cases_build_source(spec["on"], dst)
+        env = {**_scrubbed_git_env(), "GIT_CEILING_DIRECTORIES": str(dst.parent)}
+        r = subprocess.run(["git", "apply", "--include=packages/core/*", spec["patch"]], cwd=str(dst), env=env,
+                           capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            raise CasesError("cases.error.patch", patch=spec["patch"],
+                             err=((r.stderr or "").strip().splitlines() or [""])[-1])
+
+
+def cases_build_arm(spec, dest, real_home=None):
+    """Build the prdt home of one arm `spec` (rev · worktree · patch) under `dest`: its payload, then ITS install.sh
+    run with HOME · PRDT_HOME · CLAUDE_DIR inside `dest/home`. Returns {home, settings, agents}. A `dest` inside the
+    real home's .prdt or .claude is refused before anything is written."""
+    real_home = Path(real_home or Path.home())
+    dest = Path(dest)
+    for d in (real_home / ".prdt", real_home / ".claude"):
+        if _cases_under(dest, d) or _cases_under(d, dest):
+            raise CasesError("cases.error.build_home", path=str(dest), real=str(d))
+    src, home = dest / "src", dest / "home"
+    _cases_build_source(spec, src)
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    env = {k: os.environ[k] for k in CASES_ENV_PASS if os.environ.get(k)}
+    env.update({"HOME": str(home), "PRDT_HOME": str(home / ".prdt"), "CLAUDE_DIR": str(home / ".claude"),
+                "TMPDIR": str(dest)})
+    install = src / "packages" / "core" / "scripts" / "install.sh"
+    if not install.is_file():
+        raise CasesError("cases.error.install", arm=str(dest.name), err="no packages/core/scripts/install.sh")
+    try:
+        r = subprocess.run(["bash", str(install), "--no-statusline"], cwd=str(dest), env=env, capture_output=True,
+                           text=True, errors="replace", timeout=CASES_INSTALL_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CasesError("cases.error.install", arm=str(dest.name), err=e.__class__.__name__)
+    if r.returncode != 0 or not (home / ".prdt" / "hooks").is_dir():
+        raise CasesError("cases.error.install", arm=str(dest.name),
+                         err=((r.stderr or r.stdout or "").strip().splitlines() or [f"exit {r.returncode}"])[-1])
+    return {"home": home / ".prdt", "settings": home / ".claude" / "settings.json", "agents": home / ".claude" / "agents"}
+
+
+def _cases_abs_rule(tool, path):
+    """A permission rule on an absolute path: `//` + the path without its leading slash — Claude Code reads a
+    single leading `/` as relative to the settings source, `//` as the filesystem root (code.claude.com/docs/en/
+    permissions §Read and Edit, read 2026-11-30). Never `///`, never a single `/` for an absolute path."""
+    return f"{tool}(//{str(path).strip('/')}/**)"
+
+
 def cases_session_deny(real_home):
     """permissions.deny of a replay session: each keychain CLI (`Bash(<cmd> *)`, which also matches it bare) and
     file-tool reads (a Read deny also stops Edit · Write there) of the keychain dirs and the real machine env store."""
     real = str(real_home).rstrip("/")
     return ([f"Bash({c} *)" for c in CASES_KEYCHAIN_CMDS]
-            + [f"Read(/{real}/Library/Keychains/**)", "Read(//Library/Keychains/**)", f"Read(/{real}/.prdt/env/**)"])
+            + [_cases_abs_rule("Read", f"{real}/Library/Keychains"), _cases_abs_rule("Read", "/Library/Keychains"),
+               _cases_abs_rule("Read", f"{real}/.prdt/env")])
 
 
 def cases_session_settings(settings_src, real_home, scratch_home, arm_src=None, deny_home=None):
@@ -690,7 +840,7 @@ def cases_vm_sandbox(sample_dir, guest_home):
                         "network": {"allowedDomains": [], "strictAllowlist": True},
                         "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
                                        "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]}},
-            "permissions": {"deny": list(CASES_WEB_TOOLS) + [f"Edit(/{home}/**)", f"Edit(/{proj}/.claude/**)"]}}
+            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")]}}
 
 
 def cases_vm_turn_script(gwd, env, argv, pidfile):
@@ -1290,7 +1440,13 @@ def _cases_cmd_run(args, root, mt, say):
     for r in runs:
         if not r.get("runner"):
             r["runner"] = cases_find(root, r["id"])[2].get("runner") or "session"
+    repo = cases_repo(root, getattr(args, "repo", None))
+    specs = cases_arm_sources(repo, args.rev, getattr(args, "diff_file", None), args.as_is, args.to_be, args.reduced,
+                              getattr(args, "reduced_rev", None), getattr(args, "reduced_patch", None))
     homes = cases_arm_homes(args.as_is, args.to_be, args.reduced)
+    built_kinds = ("rev", "worktree", "patch")
+    descs = {a: cases_arm_desc(mt, specs.get(a), "--reduced-rev | --reduced-patch" if a == "reduced" else "--" + a)
+             for a in CASES_ARMS}
     sessions = [r for r in runs if r["runner"] == "session"]
     vm_name = None if args.host else (args.vm or CASES_VM_DEFAULT)
     warn = lambda key, **kw: print(msg(mt, key, **kw), file=sys.stderr)
@@ -1300,9 +1456,7 @@ def _cases_cmd_run(args, root, mt, say):
         say("cases.plan.none")
         return 0
     for r in runs:
-        h = homes.get(r["arm"])
-        say("cases.run.item", id=r["id"], arm=r["arm"], n=r["n"], runner=r["runner"],
-            home=str(h) if h else msg(mt, "cases.run.no_home", flag="--" + r["arm"]))
+        say("cases.run.item", id=r["id"], arm=r["arm"], n=r["n"], runner=r["runner"], home=descs[r["arm"]])
     n_sess = sum(r["n"] for r in sessions)
     lo, hi = CASES_SESSION_USD
     say("cases.plan.cost", sessions=n_sess, lo="%.2f" % (n_sess * lo), hi="%.2f" % (n_sess * hi),
@@ -1310,7 +1464,7 @@ def _cases_cmd_run(args, root, mt, say):
     if args.dry_run:
         say("cases.run.dry")
         return 0
-    missing = sorted({r["arm"] for r in sessions if homes.get(r["arm"]) is None})
+    missing = sorted({r["arm"] for r in sessions if specs.get(r["arm"]) is None})
     if missing:
         raise CasesError("cases.error.arm_home", arm=", ".join(missing), path="-")
     token = None
@@ -1321,6 +1475,14 @@ def _cases_cmd_run(args, root, mt, say):
     import tempfile
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="prdt-cases-"))
     say("cases.run.work", path=str(work))
+    arm_cfg = {}               # arm → its built settings + agent stubs (a built arm never reads ~/.claude)
+    for arm in sorted({r["arm"] for r in sessions}, key=CASES_ARMS.index):
+        spec = specs[arm]
+        if spec["kind"] in built_kinds:
+            say("cases.run.building", arm=arm, src=descs[arm])
+            b = cases_build_arm(spec, work / "arms" / arm)
+            homes[arm] = b["home"]
+            arm_cfg[arm] = (b["settings"], b["agents"])
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     vm = CasesLumeVm(vm_name, work) if vm_name and sessions else None
     import signal
@@ -1343,7 +1505,8 @@ def _cases_cmd_run(args, root, mt, say):
             if r["runner"] != "session":
                 say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
                 continue
-            t = cases_replay(root, r, homes, work, args.settings_src, args.agents_src, args.model, args.agent,
+            st, ag = arm_cfg.get(r["arm"], (args.settings_src, args.agents_src))
+            t = cases_replay(root, r, homes, work, st, ag, args.model, args.agent,
                              args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm)
             for k in tot:
                 tot[k] += t[k]

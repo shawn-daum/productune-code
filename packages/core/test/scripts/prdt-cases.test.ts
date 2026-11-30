@@ -60,6 +60,12 @@ def W(led):
     except m.CasesError as e:
         return {"key": e.key, "kw": e.kw}
 ns["W"] = W
+def ERR(f):
+    try:
+        f(); return None
+    except m.CasesError as e:
+        return {"key": e.key, "kw": e.kw}
+ns["ERR"] = ERR
 print(json.dumps(eval(sys.argv[2], ns), default=sorted, ensure_ascii=False))
 `
 /** One expression over the CLI body, in-process; `vars` become names in its namespace. Its JSON-able value. */
@@ -536,14 +542,21 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
 
   test('arm isolation: the to-be arm sees only its own home; a missing arm home is refused before any spend; dry-run spends nothing', () => {
     fs.rmSync(plog, { force: true })
+    // slice 4: with no --to-be, the to-be arm is built from the work tree (no rev given); dry-run names that source
     const dry = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--dry-run'])
     expect(dry.code, dry.err).toBe(0)
-    expect(dry.out).toContain('C-001 · to-be ×1 · session · home none (--to-be needed)')
+    expect(dry.out).toMatch(/C-001 · to-be ×1 · session · home work tree \S+ installed into a scratch HOME/)
     expect(dry.out).toMatch(/sessions 1 · \$0\.33 ~ \$0\.91/)
     expect(dry.out).toContain('dry-run: nothing run')
-    const miss = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--work', work + '-x'])
+    const dryR = run2(['run', '--case', 'C-001', '--arm', 'reduced', '--dry-run'])
+    expect(dryR.out).toContain('C-001 · reduced ×1 · session · home none (--reduced-rev | --reduced-patch needed)')
+    const miss = run2(['run', '--case', 'C-001', '--arm', 'reduced', '--work', work + '-x'])
     expect(miss.code).toBe(2)
-    expect(miss.err).toContain('no prdt home for arm to-be')
+    expect(miss.err).toContain('no prdt home for arm reduced')
+    // a work tree with no install.sh (this project has no code repo) is refused before any spend
+    const nobuild = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--work', work + '-y'])
+    expect(nobuild.code).toBe(2)
+    expect(nobuild.err).toContain("installing the to-be arm's home failed (no packages/core/scripts/install.sh)")
     expect(probes()).toHaveLength(0)
     const r = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', work + '-b'])
     expect(r.code, r.err).toBe(0)
@@ -872,7 +885,7 @@ m.main()
       expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
         network: { allowedDomains: [], strictAllowlist: true },
         filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`], denyRead: [guest], allowRead: [sd] } })
-      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(/${sd}/home/**)`, `Edit(/${sd}/project/.claude/**)`])
+      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`])
     }
     expect(ps[1].argv).toContain('--resume')
     // runs/ layout and usage as on the host, plus where it ran
@@ -1069,5 +1082,85 @@ m.main()
     expect(h).toContain('the host keychain and host home are out of its reach')
     expect(h).toContain('its Bash reaches no host and cannot read the claude process (so not the token in its env)')
     expect(h).toContain('still not covered: hooks run outside the sandbox')
+  }, T)
+})
+
+// ── slice 4: arm homes built from a code revision ──
+// The to-be / reduced homes come from a revision's own install.sh run into a scratch HOME (never ~/.prdt or
+// ~/.claude): one payload repo (discipline · agents · scripts · doctrine.md of this checkout, committed twice) built
+// once for the file; each build is an in-process call of `cases_build_arm`.
+const HAS_JQ = spawnSync('jq', ['--version']).status === 0
+describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () => {
+  let sb: string, repo: string, revA: string, revB: string, patch: string, fakeHome: string
+  const HABIT = 'packages/core/discipline/po/habit.md'
+  const g = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf-8', timeout: subprocessTimeout('cli'),
+    env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@example.invalid', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
+  beforeAll(() => {
+    sb = fs.realpathSync(tmpDir('cases-1517-build-'))
+    repo = path.join(sb, 'repo'); fakeHome = path.join(sb, 'real-home')
+    for (const rel of ['discipline', 'agents', 'scripts'])
+      fs.cpSync(path.join(CORE, rel), path.join(repo, 'packages', 'core', rel), { recursive: true,
+        filter: (src) => !/__pycache__|node_modules/.test(src) })
+    fs.copyFileSync(path.join(CORE, 'doctrine.md'), path.join(repo, 'packages', 'core', 'doctrine.md'))
+    fs.mkdirSync(path.join(fakeHome, '.prdt'), { recursive: true })
+    g(['init', '-q', '-b', 'dev']); g(['add', '-A']); g(['commit', '-q', '-m', 'a'])
+    revA = g(['rev-parse', '--short', 'HEAD'])
+    fs.appendFileSync(path.join(repo, HABIT), '\n- TO-BE MARK line\n')
+    g(['commit', '-q', '-am', 'b'])
+    revB = g(['rev-parse', '--short', 'HEAD'])
+    patch = path.join(sb, 'reduce.patch')
+    // the reduced text: the mark line shortened, as a patch on the to-be source
+    const t = fs.readFileSync(path.join(repo, HABIT), 'utf-8')
+    fs.writeFileSync(path.join(repo, HABIT), t.replace('- TO-BE MARK line', '- REDUCED MARK'))
+    fs.writeFileSync(patch, g(['diff', '--', HABIT]) + '\n')   // g() trims: a patch needs its last newline
+    g(['checkout', '--', HABIT])
+  }, T * 3)
+
+  test('to-be from A..B builds B\'s install into a scratch HOME; reduced = that source + a patch; nothing written outside it', () => {
+    const out = call(`(lambda s: (lambda tb, rd: {"specs": [s["to-be"]["kind"], s["to-be"]["sha"], s["reduced"]["kind"]],
+      "tb": [str(tb["home"]), open(str(tb["home"]) + "/discipline/po/habit.md").read().count("TO-BE MARK"),
+             json.load(open(str(tb["settings"])))],
+      "tb_agents": sorted(p.name for p in tb["agents"].glob("prdt-*.md")),
+      "rd": open(str(rd["home"]) + "/discipline/po/habit.md").read().count("REDUCED MARK")})(
+        cases_build_arm(s["to-be"], Path(WK) / "arms" / "to-be", Path(H)),
+        cases_build_arm(s["reduced"], Path(WK) / "arms" / "reduced", Path(H))))(
+      cases_arm_sources(Path(R), RV, None, reduced_patch=P))`,
+      { R: repo, RV: `${revA}..${revB}`, P: patch, WK: path.join(sb, 'work'), H: fakeHome })
+    expect(out.specs).toEqual(['rev', revB, 'patch'])
+    expect(out.tb[0]).toBe(path.join(sb, 'work', 'arms', 'to-be', 'home', '.prdt'))
+    expect(out.tb[1]).toBe(1)                                             // B's wording, not the work tree's
+    const cmds = JSON.stringify(out.tb[2].hooks)
+    expect(cmds).toContain(path.join(sb, 'work', 'arms', 'to-be', 'home', '.prdt', 'hooks'))   // registered against the scratch home
+    expect(cmds).not.toContain(fakeHome)
+    expect(out.tb_agents).toContain('prdt-po.md')
+    expect(out.rd).toBe(1)
+    expect(fs.readdirSync(path.join(fakeHome, '.prdt'))).toEqual([])      // the (stand-in) real home stays empty
+  }, T * 4)
+
+  test('a build dir inside the real ~/.prdt or ~/.claude is refused before anything is written', () => {
+    const r = call('[ERR(lambda d=d: cases_build_arm({"kind": "worktree", "repo": R}, Path(H) / d / "x", Path(H))) '
+      + 'for d in (".prdt", ".claude")]', { R: repo, H: fakeHome })
+    expect(r.map((e: any) => e?.key)).toEqual(['cases.error.build_home', 'cases.error.build_home'])
+    expect(fs.readdirSync(path.join(fakeHome, '.prdt'))).toEqual([])
+    expect(fs.existsSync(path.join(fakeHome, '.claude'))).toBe(false)
+  }, T)
+
+  test('dry-run names each arm\'s source: installed as-is, the target commit, the reduced commit; nothing is built', () => {
+    const out = call('[cases_arm_desc(load_messages(), s, "--x") for s in (lambda d: [d["as-is"], d["to-be"], d["reduced"]])('
+      + 'cases_arm_sources(Path(R), RV, None, reduced_rev=RR))]', { R: repo, RV: `${revA}..${revB}`, RR: revA }, { PRDT_LANG: 'en' })
+    expect(out[0]).toMatch(/^installed \S+\.prdt \(copied\)$/)
+    expect(out[1]).toBe(`commit ${revB} (${revB}) installed into a scratch HOME`)
+    expect(out[2]).toBe(`commit ${revA} (${revA}) installed into a scratch HOME`)
+    // a single REV (or none) → the work tree is the to-be side
+    expect(call('cases_arm_sources(Path(R), RV, None)["to-be"]["kind"]', { R: repo, RV: revA })).toBe('worktree')
+  }, T)
+
+  test('permission rules on an absolute path start with exactly `//` (the documented filesystem-root anchor), never `///` (qa7)', () => {
+    const r = call('[_cases_abs_rule("Edit", "/a/b"), _cases_abs_rule("Edit", "/a/b/"), _cases_abs_rule("Read", "//a"), '
+      + 'cases_vm_sandbox("/g/s", "/g")["permissions"]["deny"], cases_session_deny("/Users/q")]')
+    expect(r.slice(0, 3)).toEqual(['Edit(//a/b/**)', 'Edit(//a/b/**)', 'Read(//a/**)'])
+    expect(r[3]).toEqual(['WebFetch', 'WebSearch', 'Edit(//g/s/home/**)', 'Edit(//g/s/project/.claude/**)'])
+    for (const rule of [...r[3].slice(2), ...r[4].slice(3)]) expect(rule).toMatch(/^\w+\(\/\/[^/]/)
   }, T)
 })

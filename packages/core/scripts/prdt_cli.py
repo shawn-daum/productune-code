@@ -3057,7 +3057,12 @@ def main():
                                      "the cases a wording diff runs: changed-line (3 per arm) · impact (1 on the new text) · "
                                      "reduced arm (3), the cost line, the evidence skeleton; exit 1 on a stale guard · "
                                      "run [REV | A..B | --case ID] [--arm as-is|to-be|reduced] [--n N] [--as-is HOME] "
-                                     "[--to-be HOME] [--reduced HOME] [--dry-run] [--work DIR] — replay each run in a "
+                                     "[--to-be HOME] [--reduced HOME | --reduced-rev REV | --reduced-patch FILE] [--dry-run] [--work DIR] — "
+                                     "to-be is built from the diff's target revision (A..B → B; else the work tree) and "
+                                     "reduced from --reduced-rev / --reduced-patch, each by that revision's install.sh into a "
+                                     "scratch HOME under the work dir (never ~/.prdt or ~/.claude); --to-be / --reduced HOME "
+                                     "use a given home instead; as-is = the installed ~/.prdt; --dry-run shows each arm's "
+                                     "source; replay each run in a "
                                      "session isolated per arm (scratch HOME), replies + grading input under "
                                      "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
                                      "project .env.local or the machine store (prdt env set; T-1675), child env = an "
@@ -3095,6 +3100,11 @@ def main():
     p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME", help="as-is prdt home (default ~/.prdt, copied)")
     p.add_argument("--to-be", dest="to_be", default=None, metavar="HOME")
     p.add_argument("--reduced", default=None, metavar="HOME")
+    red = p.add_mutually_exclusive_group()
+    red.add_argument("--reduced-rev", dest="reduced_rev", default=None, metavar="REV",
+                     help="build the reduced arm's home from this commit (its install.sh into a scratch HOME)")
+    red.add_argument("--reduced-patch", dest="reduced_patch", default=None, metavar="FILE",
+                     help="build the reduced arm's home from the to-be source with this patch applied")
     p.add_argument("--dry-run", dest="dry_run", action="store_true")
     p.add_argument("--work", default=None, metavar="DIR", help="scratch dir for HOMEs, projects, raw transcripts")
     where = p.add_mutually_exclusive_group()
