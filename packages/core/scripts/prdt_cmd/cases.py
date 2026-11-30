@@ -353,17 +353,48 @@ def cases_changes_from(repo, rev, diff_file):
 #
 # An arm = a prdt home (hooks/ · discipline/ · bin/ …) holding one wording: as-is (default: the installed home,
 # copied) · to-be · reduced (built homes given with --to-be / --reduced). Each sample runs in its own scratch HOME
-# under the work dir: `<home>/.prdt` = a copy of the arm (env/ · run/ · backups left out), `<home>/.claude` = the
-# hook registrations of the settings source pointed at that copy + the prdt agent stubs. The real ~/.prdt and
-# ~/.claude are read (copied from), never written; claude's login reaches the scratch HOME through one symlink,
-# `<home>/Library/Keychains` → the real one (macOS keychain; no credential value is read here).
-# Raw stream-json stays in the work dir; the docs side gets the transcript-derived replies, usage and the grading
-# input: `docs/<product>/cases/<id>/runs/<YYYY-MM-DD>-<arm>/<sample>/`.
+# under the work dir: `<home>/.prdt` = a copy of the arm (env/ and dotenv files at any depth, run/ · backups left
+# out; no symlink copied or followed), `<home>/.claude` = the hook registrations of the settings source pointed at
+# that copy + the prdt agent stubs. The real ~/.prdt and ~/.claude are read (copied from), never written, and no link
+# into the real home is made. Login (T-1517 option A, the user's pick 2026-11-30): a dedicated
+# CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`, T-1675), read by key from the project's `.env.local` or the machine
+# store `~/.prdt/env/.env` and handed to the child only — never printed, logged or written. The child env is an
+# allowlist (`CASES_ENV_PASS`) + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (its hooks and Bash get no credential), never
+# os.environ. Docs read 2026-11-30: code.claude.com/docs/en/authentication (precedence: the token ranks above the
+# keychain login; ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN rank above it, so they are kept out) and
+# code.claude.com/docs/en/env-vars.
+# Isolation limit: HOME redirection only. A session that writes to an ABSOLUTE path in the real home (or walks `..`
+# out of the work dir) is not stopped — the help says so; the work dir and runs/ hold no credential either way.
+# Raw stream-json stays in the work dir (secret-masked); the docs side gets the transcript-derived replies (masked),
+# usage and the grading input: `docs/<product>/cases/<id>/runs/<YYYY-MM-DD>-<arm>/<sample>/`.
 
 CASES_ARMS = ("as-is", "to-be", "reduced")
 CASES_TOOLS = "Bash,Read,Write,Edit,Grep,Glob,Agent"
 CASES_TURN_TIMEOUT_S = 1800
-_CASES_HOME_SKIP = re.compile(r"^(?:env|run|flip-backup.*|__pycache__|.*\.bak)$")
+_CASES_HOME_SKIP = re.compile(r"^(?:run|flip-backup.*|__pycache__|.*\.bak)$")        # top level of an arm home
+_CASES_SKIP_ANY = re.compile(r"^(?:env|\.env|\.env\.(?!example$).*)$")               # any depth, any copy
+CASES_TOKEN_KEY = "CLAUDE_CODE_OAUTH_TOKEN"
+CASES_TOKEN_TICKET = "T-1675"
+# The child env: these names pass from the runner's env when set (locale · terminal · proxy · CA bundle — no
+# credential), plus what `cases_session_env` sets. Everything else — ANTHROPIC_API_KEY, an ambient token, SSH agent,
+# CLAUDE_CONFIG_DIR — stays out.
+CASES_ENV_PASS = ("PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ",
+                  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+                  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# Secret masks: the rules of mask_secrets() in hooks/prdt-question-check.sh (= redact() of prdt-cloud-condense.mjs /
+# prdt-cloud-test.sh, same order) — a heredoc there, so mirrored here, not imported.
+_CASES_SECRET_MASKS = [
+    (re.compile(r"(://)[^/@\s]*@"), r"\1***@"),
+    (re.compile(r"(gh[opusr]_|github_pat_|glpat-)[A-Za-z0-9_]+"), r"\1***"),
+    (re.compile(r"(sk-ant-)[A-Za-z0-9_-]+"), r"\1***"),
+    (re.compile(r"(^|[^A-Za-z0-9_-])(sk-)[A-Za-z0-9_-]{8,}"), r"\1\2***"),
+    (re.compile(r"(AKIA)[0-9A-Z]{16}"), r"\1***"),
+    (re.compile(r"(xox[abpr]-)[A-Za-z0-9-]+"), r"\1***"),
+    (re.compile(r"(npm_)[A-Za-z0-9]{20,}"), r"\1***"),
+    (re.compile(r"([Aa]uthorization|AUTHORIZATION)([:=][ \t]*)[^\n]*"), r"\1\2***"),
+    (re.compile(r"([Bb]earer|[Bb]asic)[ \t]+[A-Za-z0-9._~+/=-]+"), r"\1 ***"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "-----BEGIN ***-----"),
+]
 _CASES_PRDT_HOME_FORMS = ("~/.prdt", "$HOME/.prdt", "${HOME}/.prdt")
 CASES_K_RE = re.compile(r"^(?:(?P<id>[^:=\s]+):)?(?P<arm>as-is|to-be|reduced)=(?P<k>\d+)(?:/(?P<n>\d+))?$")
 CASES_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -448,38 +479,119 @@ def cases_session_settings(settings_src, real_home, scratch_home):
     return {"hooks": out}, dropped
 
 
+def cases_copy_tree(src, dst, top_skip=None):
+    """Copy `src` to `dst` (created): regular files and dirs only. A symlink anywhere — file or dir — is neither
+    copied nor followed (it could lead out of the tree, into the real home); env/ dirs and dotenv files are left out
+    at any depth; `top_skip` (a regex) leaves out names directly under `src`. Returns the symlinks skipped."""
+    src, dst = Path(os.path.realpath(src)), Path(dst)
+    links = 0
+    dst.mkdir(parents=True)
+    for d, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(d).relative_to(src)
+        keep = []
+        for name in sorted(dirs):
+            p = Path(d) / name
+            if p.is_symlink():
+                links += 1
+            elif not (_CASES_SKIP_ANY.match(name) or (top_skip and rel == Path(".") and top_skip.match(name))):
+                keep.append(name)
+                (dst / rel / name).mkdir()
+        dirs[:] = keep
+        for name in sorted(files):
+            p = Path(d) / name
+            if p.is_symlink():
+                links += 1
+            elif _CASES_SKIP_ANY.match(name) or (top_skip and rel == Path(".") and top_skip.match(name)):
+                continue
+            elif p.is_file():
+                shutil.copy2(p, dst / rel / name, follow_symlinks=False)
+    return links
+
+
 def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home):
-    """Build one sample's scratch HOME; returns the hooks dropped from the settings source."""
+    """Build one sample's scratch HOME; returns (hooks dropped from the settings source, symlinks skipped)."""
     home = Path(home)
-    shutil.copytree(arm_src, home / ".prdt", symlinks=True,
-                    ignore=lambda d, names: [x for x in names if Path(d) == Path(arm_src) and _CASES_HOME_SKIP.match(x)])
+    links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
     settings, dropped = cases_session_settings(settings_src, real_home, home)
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
     for stub in sorted(Path(agents_src).glob("prdt-*.md")) if Path(agents_src).is_dir() else []:
+        if stub.is_symlink() or not stub.is_file():
+            links += stub.is_symlink()
+            continue
         t = stub.read_text(encoding="utf-8").replace(str(real_home) + "/.prdt", str(home) + "/.prdt")
         (home / ".claude" / "agents" / stub.name).write_text(t, encoding="utf-8")
-    kc = Path(real_home) / "Library" / "Keychains"
-    if kc.is_dir():
-        (home / "Library").mkdir()
-        os.symlink(kc, home / "Library" / "Keychains")
-    return dropped
+    return dropped, links
 
 
-def cases_session_env(home, tmp, real_home):
-    """The session's environment: HOME · PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH."""
+def cases_auth_token():
+    """(value, source) of CASES_TOKEN_KEY: the project's `.env.local` (code folder, then the track's origin project),
+    else the machine store `~/.prdt/env/.env`; (None, None) when neither holds a non-empty value. `@machine` in
+    `.env.local` points at the store. Read by the fixed-name env reader (no link followed, no prod file opened); the
+    value goes to the child env only. An ambient env value is never taken."""
+    _pn, d, fb = _env_code_folder()
+    try:
+        _folder, data = _env_read_first([d, fb], ".env.local") if d is not None else (None, None)
+    except _EnvRefused as e:
+        raise CasesError("cases.error.token_file", name=".env.local", reason=_ENV_REFUSE[e.args[0]])
+    except OSError as e:
+        raise CasesError("cases.error.token_file", name=".env.local", reason=e.strerror or "read error")
+    v = (_env_parse_values(_env_text(data)).get(CASES_TOKEN_KEY) or "").strip() if data is not None else ""
+    if v and v.strip("'\"") != "@machine":
+        return v, ".env.local"
+    v = (_machine_env_values().get(CASES_TOKEN_KEY) or "").strip()
+    return (v, "machine") if v else (None, None)
+
+
+def cases_mask(text, secrets=()):
+    """`text` with secret-shaped strings masked (`_CASES_SECRET_MASKS`) and every literal of `secrets` replaced."""
+    text = text or ""
+    for s in secrets:
+        if s:
+            text = text.replace(s, "***")
+    for rx, rep in _CASES_SECRET_MASKS:
+        text = rx.sub(rep, text)
+    return text
+
+
+def cases_mask_jsonl(text, secrets=()):
+    """A stream-json transcript masked string by string (`cases_mask` on every string of every JSON line), so a
+    mask that eats to end of line never breaks a line's JSON; a line that is not JSON is masked as text."""
+    def walk(v):
+        if isinstance(v, str):
+            return cases_mask(v, secrets)
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {walk(k): walk(x) for k, x in v.items()}
+        return v
+    out = []
+    for ln in (text or "").split("\n"):
+        try:
+            out.append(json.dumps(walk(json.loads(ln)), ensure_ascii=False) if ln.strip() else ln)
+        except ValueError:
+            out.append(cases_mask(ln, secrets))
+    return "\n".join(out)
+
+
+def cases_session_env(home, tmp, real_home, token):
+    """The session's environment, built from nothing: the `CASES_ENV_PASS` names present in the runner's env, HOME ·
+    PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH, the login token and
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the session's hooks and Bash get no credential). DISABLE_AUTOUPDATER=1: an
+    update would write the real install, outside the scratch HOME."""
     real_bin = str(Path(real_home) / ".prdt" / "bin")
-    path = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and p.rstrip("/") != real_bin]
-    env = dict(os.environ, HOME=str(home), PRDT_HOME=str(Path(home) / ".prdt"), TMPDIR=str(tmp), TMP=str(tmp),
-               TEMP=str(tmp), PATH=os.pathsep.join([str(Path(home) / ".prdt" / "bin")] + path))
-    env.pop("CLAUDE_CONFIG_DIR", None)
+    env = {k: os.environ[k] for k in CASES_ENV_PASS if os.environ.get(k)}
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p.rstrip("/") != real_bin]
+    env.update(HOME=str(home), PRDT_HOME=str(Path(home) / ".prdt"), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
+               PATH=os.pathsep.join([str(Path(home) / ".prdt" / "bin")] + path), DISABLE_AUTOUPDATER="1",
+               CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1", **{CASES_TOKEN_KEY: token})
     return env
 
 
 def cases_parse_stream(text):
     """{first, final, hooks[], session_id, usage} of one turn's stream-json. first = the main agent's text after
     its last tool call before the turn's first Stop hook ran (else the final text)."""
-    first, final, pending, stop_seen, hooks, sid = None, None, [], False, [], None
+    first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
     u = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
     for ln in (text or "").splitlines():
         try:
@@ -506,6 +618,7 @@ def cases_parse_stream(text):
             if out and "prdt" in out and ev not in ("SessionStart", "SubagentStart"):   # the injection, not a reaction
                 hooks.append({"event": ev, "out": out})
         elif t == "result":
+            result, is_error = True, is_error or bool(j.get("is_error"))
             us = j.get("usage") or {}
             u["cost_usd"] += float(j.get("total_cost_usd") or 0)
             u["input"] += int(us.get("input_tokens") or 0)
@@ -514,7 +627,20 @@ def cases_parse_stream(text):
             u["cache_write"] += int(us.get("cache_creation_input_tokens") or 0)
             u["api_turns"] += int(j.get("num_turns") or 0)
             u["secs"] += round((j.get("duration_ms") or 0) / 1000)
-    return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u}
+    return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
+            "result": result, "is_error": is_error}
+
+
+def cases_turn_failure(rc, p):
+    """Why a turn failed, or None: the child exited non-zero, sent no `result` event or no reply text, or its
+    result is an error (a login failure reads like this). A failed turn is never a sample to grade."""
+    if rc != 0:
+        return f"exit {rc}"
+    if not p["result"] or p["final"] is None:
+        return "no reply stream"
+    if p["is_error"]:
+        return "error result"
+    return None
 
 
 def _cases_reply_md(cid, arm, sample, k, p):
@@ -528,31 +654,64 @@ def _cases_reply_md(cid, arm, sample, k, p):
     return "\n".join(lines)
 
 
-def _cases_samples(arm_dir):
-    """Sample dirs (numeric names, with usage.json) of one runs/<date>-<arm>/ dir, in order."""
+def _cases_sample_dirs(arm_dir):
+    """Every sample dir (numeric name) of one runs/<date>-<arm>/ dir, in order — finished, failed or cut off."""
     if not Path(arm_dir).is_dir():
         return []
-    return sorted((d for d in Path(arm_dir).iterdir() if d.is_dir() and d.name.isdigit() and (d / "usage.json").is_file()),
-                  key=lambda d: int(d.name))
+    return sorted((d for d in Path(arm_dir).iterdir() if d.is_dir() and d.name.isdigit()), key=lambda d: int(d.name))
+
+
+def _cases_sample_failed(d):
+    """Why a sample dir is not gradable, or None: no usage.json (cut off), or usage.json says `failed`."""
+    u = read_json(Path(d) / "usage.json") if (Path(d) / "usage.json").is_file() else None
+    if not isinstance(u, dict):
+        return "incomplete"
+    return u.get("failed") or None
+
+
+def _cases_samples(arm_dir):
+    """Sample dirs of one runs/<date>-<arm>/ dir that hold a usage.json, in order (failed ones included: record
+    refuses a set containing any — `cases_failed_samples`)."""
+    return [d for d in _cases_sample_dirs(arm_dir) if (d / "usage.json").is_file()]
+
+
+def cases_failed_samples(arm_dir):
+    """[sample dir name] of the samples in `arm_dir` that failed or never finished."""
+    return [d.name for d in _cases_sample_dirs(arm_dir) if _cases_sample_failed(d)]
 
 
 def cases_grading_input(case_dir, cid, arm, arm_dir, row):
     """runs/<date>-<arm>/grading-input.md: the fixed rule, the judge, each sample's reply files, the record line."""
     rule, sha, judge = cases_grading_parts(row["grading"])
     samples = _cases_samples(arm_dir)
+    failed = cases_failed_samples(arm_dir)
     lines = [f"# grading input — {cid} · {arm}", "", f"- rule: {rule}", f"- grading.md: `{sha}` (fixed before the runs)",
-             f"- judge: {judge}", f"- samples: {len(samples)}", ""]
+             f"- judge: {judge}", f"- samples: {len(samples)}"]
+    if failed:
+        lines.append(f"- failed: {', '.join(failed)} — not gradable; `prdt cases record` refuses this set until they are removed")
+    lines.append("")
     for d in samples:
-        lines.append(f"- {d.name}: " + " · ".join(f"`{f.relative_to(arm_dir)}`" for f in sorted(d.glob("t*-reply.md"))))
+        why = _cases_sample_failed(d)
+        lines.append(f"- {d.name}: " + (f"FAILED ({why}) · " if why else "")
+                     + " · ".join(f"`{f.relative_to(arm_dir)}`" for f in sorted(d.glob("t*-reply.md"))))
     lines += ["", f"k = samples showing the problem. Record: `prdt cases record {cid} --k {arm}=<k>/{len(samples)} --commit <wording commit>`", ""]
     (Path(arm_dir) / "grading-input.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _cases_shown_home(src, real_home):
+    """An arm home for usage.json: `~/…` under the real home, else its last path part — never an absolute path."""
+    s, h = os.path.realpath(src), os.path.realpath(real_home)
+    return "~" + s[len(h):] if s == h or s.startswith(h + os.sep) else Path(s).name
+
+
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent="prdt-po",
-                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude"):
-    """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions."""
+                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None):
+    """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
+    (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed."""
     say = say or (lambda key, **kw: None)
     cid, arm, n = run["id"], run["arm"], run["n"]
+    if not token:
+        raise CasesError("cases.error.no_token", name=CASES_TOKEN_KEY, ticket=CASES_TOKEN_TICKET)
     led, _rows, row = cases_find(root, cid)
     case_dir = led.parent / cid
     cases_check_grading(case_dir, row["grading"], cid)
@@ -566,50 +725,68 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     arm_dir = case_dir / "runs" / f"{today}-{arm}"
     turns = [ln for ln in (case_dir / "request.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
     fixture = case_dir / "fixture"
-    tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1 if arm_dir.is_dir() else 1
+    mask = lambda t: cases_mask(t, [token])
     for sample in range(start, start + n):
-        wd = Path(work) / cid / f"{today}-{arm}" / str(sample)
+        rel = f"{cid}/{today}-{arm}/{sample}"
+        wd = Path(work) / rel
         if wd.exists():
             raise CasesError("cases.error.run_exists", path=str(wd))
         home, proj, tmp = wd / "home", wd / "project", wd / "tmp"
         home.mkdir(parents=True)
         tmp.mkdir()
-        dropped = cases_scratch_home(home, src, settings_src, agents_src, real_home)
+        dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home)
         if fixture.is_dir():
-            shutil.copytree(fixture, proj, symlinks=True)
+            links += cases_copy_tree(fixture, proj)
         else:
             proj.mkdir()
-        env = cases_session_env(home, tmp, real_home)
+        env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, sess = None, {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
+        sid, failed = None, None
+        sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
             argv = [claude, "-p", req] + (["--resume", sid] if sid else []) + [
                 "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
                 "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "auto",
                 "--output-format", "stream-json", "--verbose", "--include-hook-events"]
-            raw = wd / f"t{k}.jsonl"
             try:
-                with open(raw, "wb") as out, open(wd / f"t{k}.err", "wb") as err:
-                    subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                r = subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, capture_output=True,
                                    timeout=CASES_TURN_TIMEOUT_S)
+                rc, out, err = r.returncode, r.stdout, r.stderr
+            except subprocess.TimeoutExpired as e:
+                rc, out, err = "timeout", e.stdout or b"", e.stderr or b""
             except (OSError, subprocess.SubprocessError) as e:
                 raise CasesError("cases.error.claude", err=e.__class__.__name__)
-            p = cases_parse_stream(raw.read_text(encoding="utf-8", errors="replace"))
+            # the child's output is masked before it touches disk: the raw transcript too, not only runs/
+            text = cases_mask_jsonl(out.decode("utf-8", errors="replace"), [token])
+            (wd / f"t{k}.jsonl").write_text(text, encoding="utf-8")
+            (wd / f"t{k}.err").write_text(mask(err.decode("utf-8", errors="replace")), encoding="utf-8")
+            p = cases_parse_stream(text)
             sid = sid or p["session_id"]
             for key in sess:
                 sess[key] += p["usage"][key]
-            (od / f"t{k}-reply.md").write_text(_cases_reply_md(cid, arm, sample, k, p), encoding="utf-8")
+            (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
+            why = "timeout" if rc == "timeout" else cases_turn_failure(rc, p)
+            if why:
+                failed = {"turn": k, "reason": why}
+                break
         (od / "usage.json").write_text(json.dumps({
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
-            "arm_home": str(src), "fixture": fixture.is_dir(), "hooks_dropped": dropped, "transcripts": str(wd),
+            "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
+            "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
-        say("cases.run.session", id=cid, arm=arm, i=sample, turns=len(turns), cost="%.2f" % sess["cost_usd"],
-            inp=sess["input"], out=sess["output"], cr=sess["cache_read"], cw=sess["cache_write"], path=str(od))
         tot["sessions"] += 1
         for key in ("cost_usd", "input", "output", "cache_read", "cache_write"):
             tot[key] += sess[key]
+        if failed:
+            say("cases.run.failed", id=cid, arm=arm, i=sample, turn=failed["turn"], reason=failed["reason"],
+                err=str(wd / f"t{failed['turn']}.err"))
+            tot["failed"] = 1
+            break
+        say("cases.run.session", id=cid, arm=arm, i=sample, turns=len(turns), cost="%.2f" % sess["cost_usd"],
+            inp=sess["input"], out=sess["output"], cr=sess["cache_read"], cw=sess["cache_write"], path=str(od))
     cases_grading_input(case_dir, cid, arm, arm_dir, row)
     return tot
 
@@ -621,7 +798,7 @@ def cases_latest_arm_dir(case_dir, arm):
     rd = Path(case_dir) / "runs"
     dirs = sorted(d for d in rd.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}-" + re.escape(arm), d.name)) \
         if rd.is_dir() else []
-    dirs = [d for d in dirs if _cases_samples(d)]
+    dirs = [d for d in dirs if _cases_sample_dirs(d)]      # a cut-off sample counts: record then refuses the set
     return dirs[-1] if dirs else None
 
 
@@ -647,6 +824,9 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
     if not CASES_COMMIT_RE.match(commit or ""):
         raise CasesError("cases.error.commit", value=commit)
     today = today or datetime.now().strftime("%Y-%m-%d")
+    stray = next((f"{kid}:{arm}" for (kid, arm) in ks if kid not in ids), None)
+    if stray:
+        raise CasesError("cases.error.k_unknown_id", value=stray, ids=", ".join(ids))
     writes, replay, impact, flipped, reduced, notes = {}, [], [], [], [], []
     for cid in ids:
         led, _rows, row = cases_find(root, cid)
@@ -660,6 +840,9 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
                 if given is not None:
                     raise CasesError("cases.error.no_runs", id=cid, arm=arm)
                 continue
+            failed = cases_failed_samples(ad)
+            if failed:
+                raise CasesError("cases.error.failed_samples", id=cid, arm=arm, samples=", ".join(failed), dir=str(ad))
             samples = _cases_samples(ad)
             n = len(samples)
             if judge.startswith("script:"):
@@ -828,20 +1011,30 @@ def _cases_cmd_run(args, root, mt, say):
     missing = sorted({r["arm"] for r in sessions if homes.get(r["arm"]) is None})
     if missing:
         raise CasesError("cases.error.arm_home", arm=", ".join(missing), path="-")
+    token = None
+    if sessions:
+        token, _src = cases_auth_token()
+        if not token:
+            raise CasesError("cases.error.no_token", name=CASES_TOKEN_KEY, ticket=CASES_TOKEN_TICKET)
     import tempfile
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="prdt-cases-"))
     say("cases.run.work", path=str(work))
-    tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     for r in runs:
         if r["runner"] != "session":
             say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
             continue
         t = cases_replay(root, r, homes, work, args.settings_src, args.agents_src, args.model, args.agent,
-                         args.max_turns, args.max_budget_usd, say=say)
+                         args.max_turns, args.max_budget_usd, say=say, token=token)
         for k in tot:
             tot[k] += t[k]
+        if t["failed"]:
+            break                      # a failed sample stops the run: no further spend on a likely shared cause
     say("cases.run.total", sessions=tot["sessions"], cost="%.2f" % tot["cost_usd"], inp=tot["input"], out=tot["output"],
         cr=tot["cache_read"], cw=tot["cache_write"])
+    if tot["failed"]:
+        say("cases.run.stopped")
+        return 1
     return 0
 
 
@@ -860,7 +1053,11 @@ def _cases_cmd_record(args, root, mt, say):
         if not sys.stdin.isatty():
             return None
         while True:
-            a = input(msg(mt, "cases.record.ask", id=cid, arm=arm, n=n, dir=str(arm_dir)) + " ").strip()
+            try:
+                a = input(msg(mt, "cases.record.ask", id=cid, arm=arm, n=n, dir=str(arm_dir)) + " ").strip()
+            except EOFError:
+                print(file=sys.stderr)
+                return None            # → the k_missing refusal: nothing written
             if a.isdigit() and int(a) <= n:
                 return int(a)
     out = cases_record(root, ids, ks, args.commit, ask=ask)

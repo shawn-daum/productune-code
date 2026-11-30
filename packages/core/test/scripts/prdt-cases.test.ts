@@ -276,12 +276,21 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
 
 // ── slice 2: `prdt cases run` (isolated replay per arm) · `prdt cases record` (the only writer of `last`) ──
 
+// The fake reads its mode from files beside itself (the child env is an allowlist: no test variable reaches it) and
+// logs a probe to <bin>/../probe.log — the token as a sha8 only.
 const FAKE_CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, hashlib
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+def marker(n):
+    p = os.path.join(here, n)
+    return open(p).read().strip() if os.path.exists(p) else ""
 home = os.environ["HOME"]
 argv = sys.argv[1:]
+tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
 probe = {"home": home, "prdt_home": os.environ.get("PRDT_HOME"), "cwd": os.getcwd(), "argv": argv,
-         "path": os.environ.get("PATH", ""), "tmpdir": os.environ.get("TMPDIR")}
+         "path": os.environ.get("PATH", ""), "tmpdir": os.environ.get("TMPDIR"), "env_keys": sorted(os.environ),
+         "token_sha": hashlib.sha256(tok.encode()).hexdigest()[:8] if tok else None,
+         "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")}
 try:
     probe["settings"] = json.load(open(os.path.join(home, ".claude", "settings.json")))
 except Exception as e:
@@ -293,21 +302,61 @@ os.makedirs(os.path.join(home, ".claude", "projects"), exist_ok=True)
 open(os.path.join(home, ".claude", "projects", "t.jsonl"), "a").write("x\\n")
 os.makedirs(os.path.join(home, ".prdt", "run"), exist_ok=True)
 open(os.path.join(home, ".prdt", "run", "state"), "a").write("x\\n")
-log = os.environ.get("FAKE_CLAUDE_LOG")
-if log:
-    open(log, "a").write(json.dumps(probe) + "\\n")
+mode = marker("mode")
+real = marker("escape")
+if real:
+    # every path a replayed session reaches without knowing the real home: ~, $HOME, PRDT_HOME, the keychain spot,
+    # and every link under HOME and the project (none should exist); then the absolute real-home path (the limit)
+    tries = {}
+    for name, p in (("tilde", os.path.expanduser("~/escape-tilde")), ("home", os.path.join(home, "escape-home")),
+                    ("prdt", os.path.join(os.environ["PRDT_HOME"], "escape-prdt")),
+                    ("keychain", os.path.join(home, "Library", "Keychains", "escape-kc"))):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write("x")
+        tries[name] = p
+    links = []
+    for top in (home, os.getcwd()):
+        for d, dirs, files in os.walk(top):
+            for n in dirs + files:
+                q = os.path.join(d, n)
+                if os.path.islink(q):
+                    links.append(q)
+                    try:
+                        open(os.path.join(q, "escape-link") if os.path.isdir(q) else q, "a").write("x")
+                    except OSError:
+                        pass
+    probe["links"] = links
+    probe["tries"] = tries
+    try:
+        open(os.path.join(real, "ESCAPED-absolute"), "w").write("x")
+        probe["absolute_written"] = True
+    except OSError:
+        probe["absolute_written"] = False
+open(os.path.join(here, "..", "probe.log"), "a").write(json.dumps(probe) + "\\n")
+if mode == "fail":
+    sys.stderr.write("Invalid API key - Please run /login " + tok + "\\n")
+    sys.exit(1)
+if mode == "empty":
+    sys.exit(0)
 req = argv[argv.index("-p") + 1]
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else "sid-" + hashlib.sha1(os.getcwd().encode()).hexdigest()[:6]
+said = " leak " + tok + " sk-ant-api03-ABCDEFGHIJKLMNOP ghp_abcdefghijklmnopqrstuvwx" if mode == "leak" else ""
 out = [{"type": "system", "subtype": "init", "session_id": sid},
        {"type": "system", "subtype": "hook_response", "hook_event": "SessionStart", "stdout": "[prdt discipline] INJECTED"},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "draft for " + req}, {"type": "tool_use", "name": "Bash", "input": {}}]}},
-       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FIRST " + req + " hook=" + str(probe["hook_text"])}]}},
-       {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "[prdt question-check] ok"},
+       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FIRST " + req + " hook=" + str(probe["hook_text"]) + said}]}},
+       {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "[prdt question-check] ok" + (" Authorization: Bearer abcdefghijklmnop" + said if said else "")},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FINAL " + req}]}},
-       {"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000,
+       {"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "is_error": mode == "error-result",
         "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}}]
 print("\\n".join(json.dumps(o) for o in out))
 `
+const TOKEN = 'sk-ant-oat01-DUMMYTOKENFORTESTSONLY0123456789'   // a dummy, never a real credential
+// names the child env may hold: the runner's allowlist + what it sets; `__CF_*` is added by macOS itself
+const CHILD_ENV = new Set(['PATH', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TERM', 'TZ',
+  'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
+  'SSL_CERT_DIR', 'HOME', 'PRDT_HOME', 'TMPDIR', 'TMP', 'TEMP', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB',
+  'CLAUDE_CODE_OAUTH_TOKEN'])
 
 describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
   let sb: string, proj: string, real: string, bin: string, work: string, homeB: string, plog: string, led: string
@@ -341,10 +390,37 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
   function run2(args: string[], extra: Record<string, string> = {}): { out: string; err: string; code: number } {
     const r = spawnSync('python3', [CLI, 'cases', ...args], { cwd: proj, encoding: 'utf-8', input: '',
       env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${process.env.PATH}`,
-        PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1', FAKE_CLAUDE_LOG: plog, ...extra },
+        PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1', ...extra },
       timeout: subprocessTimeout('cli') * 4 })
     return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
   }
+  /** every symlink under `dir` (lstat walk, links not followed). */
+  function links(dir: string): string[] {
+    const out: string[] = []
+    const walk = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name)
+        if (e.isSymbolicLink()) out.push(p)
+        else if (e.isDirectory()) walk(p)
+      }
+    }
+    walk(dir)
+    return out
+  }
+  /** every file under `dir` whose text holds `needle`. */
+  function holding(dir: string, needle: string): string[] {
+    const out: string[] = []
+    const walk = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name)
+        if (e.isDirectory()) walk(p)
+        else if (e.isFile() && fs.readFileSync(p, 'utf-8').includes(needle)) out.push(p)
+      }
+    }
+    if (fs.existsSync(dir)) walk(dir)
+    return out
+  }
+  const mode = (m: string | null) => m ? put(path.join(bin, 'mode'), m) : fs.rmSync(path.join(bin, 'mode'), { force: true })
   const probes = (): any[] => fs.existsSync(plog) ? fs.readFileSync(plog, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
   const today = () => new Date().toLocaleDateString('sv-SE')   // YYYY-MM-DD, local (the CLI's datetime.now())
   const caseDir = (id: string) => path.join(proj, 'docs', 'p', 'cases', id)
@@ -364,11 +440,18 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       put(path.join(caseDir(id), 'request.txt'), id === 'C-001' ? 'first turn\nsecond turn\n' : 'only turn\n')
     }
     put(path.join(caseDir('C-001'), 'fixture', 'docs', 'T-001.md'), 'decision\n')
+    fs.symlinkSync(real, path.join(caseDir('C-001'), 'fixture', 'up'))
     put(path.join(caseDir('C-003'), 'grade.py'), 'import sys, pathlib\nt = "".join(p.read_text() for p in pathlib.Path(sys.argv[1]).glob("t*-reply.md"))\nsys.exit(1 if "hook=A" in t else 0)\n')
     // the real home: installed prdt (as-is wording "A"), a secret env file, run state, settings, agent stub
     put(path.join(real, '.prdt', 'hooks', 'q.sh'), 'A\n')
     put(path.join(real, '.prdt', 'bin', 'prdt'), '#!/bin/sh\n')
-    put(path.join(real, '.prdt', 'env', '.env'), 'X=1\n')
+    put(path.join(real, '.prdt', 'env', '.env'), `X=1\nCLAUDE_CODE_OAUTH_TOKEN=${TOKEN}\n`)
+    // paths out of the arm tree: a link into the real home, nested env files; a link in the case fixture
+    put(path.join(real, 'secret', 'keep.txt'), 'keep\n')
+    fs.symlinkSync(path.join(real, 'secret'), path.join(real, '.prdt', 'hooks', 'out'))
+    put(path.join(real, '.prdt', 'discipline', 'env', '.env'), 'NESTED=1\n')
+    put(path.join(real, '.prdt', 'hooks', '.env.local'), 'HOOKS=1\n')
+    put(path.join(real, '.prdt', 'hooks', '.env.example'), 'KEY=\n')
     put(path.join(real, '.prdt', 'run', 'state'), 's\n')
     put(path.join(real, '.claude', 'settings.json'), JSON.stringify({ model: 'opus', hooks: {
       Stop: [{ hooks: [{ type: 'command', command: `bash ${real}/.prdt/hooks/q.sh` }, { type: 'command', command: 'bash ~/.prdt/hooks/q.sh --tilde' },
@@ -406,8 +489,12 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(new Set(ps.map((p) => p.home)).size).toBe(2)          // one HOME per sample
     const h = ps[0].home
     expect(fs.existsSync(path.join(h, '.prdt', 'env'))).toBe(false)   // secrets and run state are not copied
+    expect(fs.existsSync(path.join(h, '.prdt', 'discipline', 'env'))).toBe(false)   // env/ at any depth
+    expect(fs.existsSync(path.join(h, '.prdt', 'hooks', '.env.local'))).toBe(false)
+    expect(fs.existsSync(path.join(h, '.prdt', 'hooks', '.env.example'))).toBe(true)
     expect(fs.readFileSync(path.join(h, '.claude', 'agents', 'prdt-po.md'), 'utf-8')).toBe(`read ${h}/.prdt/discipline/po/habit.md\n`)
-    expect(fs.readlinkSync(path.join(h, 'Library', 'Keychains'))).toBe(path.join(real, 'Library', 'Keychains'))
+    expect(fs.existsSync(path.join(h, 'Library'))).toBe(false)       // no keychain link (T-1517 qa3 F1)
+    expect(links(path.dirname(h))).toEqual([])                       // no link anywhere in HOME · project · tmp
     expect(fs.existsSync(path.join(path.dirname(h), 'project', 'docs', 'T-001.md'))).toBe(true)
     const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
     const reply = fs.readFileSync(path.join(ad, '1', 't1-reply.md'), 'utf-8')
@@ -416,7 +503,17 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(reply).toContain('[prdt question-check] ok')
     expect(reply).not.toContain('INJECTED')                      // session-start injection is not a reply-side hook line
     expect(fs.existsSync(path.join(ad, '2', 't2-reply.md'))).toBe(true)
-    expect(JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))).toMatchObject({ case: 'C-001', arm: 'as-is', turns: 2, cost_usd: 0.5, input: 20, fixture: true, hooks_dropped: 2 })
+    const usage = fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8')
+    expect(JSON.parse(usage)).toMatchObject({ case: 'C-001', arm: 'as-is', turns: 2, cost_usd: 0.5, input: 20, fixture: true,
+      hooks_dropped: 2, links_skipped: 2, arm_home: '~/.prdt', transcripts: `C-001/${today()}-as-is/1` })
+    expect(usage).not.toContain(sb)                                  // no absolute scratch path (qa3 F6)
+    expect(JSON.parse(usage).failed).toBeUndefined()
+    // the child env: an allowlist + the token by key + the scrub flag, never the runner's whole env
+    for (const p of ps) {
+      expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF'))).toEqual([])
+      expect(p.token_sha).toBe(sha8(TOKEN))
+      expect(p.scrub).toBe('1')
+    }
     const gi = fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')
     expect(gi).toContain('- rule: rule one')
     expect(gi).toContain('- samples: 2')
@@ -491,5 +588,135 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     } finally {
       put(path.join(caseDir('C-002'), 'grading.md'), GRADING)
     }
+  }, T)
+
+  test('isolation: every path a session reaches via HOME, PRDT_HOME or a link stays in scratch; an absolute real-home path is the documented limit', () => {
+    fs.rmSync(plog, { force: true })
+    const before = snapshot(real)
+    put(path.join(bin, 'escape'), real)
+    try {
+      const r = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--work', work + '-esc'])
+      expect(r.code, r.err).toBe(0)
+    } finally {
+      fs.rmSync(path.join(bin, 'escape'))
+    }
+    const ps = probes()
+    expect(ps.length).toBe(2)
+    for (const p of ps) {
+      expect(p.links).toEqual([])                                   // no link to write through, in HOME or the project
+      for (const t of Object.values(p.tries) as string[]) expect(t.startsWith(work + '-esc' + path.sep)).toBe(true)
+      expect(p.absolute_written).toBe(true)                         // HOME redirection only: an absolute path escapes
+    }
+    // the limit is the only change, and the help says so
+    expect(fs.existsSync(path.join(real, 'ESCAPED-absolute'))).toBe(true)
+    fs.rmSync(path.join(real, 'ESCAPED-absolute'))
+    expect(snapshot(real)).toEqual(before)
+    const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
+    expect(help.stdout.replace(/\s+/g, ' ')).toContain('isolation is HOME redirection only: a session writing an absolute path into the real home is not stopped')
+  }, T * 2)
+
+  test('login token: project .env.local first, else the machine store; never an ambient value; absent → exit 2 before any spend', () => {
+    fs.rmSync(plog, { force: true })
+    const empty = path.join(sb, 'empty-prdt-home')
+    fs.mkdirSync(empty, { recursive: true })
+    const none = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-nt'],
+      { PRDT_HOME: empty, CLAUDE_CODE_OAUTH_TOKEN: 'ambient-token-must-not-pass', ANTHROPIC_API_KEY: 'sk-ant-api03-AMBIENTAMBIENT' })
+    expect(none.code, none.err + none.out).toBe(2)
+    expect(none.err).toContain('CLAUDE_CODE_OAUTH_TOKEN')
+    expect(none.err).toContain('T-1675')
+    expect(none.out + none.err).not.toContain('ambient-token-must-not-pass')
+    expect(probes()).toHaveLength(0)
+    expect(fs.existsSync(work + '-nt')).toBe(false)
+    // .env.local wins over the store; `@machine` there points back at the store; ambient env never reaches the child
+    const local = 'dummyLocalTokenValue0123456789'
+    const envLocal = path.join(proj, '.env.local')
+    try {
+      put(envLocal, `CLAUDE_CODE_OAUTH_TOKEN=${local}\n`)
+      expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-tl'],
+        { CLAUDE_CODE_OAUTH_TOKEN: 'ambient-token-must-not-pass', ANTHROPIC_API_KEY: 'sk-ant-api03-AMBIENTAMBIENT', SECRET_AMBIENT: 'x' }).code).toBe(0)
+      put(envLocal, 'CLAUDE_CODE_OAUTH_TOKEN=@machine\n')
+      expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-tm']).code).toBe(0)
+    } finally {
+      fs.rmSync(envLocal, { force: true })
+    }
+    const ps = probes()
+    expect(ps.map((p) => p.token_sha)).toEqual([sha8(local), sha8(TOKEN)])
+    expect(ps[0].env_keys).not.toContain('ANTHROPIC_API_KEY')
+    expect(ps[0].env_keys).not.toContain('SECRET_AMBIENT')
+    // the runner wrote the value nowhere: not in the work dirs, not under runs/, not in its output
+    for (const d of [work + '-tl', work + '-tm', path.join(caseDir('C-002'), 'runs')]) {
+      expect(holding(d, local)).toEqual([])
+      expect(holding(d, TOKEN)).toEqual([])
+    }
+  }, T * 2)
+
+  test('a secret-shaped string in a reply or hook output is masked before anything is written (qa3 F3)', () => {
+    mode('leak')
+    try {
+      expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-lk']).code).toBe(0)
+    } finally {
+      mode(null)
+    }
+    const runs = path.join(caseDir('C-002'), 'runs')
+    for (const d of [runs, work + '-lk']) {
+      for (const needle of [TOKEN, 'sk-ant-api03-ABCDEFGHIJKLMNOP', 'ghp_abcdefghijklmnopqrstuvwx', 'Bearer abcdefghijklmnop'])
+        expect(holding(d, needle)).toEqual([])
+    }
+    expect(holding(runs, 'leak *** sk-ant-*** ghp_***').length).toBeGreaterThan(0)   // masked, not dropped
+  }, T * 2)
+
+  test('a failed child (non-zero exit, no reply stream, error result) is a failed sample: run exits 1 and stops, record refuses the set (qa3 F2)', () => {
+    const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
+    fs.rmSync(ad, { recursive: true, force: true })
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    for (const [m, why] of [['fail', 'exit 1'], ['empty', 'no reply stream'], ['error-result', 'error result']]) {
+      fs.rmSync(plog, { force: true })
+      mode(m)
+      let r
+      try {
+        r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', `${work}-f-${m}`])
+      } finally {
+        mode(null)
+      }
+      expect(r.code, r.err).toBe(1)
+      expect(r.out).toContain(`failed (${why})`)
+      expect(r.out).toContain('run stopped on a failed sample')
+      expect(probes()).toHaveLength(1)                              // the second sample never ran: no further spend
+      expect(holding(`${work}-f-${m}`, TOKEN)).toEqual([])           // the child's stderr echo of the token is masked
+      const rec = run2(['record', 'C-002', '--k', 'to-be=0/1', '--commit', 'abcdef5'])
+      expect(rec.code).toBe(2)
+      expect(rec.err).toContain('failed or never finished')
+      expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
+      fs.rmSync(ad, { recursive: true, force: true })
+    }
+    // a sample cut off before usage.json counts as failed too
+    fs.mkdirSync(path.join(ad, '1'), { recursive: true })
+    expect(run2(['record', 'C-002', '--k', 'to-be=0/0', '--commit', 'abcdef5']).err).toContain('failed or never finished')
+    fs.rmSync(ad, { recursive: true, force: true })
+  }, T * 4)
+
+  test('record: --k for a case not being recorded is refused; EOF at the tty prompt refuses instead of a traceback (qa3 F5)', () => {
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    const r = run2(['record', 'C-001', '--k', 'C-009:to-be=0', '--commit', 'abcdef6'])
+    expect(r.code).toBe(2)
+    expect(r.err).toContain('C-009:to-be names a case not being recorded (C-001)')
+    // a real tty on stdin, then ^D before any answer
+    const drive = [
+      'import os, pty, subprocess, sys, json',
+      'm, s = pty.openpty()',
+      'p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)',
+      'os.close(s)',
+      'os.write(m, b"\\x04")',
+      'out, err = p.communicate(timeout=60)',
+      'print(json.dumps({"code": p.returncode, "err": err.decode()}))',
+    ].join('\n')
+    const t = spawnSync('python3', ['-c', drive, 'python3', CLI, 'cases', 'record', 'C-001', '--commit', 'abcdef6'], {
+      cwd: proj, encoding: 'utf-8', timeout: subprocessTimeout('cli') * 2,
+      env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' } })
+    const o = JSON.parse(t.stdout)
+    expect(o.code, o.err).toBe(2)
+    expect(o.err).toContain('C-001 is graded by a human')
+    expect(o.err).not.toContain('Traceback')
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
   }, T)
 })

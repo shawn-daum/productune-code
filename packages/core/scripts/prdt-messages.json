@@ -391,7 +391,13 @@
     "cases.run.total": "합계 세션 {sessions} · ${cost} · 토큰 입력 {inp} · 출력 {out} · 캐시 읽기 {cr} · 캐시 쓰기 {cw}",
     "cases.record.ask": "{id} {arm}: {dir} 의 답 {n}개 중 문제가 보인 수 k =",
     "cases.record.updated": "{id} last: {last}",
-    "cases.record.flipped": "{id} 판정 바뀜: {old} → {new}. 두 갈래 각 3회로 다시 돌리고 결과를 사용자에게 보이세요"
+    "cases.record.flipped": "{id} 판정 바뀜: {old} → {new}. 두 갈래 각 3회로 다시 돌리고 결과를 사용자에게 보이세요",
+    "cases.error.no_token": "prdt cases run: {name} 가 프로젝트 .env.local 에도 기기 범위 저장소에도 없어요. 실행한 세션이 없어요\n다음: 시험 전용 토큰을 만들어 prdt env set {name} 로 저장하세요 ({ticket}). 들어갔는지는 prdt env ls 로 확인해요",
+    "cases.error.token_file": "prdt cases run: {name} 를 읽지 않았어요 ({reason}). 실행한 세션이 없어요",
+    "cases.error.k_unknown_id": "prdt cases record: --k {value} 의 사례가 기록할 사례 ({ids}) 에 없어요. 쓴 것이 없어요",
+    "cases.error.failed_samples": "prdt cases record: {id} {arm} 의 실행 {samples} 가 실패했거나 끝나지 않아 채점하지 않았어요. 쓴 것이 없어요\n다음: {dir} 에서 그 실행 폴더를 지우고 다시 돌리세요",
+    "cases.run.failed": "{id} · {arm} #{i} 턴 {turn} 실패 ({reason}). 실패한 표본으로 적었어요. 오류 출력: {err}",
+    "cases.run.stopped": "실패한 표본이 있어 실행을 멈췄어요. 이 실행 묶음은 prdt cases record 가 채점하지 않아요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -785,6 +791,12 @@
     "cases.run.total": "total {sessions} session(s) · ${cost} · tokens in {inp} · out {out} · cache read {cr} · cache write {cw}",
     "cases.record.ask": "{id} {arm}: of the {n} replies in {dir}, how many show the problem? k =",
     "cases.record.updated": "{id} last: {last}",
-    "cases.record.flipped": "{id} verdict flipped: {old} → {new}. Re-run it 3 times per arm and put the result to the user"
+    "cases.record.flipped": "{id} verdict flipped: {old} → {new}. Re-run it 3 times per arm and put the result to the user",
+    "cases.error.no_token": "prdt cases run: {name} is in neither the project .env.local nor the machine store; no session ran\nnext: create the dedicated test token and save it with prdt env set {name} ({ticket}); check with prdt env ls",
+    "cases.error.token_file": "prdt cases run: {name} not read ({reason}); no session ran",
+    "cases.error.k_unknown_id": "prdt cases record: --k {value} names a case not being recorded ({ids}); nothing written",
+    "cases.error.failed_samples": "prdt cases record: {id} {arm} sample(s) {samples} failed or never finished, so the set is not graded; nothing written\nnext: delete those sample dirs under {dir} and run again",
+    "cases.run.failed": "{id} · {arm} #{i} turn {turn} failed ({reason}); written as a failed sample; stderr: {err}",
+    "cases.run.stopped": "run stopped on a failed sample; prdt cases record will not grade this run set"
   }
 }

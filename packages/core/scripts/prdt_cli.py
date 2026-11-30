@@ -3055,8 +3055,13 @@ def main():
                                      "run [REV | A..B | --case ID] [--arm as-is|to-be|reduced] [--n N] [--as-is HOME] "
                                      "[--to-be HOME] [--reduced HOME] [--dry-run] [--work DIR] — replay each run in a "
                                      "session isolated per arm (scratch HOME), replies + grading input under "
-                                     "cases/<id>/runs/<date>-<arm>/ · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
+                                     "project .env.local or the machine store (prdt env set; T-1675), child env = an "
+                                     "allowlist + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1; isolation is HOME redirection only: "
+                                     "a session writing an absolute path into the real home is not stopped; a failed "
+                                     "sample exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
                                      "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+    p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
     p.add_argument("action", choices=("plan", "run", "record"))
     p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
