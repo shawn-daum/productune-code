@@ -21,6 +21,8 @@ import { metaAutosaveTick, DEFAULT_META_EXCLUDE } from '../../src'
 import { metaBackupTick } from '../../src/git-workflow/meta-backup'
 import { networkAlias } from '../helpers/network-remote'
 import { tmpDir } from '../helpers/tmp-dir'
+import { cloneTree } from '../helpers/project-template'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -36,6 +38,12 @@ function prdt(cwd: string, args: string[]) {
     cwd, encoding: 'utf8', env: env(), timeout: subprocessTimeout('cli'),
   })
   return { out: r.stdout, err: r.stderr, code: r.status }
+}
+/** T-1677: the lines `prdt doctor` prints for ONE check, called as that check's own function (no doctor run). */
+const LAYOUT_CHECK = 'layout_doctor_warnings(root)'
+const CITATION_CHECK = 'dead_discipline_path_warnings(root)'
+function doctorOf(root: string, expr: string): string {
+  return doctorLines(prdtCall(root, expr, env())).map((l) => l + '\n').join('')
 }
 function git(root: string, args: string[]): string {
   return spawnSync('git', ['--git-dir', path.join(root, '.prdt', 'meta.git'), '--work-tree', root, ...args],
@@ -66,8 +74,18 @@ function ticket(p: string, id: string) {
 }
 
 /** A committed unmigrated project (As-Is docs, one product `proj`). */
+let legacyTpl: string | null = null
 function legacy(): string {
   const root = path.join(tmp, `p${++seq}`)
+  // T-1677: the seed (init + docs + meta commit, ~5 s) is built ONCE per file and cloned per test.
+  if (legacyTpl === null) {
+    legacyTpl = path.join(tmp, 'tpl')
+    buildLegacy(legacyTpl)
+  }
+  cloneTree(legacyTpl, root)
+  return root
+}
+function buildLegacy(root: string): void {
   fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
   expect(prdt(root, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
   const d = (rel: string) => path.join(root, 'docs', rel)
@@ -90,7 +108,6 @@ function legacy(): string {
   prdt(root, ['artifacts', 'sync'])
   git(root, ['add', '-A', '-f', '--', 'docs', '.prdt/config.json'])
   git(root, ['commit', '-qm', 'seed'])
-  return root
 }
 
 // The approved half-moved sentence (T-1117 · P1 / A3 / R8) and the `다음:` line, with the --undo way out.
@@ -470,7 +487,7 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
     const chk = prdt(root, ['layout', 'check'])
     expect(chk.code).toBe(2)
     expect(chk.out).toMatch(/^✗ docs 폴더 일부만 새 구조예요/)
-    expect(prdt(root, ['doctor']).out).toMatch(/^✗ docs 폴더 일부만 새 구조예요/m)
+    expect(doctorOf(root, LAYOUT_CHECK)).toMatch(/^✗ docs 폴더 일부만 새 구조예요/m)
     const again = prdt(root, ['layout', 'migrate', '--apply'])
     expect(again.code).toBe(1)
     expect(again.out).toContain('옮기지 않았어요: docs 폴더 일부만 새 구조예요')
@@ -493,10 +510,10 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
     write(path.join(root, 'docs/design.md'), '# design\n\nsee `docs/po/habit.md` and `docs/po/bookshelf/x.md`\n')
     write(path.join(root, 'docs/po/bookshelf/x.md'), '# x\n')
     git(root, ['add', '-A', '-f', 'docs']); git(root, ['commit', '-qm', 'cite'])
-    expect(prdt(root, ['doctor']).out).not.toContain('discipline-path:')
+    expect(doctorOf(root, CITATION_CHECK)).not.toContain('discipline-path:')
     const r = prdt(root, ['layout', 'migrate', '--apply'])
     expect(r.out).toContain('9/9 prdt doctor 경로 경고 0개')
-    expect(prdt(root, ['doctor']).out).not.toContain('discipline-path:')
+    expect(doctorOf(root, CITATION_CHECK)).not.toContain('discipline-path:')
   }, 180_000)
 
   test('doctor prints the same layout line as check in a killed state (old path, never docs/<product>/)', () => {
@@ -505,7 +522,7 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
 m.rebuild_index = lambda *a, **k: os._exit(137)
 m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
     const line = prdt(root, ['layout', 'check']).out.split('\n')[0].replace(/^✗ /, '')
-    const doc = prdt(root, ['doctor']).out
+    const doc = doctorOf(root, LAYOUT_CHECK)
     expect(doc).toContain('✗ ' + line)
     expect(line).not.toContain('docs/proj/')
   }, 180_000)
@@ -748,7 +765,7 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
     const chk = prdt(root, ['layout', 'check'])
     expect(chk.code).toBe(2)
     expect(chk.out).toBe(`✗ ${line}\n\n${PARTIAL_NEXT}\n`)
-    expect(prdt(root, ['doctor']).out).toContain(`✗ ${line}\n`)
+    expect(doctorOf(root, LAYOUT_CHECK)).toContain(`✗ ${line}\n`)
     const again = prdt(root, ['layout', 'migrate', '--apply'])
     expect(again.code).toBe(1)
     expect(again.out).toBe(`옮기지 않았어요: ${line}.\n\n${PARTIAL_NEXT}\n`)
@@ -886,10 +903,16 @@ describe('T-1105 in-progress marker — kill windows (bare `prdt init` and seede
   const PARTIAL_HEAD = /^✗ docs 폴더 일부만 새 구조예요\. 문서 \d+개가 아직 예전 구조예요/
 
   /** A project exactly as a bare `prdt init` leaves it: empty untracked docs/artifacts · prd · tickets, tracked wiki. */
+  // T-1677: the bare `prdt init` runs ONCE per file; every bare() is a clone of it.
+  let bareTpl: string | null = null
   function bare(): string {
     const root = path.join(tmp, `b${++seq}`)
-    fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
-    expect(prdt(root, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
+    if (bareTpl === null) {
+      bareTpl = path.join(tmp, 'bare-tpl')
+      fs.mkdirSync(path.join(bareTpl, 'docs', 'prd'), { recursive: true })
+      expect(prdt(bareTpl, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
+    }
+    cloneTree(bareTpl, root)
     expect(git(root, ['status', '--short', '--', 'docs'])).toBe('')
     return root
   }
@@ -922,7 +945,7 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`
     expect(chk.out).toMatch(PARTIAL_HEAD)
     expect(chk.out).toContain('prdt layout migrate --undo 로 되돌릴 수 있어요.')
     expect(JSON.parse(prdt(root, ['layout', 'check', '--json']).out).state).toBe('partial')
-    expect(prdt(root, ['doctor']).out).toContain(chk.out.split('\n')[0])
+    expect(doctorOf(root, LAYOUT_CHECK)).toContain(chk.out.split('\n')[0])
     const blk = prdt(root, ['layout', 'check', '--session-start']).out
     expect(blk).toContain("[prdt layout: this project's docs layout is half-moved]")
     expect(blk).toContain('Do NOT propose `prdt layout migrate`')
