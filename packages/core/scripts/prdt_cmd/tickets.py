@@ -696,15 +696,9 @@ def _open_decision(root, dec_id):
 def _linked_open_decision(root, path):
     """T-1653: the first open decision ticket named in the work ticket's own `## options` section
     (`- <id>` line), else None — a decision that is only in `deps` is a dependency, not this ask."""
-    body = split_ticket_header_body(path.read_text(encoding="utf-8"))[1]
-    spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
-    at = next((pos for pos, k in spans if k == "options"), None)
-    if at is None:
-        return None
-    end = next((pos for pos, _k in spans if pos > at), len(body))
-    for m in re.finditer(r"^\s*-\s+(T-\d+)\b", body[at:end], re.M):
-        if _open_decision(root, m.group(1)):
-            return m.group(1)
+    for dec in options_linked_ids(path.read_text(encoding="utf-8")):
+        if _open_decision(root, dec):
+            return dec
     return None
 
 

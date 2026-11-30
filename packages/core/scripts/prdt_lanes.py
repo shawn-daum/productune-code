@@ -1738,6 +1738,31 @@ def _line_holds_user_started_quote(line):
     return bool(_STARTED_QUOTE_RE.search(l))
 
 
+_OPT_LINK_RE = re.compile(r"^\s*-\s+(T-\d+)\b")
+
+
+def options_linked_ids(text):
+    """T-1598: the ticket ids a work ticket's own `## options` names, one `- T-<n>` line each, in order
+    (frontmatter and fences skipped) — the decision ticket(s) holding its ask (contracts/tickets.md)."""
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        text = text[end + 4:] if end >= 0 else text
+    out, in_fence, in_options = [], False, False
+    for ln in text.splitlines():
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.match(r"^##[ \t]", ln):
+            in_options = bool(_OPT_H2_RE.match(ln.rstrip()))
+            continue
+        m = _OPT_LINK_RE.match(ln) if in_options else None
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def ticket_body_waits_on_options(text):
     """True when the ticket text has a filled option row under `## options` and no
     user quote inside that section's own `### 확인` / `### confirm` slice. The

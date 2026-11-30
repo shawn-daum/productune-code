@@ -40,6 +40,7 @@ from prdt_lanes import (
     lane_check_name,
     LANE_GATE_PATH_RE,
     work_ticket_waits_on_options,
+    options_linked_ids,
     waits_on_user_now,
     dep_open_in,
     LANE_HEADING_RE,

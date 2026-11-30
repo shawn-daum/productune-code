@@ -1807,7 +1807,8 @@ def slot_findings(lines, tickets, paths):
                 or not table_is_about(lines, i, tid):
             continue
         body = _ticket_text(path)
-        if body is not None and not lanes.ticket_body_waits_on_options(body):
+        if body is not None and not lanes.ticket_body_waits_on_options(body) \
+                and _linked_decision(lanes, tickets, body) is None:
             missing.append(tid)
     return [("slot:" + ",".join(missing), SLOT_REASON % (i + 1, ", ".join(missing)))] if missing else []
 
@@ -1831,8 +1832,31 @@ def option_letters(text):
     return out
 
 
+def _linked_decision(lanes, tickets, body):
+    """T-1598: the first open `type: decision` ticket a work ticket's own `## options` links
+    (`- T-<dec>`, prdt_lanes.options_linked_ids — the reader `prdt tickets options` uses), or None."""
+    for dec in lanes.options_linked_ids(body):
+        row = tickets.get(dec)
+        if row and row[0] == "decision" and row[1] == "open":
+            return dec
+    return None
+
+
+def _answer_target(lanes, tickets, paths, tid):
+    """The ticket an answer against `tid` is recorded on: its linked open decision, else `tid`."""
+    row, path = tickets.get(tid), paths.get(tid)
+    if row and path and row[1] == "open" and row[0] != "decision":
+        body = _ticket_text(path)
+        dec = _linked_decision(lanes, tickets, body) if body is not None else None
+        if dec and paths.get(dec):
+            return dec
+    return tid
+
+
 def _waiting_letters(lanes, tickets, paths, tid):
-    """The option letters of an open ticket whose `## options` is unanswered (possibly empty), or None."""
+    """The option letters of an open ticket whose `## options` is unanswered (possibly empty), or None.
+    A work ticket linking an open decision is read through that decision (T-1598)."""
+    tid = _answer_target(lanes, tickets, paths, tid)
     row, path = tickets.get(tid), paths.get(tid)
     if not row or not path or row[1] != "open":
         return None
@@ -1850,7 +1874,7 @@ def reply_candidates(reply, lanes, tickets, paths):
     """Ticket ids in the reply, in order of first appearance, whose `## options` is unanswered."""
     out = []
     for m in TICKET_ID_RE.finditer(reply or ""):
-        tid = m.group(1)
+        tid = _answer_target(lanes, tickets, paths, m.group(1))
         if tid not in out and _waiting_letters(lanes, tickets, paths, tid) is not None:
             out.append(tid)
     return out
@@ -1889,7 +1913,7 @@ def detect_answers(lanes, prompt, prev_reply, tickets, paths):
     found, rest = {}, []
     last = 0
     for m in ANSWER_PAIR_RE.finditer(text):
-        tid, letter = "T-" + m.group(1), m.group(2).upper()
+        tid, letter = _answer_target(lanes, tickets, paths, "T-" + m.group(1)), m.group(2).upper()
         if _fits(_waiting_letters(lanes, tickets, paths, tid), letter):
             found[tid] = letter
             rest.append(text[last:m.start()])

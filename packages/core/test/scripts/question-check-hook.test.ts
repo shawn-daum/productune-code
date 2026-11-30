@@ -2498,6 +2498,53 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
     }
   })
 
+  describe('a work ticket linking its decision ticket (contracts/tickets.md) has its slot', () => {
+    const LINK = ['## options', '', '- T-1700', '']
+    const work = (proj: string, opts: { link?: boolean; decStatus?: string; decBody?: string[] } = {}) => {
+      ticket(proj, 'T-1653', { body: opts.link === false ? [] : LINK })
+      ticket(proj, 'T-1700', { type: 'decision', status: opts.decStatus ?? 'open', body: opts.decBody ?? OPTIONS })
+    }
+    test('real block-t1653 reply: silent once T-1653 `## options` = `- T-1700` (open decision with the table); blocked without the link or with the decision closed', () => {
+      const reply = real('block-t1653-abc-table')
+      const n = reply.split('\n').length
+      expect(slotOf(stopOn(proj => work(proj), reply))).not.toContain(SLOT)
+      expect(slotOf(stopOn(proj => work(proj, { link: false }), reply))).toContain(`${SLOT} line ${n} asks about T-1653,`)
+      expect(slotOf(stopOn(proj => work(proj, { decStatus: 'closed' }), reply))).toContain(`${SLOT} line ${n} asks about T-1653,`)
+    })
+    const home = () => { const h = tmpDir('qc-lnk-'); roots.push(h); return h }
+    const answerRig = (setup: (proj: string) => void, userText: string) => {
+      const env = { ...ON, PRDT_HOME: home() }
+      const { root, proj } = makeProject({})
+      setup(proj)
+      const p = path.join(root, 'answer.jsonl')
+      const ts = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
+      const recs = [
+        { type: 'user', isSidechain: false, timestamp: ts(900_000), message: { role: 'user', content: 'start' } },
+        { type: 'assistant', isSidechain: false, timestamp: ts(800_000), message: { content: [{ type: 'text', text: 'T-1653 은 A 와 B 중 어느 쪽으로 할까요?' }] } },
+        { type: 'user', isSidechain: false, timestamp: ts(60_000), message: { role: 'user', content: userText } },
+      ]
+      fs.writeFileSync(p, recs.map(r => JSON.stringify(r)).join('\n') + '\n')
+      return () => {
+        const out = runHook({ session_id: 'sl', prompt_id: 'u1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
+          transcript_path: p, tool_input: { command: 'ls' } }, env)
+        return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
+      }
+    }
+    const remind = (pair: string) => `${ANSWER} answered in chat, not yet recorded: ${pair}. Quote the user verbatim: decision \u2192 \`outcome\` + close; else \`### 확인\` in its \`## options\`.`
+    test('an answer against the work id ("1653-a") maps to the linked decision; the reminder names T-1700 and clears when it is closed', () => {
+      let proj0 = ''
+      const call = answerRig(proj => { proj0 = proj; work(proj) }, '1653-a')
+      expect(call()).toBe(remind('T-1700 A'))
+      expect(call()).toBe(remind('T-1700 A'))
+      work(proj0, { decStatus: 'closed' })
+      expect(call()).toBe('')
+    })
+    test('bare letter against the work ticket\'s reply maps to the decision too; no link → the legacy in-ticket table still maps to the work id', () => {
+      expect(answerRig(proj => work(proj), 'a')()).toBe(remind('T-1700 A'))
+      expect(answerRig(proj => ticket(proj, 'T-1653', { body: OPTIONS }), '1653-a')()).toBe(remind('T-1653 A'))
+    })
+  })
+
   describe('PostToolUse — the draft is checked once per turn', () => {
     test('a draft whose final line is a lettered ask about a ticket with no `## options` → one notice, then silent', () => {
       const home = tmpDir('qc-slot-')
