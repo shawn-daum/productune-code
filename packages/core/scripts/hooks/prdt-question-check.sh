@@ -174,6 +174,19 @@ case "$EVENT_JSON" in
 esac
 # T-1598: a PO PostToolUse (Bash) reaches python3 too — it carries the chat-answer reminder as well as a reply draft.
 [ "${PRDT_QUESTION_CHECK:-on}" != "off" ] || exit 0
+# T-1598: ...but only when it has work: the call is the wordlist draft check, or this session has pending
+# reminder state (run/question-check/answers/<session>.json holds a non-empty `pending`). Cheap shell test
+# first, so an ordinary PO Bash call never starts python.
+case "$EVENT_JSON" in
+  *'"hook_event_name":"PostToolUse"'*|*'"hook_event_name": "PostToolUse"'*)
+    case "$EVENT_JSON" in
+      *wordlist*) ;;
+      *)
+        _sid="$(printf '%s' "$EVENT_JSON" | sed -n 's/.*"session_id": *"\([^"]*\)".*/\1/p' | head -n 1)"
+        _sid="$(printf '%s' "${_sid:-nosession}" | tr -c 'A-Za-z0-9_\n-' '_' | cut -c1-80)"
+        grep -q '"pending": {"' "${PRDT_HOME:-$HOME/.prdt}/run/question-check/answers/$_sid.json" 2>/dev/null || exit 0 ;;
+    esac ;;
+esac
 command -v python3 >/dev/null 2>&1 || exit 0
 # T-1445: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or the source
 # checkout one level up from hooks/). Empty when absent: the judge-answer cache is
@@ -1705,6 +1718,26 @@ def last_visible_line(lines):
     return None
 
 
+SLOT_NEAR = 40
+
+
+def offers_lettered_options(lines, qi):
+    """The reply offers lettered options for its final question (line index `qi`): option rows
+    (`| A. …`, `- **A** …`) among the visible lines just before it, or option letters named on the
+    question line itself (`A 와 B 중…`) — 2+ distinct letters. A yes/no, proceed, install or read-back
+    ask offers none (structure only, no phrase list)."""
+    vis = [(i, t) for i, _r, t in visible_lines(lines)]
+    letters = set()
+    for i, t in vis:
+        if i < qi and qi - i <= SLOT_NEAR:
+            m = OPTION_LINE_RE.match(t)
+            if m:
+                letters.add(m.group(1))
+        elif i == qi:
+            letters.update(m.group(0).strip()[0] for m in OPTION_REF_RE.finditer(TICKET_ID_RE.sub(" ", t)))
+    return len(letters) >= 2
+
+
 def slot_findings(lines, tickets, paths):
     last = last_visible_line(lines)
     if not last:
@@ -1712,6 +1745,8 @@ def slot_findings(lines, tickets, paths):
     i, text = last
     # the question may close with its ticket id in parentheses ("…할까요? (T-1597)"): ids are not read as words
     if text.lstrip().startswith("|") or not SLOT_Q_END_RE.search(TICKET_ID_RE.sub("", text).rstrip()):
+        return []
+    if not offers_lettered_options(lines, i):
         return []
     lanes = load_lanes()
     if lanes is None:
@@ -1789,7 +1824,9 @@ def detect_answers(lanes, prompt, prev_reply, tickets, paths):
     bare = re.sub(r"[「」『』\"'`*_]", "", prompt).strip()
     if not found and BARE_ANSWER_RE.match(bare) and isinstance(prev_reply, str):
         letters = re.findall(r"[A-Ha-h]", bare)
-        ids = asked_waiting_tickets(prev_reply, lanes, tickets, paths)
+        pl = prev_reply.split("\n")
+        qi = max((i for i, _r, t in visible_lines(pl) if t.strip()), default=-1)
+        ids = asked_waiting_tickets(prev_reply, lanes, tickets, paths) if offers_lettered_options(pl, qi) else []
         if len(ids) == len(letters):
             for tid, lt in zip(ids, letters):
                 if _waiting_options(lanes, tickets, paths, tid, lt.upper()):

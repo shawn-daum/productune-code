@@ -170,13 +170,10 @@ const IMPL = (status = 'open'): Ticket => ({ type: 'impl', status })
 const DEC = (status = 'open'): Ticket => ({ type: 'decision', status, assignee: 'user' })
 
 describe('T-1495 — the 2026-10-06 ticketless asks (judge-named) no longer block; the shape rule does', () => {
-  // T-1598: the install-after-QA reply ends with a question naming open T-479, which has no `## options`:
-  // no shape-rule block (T-1495), but the options-slot finding blocks it.
-  test('flagged-install-after-qa → only the options-slot finding (T-1598)', () => {
-    const out = stop({ 'T-974': DEC(), 'T-479': IMPL(), 'T-938': IMPL() }, fx('flagged-install-after-qa'), {}, {}, J([28, 29])).out
-    const reason = JSON.parse(out).reason as string
-    expect(reason.startsWith('[prdt options slot] line 29 asks about T-479')).toBe(true)
-    expect(reason).not.toContain(TAG)
+  // T-1598: the install-after-QA reply ends with a install-confirm naming open T-479 (no `## options`). It
+  // offers no lettered options, so neither the shape rule (T-1495) nor the options-slot finding fires.
+  test('flagged-install-after-qa → silent (an install confirm is a chat question, T-1598)', () => {
+    expect(stop({ 'T-974': DEC(), 'T-479': IMPL(), 'T-938': IMPL() }, fx('flagged-install-after-qa'), {}, {}, J([28, 29])).out).toBe('')
   })
   // [fixture, store, judged ask lines] — each one blocked before T-1495 on the judge's ticket-need
   // verdict; none has a numbered body, so none blocks now, whatever the judge names.
@@ -2429,15 +2426,27 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
     test('a type: decision ticket → silent', () => {
       expect(stopOn(proj => ticket(proj, 'T-1597', { type: 'decision' }), ASK)).toBe('')
     })
-    test('a read-back ask on a ticket whose `### 확인` is empty → silent; once it holds the answer → blocked', () => {
+    test('a read-back or proceed confirm naming a ticket, whatever its `### 확인` holds → silent (no lettered options)', () => {
       const open = ['- *"이거 고쳐 줘"*', '### 확인', '']
       expect(stopOn(proj => ticket(proj, 'T-1597', { problem: open }), '이렇게 이해하고 진행하면 될까요? (T-1597)')).toBe('')
       const done = ['- *"이거 고쳐 줘"*', '### 확인', '', '- *"ㅇㅇ"*']
-      expect(JSON.parse(stopOn(proj => ticket(proj, 'T-1597', { problem: done }), '다시 진행하면 될까요? (T-1597)')).reason).toContain(SLOT)
+      expect(stopOn(proj => ticket(proj, 'T-1597', { problem: done }), '다시 진행하면 될까요? (T-1597)')).toBe('')
+      expect(stopOn(proj => ticket(proj, 'T-1597'), 'T-1597 진행할까요?')).toBe('')
+      expect(stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598') }, '두 건을 지금 설치할까요? (T-1597 · T-1598)')).toBe('')
+    })
+    test('an option table (A/B/C rows) above the final question → blocked without `## options`, silent with it', () => {
+      const table = ['| 안 | 내용 |', '|---|---|', '| A. 먼저 | x |', '| B. 나중 | y |', '| C. 안 함 | z |', '']
+      const reply = ['정리했어요.', '', ...table, '어느 쪽으로 할까요? (T-1597)'].join('\n')
+      expect(JSON.parse(stopOn(proj => ticket(proj, 'T-1597'), reply)).reason).toContain(SLOT)
+      expect(stopOn(proj => ticket(proj, 'T-1597', { body: OPTIONS }), reply)).toBe('')
+    })
+    test('a lone table row letter is not an offer (one letter)', () => {
+      const reply = ['| A. 먼저 | x |', '', 'T-1597 진행할까요?'].join('\n')
+      expect(stopOn(proj => ticket(proj, 'T-1597'), reply)).toBe('')
     })
     test('several ids on the final line → only the ones without a slot are named', () => {
       const out = stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598', { body: OPTIONS }); ticket(proj, 'T-1599') },
-        'T-1597 · T-1598 · T-1599 중 어느 쪽부터 할까요?')
+        'T-1597 · T-1598 · T-1599 중 A 와 B 중 어느 쪽부터 할까요?')
       expect(JSON.parse(out).reason).toContain('asks about T-1597, T-1599, which')
     })
   })
@@ -2499,7 +2508,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const transcript_path = turnTranscript(root, prevReply, userText)
       const call = () => {
         const out = runHook({ session_id: 'sa', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
-          transcript_path, tool_input: { command: 'prdt tickets' } }, env)
+          transcript_path, tool_input: { command: "prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF" } }, env)
         return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
       }
       return { proj, call }
@@ -2529,6 +2538,9 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const mixed = rig([['T-1560', OPTIONS], ['T-1493', OPTIONS]], prev, 'a b').call()
       expect(mixed).toContain('T-1560 A, T-1493 B')
     })
+    test('a bare 「a」 after a reply that named the ticket but offered no lettered options → silent', () => {
+      expect(rig([['T-1560', OPTIONS]], '정리했어요.\nT-1560 진행할까요?', 'a').call()).toBe('')
+    })
     test('a bare letter run whose count differs from the asks → silent', () => {
       const prev = ['T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'T-1493 은 A 와 B 중 어느 쪽으로 할까요?'].join('\n')
       expect(rig([['T-1560', OPTIONS], ['T-1493', OPTIONS]], prev, 'a').call()).toBe('')
@@ -2539,6 +2551,28 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       expect(rig([['T-1560', answered]], '질문', '1560-a').call()).toBe('')
       expect(rig([['T-1560', OPTIONS]], 'T-1560 어떻게 할까요?', 'a lot of things are left').call()).toBe('')
       expect(rig([['T-1560', OPTIONS]], '질문', 'T-1560 a bug in it').call()).toBe('')
+    })
+    test('T-1598 a PO Bash call with no pending state and no wordlist draft never starts python; pending state or a draft does', () => {
+      const bin = tmpDir('qc-nopy-')
+      roots.push(bin)
+      const marker = path.join(bin, 'py-started')
+      fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/bash\necho x >> "${marker}"\nexec ${execFileSync('which', ['python3'], { encoding: 'utf8' }).trim()} "$@"\n`, { mode: 0o755 })
+      const home = tmpDir('qc-pre-')
+      roots.push(home)
+      const env = { ...ON, PRDT_HOME: home, PATH: `${bin}:${ON.PATH}` }
+      const { root, proj } = makeProject({})
+      ticket(proj, 'T-1560', { body: OPTIONS })
+      const transcript_path = turnTranscript(root, 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'a')
+      const ev = (command: string) => ({ session_id: 'sp', prompt_id: 'p1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj, transcript_path, tool_input: { command } })
+      const started = () => fs.existsSync(marker)
+      expect(runHook(ev('ls'), env)).toBe('')
+      expect(started()).toBe(false)
+      // the draft check detects the answer and records pending state
+      runHook(ev("prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF"), env)
+      expect(started()).toBe(true)
+      fs.rmSync(marker)
+      expect(JSON.parse(runHook(ev('ls'), env)).hookSpecificOutput.additionalContext).toContain('T-1560 A')
+      expect(started()).toBe(true)
     })
     test('a non-PO event or a PO event with no answer → silent', () => {
       const { root, proj } = makeProject({})
@@ -2570,7 +2604,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
         { type: 'user', isSidechain: false, timestamp: at(60_000), message: { role: 'user', content: '1560-a' } },
       ].map(r => JSON.stringify(r)).join('\n') + '\n')
       const post = () => runHook({ session_id: 'sr', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
-        transcript_path: tp, tool_input: { command: 'prdt tickets' } }, env)
+        transcript_path: tp, tool_input: { command: "prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF" } }, env)
       expect(JSON.parse(post()).hookSpecificOutput.additionalContext).toContain('T-1560 A')
       ticket(proj, 'T-1560', { body: [...OPTIONS, '### 확인', '', '- *"1560-a"*', ''] })
       expect(post()).toBe('')
