@@ -2411,8 +2411,8 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const j = JSON.parse(stopOn(proj => ticket(proj, 'T-1597'), REPLY))
       expect(j.decision).toBe('block')
       expect(j.reason.startsWith(`${SLOT} line 8 asks about T-1597`)).toBe(true)
-      expect(j.reason).toContain('`## options`')
-      expect(j.reason).toContain('### 확인')
+      expect(j.reason).toContain('`prdt tickets options <id>` names its decision ticket')
+      expect(j.reason).toContain('the ask cites that id')
     })
     test('the loop guard: a second Stop is silent', () => {
       const { root, proj } = makeProject({})
@@ -2545,7 +2545,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       return { proj, root, call, home }
     }
     const answered = [...OPTIONS, '### 확인', '', '- *"a"*', '']
-    const reminder = (pairs: string) => `${ANSWER} answered in chat, not yet under \`### 확인\`: ${pairs}. Write the user's words verbatim there, in each ticket's \`## options\` section.`
+    const reminder = (pairs: string) => `${ANSWER} answered in chat, not yet recorded: ${pairs}. Quote the user verbatim: decision \u2192 \`outcome\` + close; else \`### 확인\` in its \`## options\`.`
 
     test('id + letter ("1560-a") → the reminder on the first plain Bash call, every call, until `### 확인` holds a quote', () => {
       const { proj, call } = rig([['T-1560', OPTIONS]], '1차 질문이에요.', '1560-a')
@@ -2579,7 +2579,8 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const t: Array<[string, string[]]> = [['T-1517', []], ['T-1670', []], ['T-1653', OPTIONS], ['T-1674', OPTIONS]]
       const { root, call } = rig(t, real('two-waiting-bullets'), 'a')
       const out = call()
-      expect(out.startsWith(`${ANSWER} the user's message holds option letter(s) A; your last reply named T-1653, T-1674 with an open`)).toBe(true)
+      expect(out.startsWith(`${ANSWER} letter(s) A in the user's message do not pair by count with T-1653, T-1674 (open options`)).toBe(true)
+      expect(out).toContain('pair them yourself')
       expect(out).not.toContain('answered in chat')
       expect(call()).toBe(out)
       turnTranscript(root, real('two-waiting-bullets'), '조금 더 설명해 줘')

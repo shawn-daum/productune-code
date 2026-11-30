@@ -1664,9 +1664,10 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
 # match letter-led rows (`| A …`, `- A:`, `· A:`, `**A …**`; 2+ rows) directly above it — 2+ letters,
 # or one row letter (a recommend-led ask) — and a ticket id on that line the rows are about
 # (table_is_about) is open, not a `type: decision`, with no unanswered `## options` → one finding.
+# Wording: T-1598 inject-edit (Designer, 2026-11-30) — this line and the two `[prdt answer]` lines.
 SLOT_REASON = (
-    "[prdt options slot] line %d asks about %s, which has no open `## options` table. "
-    "`prdt tickets options <id>` opens it; ask after. The user's answer goes under `### 확인`."
+    "[prdt options slot] line %d asks about %s, which has no open options table. "
+    "`prdt tickets options <id>` names its decision ticket: the rows go there, the ask cites that id."
 )
 # POSTTOOLUSE (`[prdt answer]`): candidates = ticket ids in the PO's previous final reply (order of
 # first appearance) whose file has an unanswered `## options`. The user's message maps onto them by
@@ -1675,13 +1676,13 @@ SLOT_REASON = (
 # per session (run/question-check/answers/<session>.json) and reported on every PO Bash call until the
 # ticket's `### 확인` holds a quote; an unmapped note lasts the turn of that message.
 ANSWER_REASON = (
-    "[prdt answer] answered in chat, not yet under `### 확인`: %s. "
-    "Write the user's words verbatim there, in each ticket's `## options` section."
+    "[prdt answer] answered in chat, not yet recorded: %s. "
+    "Quote the user verbatim: decision \u2192 `outcome` + close; else `### 확인` in its `## options`."
 )
 ANSWER_UNMAPPED_REASON = (
-    "[prdt answer] the user's message holds option letter(s) %s; your last reply named %s with an open "
-    "`## options`. Which letter answers which ticket is not certain from the counts. When it answers, "
-    "write the user's words verbatim under that ticket's `### 확인`."
+    "[prdt answer] letter(s) %s in the user's message do not pair by count with %s (open options in your "
+    "last reply). If they answer, pair them yourself and quote the user verbatim: decision \u2192 `outcome` "
+    "+ close; else `### 확인` in its `## options`."
 )
 SLOT_Q_END_RE = re.compile(r"(?:[?？]|(?:까요|인가요|나요|죠))[\s.!*_()\[\]（）」』\"'~]*\Z")
 # A letter-led option row: a table row, a list item (`-` `*` `+` `•` `·`) or a bold lead, then ONE
