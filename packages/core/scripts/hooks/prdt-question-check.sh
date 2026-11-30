@@ -1660,10 +1660,10 @@ def draft_notices(lines, reply, tickets, paths, found_keys):
 # fixed structural markers only — never the reply's prose for what was asked (T-1598 qa1: prose
 # reading missed the real 「AA」 and blocked yes/no asks under another ticket's table; same class
 # as T-1653, where 9 of 13 keyword hits were false).
-# STOP/DRAFT (`slot:<ids>`): the last visible line is a question that itself names 2+ option
-# letters (A–H), a letter-led row (`| A …`, `- A:`, `· A:`, `**A …**`) for one of them stands
-# above it, and a ticket id on that line is open, not a `type: decision`, with no unanswered
-# `## options` → one finding naming the line and the ticket.
+# STOP/DRAFT (`slot:<ids>`): the last visible line is a question naming option letters (A–H) that
+# match letter-led rows (`| A …`, `- A:`, `· A:`, `**A …**`; 2+ rows) directly above it — 2+ letters,
+# or one row letter (a recommend-led ask) — and a ticket id on that line the rows are about
+# (table_is_about) is open, not a `type: decision`, with no unanswered `## options` → one finding.
 SLOT_REASON = (
     "[prdt options slot] line %d asks about %s, which has no open `## options` table. "
     "`prdt tickets options <id>` opens it; ask after. The user's answer goes under `### 확인`."
@@ -1745,20 +1745,45 @@ def _line_letters(raw):
     return {m.group(0)[0] for m in OPTION_REF_RE.finditer(t)}
 
 
+def letter_block(lines, qi):
+    """(start, end, letters) of the letter-led rows nearest above line `qi`: the last letter row and the
+    contiguous table / list lines around it (outside fences and blockquotes); None when no row."""
+    vis = [(i, r) for i, r, _t in visible_lines(lines) if i < qi]
+    k = max((n for n, (_i, r) in enumerate(vis) if LETTER_ROW_RE.match(r)), default=-1)
+    if k < 0:
+        return None
+    lo = k
+    while lo > 0 and vis[lo - 1][0] == vis[lo][0] - 1 \
+            and (LETTER_ROW_RE.match(vis[lo - 1][1]) or vis[lo - 1][1].lstrip().startswith("|")):
+        lo -= 1
+    letters = {m.group(1) for m in (LETTER_ROW_RE.match(r) for _i, r in vis[lo:k + 1]) if m}
+    return vis[lo][0], vis[k][0], letters
+
+
 def offered_letters(lines, qi):
-    """The letters the question on line `qi` offers: 2+ letters on that line itself, at least one of
-    them led by a letter row above it (outside fences and blockquotes); else an empty set."""
+    """The letters the question on line `qi` offers from the letter rows directly above it (2+ rows):
+    2+ letters on the line with one of them a row letter, or one letter that is a row letter (a
+    recommend-led ask, `T-1674를 A로 진행할까요?`); else an empty set."""
     raw = lines[qi] if 0 <= qi < len(lines) else ""
     letters = _line_letters(raw)
-    if len(letters) < 2:
+    blk = letter_block(lines, qi)
+    if not letters or blk is None or len(blk[2]) < 2 or not (letters & blk[2]):
         return set()
-    for i, r, _t in visible_lines(lines):
-        if i >= qi:
-            break
-        m = LETTER_ROW_RE.match(r)
-        if m and m.group(1) in letters:
-            return letters
-    return set()
+    return letters if len(letters) >= 2 or letters <= blk[2] else set()
+
+
+def table_is_about(lines, qi, tid):
+    """The letter rows above line `qi` are about ticket `tid`: no ticket id is named between the rows and
+    the question, or `tid` is named in the reply above or within the rows (another ticket's table
+    followed by an ask about this one is not this one's fork)."""
+    blk = letter_block(lines, qi)
+    if blk is None:
+        return False
+    _start, end, _l = blk
+    vis = visible_lines(lines)
+    if not any(end < i < qi and TICKET_ID_RE.search(r) for i, r, _t in vis):
+        return True
+    return any(i <= end and any(m.group(1) == tid for m in TICKET_ID_RE.finditer(r)) for i, r, _t in vis)
 
 
 def slot_findings(lines, tickets, paths):
@@ -1777,7 +1802,8 @@ def slot_findings(lines, tickets, paths):
     missing = []
     for tid in dict.fromkeys(m.group(1) for m in TICKET_ID_RE.finditer(text)):
         row, path = tickets.get(tid), paths.get(tid)
-        if not row or not path or row[1] != "open" or row[0] == "decision":
+        if not row or not path or row[1] != "open" or row[0] == "decision" \
+                or not table_is_about(lines, i, tid):
             continue
         body = _ticket_text(path)
         if body is not None and not lanes.ticket_body_waits_on_options(body):

@@ -2438,6 +2438,11 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
         expect(slotOf(stopOn(proj => ticket(proj, 'T-1597'), ['정리했어요.', ...rows, '', ASK].join('\n')))).toContain(SLOT)
       }
     })
+    test('one row letter on the final line (a recommend-led ask) → blocked; the ticket named above the rows keeps it its own', () => {
+      expect(slotOf(stopOn(proj => ticket(proj, 'T-1597'), [...TABLE, 'T-1597 은 A로 할까요?'].join('\n')))).toContain(SLOT)
+      const named = ['**T-1597:** 갈림이에요.', ...TABLE, '**진행 중:** T-1598 작업 중', 'T-1597 은 A로 할까요?'].join('\n')
+      expect(slotOf(stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598') }, named))).toContain(`${SLOT} line 8 asks about T-1597,`)
+    })
     test('several ids on the final line → only the ones without a slot are named', () => {
       const out = stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598', { body: OPTIONS }); ticket(proj, 'T-1599') },
         [...TABLE, 'T-1597 · T-1598 · T-1599 는 A 와 B 중 어느 쪽부터 할까요?'].join('\n'))
@@ -2449,7 +2454,12 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
     const none = (reply: string) => expect(slotOf(stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598') }, reply))).not.toContain(SLOT)
     test('another ticket\'s option table above a yes/no about this ticket', () =>
       none(['T-1598 표예요.', ...TABLE, 'T-1597 은 지금 설치할까요?'].join('\n')))
-    test('one letter on the final line under a table (a recommend-led confirm)', () => none([...TABLE, 'T-1597 은 A로 할까요?'].join('\n')))
+    test('one letter that no row holds, or a single row above', () => {
+      none([...TABLE, 'T-1597 은 E로 할까요?'].join('\n'))
+      none(['| A. 먼저 | x |', '', 'T-1597 은 A로 할까요?'].join('\n'))
+    })
+    test('another ticket\'s lettered table, another id named after it, then a one-letter ask about this ticket', () =>
+      none(['**T-1598:** 갈림이에요.', ...TABLE, '**진행 중:** T-1598 작업 중', 'T-1597 은 A로 할까요?'].join('\n')))
     test('two letters on the final line, no letter row above', () => none(`정리했어요.\n${ASK}`))
     test('a status table with D-1 / C-2 rows', () =>
       none(['| 항목 | 상태 |', '|---|---|', '| D-1 | 끝 |', '| C-2 | 진행 |', '', 'T-1597 은 C 와 D 중 어느 쪽으로 할까요?'].join('\n')))
@@ -2472,7 +2482,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
     const all = (proj: string) => { for (const id of ['T-1517', 'T-1653', 'T-1670', 'T-1674', 'T-1087']) ticket(proj, id) }
     const blocks: Array<[string, string]> = [
       ['block-t1653-abc-table', 'T-1653'], ['block-t1517-login-abc-table', 'T-1517'],
-      ['block-t1517-keychain-abc-table', 'T-1517'], ['block-t1517-bc-table', 'T-1517'],
+      ['block-t1517-keychain-abc-table', 'T-1517'], ['block-t1517-bc-table', 'T-1517'], ['block-t1674-a-table', 'T-1674'],
     ]
     for (const [name, id] of blocks) {
       test(`${name} → the slot block names ${id}; with its \`## options\` → no slot block`, () => {
@@ -2482,7 +2492,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
         expect(slotOf(stopOn(proj => { all(proj); ticket(proj, id, { body: OPTIONS }) }, reply))).not.toContain(SLOT)
       })
     }
-    for (const name of ['yesno-t1674-a', 'yesno-t1674-install', 'yesno-install-two', 'yesno-t1653-t1670-install', 'yesno-readback',
+    for (const name of ['yesno-t1674-install', 'yesno-install-two', 'yesno-t1653-t1670-install', 'yesno-readback',
       'yesno-cua-vm-c', 'two-waiting-bullets', 'bc-bullets']) {
       test(`${name} → no slot block`, () => expect(slotOf(stopOn(all, real(name)))).not.toContain(SLOT))
     }
@@ -2633,7 +2643,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
   })
 
   describe('replay — 2026-11-18, T-1493 3차 and T-1560 1차 답', () => {
-    // T-1493: the PO asked its 3차 fork in chat (an A/B table, a lettered ask) with no `## options` → Stop
+    // T-1493: the PO asked its 3차 fork in chat (an A/B table, a one-letter recommend-led ask) with no `## options` → Stop
     // blocks, naming T-1493. T-1560: the user answered 「1560-a」 in chat, the PO logged it under `log` only
     // → the reminder names T-1560 until `### 확인` holds it; then the waiting list drops it.
     test('T-1493 3차 → the slot block; T-1560 1차 답 → the reminder, then the waiting list is right', () => {
@@ -2643,7 +2653,8 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const { root, proj } = makeProject({})
       ticket(proj, 'T-1493', { body: [] })
       ticket(proj, 'T-1560', { body: OPTIONS })
-      const ask = ['3차 갈림이에요.', '', ...TABLE, 'A 와 B 중 어느 쪽으로 할까요? (T-1493)'].join('\n')
+      // the PO's real 11-18 reply (an A/B table, then 「T-1493 재측정은 A로 할까요?」), verbatim
+      const ask = fs.readFileSync(path.join(FIXTURES, 't1598-2026-11-18', 't1493-remeasure.md'), 'utf8').replace(/\n$/, '')
       const block = JSON.parse(runHook({ session_id: 'sr', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false, cwd: proj,
         transcript_path: writeTranscript(root, 'x'), last_assistant_message: ask }, env))
       expect(block.reason).toContain('asks about T-1493')
