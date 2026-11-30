@@ -110,7 +110,7 @@ def _effect_tag_strings(src):
 # T-1642: persistent result cache + one-process blob reader. `_effect_tag_strings(text)` is a pure function of the
 # text (and of the Python version's grammar), so its result is also cached on disk, keyed by the git blob sha(s) the
 # text was read from: exact, no heuristic. Bump _EFFECT_TAGS_RULE when the parsing rule above changes. Safe to delete.
-_EFFECT_TAGS_RULE = 2   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
+_EFFECT_TAGS_RULE = 3   # `h:` keys (T-1670 hook verdicts) share the file; change _hook_text_units → bump this
 _EFFECT_TAGS_MAX = 4096   # entries kept (least recently used dropped first)
 _EFFECT_UNSET = object()
 
@@ -339,6 +339,8 @@ def _effect_show_or_empty(croot, spec):
 # the one exclusion is a literal on a statement that writes only to stderr or a log file, in a source with no
 # `exit 2` / `exit "$…"` path (stderr then never reaches the model) and outside hooks/lib/ (whose caller's exit
 # code is unknown). Comments and Python docstrings are never units.
+# T-1670 dev3 (user "B"): three non-sentence exceptions, defined above `_hook_wordless` — expansion-only literals ·
+# dictionary / JSON keys · stderr-only text; a jq program counts as its string literals.
 # Spec: contracts/definition-of-done.md §Discipline · hook · override changes (designer d-v117-t1670-des1).
 _HOOK_SINK_RE = re.compile(r"additionalContext|permissionDecisionReason|[\"']reason[\"']|\breason:")
 _HOOK_INJ_RE = re.compile(r"discipline|playbooks|moments|overrides|doctrine\.md|_index\.md")
@@ -351,6 +353,73 @@ _HOOK_SEP_SH_RE = re.compile(r";;?|&&|\|\||(?<![<>&])&(?![&>])|[{}()]|\b(?:then|
 _HOOK_ERR_PY_RE = re.compile(r"file\s*=\s*(?:sys\.stderr|\w*log\w*)\b|sys\.stderr\.write\(|\b\w*log\w*\.write\(", re.I)
 _HOOK_HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][\w-]*))")
 _HOOK_ECHO_RE = re.compile(r"(?:^|[\s;&|({])(echo|printf)\b((?:\s+[^\s;&|<>()]+)*)")
+
+
+# T-1670 dev3 (user 2026-11-26 "B"): the strict floor above has exactly three non-sentence exceptions — a literal is
+# NOT model-read text when it is (1) only variable expansion(s) with no words (`"$1"` · `"${x}"` · f"{a}{b}"), (2) a
+# dictionary / JSON key (a dict-display key, a constant subscript, the first argument of `.get` / `.pop` /
+# `.setdefault`, a jq object key), (3) only ever written to stderr — a literal on a stderr-only statement, a jq program's
+# literal whose statement writes to stderr, or a string built only inside a jq program whose output
+# reaches stderr alone (`_hook_stderr_vars`). A word = a run of two or more letters (any script's single letter counts
+# only when it is not ASCII); a sentence with an expansion in it (`failed: $1`) stays text.
+_HOOK_EXP_RE = re.compile(r"\$\{[#!]?(?:[A-Za-z_]\w*|[0-9@*#?!$-])(?:\[[^\]]*\])?[^{}]*\}|\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])")
+_HOOK_WORD_RE = re.compile(r"[A-Za-z]{2,}|[^\W\d_a-zA-Z]")
+
+
+def _hook_wordless(body):
+    """True when `body`, its variable expansions taken out, holds no word and no `$(` / backtick command
+    substitution (exception 1). `${x:-fallback}` keeps its default's letters as words."""
+    if "$(" in body or "`" in body:
+        return False
+    def keep(m):   # `${…}` stays a pure expansion only when nothing past the name reads as a word
+        t = m.group(0)
+        return "" if not t.startswith("${") or not _HOOK_WORD_RE.search(re.sub(r"^\$\{[#!]?[A-Za-z_]\w*", "", t)) else t
+    return not _HOOK_WORD_RE.search(_HOOK_EXP_RE.sub(keep, body))
+
+
+def _hook_jq_strings(prog):
+    """Units of a jq program text: its string literals (an interpolation's inner strings listed too), minus a
+    literal that is an object key (`"k":` · `.["k"]` · `has("k")`) — exception 2. Text outside a string is
+    program logic, never a unit."""
+    out, n = [], len(prog)
+
+    def string(i):   # prog[i] == '"' → (end index, body)
+        j, parts = i + 1, []
+        while j < n and prog[j] != '"':
+            if prog[j] == "\\" and prog.startswith("\\(", j):
+                d, k = 1, j + 2
+                while k < n and d:
+                    if prog[k] == '"':
+                        k, _b = string(k)
+                        continue
+                    d += prog[k] == "("
+                    d -= prog[k] == ")"
+                    k += 1
+                j = k
+            else:
+                j += 2 if prog[j] == "\\" else 1
+        return min(j, n - 1) + 1, prog[i + 1:j]
+
+    i = 0
+    while i < n:
+        c = prog[i]
+        if c == "#":
+            i = prog.find("\n", i)
+            i = n if i < 0 else i
+        elif c == '"':
+            j, body = string(i)
+            after = prog[j:j + 40].lstrip()
+            before = prog[max(0, i - 3):i]
+            key = after.startswith(":") or (before.endswith("[") and after.startswith("]")) or before.rstrip().endswith("has(")
+            if body.strip() and not key:
+                out.append(body)
+            # inner strings of an interpolation are their own units
+            for m in re.finditer(r"\\\(", body):
+                out.extend(_hook_jq_strings(body[m.end():]))
+            i = j
+        else:
+            i += 1
+    return out
 
 
 _HOOK_PATHLIKE_RE = re.compile(r"[\w./${}:@%#*?=+-]*")
@@ -510,6 +579,38 @@ def _hook_sh_seg(cl, col):
     return cl[start:m.start() if m else len(cl)]
 
 
+
+_HOOK_JQ_HEREDOC_RE = re.compile(r"<<-?\s*['\"\\]?\w*JQ\w*", re.I)
+_HOOK_JQ_ARG_RE = re.compile(r"--(?:arg|argjson|slurpfile|rawfile|args|jsonargs)\s+\S+\s*$")
+
+
+def _hook_is_jq_program(head, col, heredoc):
+    """The literal at `col` of code line `head` is a jq program: a heredoc named `…JQ…`, or a quoted literal of
+    a `jq` command that is not the value of an `--arg`-style option (that one is data a program prints)."""
+    if heredoc:
+        return bool(_HOOK_JQ_HEREDOC_RE.search(head))
+    seg = _hook_sh_seg(head, min(col, len(head)))
+    return bool(re.search(r"(?:^|[\s|(])jq\b", seg) and not _HOOK_JQ_ARG_RE.search(head[:col]))
+
+
+def _hook_pure_subst(body):
+    """`$( … )` as the whole literal: code, its inner literals are listed on their own."""
+    b = body.strip()
+    if not (b.startswith("$(") and b.endswith(")")):
+        return False
+    d = 0
+    for i, c in enumerate(b[1:], 1):
+        d += c == "("
+        d -= c == ")"
+        if d == 0:
+            return i == len(b) - 1
+    return False
+
+
+def _hook_exempt(u):
+    return _hook_wordless(u) or _hook_pure_subst(u)
+
+
 def _hook_sh_units(src, may_drop):
     lits, code = _hook_sh_scan(src)
     raw = src.split("\n")
@@ -531,7 +632,13 @@ def _hook_sh_units(src, may_drop):
         # a Python program handed to python3 (a heredoc, or `-c '…'`): its own literals are the units
         sub = (_hook_py_units(body, may_drop)
                if _HOOK_PY_INTRO_RE.search(head) and (heredoc or "-c" in head) else None)
-        by_line.setdefault(a, []).extend(sub if sub is not None else [body])
+        if sub is None:
+            if _hook_is_jq_program(head, col, heredoc):   # a jq program: its string literals are the units
+                sub = _hook_jq_strings(body)
+            else:
+                sub = [body]
+            sub = [u for u in sub if not _hook_exempt(u)]
+        by_line.setdefault(a, []).extend(sub)
     out = []
     for k, cl in enumerate(code):
         st = raw[k].strip() if k < len(raw) else ""
@@ -540,7 +647,9 @@ def _hook_sh_units(src, may_drop):
                 outs and all(dropped(k, c) for c in outs)):
             out.append(st)
         for m in _HOOK_ECHO_RE.finditer(cl):   # unquoted words an echo / printf prints
-            words = [w for w in m.group(2).split() if not w.startswith(("-", "'", '"'))]
+            if m.group(1) == "printf" and re.match(r"\s+-v\b", m.group(2)):
+                continue   # `printf -v VAR …` assigns, prints nothing (the format literal is its own unit)
+            words = [w for w in m.group(2).split() if not w.startswith(("-", "'", '"')) and not _hook_wordless(w)]
             if words and not dropped(k, m.start(1)):
                 out.append(f"{m.group(1)} {' '.join(words)}")
         out += by_line.get(k, [])
@@ -566,11 +675,31 @@ def _hook_py_units(src, may_drop):
             first = node.body[0]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 docs.add(id(first.value))
+    keys = set()   # exception 2: ids of the str constants standing as a dict key / subscript / `.get(…)` key
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            keys.update(id(k) for k in node.keys if k is not None)
+        elif isinstance(node, ast.Subscript):
+            keys.add(id(node.slice))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
+              and node.func.attr in ("get", "pop", "setdefault")):
+            keys.add(id(node.args[0]))
+
+    def wordless_f(node):   # f"{a}{b}": every literal part wordless, no quote inside a placeholder
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                if _hook_wordless(v.value) is False:
+                    return False
+            elif '"' in segment(v) or "'" in segment(v):
+                return False
+        return True
+
     def visit(node, inside_f, s):   # s = the innermost statement holding `node`
         s = node if isinstance(node, ast.stmt) else s
         is_f = type(node).__name__ in ("JoinedStr", "TemplateStr")
         is_s = isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
-        if (is_f or (is_s and not inside_f)) and id(node) not in docs:
+        if (is_f or (is_s and not inside_f)) and id(node) not in docs and id(node) not in keys and not (
+                (is_f and wordless_f(node)) or (is_s and isinstance(node.value, str) and _hook_exempt(node.value))):
             seg = segment(node)
             a, b = (s.lineno, s.end_lineno) if s is not None and not hasattr(s, "body") else (node.lineno, node.end_lineno)
             stmt = "\n".join(lines[a - 1:b])   # a simple statement whole; a compound one → the literal's own lines

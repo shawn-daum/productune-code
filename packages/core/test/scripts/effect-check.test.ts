@@ -474,6 +474,22 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     '| ($m | map(select(.v | type != "object") | [.p, "not a JSON object"])) as $bad', 'JQ', ')"',
     'printf \'{"ok":true}\'', '']
 
+  // exception fixtures: each AFTER changes only expansions · keys · stderr-only text, so it is behavior
+  const X1_BEFORE = ['MARK_BAD=""', "MPROG=\"$(cat <<'JQ'", '.files | map(.value | try fromjson catch "BAD") as $m', '| {n: ($m | length)}', 'JQ', ')"',
+    '[ -r "$f" ] || { MARK_BAD=1; continue; }', ''].join('\n')
+  const X1_AFTER = ['MARK_BAD=""', 'MARK_SKIP=""', "MPROG=\"$(cat <<'JQ'", '.files | map({p: .key, v: (.value | try fromjson catch "BAD")}) as $m',
+    '| {n: ($m | length), "skipped": ($m | map(.p))}', 'JQ', ')"',
+    '[ -r "$f" ] || { MARK_SKIP=1; printf \'[prdt gate] marker skipped (unreadable): %s\\n\' "$f" >&2; continue; }', ''].join('\n')
+  const X2_BEFORE = 'f() { local in="$1"; }\n'
+  const X2_AFTER = ['f() {', '  local in="$1" out="" c hex', '  out="$out${in%%\\\\*}"', '  case "$c" in', "    n) out=\"$out\"$'\\n' ;;",
+    "    '\"'|'\\\\'|'/') out=\"$out$c\" ;;", '  esac', "  printf -v b '\\\\%03o' \"$cp\"", '  UNESC="$out$in"', '}', ''].join('\n')
+  const X3_BEFORE = "python3 - <<'PY'\nimport os\nprint(os.getcwd())\nPY\n"
+  const X3_AFTER = "python3 - <<'PY'\nimport os\nroot_gone = (isinstance(data.get(\"stopped_at\"), str) and data[\"project_root\"] != \"\" and not os.path.isdir(data[\"project_root\"]))\nrow = {\"stopped\": 1}\nprint(os.getcwd())\nPY\n"
+  const X4_BEFORE = 'import os\nprint(os.getcwd())\n'
+  const X4_AFTER = 'import os\ngone = data.get("stopped_at") and data["project_root"] and f"{a}{b}"\nrow = {"stopped_at": 1}\nprint(os.getcwd())\n'
+  const X6_BEFORE = "jq -n '{reason: \"old text\"}'\n"
+  const X6_AFTER = "jq -n '{reason: \"bad file\"}'\n"
+
   beforeAll(() => {
     commit('hb', 'chore: hook bases', {
       [H('prdt-b.sh')]: 'x=1\nif [ "$x" = 1 ]; then echo ok; fi\n',
@@ -497,6 +513,20 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     commit('T-1709', 'fix: move text (T-1709)', { [H('prdt-m1.sh')]: 'x=1\n', [H('prdt-m2.sh')]: 'echo two\necho "[prdt m] moved text"\n' })
     commit('T-1710', 'fix: one bad dispatch marker (T-1710)', { [H('prdt-dispatch-gate.sh')]: GATE_AFTER.join('\n') })
     commit('T-1712', 'fix: one unreadable dispatch marker (T-1712)', { [H('prdt-gate2.sh')]: GATE_AFTER.slice(0, 11).concat(GATE_BEFORE.slice(8)).join('\n') })
+    // T-1670 dev3: the three non-sentence exceptions (user "B")
+    commit('hx', 'chore: exception hook bases', {
+      [H('prdt-x1.sh')]: X1_BEFORE, [H('prdt-x2.sh')]: X2_BEFORE, [H('prdt-x3.sh')]: X3_BEFORE, [H('prdt-x4.py')]: X4_BEFORE,
+      [H('prdt-x5.sh')]: 'echo "failed: $1"\n', [H('prdt-x6.sh')]: X6_BEFORE, [H('prdt-x7.sh')]: 'echo "$1"\n',
+      [H('prdt-x8.sh')]: 'x="$a"\njq -n --arg k "$x" \'{ok: true}\'\n',
+    })
+    commit('T-1713', 'fix: marker skip logic (T-1713)', { [H('prdt-x1.sh')]: X1_AFTER })
+    commit('T-1714', 'fix: unescape helper (T-1714)', { [H('prdt-x2.sh')]: X2_AFTER })
+    commit('T-1715', 'fix: python dict key (T-1715)', { [H('prdt-x3.sh')]: X3_AFTER })
+    commit('T-1716', 'fix: python file dict key (T-1716)', { [H('prdt-x4.py')]: X4_AFTER })
+    commit('T-1717', 'fix: variable-mixed sentence (T-1717)', { [H('prdt-x5.sh')]: 'echo "gave up: $1"\n' })
+    commit('T-1718', 'fix: jq sentence (T-1718)', { [H('prdt-x6.sh')]: X6_AFTER })
+    commit('T-1719', 'fix: expansion only (T-1719)', { [H('prdt-x7.sh')]: 'echo "${2}"\n' })
+    commit('T-1720', 'fix: jq arg value sentence (T-1720)', { [H('prdt-x8.sh')]: 'x="$a"\njq -n --arg k \'now a sentence\' \'{ok: true}\'\n' })
     commit('hq', 'chore: qa hook bases', Object.fromEntries(QA_CASES.map(([id, , before]) => [H(`prdt-qa-${id}.sh`), before])))
     for (const [id, , , after] of QA_CASES)
       commit(`T-17${id.charCodeAt(0) - 87}${id[1]}`, `fix: qa ${id} (T-17${id.charCodeAt(0) - 87}${id[1]})`, { [H(`prdt-qa-${id}.sh`)]: after })
@@ -550,12 +580,30 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     expect(cli(['tickets', 'fmt', 'T-1701', '--check']).out).toBe('T-1701: ok\n')
   }, T)
 
-  test('a commit shaped like 1fa0078e: its changed jq heredoc is text; the same commit minus the heredoc is behavior', () => {
-    // the jq program is a heredoc body: counted whatever it feeds (the rule leans to text; a wrong "text" costs a replay)
-    expect(denyOf(close('T-1710', { evidence: BEH }))).toContain("it edits hook text (prdt-dispatch-gate.sh: $(cat <<'JQ' .files | map({p:")
+  test('a commit shaped like 1fa0078e: a jq program that gains a sentence literal is text; the same commit minus it is behavior', () => {
+    // a jq program is read as its string literals: the new "not a JSON object" sentence counts (the rule leans to text)
+    expect(denyOf(close('T-1710', { evidence: BEH }))).toMatch(/it edits hook text \(prdt-dispatch-gate\.sh: [^)]+\)/)
     // comments, an empty assignment, a stderr-only `[prdt …]` printf (no `exit 2`) and shell logic: behavior
     expect(denyOf(close('T-1712'))).toContain(`it edits hook (${hash['T-1712']}), behavior only`)
     expect(close('T-1712', { evidence: BEH })).toBe('')
+  }, T)
+
+  // user "B" (T-1670 dev3): exactly three non-sentence exceptions — expansion-only literals · dictionary / JSON keys · stderr-only text
+  test.each([
+    ['T-1713', 'jq program logic · an object key · a stderr-only printf (shaped like T-1613)'],
+    ['T-1714', 'expansion-only literals · escape / format literals with no word (shaped like T-1353)'],
+    ['T-1715', 'python heredoc: `.get("k")` · `d["k"]` · a dict key (shaped like T-1659)'],
+    ['T-1716', 'python file: dict key · subscript · f"{a}{b}"'],
+    ['T-1719', 'an expansion-only literal changes'],
+  ])('%s: %s → behavior, a behavior line closes it', (tid) => {
+    expect(denyOf(close(tid))).toContain(`it edits hook (${hash[tid]}), behavior only`)
+    expect(close(tid, { evidence: BEH })).toBe('')
+  }, T)
+
+  test('a sentence stays text: variable-mixed · a jq object value · a jq --arg value', () => {
+    expect(denyOf(close('T-1717', { evidence: BEH }))).toContain('it edits hook text (prdt-x5.sh: gave up: $1)')
+    expect(denyOf(close('T-1718', { evidence: BEH }))).toContain('it edits hook text (prdt-x6.sh: bad file)')
+    expect(denyOf(close('T-1720', { evidence: BEH }))).toContain('it edits hook text (prdt-x8.sh: now a sentence)')
   }, T)
 
   // QA d-v117-t1670-qa1's shapes that read as behavior on 071cd207 — each must read as hook text
@@ -595,7 +643,7 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
   }, T)
 
   afterAll(() => {
-    for (let n = 1701; n <= 1711; n++) fs.rmSync(tpath(`T-${n}`), { force: true })
+    for (let n = 1701; n <= 1720; n++) fs.rmSync(tpath(`T-${n}`), { force: true })
   })
 })
 
