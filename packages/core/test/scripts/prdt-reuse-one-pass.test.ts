@@ -135,7 +135,9 @@ tids = ['T-901', 'T-902', 'T-903', 'T-904']
 r = c.effect_scopes(Path(${JSON.stringify(root)}), tids)
 print(json.dumps({'r': {t: [r[t][0], r[t][2]] for t in tids}, 'parses': len(calls), 'shows': len(shows)}))
 `
-    const cache = path.join(sb, 'home', '.prdt', 'run', 'effect-tags-v2.json')   // T-1670: rule 2 (hook text units)
+    // the rule number comes from the code, so a bump never leaves this test pinned to a stale literal
+    const rule = Number(/^_EFFECT_TAGS_RULE\s*=\s*(\d+)/m.exec(fs.readFileSync(path.join(__dirname, '..', '..', 'scripts', 'prdt_cmd', 'effect_check.py'), 'utf-8'))![1])
+    const cache = path.join(sb, 'home', '.prdt', 'run', `effect-tags-v${rule}.json`)
     const cold = py(harness, root)
     expect(cold.r['T-901'][0]).toEqual(['hook text'])
     expect(cold.r['T-902'][0]).toEqual(['hook text'])
@@ -143,14 +145,14 @@ print(json.dumps({'r': {t: [r[t][0], r[t][2]] for t in tids}, 'parses': len(call
     expect(cold.parses).toBeGreaterThan(0)
     expect(fs.existsSync(cache)).toBe(true)
     const doc = JSON.parse(fs.readFileSync(cache, 'utf-8'))
-    expect(doc.rule).toBe(2)
+    expect(doc.rule).toBe(rule)
     const warm = py(harness, root)
     expect(warm.r).toEqual(cold.r)
     expect(warm.parses).toBe(0)
     expect(warm.shows).toBeLessThanOrEqual(2)   // only the unparsable pair (T-904) reads its text for the line fallback
     fs.writeFileSync(cache, '{not json')                       // corrupt → recomputed, same verdicts
     expect(py(harness, root).r).toEqual(cold.r)
-    fs.writeFileSync(cache, JSON.stringify({ ...doc, rule: 0 })) // another parsing rule → ignored
+    fs.writeFileSync(cache, JSON.stringify({ ...doc, rule: rule - 1 })) // another parsing rule → ignored
     expect(py(harness, root).parses).toBeGreaterThan(0)
     fs.rmSync(cache)                                           // safe to delete
     expect(py(harness, root).r).toEqual(cold.r)
