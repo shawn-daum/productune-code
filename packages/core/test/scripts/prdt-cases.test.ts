@@ -1117,6 +1117,18 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     g(['checkout', '--', HABIT])
   }, T * 3)
 
+  test('qa8: --to-be HOME with --reduced-patch is a CasesError, not a KeyError; a bad --reduced-rev names its cause', () => {
+    const e = call('ERR(lambda: cases_arm_sources(Path(R), None, None, to_be="/x/home", reduced_patch=P))', { R: repo, P: patch })
+    expect(e.key).toBe('cases.error.patch_on_home')
+    const r = call('ERR(lambda: cases_arm_sources(Path(R), None, None, reduced_rev="no-such-rev"))', { R: repo })
+    expect(r.key).toBe('cases.error.no_rev')
+    expect(r.kw.rev).toBe('no-such-rev')
+    const cat = JSON.parse(fs.readFileSync(path.join(CORE, 'scripts', 'prdt-messages.json'), 'utf8'))
+    for (const lang of ['ko', 'en']) expect(cat[lang]['cases.error.patch_on_home'] && cat[lang]['cases.error.no_rev']).toBeTruthy()
+    // a home to-be with a reduced REV still works (only the patch needs a source)
+    expect(call('cases_arm_sources(Path(R), None, None, to_be="/x/home", reduced_rev=V)["reduced"]["kind"]', { R: repo, V: revB })).toBe('rev')
+  }, T * 2)
+
   test('to-be from A..B builds B\'s install into a scratch HOME; reduced = that source + a patch; nothing written outside it', () => {
     const out = call(`(lambda s: (lambda tb, rd: {"specs": [s["to-be"]["kind"], s["to-be"]["sha"], s["reduced"]["kind"]],
       "tb": [str(tb["home"]), open(str(tb["home"]) + "/discipline/po/habit.md").read().count("TO-BE MARK"),

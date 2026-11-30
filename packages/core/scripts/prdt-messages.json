@@ -425,7 +425,9 @@
     "cases.run.building": "{arm} 갈래 홈을 만드는 중: {src}",
     "cases.error.build_home": "prdt cases run: 갈래 홈을 만들 폴더 {path} 가 {real} 와 겹쳐 아무것도 설치하지 않았어요. 다른 --work 를 주세요",
     "cases.error.install": "prdt cases run: {arm} 갈래 홈 설치가 실패했어요 ({err}). 실행한 세션이 없어요. 그 판의 install.sh 를 고치거나 --{arm} <홈> 으로 만들어 둔 홈을 주세요",
-    "cases.error.patch": "prdt cases run: {patch} 를 적용하지 못했어요 ({err}). 실행한 세션이 없어요. to-be 판을 기준으로 패치를 다시 만드세요"
+    "cases.error.patch": "prdt cases run: {patch} 를 적용하지 못했어요 ({err}). 실행한 세션이 없어요. to-be 판을 기준으로 패치를 다시 만드세요",
+    "cases.error.no_rev": "prdt cases: revision {rev} 가 {repo} 에 없어요. --reduced-rev 나 범위 끝에 있는 revision 이름을 확인하세요",
+    "cases.error.patch_on_home": "prdt cases: --reduced-patch 는 to-be 소스에 패치를 얹는데 --to-be 는 만들어 둔 홈이에요. 홈에는 패치를 얹을 수 없으니 --reduced-rev 나 --reduced <홈> 을 주세요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -853,6 +855,8 @@
     "cases.run.building": "building the {arm} arm's home: {src}",
     "cases.error.build_home": "prdt cases run: the arm build dir {path} overlaps {real}, so nothing was installed; give another --work",
     "cases.error.install": "prdt cases run: installing the {arm} arm's home failed ({err}); no session ran; fix that revision's install.sh, or give a built home with --{arm} <home>",
-    "cases.error.patch": "prdt cases run: cannot apply {patch} ({err}); no session ran; make the patch again against the to-be source"
+    "cases.error.patch": "prdt cases run: cannot apply {patch} ({err}); no session ran; make the patch again against the to-be source",
+    "cases.error.no_rev": "prdt cases: revision {rev} is not in {repo}; check the name given to --reduced-rev or the end of the range",
+    "cases.error.patch_on_home": "prdt cases: --reduced-patch applies onto the to-be source, but --to-be is a built home; give --reduced-rev or --reduced <home> instead"
   }
 }

@@ -491,7 +491,10 @@ def cases_target_rev(rev, diff_file):
 
 
 def _cases_rev_spec(repo, rev):
-    sha = _cases_git(repo, ["rev-parse", "--verify", "--quiet", "--short", f"{rev}^{{commit}}"]).strip()
+    try:
+        sha = _cases_git(repo, ["rev-parse", "--verify", "--quiet", "--short", f"{rev}^{{commit}}"]).strip()
+    except CasesError:
+        raise CasesError("cases.error.no_rev", rev=str(rev), repo=str(repo))
     return {"kind": "rev", "rev": rev, "sha": sha, "repo": str(repo)}
 
 
@@ -511,6 +514,8 @@ def cases_arm_sources(repo, rev=None, diff_file=None, as_is=None, to_be=None, re
     elif reduced_rev:
         out["reduced"] = _cases_rev_spec(repo, reduced_rev)
     elif reduced_patch:
+        if to_be:
+            raise CasesError("cases.error.patch_on_home")
         if not Path(reduced_patch).is_file():
             raise CasesError("cases.error.no_file", path=str(reduced_patch))
         out["reduced"] = {"kind": "patch", "patch": str(Path(reduced_patch).resolve()), "on": out["to-be"],
