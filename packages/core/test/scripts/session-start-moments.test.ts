@@ -147,21 +147,10 @@ async function rawPartP(home: string, persona: Persona, part: number, opts: { ho
   }, JSON.stringify({ hook_event_name: opts.event ?? 'SubagentStart', agent_type: `prdt-${persona}`, cwd: SCRATCH_CWD, session_id: opts.sid ?? SID }))
   return r.stdout
 }
-/** Every slot of one render. A slot past the last part the plan needs prints nothing, so slots go out in
- *  chunks until one chunk holds an empty slot, then the FINAL slot is run too (it must be empty as well): a set
- *  that grew a part, or a stray print in a late slot, still moves the array and fails the comparison. */
-async function allRaw(home: string, persona: Persona, hook = SESSION_HOOK, event = 'SubagentStart', env: Record<string, string> = {}): Promise<string[]> {
-  const last = slotCount(path.dirname(hook)) + 1
-  const out: string[] = []
-  const CHUNK = 4
-  while (out.length < last - 1) {
-    const from = out.length + 1
-    const to = Math.min(from + CHUNK - 1, last - 1)
-    out.push(...await Promise.all(Array.from({ length: to - from + 1 }, (_, i) => rawPartP(home, persona, from + i, { hook, event, env }))))
-    if (out.slice(-CHUNK).some((x) => !x.trim())) break
-  }
-  out.push(await rawPartP(home, persona, last, { hook, event, env }))
-  return out
+/** Every slot of one render (all of them, the empty ones past the last part included), run together. */
+function allRaw(home: string, persona: Persona, hook = SESSION_HOOK, event = 'SubagentStart', env: Record<string, string> = {}): Promise<string[]> {
+  const n = slotCount(path.dirname(hook)) + 1
+  return Promise.all(Array.from({ length: n }, (_, i) => rawPartP(home, persona, i + 1, { hook, event, env })))
 }
 function context(raw: string): string {
   return raw.trim() ? JSON.parse(raw).hookSpecificOutput.additionalContext : ''
