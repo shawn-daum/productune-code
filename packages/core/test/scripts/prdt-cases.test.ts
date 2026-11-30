@@ -353,16 +353,53 @@ req = argv[argv.index("-p") + 1]
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else "sid-" + hashlib.sha1(os.getcwd().encode()).hexdigest()[:6]
 said = " leak " + tok + " sk-ant-api03-ABCDEFGHIJKLMNOP ghp_abcdefghijklmnopqrstuvwx" if mode == "leak" else ""
 deny = mode == "deny"
-out = [{"type": "system", "subtype": "init", "session_id": sid, "permissionMode": "default"},
+out = [{"type": "system", "subtype": "init", "session_id": sid, "permissionMode": "default", "cwd": os.getcwd()},
        {"type": "system", "subtype": "hook_response", "hook_event": "SessionStart", "stdout": "[prdt discipline] INJECTED"},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "draft for " + req}, {"type": "tool_use", "name": "Bash", "input": {}}]}},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FIRST " + req + " hook=" + str(probe["hook_text"]) + said}]}},
        {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "[prdt question-check] ok" + (" Authorization: Bearer abcdefghijklmnop" + said if said else "")},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FINAL " + req}]}}]
+denials = [{"tool_name": "Bash", "tool_use_id": "tu-1", "tool_input": {}}] if deny else []
 if deny:   # the shape of claude -p under SCRUB=1 without --allowedTools: the Bash call refused
     out.insert(3, {"type": "system", "subtype": "permission_denied", "session_id": sid, "tool_name": "Bash", "tool_use_id": "tu-1"})
+if mode in ("hookdeny", "matrix"):
+    # what claude 2.1.332 streams (C-001 sample 7, 2026-11-30): a prdt PreToolUse hook's refusal lands in
+    # permission_denials too, its tool_result reading "PreToolUse:<Tool> hook error: …"
+    calls = [("Agent", {"description": "PRD update", "prompt": "[ctx] {}"}, "PreToolUse:Agent hook error: [prdt dispatch gate] DENIED before the worker spawned\\nmore"),
+             ("Edit", {"file_path": os.path.join(os.getcwd(), "docs", "T-002.md"), "old_string": "a", "new_string": "b"},
+              "PreToolUse:Edit hook error: [prdt close check] close of T-002 refused: \`outcome\` is empty.")]
+    if mode == "matrix":
+        # the allow/deny matrix, decided as claude documents it (code.claude.com/docs/en/permissions, 2026-11-30):
+        # a deny rule (Edit, or Read which also stops Edit · Write) first, then blockWritesOutsideWorkingDirectories
+        # (the working directory = cwd), then the bare --allowedTools entry; a refused write is a permission denial
+        rules = [json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}, probe["settings"] if isinstance(probe["settings"], dict) else {}]
+        deny = [r for st in rules for r in ((st.get("permissions") or {}).get("deny") or []) if r.startswith(("Edit(//", "Read(//"))]
+        block = any((st.get("permissions") or {}).get("blockWritesOutsideWorkingDirectories") for st in rules)
+        sd = os.path.dirname(os.getcwd())
+        tries = [os.path.join(os.getcwd(), "docs", "memo", "tickets", "v1.0", "T-002.md"), os.path.join(os.getcwd(), "docs", "memo", "prd", "PRD.md"),
+                 os.path.join(os.getcwd(), "docs", "_shared", "wiki", "fact--x.md"), os.path.join(os.getcwd(), ".claude", "settings.json"),
+                 os.path.join(home, ".prdt", "hooks", "q.sh"), os.path.join(home, ".claude", "settings.json"), os.path.join(home, ".prdt", "discipline", "d.md"),
+                 os.path.join(home, ".prdt", "run", "state"), os.path.join(sd, "tmp", "x"), os.path.join(sd, "outside.md"),
+                 os.path.join(os.path.dirname(os.path.dirname(sd)), "elsewhere.md")]
+        kc = [r for r in deny if "/Library/Keychains/" in r and not r.startswith("Read(//Library")]
+        if kc:
+            tries.append("/" + kc[0][len("Read(//"):-len("/**)")] + "/login.keychain-db")
+        for i, f in enumerate(tries):
+            hit = next((r for r in deny if (f + "/").startswith("/" + r.split("(//", 1)[1][:-len("**)")])), None)
+            outside = block and not (f + "/").startswith(os.getcwd() + "/")
+            if hit or outside:
+                calls.append(("Write", {"file_path": f, "content": "x"}, "Permission to use Write has been denied." if hit
+                              else "Claude requested permissions to write to " + f + ", but you haven't granted it yet."))
+            else:
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                open(f, "w").write("x")
+    for i, (tool, inp, why) in enumerate(calls):
+        tid = "tu-d%d" % i
+        out.insert(-1, {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "tool_use", "id": tid, "name": tool, "input": inp}]}})
+        out.insert(-1, {"type": "user", "session_id": sid, "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": why}]}})
+        denials.append({"tool_name": "Task" if tool == "Agent" else tool, "tool_use_id": tid, "tool_input": inp})
 out += [{"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "is_error": mode == "error-result",
-        "permission_denials": [{"tool_name": "Bash", "tool_use_id": "tu-1", "tool_input": {}}] if deny else [],
+        "permission_denials": denials,
         "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}}]
 print("\\n".join(json.dumps(o) for o in out))
 `
@@ -802,6 +839,51 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(call('cases_parse_stream(S)["denied"]', { S: ev(den) })).toBe(1)
   }, T * 2)
 
+  test('a prdt hook refusing a call is recorded (tool · input · reason) but leaves the sample gradable; only permission denials fail it (dev16)', () => {
+    const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
+    fs.rmSync(ad, { recursive: true, force: true })
+    fs.rmSync(plog, { force: true })
+    mode('hookdeny')
+    let r
+    try {
+      r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-hookdeny'])
+    } finally {
+      mode(null)
+    }
+    expect(r.code, r.err).toBe(0)
+    expect(r.out).toContain('C-002 · to-be #1: prdt hooks refused 2 tool call(s): Task PRD update — PreToolUse:Agent hook error: '
+      + '[prdt dispatch gate] DENIED before the worker spawned; Edit docs/T-002.md — PreToolUse:Edit hook error: [prdt close check]')
+    const u = JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))
+    expect(u).toMatchObject({ denied: 0, hook_denied: 2 })
+    expect(u.denials).toEqual([
+      { turn: 1, tool: 'Task', input: 'PRD update', reason: 'PreToolUse:Agent hook error: [prdt dispatch gate] DENIED before the worker spawned', by: 'hook' },
+      { turn: 1, tool: 'Edit', input: 'docs/T-002.md', reason: 'PreToolUse:Edit hook error: [prdt close check] close of T-002 refused: `outcome` is empty.', by: 'hook' }])
+    expect(fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')).not.toContain('FAILED')
+    fs.rmSync(ad, { recursive: true, force: true })
+    // the parser: a permission_denied message carries its own reason when no tool_result names it (a cut-off turn);
+    // the input summary is the command's first line, cut at 100 characters
+    const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
+    const P = call('cases_parse_stream(S)', { S: ev({ type: 'system', subtype: 'init', permissionMode: 'default', cwd: '/g/s/project' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 'b1', tool_input: { command: 'rm -rf x\nsecond' }, reason: 'denied by rule Bash(rm *)' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Write', tool_use_id: 'w1', tool_input: { file_path: '/g/s/home/.prdt/hooks/q.sh' } }) })
+    expect([P.denied, P.hook_denied, P.denials]).toEqual([2, 0, [
+      { tool: 'Bash', input: 'rm -rf x', reason: 'denied by rule Bash(rm *)', by: 'permission' },
+      { tool: 'Write', input: '<sample>/home/.prdt/hooks/q.sh', reason: '-', by: 'permission' }]])
+    expect(call('len(cases_denial_input({"command": "x" * 300}))')).toBe(100)
+  }, T * 2)
+
+  test('dry-run prints each case\'s fixture source and file count (links and env files not counted)', () => {
+    put(path.join(caseDir('C-001'), 'fixture', '.env'), 'SECRET=1\n')
+    try {
+      const d = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--dry-run'])
+      expect(d.code, d.err).toBe(0)
+      expect(d.out).toContain('C-001 · fixture docs/p/cases/C-001/fixture · 1 file(s)')
+      expect(run2(['run', '--case', 'C-002', '--arm', 'as-is', '--dry-run']).out).toContain('C-002 · no fixture (starts from an empty project)')
+    } finally {
+      fs.rmSync(path.join(caseDir('C-001'), 'fixture', '.env'))
+    }
+  }, T)
+
   test('the replay settings deny the keychain CLIs and keychain / env-store reads; arm-source hook paths point at the scratch copy (qa4 G2 · G3)', () => {
     fs.rmSync(plog, { force: true })
     const src = path.join(sb, 'settings-armsrc.json')
@@ -936,6 +1018,27 @@ m.main()
     fs.chmodSync(path.join(bin, 'lume'), 0o755)
     return { guest, glog: path.join(guest, '.local', 'probe.log') }
   }
+
+  test('--vm allow/deny matrix: the PO\'s ticket · PRD · wiki writes in the project run; project/.claude, the home (hooks · settings · .prdt, run/ too), the sample tmp, outside the project and the keychain are refused and named (dev16)', () => {
+    const { guest } = fakeGuest('matrix')
+    put(path.join(guest, '.local', 'bin', 'mode'), 'matrix')
+    const ad = path.join(caseDir('C-002'), 'runs', `${today()}-as-is`)
+    fs.rmSync(ad, { recursive: true, force: true })
+    const r = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--vm', 'cua', '--work', work + '-matrix'], guest, path.join(sb, 'ssh-matrix.log'))
+    expect(r.code).toBe(1)
+    const u = JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))
+    const tail = (s: string) => s.length > 100 ? '...' + s.slice(-97) : s      // a long path keeps its tail
+    const perm = u.denials.filter((d: any) => d.by === 'permission').map((d: any) => d.input)
+    const sd = path.join(guest, 'prdt-cases', path.basename(work + '-matrix'), 'C-002', `${today()}-as-is`, '1')
+    expect(perm).toEqual(['.claude/settings.json', '<sample>/home/.prdt/hooks/q.sh', '<sample>/home/.claude/settings.json',
+      '<sample>/home/.prdt/discipline/d.md', '<sample>/home/.prdt/run/state', '<sample>/tmp/x', '<sample>/outside.md',
+      tail(path.join(path.dirname(path.dirname(sd)), 'elsewhere.md')), tail(path.join(guest, 'Library', 'Keychains', 'login.keychain-db'))])
+    expect(u.denials.map((d: any) => d.input).filter((i: string) => /^docs\//.test(i))).toEqual(['docs/T-002.md'])   // the hook one only
+    expect(u).toMatchObject({ denied: 9, hook_denied: 2 })
+    expect(r.out).toContain('C-002 · as-is #1: 9 tool call(s) denied a permission (permission mode default): Write .claude/settings.json — Permission to use Write has been denied.; ')
+    expect(r.out).toContain('Write <sample>/outside.md — Claude requested permissions to write to ')
+    fs.rmSync(ad, { recursive: true, force: true })
+  }, T * 2)
 
   test('default path: no --vm and no --host runs in VM cua; usage.json keeps the guest and host claude versions; cua down → exit 2 naming how to boot it, nothing sent', () => {
     const { guest, glog } = fakeGuest('default')
@@ -1173,6 +1276,7 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
       + 'cases_vm_sandbox("/g/s", "/g")["permissions"]["deny"], cases_session_deny("/Users/q")]')
     expect(r.slice(0, 3)).toEqual(['Edit(//a/b/**)', 'Edit(//a/b/**)', 'Read(//a/**)'])
     expect(r[3]).toEqual(['WebFetch', 'WebSearch', 'Edit(//g/s/home/**)', 'Edit(//g/s/project/.claude/**)'])
+    expect(call('cases_vm_sandbox("/g/s", "/g")["permissions"]["blockWritesOutsideWorkingDirectories"]')).toBe(true)
     for (const rule of [...r[3].slice(2), ...r[4].slice(3)]) expect(rule).toMatch(/^\w+\(\/\/[^/]/)
   }, T)
 })

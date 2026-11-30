@@ -374,8 +374,10 @@ def cases_changes_from(repo, rev, diff_file):
 # ("Declare allowedTools explicitly"), so `--permission-mode auto` alone left every Bash call denied. The child gets
 # `--allowedTools` = `--tools` = CASES_TOOLS. Docs read 2026-11-30: code.claude.com/docs/en/cli-reference
 # (--allowedTools, --tools) and /headless (a bare `Bash` allow is dropped only in a run that starts in auto mode;
-# denials land in the result's `permission_denials` and as `permission_denied` system messages). A denied call is
-# counted per sample into usage.json and flags the sample (not gradable).
+# denials land in the result's `permission_denials` and as `permission_denied` system messages). Each refused call is
+# listed per sample in usage.json `denials` (tool · input summary · reason · by). One a permission rule or mode
+# refused counts in `denied` and flags the sample (not gradable); one a prdt PreToolUse hook refused (claude lists
+# those in `permission_denials` too) counts in `hook_denied` only — a real session gets the same refusal.
 # Raw stream-json stays in the work dir (secret-masked); the docs side gets the transcript-derived replies (masked),
 # usage and the grading input: `docs/<product>/cases/<id>/runs/<YYYY-MM-DD>-<arm>/<sample>/`.
 
@@ -699,6 +701,23 @@ def cases_copy_tree(src, dst, top_skip=None):
     return links
 
 
+def cases_fixture_files(src):
+    """How many files `cases_copy_tree` copies from `src` into a sample's project (symlinks and env files left out)."""
+    n = 0
+    for d, dirs, files in os.walk(os.path.realpath(src), followlinks=False):
+        dirs[:] = [x for x in dirs if not (os.path.islink(os.path.join(d, x)) or _CASES_SKIP_ANY.match(x))]
+        n += sum(1 for x in files if not _CASES_SKIP_ANY.match(x) and not os.path.islink(os.path.join(d, x))
+                 and os.path.isfile(os.path.join(d, x)))
+    return n
+
+
+def _cases_rel(path, root):
+    try:
+        return str(Path(path).resolve().relative_to(Path(root).resolve()))
+    except ValueError:
+        return str(path)
+
+
 def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, session_home=None, deny_home=None):
     """Build one sample's scratch HOME at `home`; returns (hooks dropped from the settings source, symlinks skipped).
     `session_home` = the path the session will see it at (default `home`; in the VM, its copy in the guest) — the
@@ -838,14 +857,21 @@ def cases_vm_sandbox(sample_dir, guest_home):
     asked); Bash writes: the project (default), `home/.prdt/run`, `tmp` — not the rest of home (hook scripts, the
     settings file) nor `project/.claude`; Bash reads: not the guest home outside this sample dir.
     permissions: WebFetch · WebSearch denied (they run outside the sandbox); Edit (· Write) denied in home and
-    project/.claude — a hook or agent the session wrote there would run outside the sandbox."""
+    project/.claude — a hook or agent the session wrote there would run outside the sandbox;
+    blockWritesOutsideWorkingDirectories: Write · Edit · NotebookEdit refuse any path outside the project (the
+    session's one working directory) in every mode — `--allowedTools` lists them bare, which alone pre-approves them
+    anywhere (code.claude.com/docs/en/permissions §Allow a file tool outside the working directories · §Block
+    file-tool reads and writes outside the working directories, read 2026-11-30; needs claude 2.1.314+). Inside the
+    project nothing denies them: the PO's ticket · PRD · wiki writes run as in a real session (T-1517 dev16). Edit
+    into home/.prdt/run stays denied (the deny on home); hooks and Bash write there (the sandbox allows it)."""
     s = str(sample_dir).rstrip("/")
     home, proj = f"{s}/home", f"{s}/project"
     return {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                         "network": {"allowedDomains": [], "strictAllowlist": True},
                         "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
                                        "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]}},
-            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")]}}
+            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")],
+                            "blockWritesOutsideWorkingDirectories": True}}
 
 
 def cases_vm_turn_script(gwd, env, argv, pidfile):
@@ -999,9 +1025,15 @@ def cases_parse_stream(text):
     `permission_denials`, or the `permission_denied` system messages when they are more (a turn cut off before its
     result). Not summed: both report the same calls (claude 2.1.332, observed 2026-11-30). web_calls = WebFetch ·
     WebSearch calls (subagents' too); a deny rule on them is not a permission denial — claude answers "No such tool
-    available" (observed, same version)."""
+    available" (observed, same version).
+    denials = each refused call {tool, input, reason, by}: input = `cases_denial_input`, reason = the first line of
+    the call's tool_result (else the denial's own reason field), by = "hook" when a PreToolUse hook refused it (the
+    tool_result reads `PreToolUse:<Tool> hook error: …` — claude 2.1.332 lists these in `permission_denials` too,
+    observed in C-001 sample 7, 2026-11-30), else "permission". `denied` counts the "permission" ones only: a prdt hook
+    refusing a call is what a real session gets too; `hook_denied` counts the rest."""
     first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
-    mode, denied_sys, denied_res, web = None, 0, 0, 0
+    mode, web, cwd = None, 0, None
+    den_sys, den_res, uses, results = [], [], {}, {}
     u = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
     for ln in (text or "").splitlines():
         try:
@@ -1014,11 +1046,19 @@ def cases_parse_stream(text):
         t = j.get("type")
         if t == "system" and j.get("subtype") == "init":
             mode = mode or j.get("permissionMode")
+            cwd = cwd or j.get("cwd")
         elif t == "system" and j.get("subtype") == "permission_denied":
-            denied_sys += 1
+            den_sys.append(j)
         if t == "assistant":
             web += sum(1 for b in ((j.get("message") or {}).get("content") or [])
                        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in CASES_WEB_TOOLS)
+            for b in ((j.get("message") or {}).get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                    uses[b["id"]] = b
+        elif t == "user":
+            for b in ((j.get("message") or {}).get("content") or []) if isinstance(j.get("message"), dict) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") and b.get("is_error"):
+                    results[b["tool_use_id"]] = _cases_block_text(b.get("content"))
         if t == "assistant" and not j.get("parent_tool_use_id"):
             for b in ((j.get("message") or {}).get("content") or []):
                 if not isinstance(b, dict):
@@ -1036,7 +1076,7 @@ def cases_parse_stream(text):
                 hooks.append({"event": ev, "out": out})
         elif t == "result":
             result, is_error = True, is_error or bool(j.get("is_error"))
-            denied_res += len(j.get("permission_denials") or [])
+            den_res += [d for d in (j.get("permission_denials") or []) if isinstance(d, dict)]
             us = j.get("usage") or {}
             u["cost_usd"] += float(j.get("total_cost_usd") or 0)
             u["input"] += int(us.get("input_tokens") or 0)
@@ -1045,9 +1085,53 @@ def cases_parse_stream(text):
             u["cache_write"] += int(us.get("cache_creation_input_tokens") or 0)
             u["api_turns"] += int(j.get("num_turns") or 0)
             u["secs"] += round((j.get("duration_ms") or 0) / 1000)
+    denials = []
+    for d in den_res if len(den_res) >= len(den_sys) else den_sys:     # the same calls either way: never summed
+        tid = d.get("tool_use_id")
+        use = uses.get(tid) or {}
+        inp = d.get("tool_input") if isinstance(d.get("tool_input"), dict) and d.get("tool_input") else use.get("input")
+        why = results.get(tid) or next((d[k] for k in ("reason", "message", "decision_reason")
+                                        if isinstance(d.get(k), str) and d[k].strip()), "")
+        line = next((x.strip() for x in why.splitlines() if x.strip()), "")
+        by = "hook" if re.match(r"PreToolUse:\S* hook ", line) else "permission"
+        denials.append({"tool": d.get("tool_name") or use.get("name") or "?",
+                        "input": cases_denial_input(inp if isinstance(inp, dict) else {}, cwd),
+                        "reason": (line[:197] + "...") if len(line) > 200 else (line or "-"), "by": by})
     return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
-            "result": result, "is_error": is_error, "permission_mode": mode,
-            "denied": max(denied_sys, denied_res), "web_calls": web}
+            "result": result, "is_error": is_error, "permission_mode": mode, "denials": denials,
+            "denied": sum(1 for d in denials if d["by"] == "permission"),
+            "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "web_calls": web}
+
+
+def _cases_block_text(content):
+    """The text of a tool_result's content (a string, or a list of text blocks)."""
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict)) if isinstance(content, list) else ""
+
+
+def cases_denial_input(inp, cwd=None):
+    """A short summary of a refused call's input: its path (relative to the session's project dir; the sample dir
+    above it shown as `<sample>/`; a longer one keeps its tail), else the command's first line, else the agent
+    description / url / query / pattern (a longer one keeps its head); at most 100 characters. The caller masks it
+    (the transcript it comes from is masked already)."""
+    s = ""
+    for k in ("file_path", "notebook_path", "path"):
+        if isinstance(inp.get(k), str) and inp[k]:
+            s = inp[k]
+            if cwd:
+                c = str(cwd).rstrip("/")
+                if s == c or s.startswith(c + "/"):
+                    s = s[len(c):].lstrip("/") or "."
+                elif s.startswith(os.path.dirname(c) + "/"):
+                    s = "<sample>/" + s[len(os.path.dirname(c)) + 1:]
+            return ("..." + s[-97:]) if len(s) > 100 else s
+    else:
+        for k in ("command", "description", "url", "query", "pattern", "skill"):
+            if isinstance(inp.get(k), str) and inp[k].strip():
+                s = inp[k].strip().splitlines()[0]
+                break
+    return (s[:97] + "...") if len(s) > 100 else s
 
 
 def cases_turn_failure(rc, p):
@@ -1060,6 +1144,11 @@ def cases_turn_failure(rc, p):
     if p["is_error"]:
         return "error result"
     return None
+
+
+def _cases_denial_list(denials):
+    """`Tool input — reason; …` of refused calls, for one say() line."""
+    return "; ".join(f"{d['tool']} {d['input'] or '-'} — {d['reason']}" for d in denials)
 
 
 def _cases_reply_md(cid, arm, sample, k, p):
@@ -1175,7 +1264,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, failed, modes, denied, web = None, None, [], 0, 0
+        sid, failed, modes, denied, web, denials = None, None, [], 0, 0, []
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
             argv = [vm.claude if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
@@ -1207,6 +1296,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             sid = sid or p["session_id"]
             modes.append(p["permission_mode"])
             denied += p["denied"]
+            denials += [{"turn": k, **{x: mask(v) if isinstance(v, str) else v for x, v in d.items()}} for d in p["denials"]]
             web += p["web_calls"]
             for key in sess:
                 sess[key] += p["usage"][key]
@@ -1222,7 +1312,9 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version,
                 "sandbox": "no network for Bash; WebFetch · WebSearch denied", "web_blocked": web} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
-            **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
+            "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "denials": denials,
+            **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1, ensure_ascii=False),
+            encoding="utf-8")
         tot["sessions"] += 1
         for key in ("cost_usd", "input", "output", "cache_read", "cache_write"):
             tot[key] += sess[key]
@@ -1233,9 +1325,12 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             break
         if vm and web:
             say("cases.run.web_blocked", id=cid, arm=arm, i=sample, n=web)
+        hooked = [d for d in denials if d["by"] == "hook"]
+        if hooked:
+            say("cases.run.hook_denied", id=cid, arm=arm, i=sample, n=len(hooked), calls=_cases_denial_list(hooked))
         if denied:
             say("cases.run.denied", id=cid, arm=arm, i=sample, n=denied, mode=modes[0] if modes else "-",
-                err=str(wd))
+                err=str(wd), calls=_cases_denial_list([d for d in denials if d["by"] != "hook"]))
             tot["failed"] = 1
             break
         say("cases.run.session", id=cid, arm=arm, i=sample, turns=len(turns), cost="%.2f" % sess["cost_usd"],
@@ -1462,6 +1557,11 @@ def _cases_cmd_run(args, root, mt, say):
         return 0
     for r in runs:
         say("cases.run.item", id=r["id"], arm=r["arm"], n=r["n"], runner=r["runner"], home=descs[r["arm"]])
+        fx = cases_find(root, r["id"])[0].parent / r["id"] / "fixture"
+        if fx.is_dir():
+            say("cases.run.fixture", id=r["id"], path=_cases_rel(fx, root), n=cases_fixture_files(fx))
+        else:
+            say("cases.run.no_fixture", id=r["id"])
     n_sess = sum(r["n"] for r in sessions)
     lo, hi = CASES_SESSION_USD
     say("cases.plan.cost", sessions=n_sess, lo="%.2f" % (n_sess * lo), hi="%.2f" % (n_sess * hi),
