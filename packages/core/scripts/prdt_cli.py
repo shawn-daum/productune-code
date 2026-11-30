@@ -3057,9 +3057,12 @@ def main():
                                      "session isolated per arm (scratch HOME), replies + grading input under "
                                      "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
                                      "project .env.local or the machine store (prdt env set; T-1675), child env = an "
-                                     "allowlist + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1; isolation is HOME redirection only: "
-                                     "a session writing an absolute path into the real home is not stopped; a failed "
-                                     "sample exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "allowlist + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1, tools = --allowedTools of the PO tool list; "
+                                     "isolation is HOME redirection only: a session writing or reading an absolute path "
+                                     "into the real home (the login keychain included) is not stopped by it; the session's "
+                                     "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
+                                     "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
+                                     "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
                                      "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
     p.add_argument("action", choices=("plan", "run", "record"))

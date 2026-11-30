@@ -397,7 +397,8 @@
     "cases.error.k_unknown_id": "prdt cases record: --k {value} 의 사례가 기록할 사례 ({ids}) 에 없어요. 쓴 것이 없어요",
     "cases.error.failed_samples": "prdt cases record: {id} {arm} 의 실행 {samples} 가 실패했거나 끝나지 않아 채점하지 않았어요. 쓴 것이 없어요\n다음: {dir} 에서 그 실행 폴더를 지우고 다시 돌리세요",
     "cases.run.failed": "{id} · {arm} #{i} 턴 {turn} 실패 ({reason}). 실패한 표본으로 적었어요. 오류 출력: {err}",
-    "cases.run.stopped": "실패한 표본이 있어 실행을 멈췄어요. 이 실행 묶음은 prdt cases record 가 채점하지 않아요"
+    "cases.run.stopped": "실패한 표본이 있어 실행을 멈췄어요. 이 실행 묶음은 prdt cases record 가 채점하지 않아요",
+    "cases.run.denied": "{id} · {arm} #{i}: 도구 호출 {n}건이 권한으로 거절됐어요 (권한 모드 {mode}). 실제 세션과 다르게 돈 표본이라 채점하지 않아요. 기록: {err}"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -797,6 +798,7 @@
     "cases.error.k_unknown_id": "prdt cases record: --k {value} names a case not being recorded ({ids}); nothing written",
     "cases.error.failed_samples": "prdt cases record: {id} {arm} sample(s) {samples} failed or never finished, so the set is not graded; nothing written\nnext: delete those sample dirs under {dir} and run again",
     "cases.run.failed": "{id} · {arm} #{i} turn {turn} failed ({reason}); written as a failed sample; stderr: {err}",
-    "cases.run.stopped": "run stopped on a failed sample; prdt cases record will not grade this run set"
+    "cases.run.stopped": "run stopped on a failed sample; prdt cases record will not grade this run set",
+    "cases.run.denied": "{id} · {arm} #{i}: {n} tool call(s) denied a permission (permission mode {mode}); the sample did not run as a real session would and is not gradable; transcripts: {err}"
   }
 }

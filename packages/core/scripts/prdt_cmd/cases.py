@@ -363,13 +363,35 @@ def cases_changes_from(repo, rev, diff_file):
 # os.environ. Docs read 2026-11-30: code.claude.com/docs/en/authentication (precedence: the token ranks above the
 # keychain login; ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN rank above it, so they are kept out) and
 # code.claude.com/docs/en/env-vars.
-# Isolation limit: HOME redirection only. A session that writes to an ABSOLUTE path in the real home (or walks `..`
-# out of the work dir) is not stopped — the help says so; the work dir and runs/ hold no credential either way.
+# Isolation limit: HOME redirection only. A session that writes to or reads an ABSOLUTE path in the real home (or
+# walks `..` out of the work dir) is not stopped by it — the help says so; the work dir and runs/ hold no credential
+# either way. The login keychain is one such path (QA d-v117-t1517-qa4: `security find-generic-password` with the
+# absolute login.keychain-db path exits 0 from a scratch HOME), so the session's settings deny the keychain CLIs and
+# file-tool reads of the keychain dirs and the machine env store (`cases_session_deny`). Docs read 2026-11-30:
+# code.claude.com/docs/en/permissions (deny is checked first, in every mode, and on every subcommand of a compound
+# command; a Bash rule matches the command text only, so `sh -c '…'` is not stopped — "isn't a security boundary").
+# Permissions (QA qa4 G1): CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 makes claude force the permission mode to default
+# ("Declare allowedTools explicitly"), so `--permission-mode auto` alone left every Bash call denied. The child gets
+# `--allowedTools` = `--tools` = CASES_TOOLS. Docs read 2026-11-30: code.claude.com/docs/en/cli-reference
+# (--allowedTools, --tools) and /headless (a bare `Bash` allow is dropped only in a run that starts in auto mode;
+# denials land in the result's `permission_denials` and as `permission_denied` system messages). A denied call is
+# counted per sample into usage.json and flags the sample (not gradable).
 # Raw stream-json stays in the work dir (secret-masked); the docs side gets the transcript-derived replies (masked),
 # usage and the grading input: `docs/<product>/cases/<id>/runs/<YYYY-MM-DD>-<arm>/<sample>/`.
 
 CASES_ARMS = ("as-is", "to-be", "reduced")
-CASES_TOOLS = "Bash,Read,Write,Edit,Grep,Glob,Agent"
+# The tools a real prdt PO session may use. Source: the PO stub (`agents/prdt-po.md`) has no `tools:` line, so a real
+# session inherits every built-in tool (no MCP here: --strict-mcp-config); the list is the built-in tools that the
+# hook manifest's matchers guard (Agent · Bash · Edit · NotebookEdit · Read · WebFetch · WebSearch · Write) + the
+# ones the PO discipline names (Glob · Grep · Skill) + the PO's agent-follow-up tools (SendMessage · TaskStop).
+# Left out: AskUserQuestion (no persona calls it — contracts §Dispatch; nobody answers in -p), SubagentHandback
+# (subagent-only), MultiEdit (a legacy matcher, no longer a tool — code.claude.com/docs/en/tools-reference
+# 2026-11-30). The same list goes to --tools (what exists) and --allowedTools (what runs without a prompt).
+CASES_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,Agent,Skill,SendMessage,TaskStop,NotebookEdit,WebFetch,WebSearch"
+CASES_TOOLS_LEFT_OUT = ("AskUserQuestion", "SubagentHandback", "MultiEdit")
+# The keychain CLIs a session's Bash could reach the login keychain with (macOS `security`, by name and by its
+# absolute path; libsecret's `secret-tool`).
+CASES_KEYCHAIN_CMDS = ("security", "/usr/bin/security", "secret-tool")
 CASES_TURN_TIMEOUT_S = 1800
 _CASES_HOME_SKIP = re.compile(r"^(?:run|flip-backup.*|__pycache__|.*\.bak)$")        # top level of an arm home
 _CASES_SKIP_ANY = re.compile(r"^(?:env|\.env|\.env\.(?!example$).*)$")               # any depth, any copy
@@ -395,6 +417,7 @@ _CASES_SECRET_MASKS = [
     (re.compile(r"([Bb]earer|[Bb]asic)[ \t]+[A-Za-z0-9._~+/=-]+"), r"\1 ***"),
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "-----BEGIN ***-----"),
 ]
+_CASES_PATH_END = r"(?=[/\s'\";&|)]|$)"    # a path prefix ends here: `/x/home` matches in `/x/home/h`, not `/x/home-b`
 _CASES_PRDT_HOME_FORMS = ("~/.prdt", "$HOME/.prdt", "${HOME}/.prdt")
 CASES_K_RE = re.compile(r"^(?:(?P<id>[^:=\s]+):)?(?P<arm>as-is|to-be|reduced)=(?P<k>\d+)(?:/(?P<n>\d+))?$")
 CASES_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -447,9 +470,19 @@ def cases_arm_homes(as_is=None, to_be=None, reduced=None):
             "to-be": Path(to_be) if to_be else None, "reduced": Path(reduced) if reduced else None}
 
 
-def cases_session_settings(settings_src, real_home, scratch_home):
-    """({"hooks": …}, dropped count): the source's hook registrations, each command pointed at the scratch home.
-    Only commands naming a prdt home are kept; one still naming the real home after the rewrite is dropped."""
+def cases_session_deny(real_home):
+    """permissions.deny of a replay session: each keychain CLI (`Bash(<cmd> *)`, which also matches it bare) and
+    file-tool reads (a Read deny also stops Edit · Write there) of the keychain dirs and the real machine env store."""
+    real = str(real_home).rstrip("/")
+    return ([f"Bash({c} *)" for c in CASES_KEYCHAIN_CMDS]
+            + [f"Read(/{real}/Library/Keychains/**)", "Read(//Library/Keychains/**)", f"Read(/{real}/.prdt/env/**)"])
+
+
+def cases_session_settings(settings_src, real_home, scratch_home, arm_src=None):
+    """({"hooks": …, "permissions": {"deny": …}}, dropped count): the source's hook registrations, each command
+    pointed at the scratch home — the real home's `.prdt` and the arm source (as given and resolved) both map to
+    `<scratch>/.prdt` — plus `cases_session_deny`. Only commands naming a prdt home are kept; one still naming the
+    real home after the rewrite is dropped."""
     try:
         hooks = (json.loads(Path(settings_src).read_text(encoding="utf-8")) or {}).get("hooks")
     except (OSError, ValueError):
@@ -457,6 +490,9 @@ def cases_session_settings(settings_src, real_home, scratch_home):
     if not isinstance(hooks, dict):
         raise CasesError("cases.error.settings_src", path=str(settings_src))
     real, scratch = str(real_home), str(scratch_home)
+    to = scratch + "/.prdt"
+    froms = sorted({str(x).rstrip("/") for x in ([arm_src, os.path.realpath(arm_src)] if arm_src else [])}
+                   | {real + "/.prdt"}, key=len, reverse=True)
     out, dropped = {}, 0
     for ev, groups in hooks.items():
         keep_groups = []
@@ -467,7 +503,7 @@ def cases_session_settings(settings_src, real_home, scratch_home):
                 if not isinstance(cmd, str):
                     dropped += 1
                     continue
-                cmd = cmd.replace(real + "/.prdt", scratch + "/.prdt")
+                cmd = re.sub("|".join(re.escape(f) + _CASES_PATH_END for f in froms), lambda _m: to, cmd)
                 if ".prdt" not in cmd or real + "/" in cmd:
                     dropped += 1
                     continue
@@ -476,7 +512,7 @@ def cases_session_settings(settings_src, real_home, scratch_home):
                 keep_groups.append({**g, "hooks": keep})
         if keep_groups:
             out[ev] = keep_groups
-    return {"hooks": out}, dropped
+    return {"hooks": out, "permissions": {"deny": cases_session_deny(real_home)}}, dropped
 
 
 def cases_copy_tree(src, dst, top_skip=None):
@@ -512,14 +548,16 @@ def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home):
     """Build one sample's scratch HOME; returns (hooks dropped from the settings source, symlinks skipped)."""
     home = Path(home)
     links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
-    settings, dropped = cases_session_settings(settings_src, real_home, home)
+    settings, dropped = cases_session_settings(settings_src, real_home, home, arm_src)
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
     for stub in sorted(Path(agents_src).glob("prdt-*.md")) if Path(agents_src).is_dir() else []:
         if stub.is_symlink() or not stub.is_file():
             links += stub.is_symlink()
             continue
-        t = stub.read_text(encoding="utf-8").replace(str(real_home) + "/.prdt", str(home) + "/.prdt")
+        t = stub.read_text(encoding="utf-8")
+        for f in sorted({str(arm_src).rstrip("/"), os.path.realpath(arm_src), str(real_home) + "/.prdt"}, key=len, reverse=True):
+            t = re.sub(re.escape(f) + _CASES_PATH_END, lambda _m: str(home) + "/.prdt", t)
         (home / ".claude" / "agents" / stub.name).write_text(t, encoding="utf-8")
     return dropped, links
 
@@ -589,9 +627,13 @@ def cases_session_env(home, tmp, real_home, token):
 
 
 def cases_parse_stream(text):
-    """{first, final, hooks[], session_id, usage} of one turn's stream-json. first = the main agent's text after
-    its last tool call before the turn's first Stop hook ran (else the final text)."""
+    """{first, final, hooks[], session_id, usage, permission_mode, denied} of one turn's stream-json. first = the
+    main agent's text after its last tool call before the turn's first Stop hook ran (else the final text).
+    permission_mode = the init event's; denied = the tool calls refused a permission: the result's
+    `permission_denials`, or the `permission_denied` system messages when they are more (a turn cut off before its
+    result). Not summed: both report the same calls (claude 2.1.332, observed 2026-11-30)."""
     first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
+    mode, denied_sys, denied_res = None, 0, 0
     u = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
     for ln in (text or "").splitlines():
         try:
@@ -602,6 +644,10 @@ def cases_parse_stream(text):
             continue
         sid = sid or j.get("session_id")
         t = j.get("type")
+        if t == "system" and j.get("subtype") == "init":
+            mode = mode or j.get("permissionMode")
+        elif t == "system" and j.get("subtype") == "permission_denied":
+            denied_sys += 1
         if t == "assistant" and not j.get("parent_tool_use_id"):
             for b in ((j.get("message") or {}).get("content") or []):
                 if not isinstance(b, dict):
@@ -619,6 +665,7 @@ def cases_parse_stream(text):
                 hooks.append({"event": ev, "out": out})
         elif t == "result":
             result, is_error = True, is_error or bool(j.get("is_error"))
+            denied_res += len(j.get("permission_denials") or [])
             us = j.get("usage") or {}
             u["cost_usd"] += float(j.get("total_cost_usd") or 0)
             u["input"] += int(us.get("input_tokens") or 0)
@@ -628,7 +675,8 @@ def cases_parse_stream(text):
             u["api_turns"] += int(j.get("num_turns") or 0)
             u["secs"] += round((j.get("duration_ms") or 0) / 1000)
     return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
-            "result": result, "is_error": is_error}
+            "result": result, "is_error": is_error, "permission_mode": mode,
+            "denied": max(denied_sys, denied_res)}
 
 
 def cases_turn_failure(rc, p):
@@ -662,11 +710,14 @@ def _cases_sample_dirs(arm_dir):
 
 
 def _cases_sample_failed(d):
-    """Why a sample dir is not gradable, or None: no usage.json (cut off), or usage.json says `failed`."""
+    """Why a sample dir is not gradable, or None: no usage.json (cut off), usage.json says `failed`, or a tool call
+    was denied (`denied` > 0: the session did not run as a real one would)."""
     u = read_json(Path(d) / "usage.json") if (Path(d) / "usage.json").is_file() else None
     if not isinstance(u, dict):
         return "incomplete"
-    return u.get("failed") or None
+    if u.get("failed"):
+        return u["failed"]
+    return f"denied {u['denied']} tool call(s)" if isinstance(u.get("denied"), int) and u["denied"] > 0 else None
 
 
 def _cases_samples(arm_dir):
@@ -744,11 +795,12 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, failed = None, None
+        sid, failed, modes, denied = None, None, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
             argv = [claude, "-p", req] + (["--resume", sid] if sid else []) + [
                 "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
+                "--allowedTools", CASES_TOOLS,
                 "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "auto",
                 "--output-format", "stream-json", "--verbose", "--include-hook-events"]
             try:
@@ -765,6 +817,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             (wd / f"t{k}.err").write_text(mask(err.decode("utf-8", errors="replace")), encoding="utf-8")
             p = cases_parse_stream(text)
             sid = sid or p["session_id"]
+            modes.append(p["permission_mode"])
+            denied += p["denied"]
             for key in sess:
                 sess[key] += p["usage"][key]
             (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
@@ -776,6 +830,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
+            "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
         tot["sessions"] += 1
         for key in ("cost_usd", "input", "output", "cache_read", "cache_write"):
@@ -783,6 +838,11 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         if failed:
             say("cases.run.failed", id=cid, arm=arm, i=sample, turn=failed["turn"], reason=failed["reason"],
                 err=str(wd / f"t{failed['turn']}.err"))
+            tot["failed"] = 1
+            break
+        if denied:
+            say("cases.run.denied", id=cid, arm=arm, i=sample, n=denied, mode=modes[0] if modes else "-",
+                err=str(wd))
             tot["failed"] = 1
             break
         say("cases.run.session", id=cid, arm=arm, i=sample, turns=len(turns), cost="%.2f" % sess["cost_usd"],

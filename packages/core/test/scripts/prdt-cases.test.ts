@@ -341,13 +341,17 @@ if mode == "empty":
 req = argv[argv.index("-p") + 1]
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else "sid-" + hashlib.sha1(os.getcwd().encode()).hexdigest()[:6]
 said = " leak " + tok + " sk-ant-api03-ABCDEFGHIJKLMNOP ghp_abcdefghijklmnopqrstuvwx" if mode == "leak" else ""
-out = [{"type": "system", "subtype": "init", "session_id": sid},
+deny = mode == "deny"
+out = [{"type": "system", "subtype": "init", "session_id": sid, "permissionMode": "default"},
        {"type": "system", "subtype": "hook_response", "hook_event": "SessionStart", "stdout": "[prdt discipline] INJECTED"},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "draft for " + req}, {"type": "tool_use", "name": "Bash", "input": {}}]}},
        {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FIRST " + req + " hook=" + str(probe["hook_text"]) + said}]}},
        {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "[prdt question-check] ok" + (" Authorization: Bearer abcdefghijklmnop" + said if said else "")},
-       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FINAL " + req}]}},
-       {"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "is_error": mode == "error-result",
+       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FINAL " + req}]}}]
+if deny:   # the shape of claude -p under SCRUB=1 without --allowedTools: the Bash call refused
+    out.insert(3, {"type": "system", "subtype": "permission_denied", "session_id": sid, "tool_name": "Bash", "tool_use_id": "tu-1"})
+out += [{"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "is_error": mode == "error-result",
+        "permission_denials": [{"tool_name": "Bash", "tool_use_id": "tu-1", "tool_input": {}}] if deny else [],
         "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}}]
 print("\\n".join(json.dumps(o) for o in out))
 `
@@ -480,8 +484,9 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       expect(p.path.split(':')).not.toContain(path.join(real, '.prdt', 'bin'))
       expect(p.hook_text).toBe('A')
       // hooks: the prdt ones pointed at the scratch home, every other command dropped; no other settings key carried
-      expect(p.settings).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: `bash ${p.home}/.prdt/hooks/q.sh` },
-        { type: 'command', command: 'bash ~/.prdt/hooks/q.sh --tilde' }] }] } })
+      expect(p.settings.hooks).toEqual({ Stop: [{ hooks: [{ type: 'command', command: `bash ${p.home}/.prdt/hooks/q.sh` },
+        { type: 'command', command: 'bash ~/.prdt/hooks/q.sh --tilde' }] }] })
+      expect(Object.keys(p.settings).sort()).toEqual(['hooks', 'permissions'])
     }
     expect(ps[1].argv).toContain('--resume')                     // turn 2 resumes turn 1's session
     expect(ps[0].argv).not.toContain('--resume')
@@ -508,6 +513,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       hooks_dropped: 2, links_skipped: 2, arm_home: '~/.prdt', transcripts: `C-001/${today()}-as-is/1` })
     expect(usage).not.toContain(sb)                                  // no absolute scratch path (qa3 F6)
     expect(JSON.parse(usage).failed).toBeUndefined()
+    expect(JSON.parse(usage)).toMatchObject({ permission_mode: 'default', denied: 0 })
     // the child env: an allowlist + the token by key + the scrub flag, never the runner's whole env
     for (const p of ps) {
       expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF'))).toEqual([])
@@ -612,7 +618,9 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     fs.rmSync(path.join(real, 'ESCAPED-absolute'))
     expect(snapshot(real)).toEqual(before)
     const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
-    expect(help.stdout.replace(/\s+/g, ' ')).toContain('isolation is HOME redirection only: a session writing an absolute path into the real home is not stopped')
+    const h = help.stdout.replace(/\s+/g, ' ')
+    expect(h).toContain('isolation is HOME redirection only: a session writing or reading an absolute path into the real home (the login keychain included) is not stopped by it')
+    expect(h).toContain('deny the keychain CLIs (security, secret-tool)')
   }, T * 2)
 
   test('login token: project .env.local first, else the machine store; never an ambient value; absent → exit 2 before any spend', () => {
@@ -719,4 +727,74 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(o.err).not.toContain('Traceback')
     expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
   }, T)
+  test('tools: the child gets --allowedTools = --tools = the PO tool list, covering every built-in tool the hook manifest guards (qa4 G1)', () => {
+    fs.rmSync(plog, { force: true })
+    expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-tools']).code).toBe(0)
+    const argv: string[] = probes()[0].argv
+    const allowed = argv[argv.indexOf('--allowedTools') + 1]
+    expect(allowed).toBe(argv[argv.indexOf('--tools') + 1])
+    const list = allowed.split(',')
+    for (const t of ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Agent', 'Skill']) expect(list).toContain(t)
+    // derived, not hand-picked: every tool-name matcher in the hook manifest is in the list or named as left out
+    const left: string[] = call('list(CASES_TOOLS_LEFT_OUT)')
+    const names = new Set<string>()
+    const walk = (x: any): void => {
+      if (Array.isArray(x)) x.forEach(walk)
+      else if (x && typeof x === 'object') for (const [k, v] of Object.entries(x)) {
+        if (k === 'matcher' && typeof v === 'string') for (const n of v.split(/[|()^]/)) if (/^[A-Z][A-Za-z]+$/.test(n)) names.add(n)
+        walk(v)
+      }
+    }
+    walk(JSON.parse(fs.readFileSync(MANIFEST, 'utf-8')))
+    expect(names.size).toBeGreaterThan(5)
+    for (const n of names) expect(list.includes(n) || left.includes(n), n).toBe(true)
+  }, T * 2)
+
+  test('a sample with a denied tool call is flagged: usage.json counts it with the init permission mode, run exits 1, record refuses (qa4 G1)', () => {
+    const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
+    fs.rmSync(ad, { recursive: true, force: true })
+    fs.rmSync(plog, { force: true })
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    mode('deny')
+    let r
+    try {
+      r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', work + '-deny'])
+    } finally {
+      mode(null)
+    }
+    expect(r.code, r.err).toBe(1)
+    expect(r.out).toContain('C-002 · to-be #1: 1 tool call(s) denied a permission (permission mode default)')
+    expect(probes()).toHaveLength(1)                                 // stops: the cause is shared, no further spend
+    expect(JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))).toMatchObject({ permission_mode: 'default', denied: 1 })
+    expect(fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')).toContain('FAILED (denied 1 tool call(s))')
+    const rec = run2(['record', 'C-002', '--k', 'to-be=0/1', '--commit', 'abcdef7'])
+    expect(rec.code).toBe(2)
+    expect(rec.err).toContain('failed or never finished')
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
+    fs.rmSync(ad, { recursive: true, force: true })
+    // the parser: the result's denials and the permission_denied messages report the same calls, never summed;
+    // a turn cut off before its result still counts its messages
+    const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
+    const den = { type: 'system', subtype: 'permission_denied', tool_name: 'Bash' }
+    const S = ev({ type: 'system', subtype: 'init', permissionMode: 'default' }, den, den,
+      { type: 'result', permission_denials: [{ tool_name: 'Bash' }, { tool_name: 'Bash' }] })
+    expect(call('[cases_parse_stream(S)[k] for k in ("permission_mode", "denied")]', { S })).toEqual(['default', 2])
+    expect(call('cases_parse_stream(S)["denied"]', { S: ev(den) })).toBe(1)
+  }, T * 2)
+
+  test('the replay settings deny the keychain CLIs and keychain / env-store reads; arm-source hook paths point at the scratch copy (qa4 G2 · G3)', () => {
+    fs.rmSync(plog, { force: true })
+    const src = path.join(sb, 'settings-armsrc.json')
+    put(src, JSON.stringify({ hooks: { Stop: [{ hooks: [
+      { type: 'command', command: `bash ${homeB}/hooks/q.sh` },
+      { type: 'command', command: `bash ${homeB}-old/hooks/q.sh` },          // a sibling path, not the arm: dropped
+      { type: 'command', command: `bash ${real}/.prdt/hooks/q.sh` }] }] } }))
+    expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--settings-src', src, '--work', work + '-g3']).code).toBe(0)
+    const p = probes()[0]
+    expect(p.settings.hooks.Stop[0].hooks.map((h: any) => h.command)).toEqual([`bash ${p.home}/.prdt/hooks/q.sh`, `bash ${p.home}/.prdt/hooks/q.sh`])
+    const deny: string[] = p.settings.permissions.deny
+    expect(deny).toEqual(expect.arrayContaining(['Bash(security *)', 'Bash(/usr/bin/security *)', 'Bash(secret-tool *)',
+      `Read(/${real}/Library/Keychains/**)`, 'Read(//Library/Keychains/**)', `Read(/${real}/.prdt/env/**)`]))
+    expect(p.settings.permissions.allow).toBeUndefined()
+  }, T * 2)
 })
