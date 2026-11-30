@@ -73,6 +73,17 @@ function ticket(p: string, id: string) {
   write(p, `---\nid: ${id}\nslug: fx-${id.toLowerCase()}\ntype: impl\nstatus: open\nassignee: developer\ncreated: 2026-10-12\n---\n\n## problem\n\nx\n`)
 }
 
+// T-1677: the bare `prdt init` runs ONCE per file; every bare project is a clone of it.
+let bareTpl: string | null = null
+function cloneBare(root: string): void {
+  if (bareTpl === null) {
+    bareTpl = path.join(tmp, 'bare-tpl')
+    fs.mkdirSync(path.join(bareTpl, 'docs', 'prd'), { recursive: true })
+    expect(prdt(bareTpl, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
+  }
+  cloneTree(bareTpl, root)
+}
+
 /** A committed unmigrated project (As-Is docs, one product `proj`). */
 let legacyTpl: string | null = null
 function legacy(): string {
@@ -417,7 +428,7 @@ m.cmd_layout(argparse.Namespace(action="migrate", apply=True, json=False))`)
     const chk = prdt(root, ['layout', 'check'])
     expect(chk.code).toBe(2)
     expect(chk.out).toBe(`✗ ${PARTIAL_LINE(17)}\n\n${PARTIAL_NEXT}\n`)
-    expect(prdt(root, ['doctor']).out).toContain(`✗ ${PARTIAL_LINE(17)}\n`)
+    expect(doctorOf(root, LAYOUT_CHECK)).toContain(`✗ ${PARTIAL_LINE(17)}\n`)
     const again = prdt(root, ['layout', 'migrate', '--apply'])
     expect(again.code).toBe(1)
     expect(again.out).toBe(`옮기지 않았어요: ${PARTIAL_LINE(17)}.\n\n${PARTIAL_NEXT}\n`)
@@ -903,16 +914,9 @@ describe('T-1105 in-progress marker — kill windows (bare `prdt init` and seede
   const PARTIAL_HEAD = /^✗ docs 폴더 일부만 새 구조예요\. 문서 \d+개가 아직 예전 구조예요/
 
   /** A project exactly as a bare `prdt init` leaves it: empty untracked docs/artifacts · prd · tickets, tracked wiki. */
-  // T-1677: the bare `prdt init` runs ONCE per file; every bare() is a clone of it.
-  let bareTpl: string | null = null
   function bare(): string {
     const root = path.join(tmp, `b${++seq}`)
-    if (bareTpl === null) {
-      bareTpl = path.join(tmp, 'bare-tpl')
-      fs.mkdirSync(path.join(bareTpl, 'docs', 'prd'), { recursive: true })
-      expect(prdt(bareTpl, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
-    }
-    cloneTree(bareTpl, root)
+    cloneBare(root)
     expect(git(root, ['status', '--short', '--', 'docs'])).toBe('')
     return root
   }
@@ -1375,8 +1379,7 @@ describe('T-1215 layout edge fixes', () => {
 
   test('C4: --apply creates docs/_shared even when nothing moves into it', () => {
     const root = path.join(tmp, 'c4')
-    fs.mkdirSync(path.join(root, 'docs', 'prd'), { recursive: true })
-    expect(prdt(root, ['init', '--json', '--slug', 'proj', '--yes']).code).toBe(0)
+    cloneBare(root)
     write(path.join(root, 'docs/prd/PRD.md'), '# PRD\n\n## v0.1\n')
     ticket(path.join(root, 'docs/tickets/v0.1/T-001.md'), 'T-001')
     for (const e of fs.readdirSync(path.join(root, 'docs'))) {
