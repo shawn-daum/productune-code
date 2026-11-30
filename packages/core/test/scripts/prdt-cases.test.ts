@@ -47,11 +47,17 @@ loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
 spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
 ns = dict(vars(m)); ns.update(json.loads(sys.argv[3]))
+def PROBE(t):
+    try:
+        m.cases_parse_ledger(t); return None
+    except m.CasesError as e:
+        return {"key": e.key, "kw": e.kw}
+ns["PROBE"] = PROBE
 print(json.dumps(eval(sys.argv[2], ns), default=sorted, ensure_ascii=False))
 `
 /** One expression over the CLI body, in-process; `vars` become names in its namespace. Its JSON-able value. */
-function call(expr: string, vars: Record<string, unknown> = {}): any {
-  const r = spawnSync('python3', ['-c', LOADER, CLI, expr, JSON.stringify(vars)], { encoding: 'utf-8',
+function call(expr: string, vars: Record<string, unknown> = {}, env: Record<string, string> = {}): any {
+  const r = spawnSync('python3', ['-c', LOADER, CLI, expr, JSON.stringify(vars)], { encoding: 'utf-8', env: { ...process.env, ...env },
     timeout: subprocessTimeout('cli') * 2 })
   if (r.status !== 0) throw new Error(`${expr}: ${r.stderr}`)
   return JSON.parse(r.stdout)
@@ -131,6 +137,54 @@ describe.skipIf(!PY)('T-1517 case ledger · run list', () => {
   }, T)
 })
 
+describe.skipIf(!PY)('T-1517 ledger and roster guards (QA qa1 F1-F6)', () => {
+  const HEAD = LEDGER.split('\n').slice(0, 4).join('\n')   // title · blank · header · separator
+  const ROW1 = LEDGER.split('\n')[4]
+  const probe = (text: string): { key: string; kw: Record<string, unknown> } | null => call(
+    'PROBE(L)', { L: text })
+
+  test('a ledger row with a wrong cell count (an unescaped pipe) is refused with its line and id', () => {
+    const bad = HEAD + '\n' + ROW1.replace('「asks again a decision」', '「a | b」') + '\n'
+    expect(probe(bad)).toMatchObject({ key: 'cases.error.row_cells', kw: { line: 5, id: 'C-001', got: 8, want: 7 } })
+    expect(probe(HEAD + '\n' + ROW1 + '\n')).toBeNull()
+    expect(probe(HEAD + '\n| C-009 | `a/b` 「x」 | `Stop` |\n')).toMatchObject({ key: 'cases.error.row_cells', kw: { id: 'C-009', got: 3 } })
+  }, T)
+
+  test('a duplicate id, an empty id, a quote over 60 chars and a row below a blank line are each refused', () => {
+    expect(probe(HEAD + '\n' + ROW1 + '\n' + ROW1 + '\n')).toMatchObject({ key: 'cases.error.row_dup_id', kw: { line: 6, id: 'C-001' } })
+    expect(probe(HEAD + '\n' + ROW1.replace('C-001', '') + '\n')).toMatchObject({ key: 'cases.error.row_empty_id', kw: { line: 5 } })
+    const long = HEAD + '\n' + ROW1.replace('asks again a decision', 'x'.repeat(61)) + '\n'
+    expect(probe(long)).toMatchObject({ key: 'cases.error.row_long_quote', kw: { id: 'C-001', n: 61 } })
+    expect(probe(HEAD + '\n' + ROW1 + '\n\n' + ROW1.replace('C-001', 'C-002') + '\n'))
+      .toMatchObject({ key: 'cases.error.row_orphan', kw: { line: 7, id: 'C-002' } })
+  }, T)
+
+  test('a non-dict hook group in settings.json is skipped, no traceback', () => {
+    const h = fs.realpathSync(tmpDir('cases-1517-home-'))
+    put(path.join(h, '.claude', 'settings.json'), JSON.stringify({ hooks: { PostToolUse: [5, null, { matcher: 'Bash', hooks: [{ command: 'bash ~/x/prdt-a.sh' }] }, { hooks: 7 }] } }))
+    const regs = call('(cases_hook_registrations.__globals__.__setitem__("__file__", "/nonexistent/prdt_cli.py"), '
+      + 'cases_hook_registrations("/nonexistent-repo"))[1]', {}, { HOME: h })
+    expect(regs).toEqual([{ event: 'PostToolUse', matcher: 'Bash', hooks: ['prdt-a.sh'] }])
+  }, T)
+
+  test('an empty hook roster with a hook file in the diff warns, naming the sources looked at', () => {
+    const w = call('cases_roster_warning([], {"packages/core/scripts/hooks/x.sh": []}, "/r", load_messages())', {}, { PRDT_LANG: 'en' })
+    expect(w).toContain('hook roster is empty')
+    expect(w).toContain('/r/packages/core/scripts/hook-manifest.json')
+    expect(w).toContain('settings.json')
+    expect(call('cases_roster_warning([], {"docs/a.md": []}, "/r", load_messages())')).toBeNull()
+    expect(call('cases_roster_warning([{"event": "Stop"}], {"a/hooks/x.sh": []}, "/r", load_messages())')).toBeNull()
+  }, T)
+
+  test('a quote on more than one line of its file is reported as an ambiguous guard', () => {
+    const p = plan(diff('packages/core/scripts/hooks/q.sh', ['# decisions asked at once'], ['# decisions asked at once (v2)']),
+      { 'packages/core/scripts/hooks/q.sh': '# decisions asked at once\n# again decisions asked at once\n' })
+    expect(p.ambiguous).toEqual([{ id: 'C-002', path: 'scripts/hooks/q.sh', quote: 'decisions asked at once', file: 'packages/core/scripts/hooks/q.sh', lines: 2 }])
+    expect(plan(diff('packages/core/scripts/hooks/q.sh', ['# a'], ['# decisions asked at once']),
+      { 'packages/core/scripts/hooks/q.sh': '# decisions asked at once\n' }).ambiguous).toEqual([])
+  }, T)
+})
+
 // ── CLI: argv wiring, exit code, output shape ──
 
 let root: string, code: string, home: string, base: string
@@ -196,5 +250,19 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
     const r = cli(['plan', `${a}..${b}`, '--repo', code])
     expect(r.code, r.err).toBe(0)
     expect(r.out.trim()).toBe('no cases to run')
+  }, T)
+
+  test('a malformed ledger exits 2 naming the row and prints no run list', () => {
+    const led = path.join(root, 'docs', 'p', 'cases', 'ledger.md')
+    const good = fs.readFileSync(led, 'utf-8')
+    put(led, good.replace('「asks again a decision」', '「a | b」'))
+    try {
+      const r = cli(['plan', '--diff-file', '-', '--repo', code])
+      expect(r.code).toBe(2)
+      expect(r.err).toContain('C-001')
+      expect(r.out).toBe('')
+    } finally {
+      put(led, good)
+    }
   }, T)
 })

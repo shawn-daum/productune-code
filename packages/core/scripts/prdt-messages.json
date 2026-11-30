@@ -354,7 +354,14 @@
     "cases.plan.stale": "인용이 없어진 사례: {id} `{path}` 「{quote}」 가 새 {file} 에 없어요. 장부의 guards 를 고치세요",
     "cases.plan.cost": "세션 {sessions}회 · ${lo} ~ ${hi} · 약 {minutes}분 (세션당 ${rlo} ~ ${rhi}, 동시 3개, 설계 §실측 단가)",
     "cases.plan.script_runs": "제품 스크립트 실행 {n}회 (비용 계산에서 뺌)",
-    "cases.plan.impact_no_last": "그중 `last` 가 비어 옛 문구도 1회 돌릴 사례: {ids}"
+    "cases.plan.impact_no_last": "그중 `last` 가 비어 옛 문구도 1회 돌릴 사례: {ids}",
+    "cases.error.row_cells": "prdt cases: 장부 {line}행 ({id}) 의 칸이 {got}개예요 ({want}개여야 해요). 칸 안의 `|` 는 `\\|` 로 쓰세요",
+    "cases.error.row_empty_id": "prdt cases: 장부 {line}행의 id 가 비었어요",
+    "cases.error.row_dup_id": "prdt cases: 장부 {line}행의 id {id} 가 앞 행과 겹쳐요",
+    "cases.error.row_long_quote": "prdt cases: 장부 {line}행 ({id}) 의 인용이 {n}자예요 (60자 이하여야 해요)",
+    "cases.error.row_orphan": "prdt cases: 장부 {line}행 ({id}) 이 표와 빈 줄로 떨어져 있어요. 표에 붙이세요",
+    "cases.warn.no_hook_roster": "경고: 훅 목록이 비어 있어요 (본 곳: {sources}). 훅 파일이 바뀌었는데 어느 시점에 닿는지 몰라, 영향 사례가 빠졌을 수 있어요",
+    "cases.plan.ambiguous": "인용이 여러 줄에 있는 사례: {id} `{path}` 「{quote}」 가 {file} 에 {n}줄 있어요. 더 긴 인용으로 고치세요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -711,6 +718,13 @@
     "cases.plan.stale": "stale guard: {id} `{path}` 「{quote}」 is not in the new {file}; fix the ledger's guards",
     "cases.plan.cost": "sessions {sessions} · ${lo} ~ ${hi} · about {minutes} min (${rlo} ~ ${rhi} per session, 3 concurrent, design §실측 rates)",
     "cases.plan.script_runs": "product-script runs {n} (not priced)",
-    "cases.plan.impact_no_last": "of those, no `last` recorded, so as-is once too: {ids}"
+    "cases.plan.impact_no_last": "of those, no `last` recorded, so as-is once too: {ids}",
+    "cases.error.row_cells": "prdt cases: ledger line {line} ({id}) has {got} cells, want {want}; write a `|` inside a cell as `\\|`",
+    "cases.error.row_empty_id": "prdt cases: ledger line {line} has an empty id",
+    "cases.error.row_dup_id": "prdt cases: ledger line {line}: id {id} repeats an earlier row",
+    "cases.error.row_long_quote": "prdt cases: ledger line {line} ({id}) has a {n}-char quote (60 max)",
+    "cases.error.row_orphan": "prdt cases: ledger line {line} ({id}) sits below a blank line, apart from the table; attach it",
+    "cases.warn.no_hook_roster": "warning: the hook roster is empty (looked at: {sources}); a hook file changed but its arrival moments are unknown, so impact cases may be missing",
+    "cases.plan.ambiguous": "ambiguous guard: {id} `{path}` 「{quote}」 is on {n} lines of {file}; use a longer quote"
   }
 }

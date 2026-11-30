@@ -71,16 +71,33 @@ def _cases_split_row(line):
 
 
 def cases_parse_ledger(text):
-    """[row dict] of the ledger table (the first table whose header starts `| id |`)."""
+    """[row dict] of the ledger table (the first table whose header starts `| id |`). A malformed row is refused
+    (CasesError naming the row): a wrong cell count (an unescaped `|` shifts every later column), an empty or
+    duplicate id, a guard quote over 60 chars, or a `|` row left below a blank line (it would be dropped)."""
     lines = (text or "").splitlines()
     start = next((i for i, ln in enumerate(lines)
                   if ln.lstrip().startswith("|") and _cases_split_row(ln)[:1] == ["id"]), None)
-    rows = []
-    for ln in lines[start + 2:] if start is not None else []:
+    rows, seen, end = [], set(), (start + 2 if start is not None else 0)
+    for i, ln in enumerate(lines[end:], end + 1):
         if not ln.lstrip().startswith("|"):
             break
-        cells = _cases_split_row(ln) + [""] * len(CASES_COLS)
+        cells = _cases_split_row(ln)
+        cid = cells[0] if cells else ""
+        if len(cells) != len(CASES_COLS):
+            raise CasesError("cases.error.row_cells", line=i, id=cid or "(empty)", got=len(cells), want=len(CASES_COLS))
+        if not cid:
+            raise CasesError("cases.error.row_empty_id", line=i)
+        if cid in seen:
+            raise CasesError("cases.error.row_dup_id", line=i, id=cid)
+        seen.add(cid)
+        long_q = next((q for q in re.findall(r"「([^」]*)」", cells[1]) if len(q) > 60), None)
+        if long_q is not None:
+            raise CasesError("cases.error.row_long_quote", line=i, id=cid, n=len(long_q))
         rows.append(dict(zip(CASES_COLS, cells)))
+        end = i
+    orphan = next(((j, l) for j, l in enumerate(lines[end:], end + 1) if l.strip()), None) if start is not None else None
+    if orphan and orphan[1].lstrip().startswith("|"):
+        raise CasesError("cases.error.row_orphan", line=orphan[0], id=(_cases_split_row(orphan[1]) or [""])[0] or "(empty)")
     return rows
 
 
@@ -136,10 +153,25 @@ def cases_hook_registrations(repo):
     regs = []
     for ev, groups in (hooks.items() if isinstance(hooks, dict) else []):
         for g in groups if isinstance(groups, list) else []:
-            names = [m.group(1) for h in (g.get("hooks") or []) if isinstance(h, dict)
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                continue
+            names = [m.group(1) for h in g["hooks"] if isinstance(h, dict)
                      for m in [re.search(r"([\w.-]+\.sh)\b", str(h.get("command", "")))] if m]
             regs.append({"event": ev, "matcher": g.get("matcher"), "hooks": names})
     return regs
+
+
+def cases_hook_sources(repo):
+    """The places `cases_hook_registrations` looks, for a warning when they yield nothing."""
+    return [str(Path(repo) / "packages" / "core" / "scripts" / "hook-manifest.json"),
+            str(Path(__file__).resolve().parent / "hook-manifest.json"), str(Path.home() / ".claude" / "settings.json")]
+
+
+def cases_roster_warning(regs, changes, repo, mt):
+    """A warning line when the roster is empty yet a hook file is in the diff (else None)."""
+    if regs or not any(_CASES_HOOK_RE.search(p) for p in changes):
+        return None
+    return msg(mt, "cases.warn.no_hook_roster", sources=", ".join(cases_hook_sources(repo)))
 
 
 def cases_path_moments(path, hook_moments):
@@ -217,7 +249,7 @@ def cases_plan(rows, changes, read_new, hook_moments):
     hook roster, plus the moments of every case guarding that file) → once on the new text, the old text's verdict
     taken from `last` (none → once on the old text too). stale: a guard on a changed file whose quote is not in the
     new text (`read_new(path)` → text, None = file gone)."""
-    changed, arrive, stale = [], set(), []
+    changed, arrive, stale, ambiguous = [], set(), [], []
     for path, lines in changes.items():
         arrive |= cases_path_moments(path, hook_moments)
         new_text = None
@@ -234,6 +266,10 @@ def cases_plan(rows, changes, read_new, hook_moments):
                       for g, q in gs if new_text is None or q not in new_text]
             if new_text is None:
                 new_text = ""          # read once per file; gone stays gone
+            for g, q in gs:
+                n = sum(1 for ln in new_text.splitlines() if q in ln)
+                if n > 1:              # the quote cannot tell which line a case guards: deleting one stays unnoticed
+                    ambiguous.append({"id": r["id"], "path": g, "quote": q, "file": path, "lines": n})
     impact = [r["id"] for r in rows
               if r["id"] not in changed and _cases_moments_meet(cases_parse_moments(r.get("moment")), arrive)]
     by = {r["id"]: r for r in rows}
@@ -249,7 +285,7 @@ def cases_plan(rows, changes, read_new, hook_moments):
     runs += [{"id": cid, "arm": "reduced", "n": CASES_N_REDUCED, "runner": runner(cid)} for cid in changed]
     no_last = [cid for cid in impact if not cases_parse_last(by[cid].get("last"))]
     return {"changed": changed, "impact": impact, "impact_no_last": no_last, "reduced": list(changed), "runs": runs,
-            "stale": stale}
+            "stale": stale, "ambiguous": ambiguous}
 
 
 def cases_plan_view(plan):
@@ -326,7 +362,9 @@ def cmd_cases(args):
             raise CasesError("cases.error.no_ledger", path=str(product_docs_dir(root, line_product(root)) / "cases" / CASES_LEDGER_NAME))
         repo = cases_repo(root, args.repo)
         changes, read_new = cases_changes_from(repo, args.rev, args.diff_file)
-        hooks = cases_hook_moments(cases_hook_registrations(repo))
+        regs = cases_hook_registrations(repo)
+        hooks = cases_hook_moments(regs)
+        warnings = [w for w in [cases_roster_warning(regs, changes, repo, mt)] if w]
         views = []
         for led in ledgers:
             v = cases_plan_view(cases_plan(cases_parse_ledger(led.read_text(encoding="utf-8")), changes, read_new, hooks))
@@ -336,10 +374,12 @@ def cmd_cases(args):
         sys.exit(2)
     stale = any(v["stale"] for v in views)
     if args.json:
-        print(json.dumps({"repo": str(repo), "rev": args.rev, "ledgers": views}, ensure_ascii=False, indent=1))
+        print(json.dumps({"repo": str(repo), "rev": args.rev, "warnings": warnings, "ledgers": views}, ensure_ascii=False, indent=1))
         sys.exit(1 if stale else 0)
-    hit = [v for v in views if v["runs"] or v["stale"]]
-    if not hit:
+    hit = [v for v in views if v["runs"] or v["stale"] or v["ambiguous"]]
+    for w in warnings:
+        print(w)
+    if not hit and not warnings:
         say("cases.plan.none")
     for v in hit:
         if len(views) > 1:
@@ -350,6 +390,8 @@ def cmd_cases(args):
                 say(key, ids=", ".join(ids))
         for s in v["stale"]:
             say("cases.plan.stale", id=s["id"], path=s["path"], quote=s["quote"], file=s["file"])
+        for a in v["ambiguous"]:
+            say("cases.plan.ambiguous", id=a["id"], path=a["path"], quote=a["quote"], file=a["file"], n=a["lines"])
         if v["sessions"]:
             say("cases.plan.cost", sessions=v["sessions"], lo="%.2f" % v["cost"]["usd_lo"], hi="%.2f" % v["cost"]["usd_hi"],
                 minutes=v["cost"]["minutes"], rlo="%.2f" % CASES_SESSION_USD[0], rhi="%.2f" % CASES_SESSION_USD[1])
