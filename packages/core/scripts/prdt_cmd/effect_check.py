@@ -54,9 +54,8 @@ _EFFECT_ACTS = {
     "E4": "re-run to n ≥ 3, or write the not-shown line with the user's reply",
     "E5": "put the result to the user and append their reply",
     "E6": "ask the user and append their reply",
-    # T-1517 E7 · E8 (here and in effect_finding_text): placeholder wording, designer `inject-edit` owns it
-    "E7": "run the impact cases on the new text (`prdt cases run <ticket commits>`), record them (`prdt cases "
-          "record`) and copy its `- impact:` line into `evidence`, else write the not-shown line with the user's reply",
+    "E7": "copy the worker's `- impact:` line into `evidence`, else dispatch the impact run (`prdt cases run`, then "
+          "`prdt cases record`, which prints the line), else ask the user and write the not-shown line with their reply",
     "E8": "re-run each flipped case to n ≥ 3 per arm, put the result to the user and append their reply",
 }
 _EFFECT_GIT_TIMEOUT_S = 5
@@ -1121,17 +1120,17 @@ def effect_finding_text(f, res):
     if c == "E5":
         return f"replay `{case}` shows no effect (before {f['kb']}, after {f['ka']}) and has no `· user 「<reply>」`"
     if c == "E7":
-        return (f"the case ledger has impact cases for its commits and `evidence` has no `- impact: <case ids> · "
-                f"flipped n/m` line naming {', '.join(f['missing'])} (or `- effect not shown: <reason> · user 「<reply>」`)")
+        return (f"its commits reach case-ledger impact case(s) {', '.join(f['missing'])} and `evidence` has no "
+                "`- impact: <case ids> · flipped n/m` line naming them (or `- effect not shown: <reason> · user 「<reply>」`)")
     if c == "E8":
         if f["n"] > f["m"]:
-            return f"impact line has flipped {f['n']} > {f['m']} cases run"
+            return f"impact line counts {f['n']} flipped of {f['m']} run; copy the line `prdt cases record` printed"
         return f"impact line flipped {f['n']}/{f['m']} and has no `· user 「<reply>」`"
     return "`effect not shown` has no `· user 「<reply>」`"
 
 
 def effect_deny_text(tid, res, worker=False):
-    """The close refusal (E2 · E4 · E5 · E6), or None."""
+    """The close refusal (E2 · E4 · E5 · E6 · E7 · E8), or None."""
     refs = [f for f in res["findings"] if f["code"] in EFFECT_REFUSING]
     if not refs:
         return None
