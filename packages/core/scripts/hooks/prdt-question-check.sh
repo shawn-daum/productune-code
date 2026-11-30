@@ -1675,7 +1675,7 @@ SLOT_REASON = (
 # read for letters: whether it answers them is the PO's call. Once per user message (`prompt_id`,
 # kept in run/question-check/answers/<session>.json); a ticket no longer open is not named.
 ANSWER_REASON = (
-    "[prdt answer] your last reply left open: %s. If this message answers one, quote the user "
+    "[prdt answer] your last reply left open: %s. If this message answers any, quote the user "
     "verbatim: decision → `outcome` + close; else `### 확인` in its `## options`."
 )
 SLOT_Q_END_RE = re.compile(r"(?:[?？]|(?:까요|인가요|나요|죠))[\s.!*_()\[\]（）」』\"'~]*\Z")

@@ -2406,7 +2406,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`; a user message
   const ASK = 'A 와 B 중 어느 쪽으로 할까요? (T-1597)'
   const REPLY = ['정리했어요.', '', ...TABLE, ASK].join('\n')
   // PostToolUse: the open-asks line (T-1598 = B)
-  const openLine = (ids: string) => `${ANSWER} your last reply left open: ${ids}. If this message answers one, quote the user verbatim: decision \u2192 \`outcome\` + close; else \`### 확인\` in its \`## options\`.`
+  const openLine = (ids: string) => `${ANSWER} your last reply left open: ${ids}. If this message answers any, quote the user verbatim: decision \u2192 \`outcome\` + close; else \`### 확인\` in its \`## options\`.`
   const turnTranscript = (root: string, prevReply: string, userText: string) => {
     const p = path.join(root, 'answer.jsonl')
     const ts = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
