@@ -238,6 +238,23 @@ describe.skipIf(!PYTHON3)('options CLI on a work ticket opens or links a decisio
     expect(fs.readdirSync(dir())).toEqual(['T-001.md'])
   })
 
+  test('T-1653 QA extra: an open decision only in deps is a dependency, not this ticket\'s ask → a new decision is opened', () => {
+    writeTicket('T-009', { type: 'decision', assignee: 'user' })
+    writeTicket('T-001', {})
+    fs.writeFileSync(path.join(dir(), 'T-001.md'), read('T-001').replace('created: 2026-11-10', 'deps: [T-009]\ncreated: 2026-11-10'))
+    expect(run(['tickets', 'options', 'T-001']).status).toBe(0)
+    expect(fs.readdirSync(dir()).sort()).toEqual(['T-001.md', 'T-009.md', 'T-010.md'])
+    expect(read('T-001')).toMatch(/^deps: \[T-009, T-010\]$/m)
+  })
+
+  test('T-1653 QA extra: tickets new --decision without --options refuses, exit 1, nothing written', () => {
+    writeTicket('T-001', { type: 'decision', assignee: 'user' })
+    const r = run(['tickets', 'new', '--type', 'impl', '--slug', 'refused', '--version', 'v0.1', '--decision', 'T-001'])
+    expect(r.status).toBe(1)
+    expect(r.err).toContain('--decision')
+    expect(fs.readdirSync(dir())).toEqual(['T-001.md'])
+  })
+
   test('tickets options <decision id> with no options section still gets the table frame, once', () => {
     writeTicket('T-001', { type: 'decision', assignee: 'user' })
     expect(run(['tickets', 'options', 'T-001']).status).toBe(0)

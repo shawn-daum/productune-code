@@ -303,6 +303,8 @@ def cmd_tickets_new(args, root):
     # T-1653 (QA qa1 D): a `--decision` that is not an open decision ticket is refused before
     # anything is written — the work ticket included.
     dec_arg = getattr(args, "decision", None)
+    if dec_arg and not getattr(args, "options", False):
+        sys.exit(msg(mt, "tickets.new.error.decision_needs_options"))
     if getattr(args, "options", False) and ttype != "decision" and dec_arg and not _open_decision(root, dec_arg):
         sys.exit(msg(mt, "tickets.options.not_decision", id=dec_arg))
     # T-1276: `title` is optional free text in the project's user_lang — any
@@ -692,10 +694,18 @@ def _open_decision(root, dec_id):
 
 
 def _linked_open_decision(root, path):
-    """T-1653: the first id in the work ticket's `deps` that is an open decision ticket, else None."""
-    deps = parse_frontmatter(path)[0].get("deps") or []
-    deps = [deps] if isinstance(deps, str) else list(deps)
-    return next((d for d in deps if isinstance(d, str) and _open_decision(root, d)), None)
+    """T-1653: the first open decision ticket named in the work ticket's own `## options` section
+    (`- <id>` line), else None — a decision that is only in `deps` is a dependency, not this ask."""
+    body = split_ticket_header_body(path.read_text(encoding="utf-8"))[1]
+    spans = [(m.start(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    at = next((pos for pos, k in spans if k == "options"), None)
+    if at is None:
+        return None
+    end = next((pos for pos, _k in spans if pos > at), len(body))
+    for m in re.finditer(r"^\s*-\s+(T-\d+)\b", body[at:end], re.M):
+        if _open_decision(root, m.group(1)):
+            return m.group(1)
+    return None
 
 
 def _link_decision(root, mt, tid, path, version, dec_id=None, feature=None):
