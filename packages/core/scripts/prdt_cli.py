@@ -2495,7 +2495,7 @@ _cli_part("deploy_target")  # T-1585: deploy target (T-1562) · deploy config (T
 
 
 _cli_part("effect_check")  # T-1585: effect check (T-1440) → prdt_cmd/effect_check.py
-_cli_part("cases")  # T-1517: case ledger · run list a wording diff yields → prdt_cmd/cases.py
+_cli_part("cases")  # T-1517: case ledger · run list · runner · record → prdt_cmd/cases.py
 
 
 _cli_part("viewer")  # T-1585: viewer (T-746) · state writes (T-842) → prdt_cmd/viewer.py
@@ -3049,15 +3049,35 @@ def main():
     p.add_argument("action", choices=("check", "set", "unset", "ls", "run", "use"))
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="ARG")
     p.set_defaults(fn=cmd_env)
-    p = sub.add_parser("cases", help="case ledger (T-1517, read-only): plan [REV | A..B] [--diff-file F|-] [--repo DIR] "
-                                     "[--json] — from a wording diff, the cases to run: changed-line (3 per arm) · impact "
-                                     "(1 on the new text) · reduced arm (3), the cost line and the evidence-line skeleton; "
-                                     "exit 1 when a guard's quote is gone from the new text")
-    p.add_argument("action", choices=("plan",))
-    p.add_argument("rev", nargs="?", default=None, metavar="REV")
+    p = sub.add_parser("cases", help="case ledger (T-1517): plan [REV | A..B] [--diff-file F|-] [--repo DIR] [--json] — "
+                                     "the cases a wording diff runs: changed-line (3 per arm) · impact (1 on the new text) · "
+                                     "reduced arm (3), the cost line, the evidence skeleton; exit 1 on a stale guard · "
+                                     "run [REV | A..B | --case ID] [--arm as-is|to-be|reduced] [--n N] [--as-is HOME] "
+                                     "[--to-be HOME] [--reduced HOME] [--dry-run] [--work DIR] — replay each run in a "
+                                     "session isolated per arm (scratch HOME), replies + grading input under "
+                                     "cases/<id>/runs/<date>-<arm>/ · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+    p.add_argument("action", choices=("plan", "run", "record"))
+    p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
     p.add_argument("--repo", default=None, metavar="DIR")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--case", default=None, metavar="ID")
+    p.add_argument("--arm", default=None, choices=("as-is", "to-be", "reduced"))
+    p.add_argument("--n", type=int, default=None)
+    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME", help="as-is prdt home (default ~/.prdt, copied)")
+    p.add_argument("--to-be", dest="to_be", default=None, metavar="HOME")
+    p.add_argument("--reduced", default=None, metavar="HOME")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p.add_argument("--work", default=None, metavar="DIR", help="scratch dir for HOMEs, projects, raw transcripts")
+    p.add_argument("--settings-src", dest="settings_src", default=None, metavar="FILE")
+    p.add_argument("--agents-src", dest="agents_src", default=None, metavar="DIR")
+    p.add_argument("--model", default="opus")
+    p.add_argument("--agent", default="prdt-po")
+    p.add_argument("--max-turns", dest="max_turns", type=int, default=30)
+    p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
+    p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")
+    p.add_argument("--commit", default=None, metavar="SHA")
     p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "

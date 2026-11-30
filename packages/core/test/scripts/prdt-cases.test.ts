@@ -10,6 +10,7 @@
  */
 
 import { execFileSync, spawnSync } from 'child_process'
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { beforeAll, describe, expect, test } from 'vitest'
@@ -53,6 +54,12 @@ def PROBE(t):
     except m.CasesError as e:
         return {"key": e.key, "kw": e.kw}
 ns["PROBE"] = PROBE
+def W(led):
+    try:
+        m._cases_write_last(led, {"C-001": "before 0/1 · after 0/1 · 2026-11-30 · abcdef1"}); return None
+    except m.CasesError as e:
+        return {"key": e.key, "kw": e.kw}
+ns["W"] = W
 print(json.dumps(eval(sys.argv[2], ns), default=sorted, ensure_ascii=False))
 `
 /** One expression over the CLI body, in-process; `vars` become names in its namespace. Its JSON-able value. */
@@ -263,6 +270,226 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
       expect(r.out).toBe('')
     } finally {
       put(led, good)
+    }
+  }, T)
+})
+
+// ── slice 2: `prdt cases run` (isolated replay per arm) · `prdt cases record` (the only writer of `last`) ──
+
+const FAKE_CLAUDE = `#!/usr/bin/env python3
+import json, os, sys, hashlib
+home = os.environ["HOME"]
+argv = sys.argv[1:]
+probe = {"home": home, "prdt_home": os.environ.get("PRDT_HOME"), "cwd": os.getcwd(), "argv": argv,
+         "path": os.environ.get("PATH", ""), "tmpdir": os.environ.get("TMPDIR")}
+try:
+    probe["settings"] = json.load(open(os.path.join(home, ".claude", "settings.json")))
+except Exception as e:
+    probe["settings"] = str(e)
+hook = os.path.join(os.environ.get("PRDT_HOME", ""), "hooks", "q.sh")
+probe["hook_text"] = open(hook).read().strip() if os.path.exists(hook) else None
+# what a real session does: write its transcript and run state under HOME
+os.makedirs(os.path.join(home, ".claude", "projects"), exist_ok=True)
+open(os.path.join(home, ".claude", "projects", "t.jsonl"), "a").write("x\\n")
+os.makedirs(os.path.join(home, ".prdt", "run"), exist_ok=True)
+open(os.path.join(home, ".prdt", "run", "state"), "a").write("x\\n")
+log = os.environ.get("FAKE_CLAUDE_LOG")
+if log:
+    open(log, "a").write(json.dumps(probe) + "\\n")
+req = argv[argv.index("-p") + 1]
+sid = argv[argv.index("--resume") + 1] if "--resume" in argv else "sid-" + hashlib.sha1(os.getcwd().encode()).hexdigest()[:6]
+out = [{"type": "system", "subtype": "init", "session_id": sid},
+       {"type": "system", "subtype": "hook_response", "hook_event": "SessionStart", "stdout": "[prdt discipline] INJECTED"},
+       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "draft for " + req}, {"type": "tool_use", "name": "Bash", "input": {}}]}},
+       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FIRST " + req + " hook=" + str(probe["hook_text"])}]}},
+       {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "stdout": "[prdt question-check] ok"},
+       {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": "FINAL " + req}]}},
+       {"type": "result", "session_id": sid, "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000,
+        "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}}]
+print("\\n".join(json.dumps(o) for o in out))
+`
+
+describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
+  let sb: string, proj: string, real: string, bin: string, work: string, homeB: string, plog: string, led: string
+  const GRADING = '# grading\nright: cites T-001\n'
+  const sha8 = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8)
+  const RUN_LEDGER = () => [
+    '# Case ledger', '',
+    '| id | guards | moment | request | grading | runner | last |',
+    '|---|---|---|---|---|---|---|',
+    `| C-001 | \`scripts/hooks/q.sh\` 「asks again」 | \`Stop\` | r1 | rule one · ${sha8(GRADING)} · human | session |  |`,
+    `| C-002 | \`scripts/hooks/q.sh\` 「at once」 | \`Stop\` | r2 | rule two · ${sha8(GRADING)} · human | session | before 3/3 · after 0/3 · 2026-11-26 · b7171ad5 |`,
+    `| C-003 | \`prompts/p.txt\` 「Hangul」 | \`UserPromptSubmit\` | r3 | rule three · ${sha8(GRADING)} · script:grade.py | session |  |`,
+    '', 'trailing note', ''].join('\n')
+
+  /** path → sha256 · mtime of every file under `dir` (symlinks by target), for an untouched-tree check. */
+  function snapshot(dir: string): Record<string, string> {
+    const out: Record<string, string> = {}
+    const walk = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name)
+        if (e.isDirectory()) walk(p)
+        else {
+          const st = fs.lstatSync(p)
+          out[path.relative(dir, p)] = (e.isSymbolicLink() ? fs.readlinkSync(p) : sha8(fs.readFileSync(p, 'utf-8'))) + '@' + st.mtimeMs
+        }
+      }
+    }
+    walk(dir)
+    return out
+  }
+  function run2(args: string[], extra: Record<string, string> = {}): { out: string; err: string; code: number } {
+    const r = spawnSync('python3', [CLI, 'cases', ...args], { cwd: proj, encoding: 'utf-8', input: '',
+      env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${process.env.PATH}`,
+        PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1', FAKE_CLAUDE_LOG: plog, ...extra },
+      timeout: subprocessTimeout('cli') * 4 })
+    return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
+  }
+  const probes = (): any[] => fs.existsSync(plog) ? fs.readFileSync(plog, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
+  const today = () => new Date().toLocaleDateString('sv-SE')   // YYYY-MM-DD, local (the CLI's datetime.now())
+  const caseDir = (id: string) => path.join(proj, 'docs', 'p', 'cases', id)
+
+  beforeAll(() => {
+    sb = fs.realpathSync(tmpDir('cases-1517-run-'))
+    proj = path.join(sb, 'proj'); real = path.join(sb, 'real-home'); bin = path.join(sb, 'bin'); work = path.join(sb, 'work')
+    homeB = path.join(sb, 'home-b'); plog = path.join(sb, 'probe.log')
+    for (const d of [path.join(proj, 'docs', '_shared'), path.join(proj, 'docs', 'p', 'prd'), path.join(real, 'Library', 'Keychains'), bin])
+      fs.mkdirSync(d, { recursive: true })
+    put(path.join(proj, '.prdt', 'po-state.json'), '{}\n')
+    put(path.join(proj, '.prdt', 'config.json'), '{"slug":"p"}\n')
+    led = path.join(proj, 'docs', 'p', 'cases', 'ledger.md')
+    put(led, RUN_LEDGER())
+    for (const id of ['C-001', 'C-002', 'C-003']) {
+      put(path.join(caseDir(id), 'grading.md'), GRADING)
+      put(path.join(caseDir(id), 'request.txt'), id === 'C-001' ? 'first turn\nsecond turn\n' : 'only turn\n')
+    }
+    put(path.join(caseDir('C-001'), 'fixture', 'docs', 'T-001.md'), 'decision\n')
+    put(path.join(caseDir('C-003'), 'grade.py'), 'import sys, pathlib\nt = "".join(p.read_text() for p in pathlib.Path(sys.argv[1]).glob("t*-reply.md"))\nsys.exit(1 if "hook=A" in t else 0)\n')
+    // the real home: installed prdt (as-is wording "A"), a secret env file, run state, settings, agent stub
+    put(path.join(real, '.prdt', 'hooks', 'q.sh'), 'A\n')
+    put(path.join(real, '.prdt', 'bin', 'prdt'), '#!/bin/sh\n')
+    put(path.join(real, '.prdt', 'env', '.env'), 'X=1\n')
+    put(path.join(real, '.prdt', 'run', 'state'), 's\n')
+    put(path.join(real, '.claude', 'settings.json'), JSON.stringify({ model: 'opus', hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: `bash ${real}/.prdt/hooks/q.sh` }, { type: 'command', command: 'bash ~/.prdt/hooks/q.sh --tilde' },
+        { type: 'command', command: 'bash ~/.claude/plugins/other/hook.sh' }] }],
+      PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: `${real}/elsewhere/x.sh` }] }] } }))
+    put(path.join(real, '.claude', 'agents', 'prdt-po.md'), `read ${real}/.prdt/discipline/po/habit.md\n`)
+    put(path.join(homeB, 'hooks', 'q.sh'), 'B\n')
+    put(path.join(bin, 'claude'), FAKE_CLAUDE)
+    fs.chmodSync(path.join(bin, 'claude'), 0o755)
+  }, T)
+
+  test('run: each sample gets a scratch HOME; the real ~/.prdt and ~/.claude are untouched; replies land under runs/<date>-<arm>/', () => {
+    const before = snapshot(real)
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    const r = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--n', '2', '--work', work])
+    expect(r.code, r.err).toBe(0)
+    expect(snapshot(real)).toEqual(before)                       // nothing under the real home changed
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)        // run never writes the ledger
+    const ps = probes()
+    expect(ps).toHaveLength(4)                                   // 2 samples × 2 turns
+    for (const p of ps) {
+      expect(p.home.startsWith(work + path.sep)).toBe(true)
+      expect(p.prdt_home).toBe(path.join(p.home, '.prdt'))
+      expect(p.cwd).toBe(path.join(path.dirname(p.home), 'project'))
+      expect(p.tmpdir.startsWith(work + path.sep)).toBe(true)
+      expect(p.path.split(':')).not.toContain(path.join(real, '.prdt', 'bin'))
+      expect(p.hook_text).toBe('A')
+      // hooks: the prdt ones pointed at the scratch home, every other command dropped; no other settings key carried
+      expect(p.settings).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: `bash ${p.home}/.prdt/hooks/q.sh` },
+        { type: 'command', command: 'bash ~/.prdt/hooks/q.sh --tilde' }] }] } })
+    }
+    expect(ps[1].argv).toContain('--resume')                     // turn 2 resumes turn 1's session
+    expect(ps[0].argv).not.toContain('--resume')
+    expect(ps[1].argv[ps[1].argv.indexOf('--resume') + 1]).toMatch(/^sid-[0-9a-f]{6}$/)
+    expect(new Set(ps.map((p) => p.home)).size).toBe(2)          // one HOME per sample
+    const h = ps[0].home
+    expect(fs.existsSync(path.join(h, '.prdt', 'env'))).toBe(false)   // secrets and run state are not copied
+    expect(fs.readFileSync(path.join(h, '.claude', 'agents', 'prdt-po.md'), 'utf-8')).toBe(`read ${h}/.prdt/discipline/po/habit.md\n`)
+    expect(fs.readlinkSync(path.join(h, 'Library', 'Keychains'))).toBe(path.join(real, 'Library', 'Keychains'))
+    expect(fs.existsSync(path.join(path.dirname(h), 'project', 'docs', 'T-001.md'))).toBe(true)
+    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const reply = fs.readFileSync(path.join(ad, '1', 't1-reply.md'), 'utf-8')
+    expect(reply).toContain('## first reply (before the first Stop hook)\n\nFIRST first turn hook=A')
+    expect(reply).toContain('## final reply\n\nFINAL first turn')
+    expect(reply).toContain('[prdt question-check] ok')
+    expect(reply).not.toContain('INJECTED')                      // session-start injection is not a reply-side hook line
+    expect(fs.existsSync(path.join(ad, '2', 't2-reply.md'))).toBe(true)
+    expect(JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))).toMatchObject({ case: 'C-001', arm: 'as-is', turns: 2, cost_usd: 0.5, input: 20, fixture: true, hooks_dropped: 2 })
+    const gi = fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')
+    expect(gi).toContain('- rule: rule one')
+    expect(gi).toContain('- samples: 2')
+    expect(gi).toContain('--k as-is=<k>/2')
+    expect(r.out).toContain('total 2 session(s) · $1.00')
+  }, T * 2)
+
+  test('arm isolation: the to-be arm sees only its own home; a missing arm home is refused before any spend; dry-run spends nothing', () => {
+    fs.rmSync(plog, { force: true })
+    const dry = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--dry-run'])
+    expect(dry.code, dry.err).toBe(0)
+    expect(dry.out).toContain('C-001 · to-be ×1 · session · home none (--to-be needed)')
+    expect(dry.out).toMatch(/sessions 1 · \$0\.33 ~ \$0\.91/)
+    expect(dry.out).toContain('dry-run: nothing run')
+    const miss = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--work', work + '-x'])
+    expect(miss.code).toBe(2)
+    expect(miss.err).toContain('no prdt home for arm to-be')
+    expect(probes()).toHaveLength(0)
+    const r = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', work + '-b'])
+    expect(r.code, r.err).toBe(0)
+    expect(probes().map((p) => p.hook_text)).toEqual(['B', 'B', 'B', 'B'])
+    expect(fs.readFileSync(path.join(caseDir('C-001'), 'runs', `${today()}-to-be`, '1', 't1-reply.md'), 'utf-8')).toContain('hook=B')
+  }, T * 2)
+
+  test('record (human grading): asks for k per arm, writes only the `last` cell, prints the replay line', () => {
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    const ask = run2(['record', 'C-001', '--commit', 'abcdef1'])
+    expect(ask.code).toBe(2)
+    expect(ask.err).toContain('C-001 is graded by a human')
+    expect(ask.err).toContain('--k as-is=<k>/2')
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
+    expect(run2(['record', 'C-001', '--k', 'as-is=1/3', '--k', 'to-be=0', '--commit', 'abcdef1']).err).toContain('n does not match')
+    expect(run2(['record', 'C-001', '--k', 'as-is=2', '--k', 'to-be=0', '--commit', 'HEAD']).err).toContain('--commit needs')
+    const r = run2(['record', 'C-001', '--k', 'as-is=2/2', '--k', 'to-be=0', '--commit', 'abcdef1'])
+    expect(r.code, r.err).toBe(0)
+    const last = `before 2/2 · after 0/2 · ${today()} · abcdef1`
+    expect(r.out.trim().split('\n')).toEqual([`C-001 last: ${last}`, '- replay: C-001 · before 2/2 · after 0/2'])
+    const after = fs.readFileSync(led, 'utf-8')
+    expect(after).toBe(ledBefore.replace(/(\| C-001 \|.*\| session \|) +\|/, `$1 ${last} |`))
+    expect(JSON.parse(fs.readFileSync(path.join(caseDir('C-001'), 'runs', `${today()}-to-be`, 'grade.json'), 'utf-8')))
+      .toMatchObject({ k: 0, n: 2, judge: 'human', commit: 'abcdef1' })
+  }, T * 2)
+
+  test('record of an impact case (to-be only): before from the previous `last`, the impact line counts the flip', () => {
+    expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-c2']).code).toBe(0)
+    const r = run2(['record', 'C-002', '--k', 'to-be=1/1', '--commit', 'abcdef2'])
+    expect(r.code, r.err).toBe(0)
+    expect(r.out).toContain('C-002 verdict flipped: 0/3 → 1/1')
+    expect(r.out.trim().split('\n').slice(-1)).toEqual(['- impact: C-002 · flipped 1/1'])
+    expect(fs.readFileSync(led, 'utf-8')).toContain(`| before 0/3 · after 1/1 · ${today()} · abcdef2 |`)
+  }, T * 2)
+
+  test('record (script grading): the script decides k per sample; a hand-given k is refused', () => {
+    expect(run2(['run', '--case', 'C-003', '--arm', 'as-is', '--work', work + '-c3a']).code).toBe(0)
+    expect(run2(['run', '--case', 'C-003', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-c3b']).code).toBe(0)
+    expect(run2(['record', 'C-003', '--k', 'to-be=0', '--commit', 'abcdef3']).err).toContain('is graded by script:grade.py')
+    const r = run2(['record', 'C-003', '--commit', 'abcdef3'])
+    expect(r.code, r.err).toBe(0)
+    expect(r.out.trim().split('\n').slice(-1)).toEqual(['- replay: C-003 · before 1/1 · after 0/1'])
+  }, T * 2)
+
+  test('`last` is written by record alone: a direct call of the ledger writer is refused, and a malformed value too', () => {
+    const before = fs.readFileSync(led, 'utf-8')
+    expect(call('W(L)', { L: led })).toEqual({ key: 'cases.error.last_writer', kw: { caller: 'W' } })
+    expect(fs.readFileSync(led, 'utf-8')).toBe(before)
+    // grading changed after the runs → run and record both refuse
+    put(path.join(caseDir('C-002'), 'grading.md'), GRADING + 'edited\n')
+    try {
+      const r = run2(['record', 'C-002', '--k', 'to-be=0/1', '--commit', 'abcdef4'])
+      expect(r.code).toBe(2)
+      expect(r.err).toContain('differs from the')
+    } finally {
+      put(path.join(caseDir('C-002'), 'grading.md'), GRADING)
     }
   }, T)
 })
