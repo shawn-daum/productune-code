@@ -2383,8 +2383,11 @@ describe('T-1647 — Stop names what the draft check did not see (partial draft)
 describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s chat answer under `### 확인`', () => {
   const SLOT = '[prdt options slot]'
   const ANSWER = '[prdt answer]'
+  // the PO's real replies of 2026-11-30 (main-session transcript), verbatim
+  const REAL = path.join(FIXTURES, 't1598-2026-11-30')
+  const real = (name: string) => fs.readFileSync(path.join(REAL, `${name}.md`), 'utf8').replace(/\n$/, '')
   const OPTIONS = ['## options', '', '| 선택지 | pros | cons | trade-off | recommend |', '|---|---|---|---|---|',
-    '| A. 먼저 | p | c | t | ✓ |', '| B. 나중 | p | c | t | |', '']
+    '| A. 먼저 | p | c | t | ✓ |', '| B. 나중 | p | c | t | |', '| C. 안 함 | p | c | t | |', '| D. 둘 다 | p | c | t | |', '']
   const ticket = (proj: string, id: string, o: { type?: string; status?: string; problem?: string[]; body?: string[] } = {}) => {
     const p = path.join(proj, 'docs', 'tickets', 'v1.13', `${id}.md`)
     fs.writeFileSync(p, ['---', `id: ${id}`, `type: ${o.type ?? 'impl'}`, `status: ${o.status ?? 'open'}`, 'assignee: developer', '---', '',
@@ -2398,14 +2401,16 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
     return runHook({ session_id: 's', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false, cwd: proj,
       transcript_path, last_assistant_message: reply }, env)
   }
+  const slotOf = (out: string) => (out ? (JSON.parse(out).reason as string) : '')
+  const TABLE = ['| 안 | 내용 |', '|---|---|', '| A. 먼저 | x |', '| B. 나중 | y |', '']
   const ASK = 'A 와 B 중 어느 쪽으로 할까요? (T-1597)'
+  const REPLY = ['정리했어요.', '', ...TABLE, ASK].join('\n')
 
-  describe('Stop — the final line is a question naming a ticket', () => {
-    test('no `## options` → blocked once, naming the ticket and the slot', () => {
-      const out = stopOn(proj => ticket(proj, 'T-1597'), `정리했어요.\n${ASK}`)
-      const j = JSON.parse(out)
+  describe('Stop — a lettered ask (2+ letters on the final line, a letter row above) naming a ticket', () => {
+    test('no `## options` → blocked once, naming the line, the ticket and the slot', () => {
+      const j = JSON.parse(stopOn(proj => ticket(proj, 'T-1597'), REPLY))
       expect(j.decision).toBe('block')
-      expect(j.reason.startsWith(`${SLOT} line 2 asks about T-1597`)).toBe(true)
+      expect(j.reason.startsWith(`${SLOT} line 8 asks about T-1597`)).toBe(true)
       expect(j.reason).toContain('`## options`')
       expect(j.reason).toContain('### 확인')
     })
@@ -2413,63 +2418,78 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const { root, proj } = makeProject({})
       ticket(proj, 'T-1597')
       const out = runHook({ session_id: 's', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: true, cwd: proj,
-        transcript_path: writeTranscript(root, ASK), last_assistant_message: ASK })
+        transcript_path: writeTranscript(root, REPLY), last_assistant_message: REPLY })
       expect(out).toBe('')
     })
     test('an unanswered `## options` table → silent', () => {
-      expect(stopOn(proj => ticket(proj, 'T-1597', { body: OPTIONS }), ASK)).toBe('')
+      expect(stopOn(proj => ticket(proj, 'T-1597', { body: OPTIONS }), REPLY)).toBe('')
     })
     test('a `## options` table whose `### 확인` already holds the answer → blocked (the slot is spent)', () => {
       const body = [...OPTIONS, '### 확인', '', '- *"a"*', '']
-      expect(JSON.parse(stopOn(proj => ticket(proj, 'T-1597', { body }), ASK)).reason).toContain(SLOT)
+      expect(slotOf(stopOn(proj => ticket(proj, 'T-1597', { body }), REPLY))).toContain(SLOT)
     })
-    test('a type: decision ticket → silent', () => {
-      expect(stopOn(proj => ticket(proj, 'T-1597', { type: 'decision' }), ASK)).toBe('')
+    test('a type: decision ticket, a closed ticket, an id with no file → silent', () => {
+      expect(stopOn(proj => ticket(proj, 'T-1597', { type: 'decision' }), REPLY)).toBe('')
+      expect(stopOn(proj => ticket(proj, 'T-1597', { status: 'done' }), REPLY)).toBe('')
+      expect(stopOn(() => {}, REPLY.replace('T-1597', 'T-9999'))).toBe('')
     })
-    test('a read-back or proceed confirm naming a ticket, whatever its `### 확인` holds → silent (no lettered options)', () => {
-      const open = ['- *"이거 고쳐 줘"*', '### 확인', '']
-      expect(stopOn(proj => ticket(proj, 'T-1597', { problem: open }), '이렇게 이해하고 진행하면 될까요? (T-1597)')).toBe('')
-      const done = ['- *"이거 고쳐 줘"*', '### 확인', '', '- *"ㅇㅇ"*']
-      expect(stopOn(proj => ticket(proj, 'T-1597', { problem: done }), '다시 진행하면 될까요? (T-1597)')).toBe('')
-      expect(stopOn(proj => ticket(proj, 'T-1597'), 'T-1597 진행할까요?')).toBe('')
-      expect(stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598') }, '두 건을 지금 설치할까요? (T-1597 · T-1598)')).toBe('')
-    })
-    test('an option table (A/B/C rows) above the final question → blocked without `## options`, silent with it', () => {
-      const table = ['| 안 | 내용 |', '|---|---|', '| A. 먼저 | x |', '| B. 나중 | y |', '| C. 안 함 | z |', '']
-      const reply = ['정리했어요.', '', ...table, '어느 쪽으로 할까요? (T-1597)'].join('\n')
-      expect(JSON.parse(stopOn(proj => ticket(proj, 'T-1597'), reply)).reason).toContain(SLOT)
-      expect(stopOn(proj => ticket(proj, 'T-1597', { body: OPTIONS }), reply)).toBe('')
-    })
-    test('a lone table row letter is not an offer (one letter)', () => {
-      const reply = ['| A. 먼저 | x |', '', 'T-1597 진행할까요?'].join('\n')
-      expect(stopOn(proj => ticket(proj, 'T-1597'), reply)).toBe('')
+    test('row markers: `- A:` · `· A:` · `**A …**` lists lead letters as a table does', () => {
+      for (const rows of [['- A: 먼저', '- B: 나중'], ['   · A: 먼저', '   · B: 나중'], ['**A 먼저**', '**B 나중**'], ['**A.** 먼저', '**B.** 나중']]) {
+        expect(slotOf(stopOn(proj => ticket(proj, 'T-1597'), ['정리했어요.', ...rows, '', ASK].join('\n')))).toContain(SLOT)
+      }
     })
     test('several ids on the final line → only the ones without a slot are named', () => {
       const out = stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598', { body: OPTIONS }); ticket(proj, 'T-1599') },
-        'T-1597 · T-1598 · T-1599 중 A 와 B 중 어느 쪽부터 할까요?')
-      expect(JSON.parse(out).reason).toContain('asks about T-1597, T-1599, which')
+        [...TABLE, 'T-1597 · T-1598 · T-1599 는 A 와 B 중 어느 쪽부터 할까요?'].join('\n'))
+      expect(slotOf(out)).toContain('asks about T-1597, T-1599, which')
     })
   })
 
-  describe('Stop — structure, not words: no false block', () => {
-    const none = (reply: string, setup: (proj: string) => void = proj => ticket(proj, 'T-1597')) => expect(stopOn(setup, reply)).toBe('')
-    test('a statement that names the ticket', () => none('T-1597 은 끝났고 다음은 T-1598 이에요.'))
-    test('a question with no ticket id', () => none('어느 쪽으로 할까요?'))
-    test('the id on an earlier line, the question last', () => none('T-1597 옵션에 올렸어요.\n어느 쪽이 좋을까요?'))
-    test('a question about a closed ticket', () => none(ASK, proj => ticket(proj, 'T-1597', { status: 'done' })))
-    test('a question about an id with no ticket file', () => none('T-9999 어느 쪽으로 할까요?'))
-    test('a question inside a code fence or a blockquote is not the final line', () => {
-      none('정리했어요.\n\n```\nT-1597 어떻게 할까요?\n```')
-      none('정리했어요.\n> T-1597 어떻게 할까요?')
+  describe('Stop — structure only: silent without both markers', () => {
+    const none = (reply: string) => expect(slotOf(stopOn(proj => { ticket(proj, 'T-1597'); ticket(proj, 'T-1598') }, reply))).not.toContain(SLOT)
+    test('another ticket\'s option table above a yes/no about this ticket', () =>
+      none(['T-1598 표예요.', ...TABLE, 'T-1597 은 지금 설치할까요?'].join('\n')))
+    test('one letter on the final line under a table (a recommend-led confirm)', () => none([...TABLE, 'T-1597 은 A로 할까요?'].join('\n')))
+    test('two letters on the final line, no letter row above', () => none(`정리했어요.\n${ASK}`))
+    test('a status table with D-1 / C-2 rows', () =>
+      none(['| 항목 | 상태 |', '|---|---|', '| D-1 | 끝 |', '| C-2 | 진행 |', '', 'T-1597 은 C 와 D 중 어느 쪽으로 할까요?'].join('\n')))
+    test('prose lines that open with a capital', () =>
+      none(['A를 권해요. 비용이 적어요.', 'B는 오래 걸려요.', 'Bash 호출은 그대로예요.', '', ASK].join('\n')))
+    test('an old table inside a fence or a blockquote', () => {
+      none(['```', ...TABLE, '```', ASK].join('\n'))
+      none([...TABLE.map(l => `> ${l}`), ASK].join('\n'))
     })
-    test('an id inside quoted text', () => none('「T-1597」 이라고 하셨죠? 맞아요.'.replace('맞아요.', '다음으로 갈게요.')))
+    test('the final line is no question, or sits in a fence', () => {
+      none([...TABLE, 'T-1597 은 A 와 B 로 나눴어요.'].join('\n'))
+      none([...TABLE, '```', ASK, '```'].join('\n'))
+    })
     test('PRDT_QUESTION_CHECK=off → silent', () => {
-      expect(stopOn(proj => ticket(proj, 'T-1597'), ASK, { ...ON, PRDT_QUESTION_CHECK: 'off' })).toBe('')
+      expect(stopOn(proj => ticket(proj, 'T-1597'), REPLY, { ...ON, PRDT_QUESTION_CHECK: 'off' })).toBe('')
     })
+  })
+
+  describe('Stop — the real replies of 2026-11-30 (no ticket holds `## options`)', () => {
+    const all = (proj: string) => { for (const id of ['T-1517', 'T-1653', 'T-1670', 'T-1674', 'T-1087']) ticket(proj, id) }
+    const blocks: Array<[string, string]> = [
+      ['block-t1653-abc-table', 'T-1653'], ['block-t1517-login-abc-table', 'T-1517'],
+      ['block-t1517-keychain-abc-table', 'T-1517'], ['block-t1517-bc-table', 'T-1517'],
+    ]
+    for (const [name, id] of blocks) {
+      test(`${name} → the slot block names ${id}; with its \`## options\` → no slot block`, () => {
+        const reply = real(name)
+        const n = reply.split('\n').length
+        expect(slotOf(stopOn(all, reply))).toContain(`${SLOT} line ${n} asks about ${id},`)
+        expect(slotOf(stopOn(proj => { all(proj); ticket(proj, id, { body: OPTIONS }) }, reply))).not.toContain(SLOT)
+      })
+    }
+    for (const name of ['yesno-t1674-a', 'yesno-t1674-install', 'yesno-install-two', 'yesno-t1653-t1670-install', 'yesno-readback',
+      'yesno-cua-vm-c', 'two-waiting-bullets', 'bc-bullets']) {
+      test(`${name} → no slot block`, () => expect(slotOf(stopOn(all, real(name)))).not.toContain(SLOT))
+    }
   })
 
   describe('PostToolUse — the draft is checked once per turn', () => {
-    test('a draft whose final line asks about a ticket with no `## options` → one notice, then silent', () => {
+    test('a draft whose final line is a lettered ask about a ticket with no `## options` → one notice, then silent', () => {
       const home = tmpDir('qc-slot-')
       roots.push(home)
       const env = { ...ON, PRDT_HOME: home }
@@ -2478,10 +2498,10 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const ev = {
         session_id: 'sd', prompt_id: 'p1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
         transcript_path: writeTranscript(root, 'x'),
-        tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\n${ASK}\nEOF` },
+        tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${REPLY}\nEOF` },
       }
       const first = JSON.parse(runHook(ev, env)).hookSpecificOutput.additionalContext as string
-      expect(first.startsWith(`${SLOT} line 2 asks about T-1597`)).toBe(true)
+      expect(first.startsWith(`${SLOT} line 8 asks about T-1597`)).toBe(true)
       expect(first.endsWith('Fix the draft before you send it.')).toBe(true)
       expect(runHook(ev, env)).toBe('')
     })
@@ -2499,6 +2519,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       fs.writeFileSync(p, recs.map(r => JSON.stringify(r)).join('\n') + '\n')
       return p
     }
+    // A plain PO Bash call (no draft) with a prompt id: the state is made on the first call of the user message.
     function rig(tickets: Array<[string, string[]]>, prevReply: string, userText: string) {
       const home = tmpDir('qc-ans-')
       roots.push(home)
@@ -2506,53 +2527,74 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const { root, proj } = makeProject({})
       for (const [id, body] of tickets) ticket(proj, id, { body })
       const transcript_path = turnTranscript(root, prevReply, userText)
-      const call = () => {
-        const out = runHook({ session_id: 'sa', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
-          transcript_path, tool_input: { command: "prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF" } }, env)
+      const call = (prompt_id = 'u1') => {
+        const out = runHook({ session_id: 'sa', prompt_id, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
+          transcript_path, tool_input: { command: 'ls' } }, env)
         return out ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
       }
-      return { proj, call }
+      return { proj, root, call, home }
     }
     const answered = [...OPTIONS, '### 확인', '', '- *"a"*', '']
+    const reminder = (pairs: string) => `${ANSWER} answered in chat, not yet under \`### 확인\`: ${pairs}. Write the user's words verbatim there, in each ticket's \`## options\` section.`
 
-    test('ticket id + letter ("1560-a") → the reminder names the ticket, every call, until `### 확인` holds a quote', () => {
+    test('id + letter ("1560-a") → the reminder on the first plain Bash call, every call, until `### 확인` holds a quote', () => {
       const { proj, call } = rig([['T-1560', OPTIONS]], '1차 질문이에요.', '1560-a')
-      expect(call()).toBe(`${ANSWER} answered in chat, not yet under \`### 확인\`: T-1560 A. Write the user's words verbatim there, in each ticket's \`## options\` section.`)
-      expect(call()).toContain('T-1560 A')
+      expect(call()).toBe(reminder('T-1560 A'))
+      expect(call()).toBe(reminder('T-1560 A'))
       ticket(proj, 'T-1560', { body: answered })
       expect(call()).toBe('')
       expect(call()).toBe('')
     })
-    test('"T-1493 3차 b" → the ticket and the letter', () => {
-      const { call } = rig([['T-1493', OPTIONS]], '질문', 'T-1493 3차 b')
-      expect(call()).toContain('T-1493 B')
+    test('pairs map directly: "T-1493 3차 b", "1653 A 1674 B", the real 11-18 "ok\\n1591-d\\n1592 B\\n1560-a\\n\\n1593은 무슨 내용이야?"', () => {
+      expect(rig([['T-1493', OPTIONS]], '질문', 'T-1493 3차 b').call()).toBe(reminder('T-1493 B'))
+      expect(rig([['T-1653', OPTIONS], ['T-1674', OPTIONS]], '질문', '1653 A 1674 B').call()).toBe(reminder('T-1653 A, T-1674 B'))
+      const ids: Array<[string, string[]]> = [['T-1591', OPTIONS], ['T-1592', OPTIONS], ['T-1560', OPTIONS], ['T-1593', OPTIONS]]
+      expect(rig(ids, '질문', 'ok\n1591-d\n1592 B\n1560-a\n\n1593은 무슨 내용이야?').call()).toBe(reminder('T-1591 D, T-1592 B, T-1560 A'))
+      expect(rig([['T-1493', OPTIONS]], '질문', '1493 a\n이거 왜 내 답을 기다리는데 결정사항에없냐 티켓이?').call()).toBe(reminder('T-1493 A'))
     })
-    test('a bare 「a」 right after a reply that asked one such question', () => {
-      const { call } = rig([['T-1560', OPTIONS]], '정리했어요.\nT-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'a')
-      expect(call()).toContain('T-1560 A')
+    test('real 「AA」 after the two-asks reply (· bullets under a bold label, no question mark) → T-1653 A, T-1674 A', () => {
+      const t: Array<[string, string[]]> = [['T-1517', []], ['T-1670', []], ['T-1653', OPTIONS], ['T-1674', OPTIONS]]
+      expect(rig(t, real('two-waiting-bullets'), 'AA').call()).toBe(reminder('T-1653 A, T-1674 A'))
     })
-    test('a bare 「AA」 answering two asks in one message → in order, one letter each', () => {
-      const prev = ['정리했어요.', 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'T-1493 은 A 와 B 중 어느 쪽으로 할까요?'].join('\n')
-      const { call } = rig([['T-1560', OPTIONS], ['T-1493', OPTIONS]], prev, 'AA')
-      expect(call()).toContain('T-1560 A, T-1493 A')
-      const mixed = rig([['T-1560', OPTIONS], ['T-1493', OPTIONS]], prev, 'a b').call()
-      expect(mixed).toContain('T-1560 A, T-1493 B')
+    test('real 「a」 after the T-1517 keychain table reply → T-1517 A', () => {
+      const t: Array<[string, string[]]> = [['T-1517', OPTIONS], ['T-1670', []]]
+      expect(rig(t, real('block-t1517-keychain-abc-table'), 'a').call()).toBe(reminder('T-1517 A'))
     })
-    test('a bare 「a」 after a reply that named the ticket but offered no lettered options → silent', () => {
-      expect(rig([['T-1560', OPTIONS]], '정리했어요.\nT-1560 진행할까요?', 'a').call()).toBe('')
+    test('real B/C bullets reply + 「C로할까 우리 원래 쓰던 vm있잖아」, and the cua VM reply + 「c」 → T-1517 C', () => {
+      const t: Array<[string, string[]]> = [['T-1517', OPTIONS], ['T-1670', []]]
+      expect(rig(t, real('bc-bullets'), 'C로할까 우리 원래 쓰던 vm있잖아').call()).toBe(reminder('T-1517 C'))
+      expect(rig(t, real('yesno-cua-vm-c'), 'c').call()).toBe(reminder('T-1517 C'))
     })
-    test('a bare letter run whose count differs from the asks → silent', () => {
-      const prev = ['T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'T-1493 은 A 와 B 중 어느 쪽으로 할까요?'].join('\n')
-      expect(rig([['T-1560', OPTIONS], ['T-1493', OPTIONS]], prev, 'a').call()).toBe('')
+    test('bare letters whose count differs from the candidates → the candidates and the letters, no pair; gone at the next message', () => {
+      const t: Array<[string, string[]]> = [['T-1517', []], ['T-1670', []], ['T-1653', OPTIONS], ['T-1674', OPTIONS]]
+      const { root, call } = rig(t, real('two-waiting-bullets'), 'a')
+      const out = call()
+      expect(out.startsWith(`${ANSWER} the user's message holds option letter(s) A; your last reply named T-1653, T-1674 with an open`)).toBe(true)
+      expect(out).not.toContain('answered in chat')
+      expect(call()).toBe(out)
+      turnTranscript(root, real('two-waiting-bullets'), '조금 더 설명해 줘')
+      expect(call('u2')).toBe('')
+    })
+    test('a letter for a ticket the reply named without asking still maps (the ticket file decides, not the prose)', () => {
+      expect(rig([['T-1560', OPTIONS]], '정리했어요.\nT-1560 진행할까요?', 'a').call()).toBe(reminder('T-1560 A'))
+    })
+    test('no candidate in the previous reply, or no letter in the message → silent', () => {
       expect(rig([['T-1560', OPTIONS]], '어느 쪽이 좋을까요?', 'a').call()).toBe('')
+      expect(rig([['T-1560', OPTIONS]], 'T-1560 어떻게 할까요?', '그거 어떻게하는건데..').call()).toBe('')
     })
-    test('a letter the table does not hold, a ticket with no open `## options`, prose around the letter → silent', () => {
-      expect(rig([['T-1560', OPTIONS]], '질문', '1560-d').call()).toBe('')
+    test('file paths, code spans and Latin prose are not answers', () => {
+      const t: Array<[string, string[]]> = [['T-1560', OPTIONS]]
+      const prev = 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?'
+      for (const msg of ['docs/tickets/v1.13/T-1560.md 봤어', 'packages/core/scripts/a/b 확인해', '`1560-a` 는 무슨 뜻?', '`a` 가 뭐야',
+        'scripts/a.sh 돌려 봐', 'a lot of things are left', 'T-1560 a bug in it', 'statusline 또날아갔네']) {
+        expect(rig(t, prev, msg).call()).toBe('')
+      }
+    })
+    test('a letter the table does not hold, a ticket with no open `## options` → silent', () => {
+      expect(rig([['T-1560', OPTIONS]], '질문', '1560-f').call()).toBe('')
       expect(rig([['T-1560', answered]], '질문', '1560-a').call()).toBe('')
-      expect(rig([['T-1560', OPTIONS]], 'T-1560 어떻게 할까요?', 'a lot of things are left').call()).toBe('')
-      expect(rig([['T-1560', OPTIONS]], '질문', 'T-1560 a bug in it').call()).toBe('')
     })
-    test('T-1598 a PO Bash call with no pending state and no wordlist draft never starts python; pending state or a draft does', () => {
+    test('python starts once per user message, then only while something is to report', () => {
       const bin = tmpDir('qc-nopy-')
       roots.push(bin)
       const marker = path.join(bin, 'py-started')
@@ -2562,31 +2604,38 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const env = { ...ON, PRDT_HOME: home, PATH: `${bin}:${ON.PATH}` }
       const { root, proj } = makeProject({})
       ticket(proj, 'T-1560', { body: OPTIONS })
-      const transcript_path = turnTranscript(root, 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'a')
-      const ev = (command: string) => ({ session_id: 'sp', prompt_id: 'p1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj, transcript_path, tool_input: { command } })
-      const started = () => fs.existsSync(marker)
-      expect(runHook(ev('ls'), env)).toBe('')
-      expect(started()).toBe(false)
-      // the draft check detects the answer and records pending state
-      runHook(ev("prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF"), env)
-      expect(started()).toBe(true)
-      fs.rmSync(marker)
-      expect(JSON.parse(runHook(ev('ls'), env)).hookSpecificOutput.additionalContext).toContain('T-1560 A')
-      expect(started()).toBe(true)
+      const starts = () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').split('\n').filter(Boolean).length : 0)
+      const ev = (prompt_id: string, transcript_path: string) => ({ session_id: 'sp', prompt_id, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj, transcript_path, tool_input: { command: 'ls' } })
+      // a message with no answer: one start on the first call, none after
+      const quiet = turnTranscript(root, 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?', '조금 더 설명해 줘')
+      expect(runHook(ev('q1', quiet), env)).toBe('')
+      expect(runHook(ev('q1', quiet), env)).toBe('')
+      expect(runHook(ev('q1', quiet), env)).toBe('')
+      expect(starts()).toBe(1)
+      // a message with an answer: a start on every call while the reminder stands
+      const ans = turnTranscript(root, 'T-1560 은 A 와 B 중 어느 쪽으로 할까요?', 'a')
+      expect(JSON.parse(runHook(ev('q2', ans), env)).hookSpecificOutput.additionalContext).toContain('T-1560 A')
+      expect(JSON.parse(runHook(ev('q2', ans), env)).hookSpecificOutput.additionalContext).toContain('T-1560 A')
+      expect(starts()).toBe(3)
+      // answered under `### 확인` → idle again, no more starts in this message
+      ticket(proj, 'T-1560', { body: answered })
+      expect(runHook(ev('q2', ans), env)).toBe('')
+      expect(runHook(ev('q2', ans), env)).toBe('')
+      expect(starts()).toBe(4)
     })
-    test('a non-PO event or a PO event with no answer → silent', () => {
+    test('a non-PO event → silent', () => {
       const { root, proj } = makeProject({})
       ticket(proj, 'T-1560', { body: OPTIONS })
       const transcript_path = turnTranscript(root, '질문', '1560-a')
-      const ev = { session_id: 'sn', hook_event_name: 'PostToolUse', tool_name: 'Bash', cwd: proj, transcript_path, tool_input: { command: 'ls' } }
+      const ev = { session_id: 'sn', prompt_id: 'n1', hook_event_name: 'PostToolUse', tool_name: 'Bash', cwd: proj, transcript_path, tool_input: { command: 'ls' } }
       expect(runHook(ev, { ...ON, PRDT_HOME: tmpDir('qc-n-') })).toBe('')
     })
   })
 
   describe('replay — 2026-11-18, T-1493 3차 and T-1560 1차 답', () => {
-    // T-1493: the PO asked its 3차 fork in chat with no `## options` → Stop blocks, naming T-1493.
-    // T-1560: the user answered 「1560-a」 in chat, the PO logged it under `log` only → the reminder
-    // names T-1560 until `### 확인` holds it; then the waiting list (ticket_body_waits_on_options) drops it.
+    // T-1493: the PO asked its 3차 fork in chat (an A/B table, a lettered ask) with no `## options` → Stop
+    // blocks, naming T-1493. T-1560: the user answered 「1560-a」 in chat, the PO logged it under `log` only
+    // → the reminder names T-1560 until `### 확인` holds it; then the waiting list drops it.
     test('T-1493 3차 → the slot block; T-1560 1차 답 → the reminder, then the waiting list is right', () => {
       const home = tmpDir('qc-replay-')
       roots.push(home)
@@ -2594,8 +2643,9 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
       const { root, proj } = makeProject({})
       ticket(proj, 'T-1493', { body: [] })
       ticket(proj, 'T-1560', { body: OPTIONS })
+      const ask = ['3차 갈림이에요.', '', ...TABLE, 'A 와 B 중 어느 쪽으로 할까요? (T-1493)'].join('\n')
       const block = JSON.parse(runHook({ session_id: 'sr', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false, cwd: proj,
-        transcript_path: writeTranscript(root, 'x'), last_assistant_message: '3차 갈림이에요. A 와 B 중 어느 쪽으로 할까요? (T-1493)' }, env))
+        transcript_path: writeTranscript(root, 'x'), last_assistant_message: ask }, env))
       expect(block.reason).toContain('asks about T-1493')
       const tp = path.join(root, 'replay.jsonl')
       const at = (ms: number) => new Date(Date.now() - ms).toISOString()
@@ -2603,7 +2653,7 @@ describe('T-1598 — a chat ask lands in the ticket `## options`, the user\'s ch
         { type: 'assistant', isSidechain: false, timestamp: at(300_000), message: { content: [{ type: 'text', text: '1차 갈림은 T-1560 에 올렸어요.' }] } },
         { type: 'user', isSidechain: false, timestamp: at(60_000), message: { role: 'user', content: '1560-a' } },
       ].map(r => JSON.stringify(r)).join('\n') + '\n')
-      const post = () => runHook({ session_id: 'sr', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
+      const post = () => runHook({ session_id: 'sr', prompt_id: 'r1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', cwd: proj,
         transcript_path: tp, tool_input: { command: "prdt wordlist check --lang ko - <<'EOF'\n정리했어요.\nEOF" } }, env)
       expect(JSON.parse(post()).hookSpecificOutput.additionalContext).toContain('T-1560 A')
       ticket(proj, 'T-1560', { body: [...OPTIONS, '### 확인', '', '- *"1560-a"*', ''] })
