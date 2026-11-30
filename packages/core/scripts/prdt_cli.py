@@ -130,7 +130,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
 
 
 def _cli_part(name):
@@ -2496,6 +2496,7 @@ _cli_part("deploy_target")  # T-1585: deploy target (T-1562) · deploy config (T
 
 
 _cli_part("effect_check")  # T-1585: effect check (T-1440) → prdt_cmd/effect_check.py
+_cli_part("cases")  # T-1517: case ledger · run list · runner · record → prdt_cmd/cases.py
 
 
 _cli_part("viewer")  # T-1585: viewer (T-746) · state writes (T-842) → prdt_cmd/viewer.py
@@ -3053,6 +3054,74 @@ def main():
     p.add_argument("action", choices=("check", "set", "unset", "ls", "run", "use"))
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="ARG")
     p.set_defaults(fn=cmd_env)
+    p = sub.add_parser("cases", help="case ledger (T-1517): plan [REV | A..B] [--diff-file F|-] [--repo DIR] [--json] — "
+                                     "the cases a wording diff runs: changed-line (3 per arm) · impact (1 on the new text) · "
+                                     "reduced arm (3), the cost line, the evidence skeleton; exit 1 on a stale guard · "
+                                     "run [REV | A..B | --case ID] [--arm as-is|to-be|reduced] [--n N] [--as-is HOME] "
+                                     "[--to-be HOME] [--reduced HOME | --reduced-rev REV | --reduced-patch FILE] [--dry-run] [--work DIR] — "
+                                     "to-be is built from the diff's target revision (A..B → B; else the work tree) and "
+                                     "reduced from --reduced-rev / --reduced-patch, each by that revision's install.sh into a "
+                                     "scratch HOME under the work dir (never ~/.prdt or ~/.claude); --to-be / --reduced HOME "
+                                     "use a given home instead; as-is = the installed ~/.prdt; --dry-run shows each arm's "
+                                     "source; replay each run in a "
+                                     "session isolated per arm (scratch HOME), replies + grading input under "
+                                     "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
+                                     "project .env.local or the machine store (prdt env set; T-1675), child env = an "
+                                     "allowlist + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1, tools = --allowedTools of the PO tool list; "
+                                     "by default each session's claude runs inside the lume guest cua (--vm NAME for another; "
+                                     "hold it with prdt resource up and boot it with lume run NAME --no-display first; down → "
+                                     "exit 2, nothing spent): the host keychain and host home are out of its reach (no shared folder, the guest "
+                                     "keychain is its own), the token goes over the ssh channel's stdin per turn (no file, no "
+                                     "command line); there each session runs under Claude Code's sandbox (--settings): its Bash "
+                                     "reaches no host and cannot read the claude process (so not the token in its env), "
+                                     "WebFetch · WebSearch are denied (usage.json web_blocked counts the calls), the session "
+                                     "cannot edit its home or project/.claude; the guest host key is pinned in "
+                                     "<prdt home>/run/cases/vm-known_hosts (changed → exit 2, nothing sent); a VM with shared "
+                                     "folders is refused; on an interrupt (Ctrl-C, SIGTERM) every guest claude the batch "
+                                     "started is killed by its recorded PID; still not covered: hooks run outside the "
+                                     "sandbox (fixed commands the session cannot edit); the guest claude must be "
+                                     "the host claude's version (else exit 2 naming both; --allow-version-mismatch runs anyway), "
+                                     "usage.json keeps both · --host runs the sessions on this machine instead and warns that "
+                                     "they can reach the host keychain service: on the host, isolation is HOME redirection only: "
+                                     "a session writing or reading an absolute path "
+                                     "into the real home (the login keychain included) is not stopped by it; the session's "
+                                     "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
+                                     "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
+                                     "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+    p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
+    p.add_argument("action", choices=("plan", "run", "record"))
+    p.add_argument("targets", nargs="*", metavar="REV|ID")
+    p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
+    p.add_argument("--repo", default=None, metavar="DIR")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--case", default=None, metavar="ID")
+    p.add_argument("--arm", default=None, choices=("as-is", "to-be", "reduced"))
+    p.add_argument("--n", type=int, default=None)
+    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME", help="as-is prdt home (default ~/.prdt, copied)")
+    p.add_argument("--to-be", dest="to_be", default=None, metavar="HOME")
+    p.add_argument("--reduced", default=None, metavar="HOME")
+    red = p.add_mutually_exclusive_group()
+    red.add_argument("--reduced-rev", dest="reduced_rev", default=None, metavar="REV",
+                     help="build the reduced arm's home from this commit (its install.sh into a scratch HOME)")
+    red.add_argument("--reduced-patch", dest="reduced_patch", default=None, metavar="FILE",
+                     help="build the reduced arm's home from the to-be source with this patch applied")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p.add_argument("--work", default=None, metavar="DIR", help="scratch dir for HOMEs, projects, raw transcripts")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--vm", default=None, metavar="NAME", help="the lume guest the sessions run in (default cua; T-1517 option C)")
+    where.add_argument("--host", action="store_true", help="run the sessions on this machine (warned: the host keychain service is reachable)")
+    p.add_argument("--allow-version-mismatch", dest="allow_version_mismatch", action="store_true",
+                   help="run even when the guest claude is not the host claude's version")
+    p.add_argument("--settings-src", dest="settings_src", default=None, metavar="FILE")
+    p.add_argument("--agents-src", dest="agents_src", default=None, metavar="DIR")
+    p.add_argument("--model", default="opus")
+    p.add_argument("--agent", default="prdt-po")
+    p.add_argument("--max-turns", dest="max_turns", type=int, default=30)
+    p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
+    p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")
+    p.add_argument("--commit", default=None, metavar="SHA")
+    p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "
                                         "exit 1 on any hit · export [--lang L] [--format json|lines] — the merged "

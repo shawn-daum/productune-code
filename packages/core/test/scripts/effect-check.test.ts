@@ -161,7 +161,7 @@ function contextOf(out: string): string {
 /** The close as the PO writes it: the whole file with `status: done`. */
 const close = (id: string, o: Tk = {}, who: Who = 'main', env: Record<string, string> = {}) => {
   if (!fs.existsSync(tpath(id))) ticket(id, { ...o, status: 'open' })
-  return guard('Write', { file_path: tpath(id), content: text(id, { ...o, status: 'done', closed: '2026-11-12' }) }, who, env)
+  return guard('Write', { file_path: tpath(id), content: text(id, { ...o, status: 'done', closed: o.closed ?? '2026-11-12' }) }, who, env)
 }
 const E2_TAIL = 'and `evidence` has no `- replay: <case from problem> · before k/n · after k/n` (n≥3, live, no stub) or ' +
   '`- effect not shown: <reason> · user 「<reply>」` line. Next: copy the worker\'s replay line into `evidence`, else dispatch ' +
@@ -1100,5 +1100,78 @@ describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolU
     expect(statusOf('T-85')).toBe('done')
     expect(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-86')} && rm ${rel('T-86')}.bak`, 'main', '', noCli)).toBe('')
     expect(statusOf('T-86')).toBe('done')
+  }, T)
+})
+
+// ── T-1517: the case-ledger impact line ──────────────────────────────────────
+// A ticket whose commits change model-read text and whose ledger has impact cases for those commits (the same
+// `cases_plan` `prdt cases plan` runs) needs `- impact: <ids> · flipped n/m` (as `prdt cases record` prints it) or a
+// quoted `- effect not shown` line; no ledger hit → no line (contracts/definition-of-done.md, f8460b92).
+describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
+  const LED = () => path.join(root, 'docs', 'cases', 'ledger.md')
+  const IMPACT_DAY = '2026-12-01'
+  const REPLAY = `- replay: ${PROBLEM} · before 3/3 · after 0/3`
+  beforeAll(() => {
+    commit('T-1700', 'docs: habit wording (T-1700)', { 'packages/core/discipline/po/habit.md': '# po habit\n- a new line\n' })
+    put('docs/cases/ledger.md', ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |',
+      '|---|---|---|---|---|---|---|',
+      '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |',
+      '| C-011 | `scripts/hooks/q.sh` 「other」 | `Stop` | r | rule · abcd1234 · human | session |  |', ''].join('\n'), root)
+  }, T)
+  afterAll(() => { fs.rmSync(LED(), { force: true }) })
+
+  test('E7: the ledger has an impact case for the commits and evidence has no impact line → refused, naming only that case', () => {
+    const d = denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: REPLAY }))
+    expect(d).toContain('its commits reach case-ledger impact case(s) C-010 and `evidence` has no `- impact: <case ids> · flipped n/m` line naming them')
+    expect(d).not.toContain('C-011')                                  // Stop does not meet session-start:po
+    expect(d).toContain('Next: copy the worker\'s `- impact:` line into `evidence`, else dispatch the impact run')
+  }, T)
+
+  test('the line as `prdt cases record` prints it passes; a flip needs the user\'s reply; a quoted not-shown line stands in', () => {
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 0/1` })).toBe('')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1` })))
+      .toContain('impact line flipped 1/1 and has no `· user 「<reply>」`')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 2/1` }))).toContain('impact line counts 2 flipped of 1 run while 1 impact case(s) exist')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 · user 「그대로 채택」` })).toBe('')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: '- effect not shown: 사례 실행 예산 없음 · user 「나중에 돌려요」' })).toBe('')
+    // fmt --check reads the same finding
+    ticket('T-1700', { status: 'done', closed: IMPACT_DAY, evidence: REPLAY })
+    expect(cli(['tickets', 'fmt', 'T-1700', '--check']).out).toContain('effect check — its commits reach case-ledger impact case(s) C-010')
+    fs.rmSync(tpath('T-1700'), { force: true })
+  }, T)
+
+  test('qa8: a ticket closed before 2026-12-01 is not bound by E7/E8, in the gate and in fmt --check', () => {
+    expect(close('T-1700', { closed: '2026-11-30', evidence: REPLAY })).toBe('')
+    ticket('T-1700', { status: 'done', closed: '2026-11-30', evidence: REPLAY })
+    expect(cli(['tickets', 'fmt', 'T-1700', '--check']).out).not.toContain('impact case')
+    fs.rmSync(tpath('T-1700'), { force: true })
+  }, T)
+
+  test('qa8: `flipped 0/0`, a non-user quote and an id range do not satisfy E7/E8', () => {
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 0/0` })))
+      .toContain('impact line counts 0 flipped of 0 run while 1 impact case(s) exist')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 (재실행 「대기」)` })))
+      .toContain('impact line flipped 1/1 and has no `· user 「<reply>」`')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 · user 「채택」` })).toBe('')
+    // C-009 ~ C-011 names C-010; C-001 ~ C-003 does not (and is no two-id read of C-001 + C-003)
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-009 ~ C-011 · flipped 0/1` })).toBe('')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-001 ~ C-003 · flipped 0/1` })))
+      .toContain('impact case(s) C-010')
+  }, T)
+
+  test('qa8: n > m names its own next act, not the flip act', () => {
+    const d = denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 2/1` }))
+    expect(d).toContain('Next: copy the line `prdt cases record` printed into `evidence`')
+    expect(d).not.toContain('re-run each flipped case')
+  }, T)
+
+  test('qa8: an impact-side git error shows a notice, not silence', () => {
+    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cmd', 'effect_check.py'), 'utf8')
+    expect(src).toContain('"impact_errors": ierr')
+    expect(src).toMatch(/shown = res\["errors"\] if not res\["classes"\] else res\["impact_errors"\]/)
+  })
+
+  test('no ledger hit → no impact line required (a part file arrives at no moment)', () => {
+    expect(close('T-1590', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
   }, T)
 })

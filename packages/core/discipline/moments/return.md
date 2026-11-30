@@ -13,7 +13,7 @@ menu_rows: [dispatch-failure, spare-capacity]
 
 ## Think
 - Clean → proceed / report. Repeated low-quality returns → to the user with options; no rigid strike ladder.
-- Return of a hook-injected-text or prompt change → two measured axes, each verdict + numbers: purpose (replay before → after) · optimization (bytes × firing · time · user cognitive cost); install on pass + the user's confirm on that report, never a line-by-line wording review — old/new lines only on the user's ask.
+- Return of a hook-injected-text or prompt change → two measured axes, each verdict (achieved · not achieved · not shown) + numbers: purpose (changed-line case k/n before → after, k = runs showing the problem · impact cases flipped n/m) · optimization (bytes × firing · time · user cognitive cost · shorter variant's bytes + case k/n); install on pass + the user's confirm on that report, never a line-by-line wording review — old/new lines only on the user's ask.
 - A return is one worker's, not the round's: before the next dispatch · closing a ticket · cleaning up an environment → `ListAgents`; what a `running` worker holds (files · processes · ticket) stays untouched until that one returns.
 - Next dispatch = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`.
 - Governor-stopped worker (early return, `unresolved[]`) = not failed: re-dispatch the remainder as a smaller slice, in place of "keep going".
