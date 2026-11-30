@@ -132,6 +132,16 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::cmd_tickets_fmt': 1,
   'core/scripts/prdt::schedule_report': 1,
   'core/scripts/prdt::write_artifact_manifest': 1,
+  // T-1517 prdt cases: scratch/work dirs of a replay (mkdtemp'd scratch home, arm copy, work dir) and the case ledger / per-arm output dirs under the cases runs dir; never project .prdt/ (the scratch home's own .prdt is a copy, and cases_build_arm refuses the real home)
+  'core/scripts/prdt::_cases_build_source': 1, // copies the arm source into a scratch build dir
+  'core/scripts/prdt::cases_build_arm': 1, // settings.json inside the scratch home
+  'core/scripts/prdt::cases_copy_tree': 1, // arm copy into the scratch home, follow_symlinks=False
+  'core/scripts/prdt::cases_scratch_home': 2, // scratch home settings.json + agent stubs
+  'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
+  'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
+  'core/scripts/prdt::cases_replay': 5, // per-turn script, jsonl, err, reply, usage in the work/output dirs
+  'core/scripts/prdt::cases_record': 1, // grade.json in the run's arm output dir
+  'core/scripts/prdt::_cases_write_last': 1, // the cases ledger doc (docs text), not .prdt state
   // home-directory state (~/.prdt, ~/.claude.json) and the git pre-push hook — outside any project's .prdt/
   'core/scripts/prdt::set_trust_accepted': 2,
   'core/scripts/prdt::ensure_prepush_hook': 1,

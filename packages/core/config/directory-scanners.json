@@ -22,7 +22,8 @@
         "test/scripts/session-start-self-load.test.ts"
       ],
       "exempt": {
-        "test/scripts/install-atomic-write.test.ts": "lists the files of a sandbox PRDT_HOME and of payload copies it built in a temp dir, not a repo directory"
+        "test/scripts/install-atomic-write.test.ts": "lists the files of a sandbox PRDT_HOME and of payload copies it built in a temp dir, not a repo directory",
+        "test/scripts/prdt-cases.test.ts": "lists temp-dir fixture trees and scratch homes/arm dirs that prdt cases built (snapshot, readdir of run output), not a repo directory"
       }
     },
     "packages/gui": {
