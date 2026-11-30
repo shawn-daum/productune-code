@@ -25,6 +25,7 @@ import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const CLI = path.join(CORE, 'scripts', 'prdt')
+const CLI_PY = path.join(CORE, 'scripts', 'prdt_cli.py')
 const GUARD = path.join(CORE, 'scripts', 'hooks', 'prdt-worktree-guard.sh')
 const PRIOR_SRC = path.join(CORE, 'scripts', 'hooks', 'prdt-prior-tickets.sh')
 const PY = spawnSync('python3', ['--version']).status === 0
@@ -628,6 +629,40 @@ describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
     const tid = `T-17${id.charCodeAt(0) - 87}${id[1]}`   // a2 → T-17102 … g2 → T-17162
     expect(denyOf(close(tid, { evidence: BEH }))).toContain(`it edits hook text (prdt-qa-${id}.sh: `)
     void after
+  }, T)
+
+  // QA d-v117-t1670-qa2: shapes that must read as hook text, and the non-sentence literals that stay behavior —
+  // the detector's own function (`_hook_text_units`), one python call for the table
+  const unitsOf = (cases: [string, string][]): string[][] =>
+    JSON.parse(execFileSync('python3', ['-c', 'import sys,json\nfrom importlib.machinery import SourceFileLoader\n' +
+      `m=SourceFileLoader("c",${JSON.stringify(CLI_PY)}).load_module()\n` +
+      'print(json.dumps([m._hook_text_units(s,p) for s,p in json.load(sys.stdin)]))'],
+    { input: JSON.stringify(cases), encoding: 'utf-8', timeout: T }))
+  const TEXT_SHAPES: [string, string, string][] = [
+    ['jq array literal', 'jq -n \'["read this first"]|join(" ")\'\n', 'a.sh'],
+    ['printf data piped into jq', "printf 'check the file' | jq -Rs .\n", 'a.sh'],
+    ['jq here-string data', "jq -R . <<< 'check the file'\n", 'a.sh'],
+    ['"$(echo words)"', 'msg="$(echo check files)"\n', 'a.sh'],
+    ['ctx=$(echo words)', 'ctx=$(echo check files)\n', 'a.sh'],
+    ['backtick echo', 'x=`echo check files`\n', 'a.sh'],
+    ["$'\\x..' escape sentence", "printf %s $'\\x72\\x65\\x61\\x64 first'\n", 'a.sh'],
+    ['printf -v with words', 'printf -v out read first\n', 'a.sh'],
+    ['2>&1 on the call', 'warn() { echo "read this" >&2; }\nwarn 2>&1\n', 'a.sh'],
+    ['exec 2>&1', 'exec 2>&1\necho "read this" >&2\n', 'a.sh'],
+    ['set -e then a command after the >&2 line', 'set -e\necho "read this" >&2\nfalse\n', 'a.sh'],
+    ['sys.stderr = sys.stdout', "import sys\nsys.stderr=sys.stdout\nprint('read this', file=sys.stderr)\n", 'a.py'],
+    ['python key that is a sentence', "d={'read this first':1}\n", 'a.py'],
+    ['jq key that is a sentence', 'jq -n \'{"read this first": 1}\'\n', 'a.sh'],
+  ]
+  test.each(TEXT_SHAPES)('qa2: %s is hook text', (_n, src, file) => {
+    expect(unitsOf([[src, file]])[0].length).toBeGreaterThan(0)
+  }, T)
+  test('qa2: non-sentence literals stay behavior (keys · has("k") · stderr only · >/dev/null 2>&1 · .["k"])', () => {
+    const cases: [string, string][] = [
+      ["jq -n '.[\"k\"] | .a[\"b\"]'\n", 'a.sh'], ['jq -n \'has("k")\'\n', 'a.sh'], ['jq -n \'{"k": $x}\'\n', 'a.sh'],
+      ["d={'path':1}\nd['x']\n", 'a.py'], ['echo "msg here" >&2\n', 'a.sh'], ['echo "msg here" >&2\nfoo >/dev/null 2>&1\n', 'a.sh'],
+    ]
+    expect(unitsOf(cases)).toEqual(cases.map(() => []))
   }, T)
 
   test('uncommitted work: HEAD vs the work tree by the same rule (E1 notice)', () => {

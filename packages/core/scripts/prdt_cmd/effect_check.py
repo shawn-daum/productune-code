@@ -352,18 +352,40 @@ _HOOK_LOG_SH_RE = re.compile(r">>?\s*[\"']?(?:\$\{?\w*log\w*\}?|[^\s\"';|&<>]*\.
 _HOOK_SEP_SH_RE = re.compile(r";;?|&&|\|\||(?<![<>&])&(?![&>])|[{}()]|\b(?:then|do|else|elif)\b")
 _HOOK_ERR_PY_RE = re.compile(r"file\s*=\s*(?:sys\.stderr|\w*log\w*)\b|sys\.stderr\.write\(|\b\w*log\w*\.write\(", re.I)
 _HOOK_HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][\w-]*))")
-_HOOK_ECHO_RE = re.compile(r"(?:^|[\s;&|({])(echo|printf)\b((?:\s+[^\s;&|<>()]+)*)")
+_HOOK_ECHO_RE = re.compile(r"(?:^|[\s;&|({`])(echo|printf)\b((?:\s+[^\s;&|<>()]+)*)")
 
 
 # T-1670 dev3 (user 2026-11-26 "B"): the strict floor above has exactly three non-sentence exceptions — a literal is
 # NOT model-read text when it is (1) only variable expansion(s) with no words (`"$1"` · `"${x}"` · f"{a}{b}"), (2) a
 # dictionary / JSON key (a dict-display key, a constant subscript, the first argument of `.get` / `.pop` /
-# `.setdefault`, a jq object key), (3) only ever written to stderr — a literal on a stderr-only statement, a jq program's
-# literal whose statement writes to stderr, or a string built only inside a jq program whose output
-# reaches stderr alone (`_hook_stderr_vars`). A word = a run of two or more letters (any script's single letter counts
-# only when it is not ASCII); a sentence with an expansion in it (`failed: $1`) stays text.
+# `.setdefault`, a jq object key) — and only a key that is not a sentence (2+ words or sentence punctuation = text),
+# (3) only ever written to stderr — a literal on a stderr-only statement, or a jq program's literal whose statement
+# writes to stderr — and only when that stderr is never captured (`2>&1` · `exec 2>…` · `sys.stderr = sys.stdout` ·
+# `set -e` with a command after the stderr line: `_hook_stderr_captured`). A word = a run of two or more letters
+# (any script's single letter counts only when it is not ASCII; `\xHH` / octal / `\u` escapes are decoded first);
+# a sentence with an expansion in it (`failed: $1`) stays text.
 _HOOK_EXP_RE = re.compile(r"\$\{[#!]?(?:[A-Za-z_]\w*|[0-9@*#?!$-])(?:\[[^\]]*\])?[^{}]*\}|\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])")
 _HOOK_WORD_RE = re.compile(r"[A-Za-z]{2,}|[^\W\d_a-zA-Z]")
+
+
+_HOOK_ESC_RE = re.compile(r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3})")
+
+
+def _hook_unescape(body):
+    """`\\xHH` · `\\u…` · octal escapes decoded (a sentence spelled in escapes is still a sentence)."""
+    def one(m):
+        t = m.group(0)[1:]
+        try:
+            return chr(int(t[1:], 16) if t[0] in "xuU" else int(t, 8))
+        except (ValueError, OverflowError):
+            return ""
+    return _HOOK_ESC_RE.sub(one, body)
+
+
+def _hook_key_sentence(body):
+    """A dictionary / JSON key that reads as a sentence (2+ words, or sentence punctuation) is hook text, not a key."""
+    b = body.strip()
+    return len(b.split()) >= 2 or bool(re.search(r"[.!?;:,]\s|[.!?;:]$", b))
 
 
 def _hook_wordless(body):
@@ -371,6 +393,7 @@ def _hook_wordless(body):
     substitution (exception 1). `${x:-fallback}` keeps its default's letters as words."""
     if "$(" in body or "`" in body:
         return False
+    body = _hook_unescape(body)
     def keep(m):   # `${…}` stays a pure expansion only when nothing past the name reads as a word
         t = m.group(0)
         return "" if not t.startswith("${") or not _HOOK_WORD_RE.search(re.sub(r"^\$\{[#!]?[A-Za-z_]\w*", "", t)) else t
@@ -409,8 +432,10 @@ def _hook_jq_strings(prog):
         elif c == '"':
             j, body = string(i)
             after = prog[j:j + 40].lstrip()
-            before = prog[max(0, i - 3):i]
-            key = after.startswith(":") or (before.endswith("[") and after.startswith("]")) or before.rstrip().endswith("has(")
+            before = prog[max(0, i - 12):i]
+            # `["k"]` indexes only after `.` / a name / `]` / `)`; a bare `["sentence"]` is an array literal
+            index = before.endswith("[") and after.startswith("]") and (i < 2 or bool(re.match(r"[\w.\])?]", prog[i - 2])))
+            key = (after.startswith(":") or index or before.rstrip().endswith("has(")) and not _hook_key_sentence(body)
             if body.strip() and not key:
                 out.append(body)
             # inner strings of an interpolation are their own units
@@ -555,7 +580,9 @@ def _hook_sh_scan(src):
                 flush()
             elif src.startswith("$(", i) and not src.startswith("$((", i):
                 st["i"] += 2
+                st["buf"].append("$(")
                 code_until(")")
+                st["buf"].append(")")
             elif src.startswith("${", i):
                 st["i"] += 2
                 code_until("}")
@@ -589,8 +616,14 @@ def _hook_is_jq_program(head, col, heredoc):
     a `jq` command that is not the value of an `--arg`-style option (that one is data a program prints)."""
     if heredoc:
         return bool(_HOOK_JQ_HEREDOC_RE.search(head))
-    seg = _hook_sh_seg(head, min(col, len(head)))
-    return bool(re.search(r"(?:^|[\s|(])jq\b", seg) and not _HOOK_JQ_ARG_RE.search(head[:col]))
+    col = min(col, len(head))
+    before = head[:col]
+    # the pipeline command holding the literal must itself be `jq …`: `printf … | jq …` makes the printf literal
+    # DATA, and so is a `<<< '…'` here-string
+    start = max([0, *[m.end() for m in _HOOK_SEP_SH_RE.finditer(head) if m.end() <= col]])
+    cmd = re.split(r"(?<!\|)\|(?!\|)", head[start:col])[-1]
+    return bool(re.match(r"\s*(?:\w+=\S*\s+)*(?:\S*/)?jq\b", cmd) and not _HOOK_JQ_ARG_RE.search(before)
+                and not re.search(r"<<<\s*$", before))
 
 
 def _hook_pure_subst(body):
@@ -647,9 +680,10 @@ def _hook_sh_units(src, may_drop):
                 outs and all(dropped(k, c) for c in outs)):
             out.append(st)
         for m in _HOOK_ECHO_RE.finditer(cl):   # unquoted words an echo / printf prints
-            if m.group(1) == "printf" and re.match(r"\s+-v\b", m.group(2)):
-                continue   # `printf -v VAR …` assigns, prints nothing (the format literal is its own unit)
-            words = [w for w in m.group(2).split() if not w.startswith(("-", "'", '"')) and not _hook_wordless(w)]
+            args = m.group(2).split()
+            if m.group(1) == "printf" and args[:1] == ["-v"]:
+                args = args[2:]   # `printf -v VAR words` assigns the words to VAR: the words stay, the name goes
+            words = [w for w in args if not w.startswith(("-", "'", '"')) and not _hook_wordless(w)]
             if words and not dropped(k, m.start(1)):
                 out.append(f"{m.group(1)} {' '.join(words)}")
         out += by_line.get(k, [])
@@ -676,14 +710,18 @@ def _hook_py_units(src, may_drop):
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 docs.add(id(first.value))
     keys = set()   # exception 2: ids of the str constants standing as a dict key / subscript / `.get(…)` key
+    def key(k):   # a key that reads as a sentence is hook text, not a key
+        if k is not None and not (isinstance(k, ast.Constant) and isinstance(k.value, str) and _hook_key_sentence(k.value)):
+            keys.add(id(k))
     for node in ast.walk(tree):
         if isinstance(node, ast.Dict):
-            keys.update(id(k) for k in node.keys if k is not None)
+            for k in node.keys:
+                key(k)
         elif isinstance(node, ast.Subscript):
-            keys.add(id(node.slice))
+            key(node.slice)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
               and node.func.attr in ("get", "pop", "setdefault")):
-            keys.add(id(node.args[0]))
+            key(node.args[0])
 
     def wordless_f(node):   # f"{a}{b}": every literal part wordless, no quote inside a placeholder
         for v in node.values:
@@ -713,13 +751,33 @@ def _hook_py_units(src, may_drop):
     return [seg for _l, _c, seg in sorted(out)]
 
 
+_HOOK_CAPTURE_RE = re.compile(r"2>&1|\bexec\s+2>|sys\.stderr\s*=\s*sys\.stdout|stderr\s*=\s*(?:subprocess\.)?STDOUT")
+_HOOK_DEVNULL_RE = re.compile(r">\s*/dev/null\s+2>&1|&>\s*/dev/null")
+_HOOK_SETE_RE = re.compile(r"^\s*set\s+(?:-[A-Za-z]*e|-o\s+errexit)", re.M)
+
+
+def _hook_stderr_captured(src):
+    """True when stderr text of `src` may reach a reader anyway: `2>&1` (a call or a group; `>/dev/null 2>&1`
+    discards it), `exec 2>…`, `sys.stderr = sys.stdout` · `stderr=STDOUT`, or `set -e` with a command after an
+    `>&2` line (that command may fail, and a failure is an exit the caller reads)."""
+    if _HOOK_CAPTURE_RE.search(_HOOK_DEVNULL_RE.sub("", src)):
+        return True
+    if _HOOK_SETE_RE.search(src):
+        code = [t for t in (ln.strip() for ln in src.split("\n")) if t and not t.startswith("#")]
+        errs = [k for k, t in enumerate(code) if _HOOK_ERR_SH_RE.search(t)]
+        return bool(errs) and any(t not in ("fi", "done", "}", "esac", ")") for t in code[errs[0] + 1:])
+    return False
+
+
 def _hook_text_units(src, path=""):
     """Ordered model-text units of one hook source: every non-empty string literal and heredoc body (a Python
     program handed to python3 → its own literals), plus a code line naming `[prdt `, a sink key or an injection
     source and the unquoted words of an echo / printf. Comments and Python docstrings are never units. Dropped:
     a literal on a statement writing only to stderr / a log file, when the source has no `exit 2` / `exit "$…"`
-    path (shell or Python) and is not under hooks/lib/ — when unsure, it counts."""
-    may_drop = "/lib/" not in path and not _HOOK_EXIT_SH_RE.search(src) and not _HOOK_EXIT_PY_RE.search(src)
+    path (shell or Python), is not under hooks/lib/ and whose stderr is never captured (`_hook_stderr_captured`) —
+    when unsure, it counts."""
+    may_drop = ("/lib/" not in path and not _HOOK_EXIT_SH_RE.search(src) and not _HOOK_EXIT_PY_RE.search(src)
+                and not _hook_stderr_captured(src))
     units = _hook_py_units(src, may_drop) if path.endswith(".py") else None
     return units if units is not None else _hook_sh_units(src, may_drop)
 
