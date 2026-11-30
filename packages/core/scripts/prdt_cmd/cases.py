@@ -634,8 +634,12 @@ def cases_session_env(home, tmp, real_home, token, base=None):
 # ── the VM runner (T-1517, user's choice C 2026-11-30): each sample's claude runs inside a lume guest ──
 # Why: on the host, a session's `security` lookup reaches the login keychain over IPC whatever HOME or the sandbox
 # says (dev7, observed). The guest is another machine: no shared folder, its own (empty) keychain, its own home.
-# What it still does not cover: the session reaches the network, and the guest's own home (`/Users/lume`, a
-# throwaway) by absolute path; the token is in the guest claude's process env for the turn (as on the host).
+# In the guest each session also runs under Claude Code's sandbox (`cases_vm_sandbox`), measured there
+# (claude 2.1.332, 2026-11-30, dev10): the session's Bash cannot run /bin/ps (exit 126) and sysctl
+# KERN_PROCARGS2 of the claude process is EPERM, so the token in claude's env is out of its reach (without the
+# sandbox both yield it); no host is reachable from Bash (proxy refuses, DNS and raw TCP blocked); the guest home is
+# unreadable outside the sample dir. Not covered: hooks run outside the sandbox (fixed commands the session cannot
+# edit: home and project/.claude are write-denied) and see claude's process as before.
 
 CASES_VM_DEFAULT = "cua"          # the default replay machine (user's choice C); `--vm NAME` names another, `--host` none
 CASES_VM_GUEST_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -668,6 +672,25 @@ def cases_version_gate(guest, host):
     g, h = cases_version_number(guest), cases_version_number(host)
     return None if g and g == h else (guest or "-", host or "-")
 CASES_VM_ENV_PASS = ("LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ")   # host values that mean the same there
+CASES_WEB_TOOLS = ("WebFetch", "WebSearch")   # run outside the sandbox (its network rule does not reach them): denied in the VM
+
+
+def cases_vm_sandbox(sample_dir, guest_home):
+    """The `--settings` of a guest session (code.claude.com/docs/en/sandboxing · settings-reference, read
+    2026-11-30). Passed on the command line: above the user and project settings files, so a file the session writes
+    cannot lift it; lists merge, so the session's own write paths into settings are denied too.
+    sandbox: on, required (failIfUnavailable), no unsandboxed retry; network: no host allowed, strict (refused, not
+    asked); Bash writes: the project (default), `home/.prdt/run`, `tmp` — not the rest of home (hook scripts, the
+    settings file) nor `project/.claude`; Bash reads: not the guest home outside this sample dir.
+    permissions: WebFetch · WebSearch denied (they run outside the sandbox); Edit (· Write) denied in home and
+    project/.claude — a hook or agent the session wrote there would run outside the sandbox."""
+    s = str(sample_dir).rstrip("/")
+    home, proj = f"{s}/home", f"{s}/project"
+    return {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                        "network": {"allowedDomains": [], "strictAllowlist": True},
+                        "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
+                                       "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]}},
+            "permissions": {"deny": list(CASES_WEB_TOOLS) + [f"Edit(/{home}/**)", f"Edit(/{proj}/.claude/**)"]}}
 
 
 def cases_vm_turn_script(gwd, env, argv, pidfile):
@@ -687,16 +710,20 @@ class CasesLumeVm:
     password given by an askpass script in the host work dir (the guest's documented login `lume`, not a credential
     of the user); host keys pinned to a known_hosts file there. Files go as the ssh channel's stdin — a tar of a
     sample dir, a turn script — and so does the token, per turn; no command line carries it. Guest work dir:
-    `~/prdt-cases/<host work dir name>`, removed by `close()`."""
+    `~/prdt-cases/<host work dir name>`, removed by `close()`, which first kills every guest claude this batch
+    started (by its pidfile). Host key: pinned in one known_hosts under `<prdt home>/run/cases/`, kept across runs
+    and keyed by the VM's name (not its IP); a changed key is refused before anything is sent."""
     USER = "lume"
 
     def __init__(self, name, work):
         self.name, self.work = name, Path(work)
         self.ip = self.gwork = self.home = self.claude = self.version = self.host_version = None
+        self.pidfiles, self.local = [], []      # guest pidfiles of the turns started · host sample dirs built
+        self.known_hosts = prdt_home() / "run" / "cases" / "vm-known_hosts"
 
     def _ssh_cmd(self, remote):
-        return ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.work / '.vm-known_hosts'}",
-                "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
+        return ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
+                "-o", f"HostKeyAlias=prdt-cases-{self.name}", "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
                 "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
                 f"{self.USER}@{self.ip}", remote]
 
@@ -707,7 +734,10 @@ class CasesLumeVm:
         return subprocess.run(self._ssh_cmd(remote), input=data, capture_output=True, timeout=timeout, env=env)
 
     def open(self):
-        """Find the guest, check claude there; returns {home, claude, version, work}. Refuses when it is down."""
+        """Find the guest, check claude there; returns {home, claude, version, work}. Refuses when lume is missing,
+        the guest is down, it has a shared folder (the host would be reachable from it), or its host key changed."""
+        if not shutil.which("lume"):
+            raise CasesError("cases.error.vm_no_lume", name=self.name)
         try:
             r = subprocess.run(["lume", "get", self.name, "--format", "json"], capture_output=True, text=True, timeout=30,
                                stdin=subprocess.DEVNULL)
@@ -717,7 +747,13 @@ class CasesLumeVm:
         info = info[0] if isinstance(info, list) and info else info
         if not isinstance(info, dict) or info.get("status") != "running" or not info.get("ipAddress"):
             raise CasesError("cases.error.vm_down", name=self.name)
+        shares = info.get("sharedDirectories")
+        if shares:
+            names = [(d.get("hostPath") or d.get("path") or d.get("tag") or json.dumps(d)) if isinstance(d, dict) else str(d)
+                     for d in (shares if isinstance(shares, list) else [shares])]
+            raise CasesError("cases.error.vm_shared", name=self.name, shares=", ".join(names))
         self.ip = info["ipAddress"]
+        self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         ask = self.work / ".vm-askpass"
         ask.write_text("#!/bin/sh\necho %s\n" % self.USER, encoding="utf-8")
@@ -726,6 +762,9 @@ class CasesLumeVm:
         probe = ('export PATH="$HOME/.local/bin:%s"; echo "$HOME"; command -v claude || echo -; '
                  'claude --version 2>/dev/null | head -1 || echo -' % CASES_VM_GUEST_PATH)
         r = self._ssh(probe, timeout=60)
+        err = (r.stderr or b"").decode("utf-8", errors="replace")
+        if r.returncode == 255 and ("Host key verification failed" in err or "IDENTIFICATION HAS CHANGED" in err):
+            raise CasesError("cases.error.vm_hostkey", name=self.name, path=str(self.known_hosts))
         out = r.stdout.decode("utf-8", errors="replace").splitlines() if r.returncode == 0 else []
         if len(out) < 3 or not out[1].startswith("/"):
             raise CasesError("cases.error.vm_claude", name=self.name, err=f"exit {r.returncode}" if r.returncode else "claude not found")
@@ -759,7 +798,9 @@ class CasesLumeVm:
 
     def exec(self, script, stdin, pidfile, timeout):
         """Run a turn script in the guest under `env -i`; (rc | "timeout", stdout, stderr). On timeout the guest
-        process the script wrote to `pidfile` is killed — that one only."""
+        process the script wrote to `pidfile` is killed — that one only. The pidfile is recorded first, so `close()`
+        kills it too when the runner is interrupted mid-turn."""
+        self.pidfiles.append(pidfile)
         try:
             r = self._ssh("/usr/bin/env -i /bin/sh %s" % shlex.quote(script), stdin, timeout=timeout)
             return r.returncode, r.stdout, r.stderr
@@ -767,14 +808,33 @@ class CasesLumeVm:
             self._ssh('kill "$(cat %s)" 2>/dev/null' % shlex.quote(pidfile), timeout=60)
             return "timeout", e.stdout or b"", e.stderr or b""
 
+    def kill_script(self):
+        """sh that stops each guest claude this batch started: the pid in each recorded pidfile, only while its
+        command line is still claude's (TERM, up to 5 s, then KILL)."""
+        if not self.pidfiles:
+            return ""
+        fs = " ".join(shlex.quote(f) for f in self.pidfiles)
+        return ('for f in %s; do p=$(cat "$f" 2>/dev/null) || continue; case "$p" in ""|*[!0-9]*) continue;; esac; '
+                'ps -ww -o command= -p "$p" 2>/dev/null | grep -q claude || continue; kill "$p" 2>/dev/null; i=0; '
+                'while kill -0 "$p" 2>/dev/null && [ $i -lt 10 ]; do sleep 0.5; i=$((i+1)); done; '
+                'kill -9 "$p" 2>/dev/null; done; ' % fs)
+
     def close(self):
-        """Remove the guest work dir (scratch homes, transcripts there). Returns whether it is gone."""
-        if not self.gwork:
-            return True
+        """Kill every guest claude this batch started (`kill_script`), remove the guest work dir (scratch homes,
+        transcripts there), the host askpass and each host sample dir's copies sent in (home · project · tmp — the
+        masked transcripts stay). Returns whether the guest dir is gone."""
+        for wd in self.local:
+            for d in ("home", "project", "tmp"):
+                shutil.rmtree(Path(wd) / d, ignore_errors=True)
         try:
-            return self._ssh("rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            if not self.gwork:
+                return True
+            try:
+                return self._ssh(self.kill_script() + "rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+        finally:
+            (self.work / ".vm-askpass").unlink(missing_ok=True)    # after the last ssh: it logs in with it
 
 
 def cases_parse_stream(text):
@@ -782,9 +842,11 @@ def cases_parse_stream(text):
     main agent's text after its last tool call before the turn's first Stop hook ran (else the final text).
     permission_mode = the init event's; denied = the tool calls refused a permission: the result's
     `permission_denials`, or the `permission_denied` system messages when they are more (a turn cut off before its
-    result). Not summed: both report the same calls (claude 2.1.332, observed 2026-11-30)."""
+    result). Not summed: both report the same calls (claude 2.1.332, observed 2026-11-30). web_calls = WebFetch ·
+    WebSearch calls (subagents' too); a deny rule on them is not a permission denial — claude answers "No such tool
+    available" (observed, same version)."""
     first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
-    mode, denied_sys, denied_res = None, 0, 0
+    mode, denied_sys, denied_res, web = None, 0, 0, 0
     u = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
     for ln in (text or "").splitlines():
         try:
@@ -799,6 +861,9 @@ def cases_parse_stream(text):
             mode = mode or j.get("permissionMode")
         elif t == "system" and j.get("subtype") == "permission_denied":
             denied_sys += 1
+        if t == "assistant":
+            web += sum(1 for b in ((j.get("message") or {}).get("content") or [])
+                       if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in CASES_WEB_TOOLS)
         if t == "assistant" and not j.get("parent_tool_use_id"):
             for b in ((j.get("message") or {}).get("content") or []):
                 if not isinstance(b, dict):
@@ -827,7 +892,7 @@ def cases_parse_stream(text):
             u["secs"] += round((j.get("duration_ms") or 0) / 1000)
     return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
             "result": result, "is_error": is_error, "permission_mode": mode,
-            "denied": max(denied_sys, denied_res)}
+            "denied": max(denied_sys, denied_res), "web_calls": web}
 
 
 def cases_turn_failure(rc, p):
@@ -949,19 +1014,21 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             proj.mkdir()
         if vm:
             env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env())
+            vm.local.append(wd)
             vm.put_tree(wd, gwd)
         else:
             env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, failed, modes, denied = None, None, [], 0
+        sid, failed, modes, denied, web = None, None, [], 0, 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         for k, req in enumerate(turns, 1):
             argv = [vm.claude if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
                 "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
                 "--allowedTools", CASES_TOOLS,
                 "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "auto",
-                "--output-format", "stream-json", "--verbose", "--include-hook-events"]
+                "--output-format", "stream-json", "--verbose", "--include-hook-events"] + (
+                ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home), separators=(",", ":"))] if vm else [])
             try:
                 if vm:
                     script = cases_vm_turn_script(gwd, env, argv, f"{gwd}/t{k}.pid")
@@ -985,6 +1052,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             sid = sid or p["session_id"]
             modes.append(p["permission_mode"])
             denied += p["denied"]
+            web += p["web_calls"]
             for key in sess:
                 sess[key] += p["usage"][key]
             (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
@@ -996,7 +1064,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
-            **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version} if vm else {}),
+            **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version,
+                "sandbox": "no network for Bash; WebFetch · WebSearch denied", "web_blocked": web} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1), encoding="utf-8")
         tot["sessions"] += 1
@@ -1007,6 +1076,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
                 err=str(wd / f"t{failed['turn']}.err"))
             tot["failed"] = 1
             break
+        if vm and web:
+            say("cases.run.web_blocked", id=cid, arm=arm, i=sample, n=web)
         if denied:
             say("cases.run.denied", id=cid, arm=arm, i=sample, n=denied, mode=modes[0] if modes else "-",
                 err=str(wd))
@@ -1251,12 +1322,15 @@ def _cases_cmd_run(args, root, mt, say):
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="prdt-cases-"))
     say("cases.run.work", path=str(work))
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
-    vm = None
-    if vm_name and sessions:
-        vm = CasesLumeVm(vm_name, work)
-        info = vm.open()
+    vm = CasesLumeVm(vm_name, work) if vm_name and sessions else None
+    import signal
+
+    def _term(_sig, _frame):
+        raise KeyboardInterrupt
+    old_term = signal.signal(signal.SIGTERM, _term)   # SIGTERM unwinds like Ctrl-C, so the finally below runs
     try:
         if vm:
+            info = vm.open()
             vm.host_version = cases_host_claude_version()
             off = cases_version_gate(vm.version, vm.host_version)
             if off and not args.allow_version_mismatch:
@@ -1275,9 +1349,22 @@ def _cases_cmd_run(args, root, mt, say):
                 tot[k] += t[k]
             if t["failed"]:
                 break                  # a failed sample stops the run: no further spend on a likely shared cause
+    except KeyboardInterrupt:
+        interrupted = True
+    else:
+        interrupted = False
     finally:
-        if vm and not vm.close():
-            say("cases.run.vm_left", name=vm_name, path=vm.gwork)
+        old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)   # a second signal must not cut the cleanup short
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if vm and not vm.close():
+                say("cases.run.vm_left", name=vm_name, path=vm.gwork)
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+    if interrupted:
+        print(msg(mt, "cases.run.interrupted", n=len(vm.pidfiles) if vm else 0), file=sys.stderr)
+        return 130
     say("cases.run.total", sessions=tot["sessions"], cost="%.2f" % tot["cost_usd"], inp=tot["input"], out=tot["output"],
         cr=tot["cache_read"], cw=tot["cache_write"])
     if tot["failed"]:

@@ -9,7 +9,7 @@
  * and output shape, in one sandbox project (code repo + product layout) built once for the file.
  */
 
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
@@ -279,7 +279,7 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
 // The fake reads its mode from files beside itself (the child env is an allowlist: no test variable reaches it) and
 // logs a probe to <bin>/../probe.log — the token as a sha8 only.
 const FAKE_CLAUDE = `#!/usr/bin/env python3
-import json, os, sys, hashlib
+import json, os, sys, hashlib, time
 if sys.argv[1:] == ["--version"]:
     print("9.9.9 (Claude Code fake)"); sys.exit(0)
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -335,6 +335,9 @@ if real:
     except OSError:
         probe["absolute_written"] = False
 open(os.path.join(here, "..", "probe.log"), "a").write(json.dumps(probe) + "\\n")
+if mode == "hang":   # a turn still running when the runner is stopped: say where it is, then wait
+    open(os.path.join(here, "started"), "w").write(str(os.getpid()))
+    time.sleep(120)
 if mode == "fail":
     sys.stderr.write("Invalid API key - Please run /login " + tok + "\\n")
     sys.exit(1)
@@ -810,18 +813,24 @@ spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
 guest, log = sys.argv[2], sys.argv[3]
 def fake_ssh(self, remote, data=b"", timeout=120):
-    open(log, "a").write(json.dumps({"ip": self.ip, "remote": remote}) + "\\n")
-    return subprocess.run(["/bin/sh", "-c", remote], input=data, capture_output=True, timeout=timeout,
-                          env={"HOME": guest, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+    open(log, "a").write(json.dumps({"ip": self.ip, "remote": remote, "data": len(data or b""),
+                                     "cmd": self._ssh_cmd("-")[:-1]}) + "\\n")
+    if not os.path.exists(os.path.join(str(self.work), ".vm-askpass")):   # ssh logs in with it: no askpass, no login
+        return subprocess.CompletedProcess([], 255, b"", b"Permission denied\\n")
+    if os.path.exists(log + ".hostkey-changed"):   # what ssh says when the pinned key differs: exit 255, nothing sent
+        return subprocess.CompletedProcess([], 255, b"", b"@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\\nHost key verification failed.\\n")
+    # the remote command runs as its own background job, so killing this "ssh client" leaves it running, as sshd does
+    return subprocess.run(["/bin/sh", "-c", 'exec 3<&0; /bin/sh -c "$1" <&3 & wait $!', "sh", remote], input=data,
+                          capture_output=True, timeout=timeout, env={"HOME": guest, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
 m.CasesLumeVm._ssh = fake_ssh
 sys.argv = ["prdt", "cases"] + sys.argv[4:]
 m.main()
 `
-  function runVm(args: string[], guest: string, sshLog: string): { out: string; err: string; code: number } {
+  const vmEnv = (pathRest = process.env.PATH) => ({ ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'),
+    PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${pathRest}`, PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' })
+  function runVm(args: string[], guest: string, sshLog: string, pathRest?: string): { out: string; err: string; code: number } {
     const r = spawnSync('python3', ['-c', VM_DRIVER, CLI, guest, sshLog, ...args], { cwd: proj, encoding: 'utf-8', input: '',
-      env: { ...process.env, HOME: real, PRDT_HOME: path.join(real, '.prdt'), PATH: `${bin}:${path.join(real, '.prdt', 'bin')}:${process.env.PATH}`,
-        PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' },
-      timeout: subprocessTimeout('cli') * 4 })
+      env: vmEnv(pathRest), timeout: subprocessTimeout('cli') * 4 })
     return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
   }
 
@@ -857,16 +866,30 @@ m.main()
       expect(p.path.split(':')[0]).toBe(path.join(p.home, '.prdt', 'bin'))
       expect(p.settings.hooks.Stop[0].hooks[0].command).toBe(`bash ${p.home}/.prdt/hooks/q.sh`)   // the guest copy
       expect(p.settings.permissions.deny).toEqual(expect.arrayContaining([`Read(/${guest}/Library/Keychains/**)`, 'Bash(security *)']))
+      // the sandbox rides on --settings (above every settings file the session could write)
+      const sd = path.dirname(p.home)
+      const cli = JSON.parse(p.argv[p.argv.indexOf('--settings') + 1])
+      expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
+        network: { allowedDomains: [], strictAllowlist: true },
+        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`], denyRead: [guest], allowRead: [sd] } })
+      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(/${sd}/home/**)`, `Edit(/${sd}/project/.claude/**)`])
     }
     expect(ps[1].argv).toContain('--resume')
     // runs/ layout and usage as on the host, plus where it ran
     expect(fs.readFileSync(path.join(ad, s1, 't1-reply.md'), 'utf-8')).toContain('FIRST first turn hook=A')
     expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua', claude_version: '9.9.9 (Claude Code fake)',
-      turns: 2, denied: 0, arm_home: '~/.prdt' })
-    expect(fs.existsSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.jsonl'))).toBe(true)   // raw transcript came back
+      turns: 2, denied: 0, arm_home: '~/.prdt', web_blocked: 0 })
+    const hs = path.join(w, 'C-001', `${today()}-as-is`, s1)
+    expect(fs.existsSync(path.join(hs, 't1.jsonl'))).toBe(true)   // raw transcript came back
+    expect(['home', 'project', 'tmp'].filter((d) => fs.existsSync(path.join(hs, d)))).toEqual([])   // host copies sent in: gone
+    expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
     // the token: never in an ssh command line, never in a file on either side; the guest work dir is gone
     const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
     expect(remotes.every((x: any) => x.ip === '10.0.0.9')).toBe(true)
+    // host key: one pinned file under the prdt home's run dir, keyed by the VM's name — never per work dir
+    const kh = `UserKnownHostsFile=${path.join(real, '.prdt', 'run', 'cases', 'vm-known_hosts')}`
+    expect(remotes.every((x: any) => x.cmd.includes(kh) && x.cmd.includes('HostKeyAlias=prdt-cases-cua')
+      && x.cmd.includes('StrictHostKeyChecking=accept-new'))).toBe(true)
     expect(remotes.filter((x: any) => x.remote.includes(TOKEN))).toEqual([])
     expect(remotes.filter((x: any) => /^\/usr\/bin\/env -i \/bin\/sh /.test(x.remote))).toHaveLength(2)
     expect(holding(w, TOKEN)).toEqual([])
@@ -971,10 +994,80 @@ m.main()
     expect(gate(null, null)).toEqual(['-', '-'])
   }, T)
 
+  test('refusals before anything is sent: lume missing → its own message; shared folders → named; a changed host key → exit 2, only the probe went out', () => {
+    const { guest } = fakeGuest('refuse')
+    const sshLog = path.join(sb, 'ssh-refuse.log')
+    // lume nowhere on PATH (the fake one moved away, every PATH dir holding a lume dropped)
+    fs.renameSync(path.join(bin, 'lume'), path.join(bin, 'lume.off'))
+    try {
+      const rest = (process.env.PATH ?? '').split(':').filter((d) => d && !fs.existsSync(path.join(d, 'lume'))).join(':')
+      const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--work', work + '-nolume'], guest, sshLog, rest)
+      expect(r.code, r.err).toBe(2)
+      expect(r.err).toContain('lume is not on PATH, so VM cua cannot be found')
+      expect(r.err).not.toContain('is not running')
+      expect(fs.existsSync(sshLog)).toBe(false)
+    } finally {
+      fs.renameSync(path.join(bin, 'lume.off'), path.join(bin, 'lume'))
+    }
+    // a guest with a shared folder
+    put(path.join(bin, 'lume'), '#!/bin/sh\necho \'[{"name":"cua","status":"running","ipAddress":"10.0.0.9","sharedDirectories":[{"hostPath":"/Users/x/share","tag":"s","readOnly":false}]}]\'\n')
+    fs.chmodSync(path.join(bin, 'lume'), 0o755)
+    const sh = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--work', work + '-shared'], guest, sshLog)
+    expect(sh.code, sh.err).toBe(2)
+    expect(sh.err).toContain('VM cua has shared folders (/Users/x/share)')
+    expect(fs.existsSync(sshLog)).toBe(false)
+    // a host key that is not the pinned one
+    fakeGuest('refuse')
+    put(sshLog + '.hostkey-changed', '1')
+    try {
+      const hk = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--work', work + '-hostkey'], guest, sshLog)
+      expect(hk.code, hk.err).toBe(2)
+      expect(hk.err).toContain(`the host key of VM cua is not the one pinned in ${path.join(real, '.prdt', 'run', 'cases', 'vm-known_hosts')}`)
+      const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+      expect(remotes).toHaveLength(1)                                 // the probe, refused by ssh; no put, no turn, no token
+      expect(remotes[0].data).toBe(0)
+      expect(fs.existsSync(path.join(work + '-hostkey', '.vm-askpass'))).toBe(false)
+    } finally {
+      fs.rmSync(sshLog + '.hostkey-changed')
+    }
+  }, T * 2)
+
+  test('interrupted runner (SIGTERM · Ctrl-C) mid-turn: the guest claude it started is killed by its pidfile, guest work dir and host copies removed, exit 130', async () => {
+    for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+      const { guest } = fakeGuest('int-' + sig)
+      const gbin = path.join(guest, '.local', 'bin')
+      put(path.join(gbin, 'mode'), 'hang')
+      const w = work + '-int-' + sig
+      const child = spawn('python3', ['-c', VM_DRIVER, CLI, guest, path.join(sb, `ssh-int-${sig}.log`), 'run', '--case', 'C-001', '--arm', 'as-is', '--work', w],
+        { cwd: proj, env: vmEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+      let err = ''
+      child.stderr.on('data', (d) => { err += d })
+      const done = new Promise<number | null>((res) => child.on('exit', (code) => res(code)))
+      const started = path.join(gbin, 'started')
+      for (let i = 0; i < 200 && !fs.existsSync(started); i++) await new Promise((r) => setTimeout(r, 100))
+      const pid = Number(fs.readFileSync(started, 'utf-8'))
+      expect(() => process.kill(pid, 0)).not.toThrow()                // the guest claude is running
+      child.kill(sig)
+      const code = await done
+      expect(code, err).toBe(130)
+      expect(err).toContain('interrupted: of the 1 guest claude processes this batch started')
+      let alive = true
+      for (let i = 0; i < 50 && alive; i++) {
+        try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 100)) } catch { alive = false }
+      }
+      expect(alive).toBe(false)
+      expect(fs.existsSync(path.join(guest, 'prdt-cases', path.basename(w)))).toBe(false)
+      const hs = path.join(w, 'C-001', `${today()}-as-is`)
+      for (const s of fs.readdirSync(hs)) expect(['home', 'project', 'tmp'].filter((d) => fs.existsSync(path.join(hs, s, d)))).toEqual([])
+      expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
+    }
+  }, T * 2)
+
   test('help states what the VM isolates and what it still does not', () => {
     const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
     const h = help.stdout.replace(/\s+/g, ' ')
     expect(h).toContain('the host keychain and host home are out of its reach')
-    expect(h).toContain('still not covered there: network access, the guest\'s own home by absolute path')
+    expect(h).toContain('its Bash reaches no host and cannot read the claude process (so not the token in its env)')
+    expect(h).toContain('still not covered: hooks run outside the sandbox')
   }, T)
 })

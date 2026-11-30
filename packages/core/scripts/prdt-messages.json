@@ -406,7 +406,12 @@
     "cases.warn.version_mismatch": "경고: VM 의 claude {guest} 와 이 기기의 claude {host} 가 달라요. --allow-version-mismatch 로 그대로 돌려요",
     "cases.warn.host": "경고: --host 로 이 기기에서 돌려요. 재생 세션이 이 기기의 키체인 서비스에 닿을 수 있어요 (기본은 VM {name})",
     "cases.error.vm_claude": "prdt cases run: VM {name} 에서 claude 를 찾지 못했어요 ({err}). 실행한 세션이 없어요",
-    "cases.error.vm_put": "prdt cases run: VM {name} 의 {path} 로 보내지 못했어요"
+    "cases.error.vm_put": "prdt cases run: VM {name} 의 {path} 로 보내지 못했어요",
+    "cases.error.vm_no_lume": "prdt cases run: lume 이 PATH 에 없어 VM {name} 을 찾지 못했어요. 실행한 세션이 없어요\n다음: lume 을 설치하거나 PATH 에 넣고 다시 돌리세요. 이 기기에서 돌리려면 --host 를 주세요",
+    "cases.error.vm_shared": "prdt cases run: VM {name} 에 공유 폴더가 있어요 ({shares}). 재생 세션이 그 폴더로 이 기기에 닿을 수 있어 돌리지 않았어요. 실행한 세션이 없어요\n다음: 공유 폴더 없이 VM 을 다시 켜세요 (lume run {name} --no-display)",
+    "cases.error.vm_hostkey": "prdt cases run: VM {name} 의 호스트 키가 고정해 둔 키와 달라요 ({path}). 아무것도 보내지 않았어요. 실행한 세션이 없어요\n다음: VM 을 새로 만들었다면 {path} 에서 prdt-cases-{name} 줄을 지우고 다시 돌리세요. 아니라면 그 IP 에 다른 기기가 있는지 확인하세요",
+    "cases.run.interrupted": "중단됨: 이 묶음이 VM 에서 띄운 claude {n}개 중 아직 돌던 것을 기록한 PID 로 끄고 게스트 작업 폴더를 지웠어요. 이 실행 묶음은 채점하지 않아요",
+    "cases.run.web_blocked": "{id} · {arm} #{i}: WebFetch · WebSearch 호출 {n}건을 VM 의 네트워크 규칙이 막았어요 (usage.json web_blocked). 웹을 쓰는 사례면 실제 세션과 다르게 돈 표본이에요"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -815,6 +820,11 @@
     "cases.warn.version_mismatch": "warning: claude in the VM ({guest}) is not this machine's ({host}); running anyway (--allow-version-mismatch)",
     "cases.warn.host": "warning: --host runs the sessions on this machine; a session can reach this machine's keychain service (the default runs them in VM {name})",
     "cases.error.vm_claude": "prdt cases run: claude not found in VM {name} ({err}); no session ran",
-    "cases.error.vm_put": "prdt cases run: could not send to {path} in VM {name}"
+    "cases.error.vm_put": "prdt cases run: could not send to {path} in VM {name}",
+    "cases.error.vm_no_lume": "prdt cases run: lume is not on PATH, so VM {name} cannot be found; no session ran\nnext: install lume or put it on PATH and run again; to run on this machine instead, pass --host",
+    "cases.error.vm_shared": "prdt cases run: VM {name} has shared folders ({shares}); a replayed session could reach this machine through them, so none ran\nnext: boot the VM again without shared folders (lume run {name} --no-display)",
+    "cases.error.vm_hostkey": "prdt cases run: the host key of VM {name} is not the one pinned in {path}; nothing was sent and no session ran\nnext: if the VM was recreated, delete the prdt-cases-{name} line in {path} and run again; otherwise check what answers at that IP",
+    "cases.run.interrupted": "interrupted: of the {n} guest claude processes this batch started, any still running was killed by its recorded PID and the guest work dir removed; this batch is not graded",
+    "cases.run.web_blocked": "{id} · {arm} #{i}: {n} WebFetch · WebSearch call(s) blocked by the VM's network rule (usage.json web_blocked); for a case that needs the web, this sample ran unlike a real session"
   }
 }
