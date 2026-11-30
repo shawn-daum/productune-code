@@ -8,7 +8,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { normalizeGuide, collectTickets } from '@productune/viewer/lib/collect.mjs'
-import { specTruthCount } from '@productune/viewer/lib/render.mjs'
+import { specTruthCount, specBodyWithoutTruthHeading } from '@productune/viewer/lib/render.mjs'
 import { FEATURE } from '@productune/viewer/lib/labels.mjs'
 import { MERMAID_RUNTIME } from '@productune/viewer/lib/mermaid.mjs'
 
@@ -85,6 +85,11 @@ describe('feature guide (T-964)', () => {
     expect([...at].sort((x, y) => x - y)).toEqual(at)
     expect(at.every((x) => x >= 0)).toBe(true)
     expect(h).toContain('SPEC BODY LINE')
+  })
+  it('T-1085: the fold body drops the spec\'s own 지금 참인 것 heading (the summary names it); other headings and fenced lines stay', () => {
+    expect(specBodyWithoutTruthHeading('# t\n## 지금 참인 것\n- a\n```\n## 지금 참인 것\n```\n## 출처\n- b')).toBe('# t\n- a\n```\n## 지금 참인 것\n```\n## 출처\n- b')
+    const h = html('spec')
+    expect(h).not.toMatch(/<h2[^>]*>지금 참인 것<\/h2>/)
   })
   it('specTruthCount: items under 지금 참인 것 incl. ### subsections, fences ignored, null without the section', () => {
     expect(specTruthCount('## 지금 참인 것\n### a\n- x\n  - y\n### b\n1. z\n```\n- no\n```\n## 출처\n- no')).toBe(3)

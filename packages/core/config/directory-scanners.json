@@ -12,6 +12,7 @@
         "test/scripts/audience-inject-hook.test.ts",
         "test/scripts/directory-scanner-list.test.ts",
         "test/scripts/install-register-tmp-symlink.test.ts",
+        "test/scripts/lockstep-copies-parity.test.ts",
         "test/scripts/no-unsafe-tmp-write.test.ts",
         "test/scripts/prdt-doctor-discipline-delivery.test.ts",
         "test/scripts/prdt-wiki-machine-store.test.ts",
