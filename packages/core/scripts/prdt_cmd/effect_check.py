@@ -75,9 +75,11 @@ class _EffectGitError(Exception):
 
 
 def _effect_git(args, cwd):
-    """stdout of one git run, else _EffectGitError (spawn failure · timeout · non-zero exit)."""
+    """stdout of one git run, else _EffectGitError (spawn failure · timeout · non-zero exit). Every run pins the
+    hook / fsmonitor knobs (META_GIT_HARDEN, T-1693): hooks reach this outside any sandbox, so a `core.fsmonitor`
+    a session planted in the code repo's config must not run here."""
     try:
-        r = subprocess.run(["git", *args], cwd=str(cwd), env=_scrubbed_git_env(), capture_output=True, text=True,
+        r = subprocess.run(["git", *META_GIT_HARDEN, *args], cwd=str(cwd), env=_scrubbed_git_env(), capture_output=True, text=True,
                            errors="replace", timeout=_EFFECT_GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise _EffectGitError(f"git timed out after {_EFFECT_GIT_TIMEOUT_S} s")
@@ -177,7 +179,7 @@ class _EffectBlobs:
 
     def _proc(self, mode):
         if mode not in self.procs:
-            self.procs[mode] = subprocess.Popen(["git", "-C", str(self.croot), "cat-file", mode], cwd=str(self.croot),
+            self.procs[mode] = subprocess.Popen(["git", *META_GIT_HARDEN, "-C", str(self.croot), "cat-file", mode], cwd=str(self.croot),
                                                 env=_scrubbed_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                 stderr=subprocess.DEVNULL, bufsize=0)
         return self.procs[mode]
@@ -337,7 +339,7 @@ def _effect_tag_net_added(old_src, new_src, old=_EFFECT_UNSET, new=_EFFECT_UNSET
 def _effect_show_or_empty(croot, spec):
     """`git show <spec>` text; empty when the path did not exist there (a new file · a root commit)."""
     try:
-        return _effect_git(["-C", str(croot), "show", spec], croot)
+        return _effect_git(["-C", str(croot), "show", "--no-textconv", spec], croot)
     except _EffectGitError:
         return ""
 
@@ -908,7 +910,7 @@ def effect_scopes(root, tids):
                 errors[t].append(f"meta repo: {prob}")
         else:
             try:
-                out = _effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "log", "-F", *grep,
+                out = _effect_git(["--git-dir", str(gd), "log", "-F", *grep,
                                    "--format=%x1e%h%x1f%s", "--name-only", "--", ".prdt/overrides"], root)
                 for rec in out.split("\x1e")[1:]:
                     head, _, files = rec.partition("\n")
@@ -935,7 +937,7 @@ def effect_uncommitted_overrides(root):
             return False
     except Exception:
         return False
-    return bool(_effect_git([*META_GIT_HARDEN, "--git-dir", str(gd), "--work-tree", str(root),
+    return bool(_effect_git(["--git-dir", str(gd), "--work-tree", str(root),
                              "status", "--porcelain", "--", ".prdt/overrides"], root).strip())
 
 
@@ -1083,7 +1085,7 @@ def effect_impact_cases(root, tid):
             return [], []
         changes = {}
         for h in reversed(hs):
-            diff = _effect_git(["-C", str(croot), "show", "--no-renames", "--no-color", "--no-ext-diff", "--format=", h], croot)
+            diff = _effect_git(["-C", str(croot), "show", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", h], croot)
             for path, lines in cases_diff_changes(diff).items():
                 changes.setdefault(path, []).extend(lines)
     except _EffectGitError as e:
@@ -1091,7 +1093,7 @@ def effect_impact_cases(root, tid):
 
     def read_new(path):
         try:
-            return _effect_git(["-C", str(croot), "show", f"{hs[0]}:{path}"], croot)
+            return _effect_git(["-C", str(croot), "show", "--no-textconv", f"{hs[0]}:{path}"], croot)
         except _EffectGitError:
             return None
     hooks = cases_hook_moments(cases_hook_registrations(croot))

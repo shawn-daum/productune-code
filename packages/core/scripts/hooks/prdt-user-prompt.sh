@@ -677,7 +677,12 @@ def note_chat_lang():
         except OSError:
             pass
     tmp = "%s.tmp%d" % (target, os.getpid())
-    with open(tmp, "w") as f:
+    try:  # T-1693: an entry pre-placed at the temp name (a symlink) is removed, never followed
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
         f.write(lang + "\n")
     os.replace(tmp, target)
 

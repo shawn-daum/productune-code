@@ -955,7 +955,10 @@ class CasesLumeVm:
         self.known_hosts = prdt_home() / "run" / "cases" / "vm-known_hosts"
 
     def _ssh_cmd(self, remote):
-        return ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
+        # T-1693: `-F /dev/null` — the user's ~/.ssh/config (ForwardAgent · LocalForward · ProxyCommand · ControlMaster)
+        # never applies to the guest; agent and port forwarding stay off even if a default turns them on.
+        return ["ssh", "-F", "/dev/null", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+                "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
                 "-o", f"HostKeyAlias=prdt-cases-{self.name}", "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
                 "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
                 f"{self.USER}@{self.ip}", remote]

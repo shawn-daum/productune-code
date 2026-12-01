@@ -443,6 +443,33 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
   })
 
+  test('T-1693: the ask is written without following a symlink planted at its temp name', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    const victim = path.join(sb.root, 'victim')
+    fs.writeFileSync(victim, 'VICTIM\n')
+    // a python3 shim on PATH: plants `<sid>.tmp<pid>` / `<sid>.reply.tmp<pid>` → victim, then execs python
+    // under the same pid — the exact temp name the hook's python will use
+    const real = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim()
+    const bin = path.join(sb.root, 'bin')
+    fs.mkdirSync(bin)
+    fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\nmkdir -p '${dir}'\n`
+      + `ln -s '${victim}' '${dir}/s1.tmp'$$ 2>/dev/null\nln -s '${victim}' '${dir}/s1.reply.tmp'$$ 2>/dev/null\n`
+      + `exec '${real}' "$@"\n`)
+    fs.chmodSync(path.join(bin, 'python3'), 0o755)
+    for (const [text, file, lang] of [['reply in English from now on', 's1', 'en'], ['이번만 한국어로 답해줘', 's1.reply', 'ko']]) {
+      execFileSync('bash', [sb.hook], {
+        input: JSON.stringify({ session_id: 's1', cwd: sb.proj, transcript_path: sb.transcript, hook_event_name: 'UserPromptSubmit', prompt: text }),
+        encoding: 'utf8', timeout: 20_000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: sb.root, PRDT_HOME: sb.home, LC_ALL: '', LC_MESSAGES: '', LANG: 'C' },
+      })
+      expect(fs.readFileSync(victim, 'utf8')).toBe('VICTIM\n')
+      const p = path.join(dir, file)
+      expect(fs.lstatSync(p).isFile()).toBe(true)
+      expect(fs.readFileSync(p, 'utf8').trim()).toBe(lang)
+    }
+  })
+
   test('the session-lang entry is read only when it is a regular file (symlink, FIFO ignored)', () => {
     const sb = sandbox('ko')
     const dir = path.join(sb.home, 'run', 'session-lang')

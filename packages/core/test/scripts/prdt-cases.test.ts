@@ -1215,6 +1215,15 @@ m.main()
     }
   }, T * 2)
 
+  test('T-1693: the guest ssh ignores the user ssh config (no ~/.ssh/config, no agent or port forwarding)', () => {
+    const work = tmpDir('cases-ssh-1693-')
+    const argv: string[] = call('(lambda v: (setattr(v, "ip", "10.0.0.9"), v._ssh_cmd("true"))[1])(CasesLumeVm("cua", WORK))', { WORK: work })
+    expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+    expect(argv).toContain('ForwardAgent=no')
+    expect(argv).toContain('ClearAllForwardings=yes')
+    expect(argv.slice(-2)).toEqual(['lume@10.0.0.9', 'true'])
+  }, T)
+
   test('help states what the VM isolates and what it still does not', () => {
     const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
     const h = help.stdout.replace(/\s+/g, ' ')
