@@ -1,13 +1,13 @@
 /**
  * prdt-track.test.ts — T-775 (T-681 slice S4), black-box over the REAL CLI and
- * hooks: `prdt track open | review | land` and the dispatch gate's
+ * hooks: `prdt track open | review | merge` and the dispatch gate's
  * one-live-developer/qa-dispatch-per-checkout rule.
  *
  * Design SoT: docs/artifacts/v1.11/critical-path.html, tab 「체크아웃 격리」.
  * contracts/git.md ③: cut from `dev` by `prdt track open` (branch
  * `track/<T-NNN>`) — never Agent isolation:"worktree", which fails where the
  * meta root is not a git work tree; adopt = PO local review → PO commit →
- * `prdt track land` (tests on the merged tree, dev fast-forwards, branch
+ * `prdt track merge` (tests on the merged tree, dev fast-forwards, branch
  * deleted) — no remote PR, no push.
  *
  * Every repo is a sandbox under os.tmpdir(); HOME and PRDT_HOME point at
@@ -58,7 +58,7 @@ let code: string
 let home: string
 let userHome: string
 
-// T-1632: `track land --test` runs a nested vitest, which makes `<nanoid>/ssr` under its
+// T-1632: `track merge --test` runs a nested vitest, which makes `<nanoid>/ssr` under its
 // os.tmpdir() and leaves it when its close is cut short; this dir is removed with the file.
 const childTmp = tmpDir('prdt-track-child-')
 
@@ -299,7 +299,7 @@ describe('prdt track review', () => {
   })
 })
 
-describe('prdt track land', () => {
+describe('prdt track merge', () => {
   let remote: string
   const landSetup = (root: string) => {
     remote = path.join(root, 'remote')
@@ -316,7 +316,7 @@ describe('prdt track land', () => {
   test('green: dev (checked out in code/) takes dev\'s new commit + the track, worktree and branch are gone, nothing pushed', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c (T-1)')
     commit(code, 'b.txt', 'dev moved\n', 'feat: b')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('merged dev')
     expect(r.out).toContain('dev fast-forwarded')
@@ -337,7 +337,7 @@ describe('prdt track land', () => {
     git(code, 'checkout', '-q', 'main')
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     const tip = git(wt(), 'rev-parse', 'HEAD')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(git(code, 'rev-parse', 'dev')).toBe(tip)
     expect(git(code, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('main')
@@ -356,7 +356,7 @@ describe('prdt track land', () => {
 
     test('first land names what stays and the recovery; the second land refuses before the tests; --setup-done lands', () => {
       lockChange()
-      const first = cli('track', 'land', 'T-1')
+      const first = cli('track', 'merge', 'T-1')
       expect(first.status).toBe(1)
       expect(first.err).toContain('the setup step failed')
       expect(first.err).toContain('track/T-1 keeps the merge')
@@ -364,7 +364,7 @@ describe('prdt track land', () => {
       expect(first.err).toContain(`\`cd ${wt()} && exit 3\`, then \`prdt track merge T-1 --setup-done\``)
       expect(fs.existsSync(ran())).toBe(false)
 
-      const second = cli('track', 'land', 'T-1')
+      const second = cli('track', 'merge', 'T-1')
       expect(second.status).toBe(1)
       expect(second.err).toContain(`${path.join(wt(), 'node_modules')} may be emptied`)
       expect(second.err).toContain(`\`cd ${wt()} && exit 3\`, then \`prdt track merge T-1 --setup-done\``)
@@ -373,7 +373,7 @@ describe('prdt track land', () => {
       expect(fs.existsSync(wt())).toBe(true)
 
       setConfig({ track: { setup: 'true', test: `touch ${ran()} && test -f a.txt` } })
-      const third = cli('track', 'land', 'T-1', '--setup-done')
+      const third = cli('track', 'merge', 'T-1', '--setup-done')
       expect(third.status, third.err).toBe(0)
       expect(fs.existsSync(ran())).toBe(true)
       expect(fs.existsSync(wt())).toBe(false)
@@ -393,13 +393,13 @@ describe('prdt track land', () => {
       setConfig({ track: { setup: install, test: `node_modules/.bin/vitest run && touch ${ran()}` } })
       const devBefore = git(code, 'rev-parse', 'dev')
 
-      const first = cli('track', 'land', 'T-1', '--base', 'dev')
+      const first = cli('track', 'merge', 'T-1', '--base', 'dev')
       expect(first.status).toBe(1)
       expect(fs.existsSync(path.join(wt(), 'node_modules'))).toBe(false)
       expect(first.err).toContain(`then \`prdt track merge T-1 --base dev --setup-done\``)
       expect(git(code, 'rev-parse', 'dev')).toBe(devBefore)
 
-      const second = cli('track', 'land', 'T-1', '--base', 'dev')
+      const second = cli('track', 'merge', 'T-1', '--base', 'dev')
       expect(second.status).toBe(1)
       expect(second.out + second.err).not.toContain('not found')
       expect(second.out + second.err).not.toContain('tests on the merged tree')
@@ -417,7 +417,7 @@ describe('prdt track land', () => {
       commit(wt(), 'c.txt', 'new\n', 'feat: c (T-1)')
       commit(code, 'pnpm-lock.yaml', 'lockfileVersion: 9\n', 'chore: lock')
       setConfig({ track: { setup: 'true', test: 'test -f a.txt' } })
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('merged T-1')
     })
@@ -434,7 +434,7 @@ describe('prdt track land', () => {
   test('--base main at both open and land: main is fast-forwarded and the branch is deleted, dev checkout untouched', () => {
     cli('track', 'open', 'T-2', '--base', 'main')
     commit(wt('T-2'), 'm.txt', 'main only\n', 'feat: m')
-    const r = cli('track', 'land', 'T-2', '--base', 'main')
+    const r = cli('track', 'merge', 'T-2', '--base', 'main')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('main fast-forwarded')
     expect(r.out).toContain('branch track/T-2 deleted')
@@ -447,14 +447,14 @@ describe('prdt track land', () => {
   // from `branch.<branch>.prdtbase`, a git config value written by `open`
   // into the CODE REPO'S SHARED config — a value any git command the worker
   // runs inside the track worktree can rewrite. A worker sets it to `main`;
-  // a plain `prdt track land` (no PO flag) must still land `dev` and leave
+  // a plain `prdt track merge` (no PO flag) must still land `dev` and leave
   // `main` untouched — the land target is only ever an explicit `--base` on
   // THIS invocation, never that config.
   test('F1: a worker-set prdtbase=main does not redirect a plain land — dev lands, main is untouched', () => {
     const mainBefore = git(code, 'rev-parse', 'main')
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     git(wt(), 'config', 'branch.track/T-1.prdtbase', 'main')   // the worker's attack
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('dev fast-forwarded')
     expect(r.out).not.toContain('main fast-forwarded')
@@ -507,7 +507,7 @@ describe('prdt track land', () => {
     test('bare land: exits non-zero, merges nothing, names --base main and --base dev; the track stays open', () => {
       const before = refs()
       const tip = git(wt('T-2'), 'rev-parse', 'HEAD')
-      const r = cli('track', 'land', 'T-2')
+      const r = cli('track', 'merge', 'T-2')
       expectRefusal(r)
       expect(r.err).toContain('cut from main')
       expect(refs()).toEqual(before)
@@ -518,7 +518,7 @@ describe('prdt track land', () => {
 
     test('--base main lands to main (dev untouched) and removes the record', () => {
       const before = refs()
-      const r = cli('track', 'land', 'T-2', '--base', 'main')
+      const r = cli('track', 'merge', 'T-2', '--base', 'main')
       expect(r.status, r.err).toBe(0)
       expect(git(code, 'show', 'main:m.txt')).toBe('main only')
       expect(git(code, 'rev-parse', 'dev')).toBe(before.dev)
@@ -530,11 +530,11 @@ describe('prdt track land', () => {
     test('--base main with a worktree that cannot be removed keeps the record; a bare land is still refused', () => {
       git(code, 'worktree', 'lock', wt('T-2'))
       try {
-        const r = cli('track', 'land', 'T-2', '--base', 'main')
+        const r = cli('track', 'merge', 'T-2', '--base', 'main')
         expect(r.out).toContain('main fast-forwarded')
         expect(r.out).toContain('worktree remove failed')
         expect(recordOf('T-2')).toBeDefined()
-        const again = cli('track', 'land', 'T-2')
+        const again = cli('track', 'merge', 'T-2')
         expectRefusal(again)
         expect(again.err).toContain('cut from main')
       } finally {
@@ -544,7 +544,7 @@ describe('prdt track land', () => {
 
     test('--base dev lands to dev (main untouched)', () => {
       const before = refs()
-      const r = cli('track', 'land', 'T-2', '--base', 'dev')
+      const r = cli('track', 'merge', 'T-2', '--base', 'dev')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('dev fast-forwarded')
       expect(git(code, 'show', 'dev:m.txt')).toBe('main only')
@@ -556,15 +556,15 @@ describe('prdt track land', () => {
       const before = refs()
       git(wt('T-2'), 'config', 'branch.track/T-2.prdtbase', 'dev')    // try to talk the tool out of the refusal
       commit(wt('T-2'), 'n.txt', 'x\n', 'feat: n')
-      expectRefusal(cli('track', 'land', 'T-2'))
+      expectRefusal(cli('track', 'merge', 'T-2'))
       git(wt('T-2'), 'config', 'branch.track/T-2.prdtbase', 'main')   // and the T-784 F1 attack on a dev track
       git(wt(), 'config', 'branch.track/T-1.prdtbase', 'main')
       commit(wt(), 'c.txt', 'new\n', 'feat: c')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('dev fast-forwarded')
       expect(git(code, 'rev-parse', 'main')).toBe(before.main)
-      expectRefusal(cli('track', 'land', 'T-2'))
+      expectRefusal(cli('track', 'merge', 'T-2'))
       expect(git(code, 'rev-parse', 'main')).toBe(before.main)
     })
 
@@ -574,15 +574,15 @@ describe('prdt track land', () => {
                           '{"ticket":"T-9","branch":"track/T-9","base":"dev"}']) {
         fs.writeFileSync(rec, body)
         const before = refs()
-        const r = cli('track', 'land', 'T-2')
+        const r = cli('track', 'merge', 'T-2')
         expectRefusal(r)
         expect(refs()).toEqual(before)
       }
       fs.rmSync(rec)
       fs.symlinkSync(path.join(proj, 'nowhere.json'), rec)             // a symlinked record is not trusted either
       fs.writeFileSync(path.join(proj, 'nowhere.json'), JSON.stringify({ ticket: 'T-2', branch: 'track/T-2', base: 'dev' }))
-      expectRefusal(cli('track', 'land', 'T-2'))
-      const r = cli('track', 'land', 'T-2', '--base', 'main')
+      expectRefusal(cli('track', 'merge', 'T-2'))
+      const r = cli('track', 'merge', 'T-2', '--base', 'main')
       expect(r.status, r.err).toBe(0)
       expect(git(code, 'show', 'main:m.txt')).toBe('main only')
     })
@@ -593,12 +593,12 @@ describe('prdt track land', () => {
       const rec = recordOf('T-2')!
       const before = refs()
       fs.writeFileSync(rec, '{"schema":1,"ticket":"T-2","branch":"track/T-2","base":"main","base":"dev"}\n')
-      const r = cli('track', 'land', 'T-2')
+      const r = cli('track', 'merge', 'T-2')
       expectRefusal(r)
       expect(r.err).toContain('unreadable or does not match')
       expect(refs()).toEqual(before)
       fs.writeFileSync(rec, '{"schema":1,"ticket":"T-2","ticket":"T-2","branch":"track/T-2","base":"main"}\n')
-      expectRefusal(cli('track', 'land', 'T-2'))
+      expectRefusal(cli('track', 'merge', 'T-2'))
       expect(refs()).toEqual(before)
     })
 
@@ -627,10 +627,10 @@ describe('prdt track land', () => {
       fs.writeFileSync(recordOf('T-2')!, JSON.stringify({ ticket: 'T-2', branch: 'track/T-2', base: 'dev' }))
       commit(wt(), 'c.txt', 'new\n', 'feat: c')
       fs.writeFileSync(recordOf('T-1')!, JSON.stringify({ ticket: 'T-1', branch: 'track/T-1', base: 'main' }))
-      expectRefusal(cli('track', 'land', 'T-1'))                        // forging main only ever refuses
+      expectRefusal(cli('track', 'merge', 'T-1'))                        // forging main only ever refuses
       expect(refs()).toEqual(before)
       fs.rmSync(recordOf('T-2')!)
-      const r = cli('track', 'land', 'T-2')                            // no record = the pre-change behaviour: dev
+      const r = cli('track', 'merge', 'T-2')                            // no record = the pre-change behaviour: dev
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('dev fast-forwarded')
       expect(git(code, 'rev-parse', 'main')).toBe(before.main)
@@ -639,7 +639,7 @@ describe('prdt track land', () => {
     test('--base given twice is refused before anything runs, whichever order', () => {
       const before = refs()
       for (const pair of [['main', 'dev'], ['dev', 'main'], ['main', 'main']]) {
-        const r = cli('track', 'land', 'T-2', '--base', pair[0], '--base', pair[1])
+        const r = cli('track', 'merge', 'T-2', '--base', pair[0], '--base', pair[1])
         expect(r.status).toBe(2)
         expect(r.err).toContain('--base given more than once')
         expect(refs()).toEqual(before)
@@ -654,7 +654,7 @@ describe('prdt track land', () => {
         const r = cli('track', 'open', t, '--base', 'main')
         expect(r.status).toBe(2)
         expect(r.err).toContain('T-NNN')
-        expect(cli('track', 'land', t).status).toBe(2)
+        expect(cli('track', 'merge', t).status).toBe(2)
       }
       expect(recordFiles().map(f => path.basename(f)).sort()).toEqual(['T-1.json', 'T-2.json'])
     })
@@ -670,7 +670,7 @@ describe('prdt track land', () => {
       fs.rmSync(recordOf('T-1')!)
       commit(wt(), 'c.txt', 'new\n', 'feat: c')
       const mainBefore = git(code, 'rev-parse', 'main')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('dev fast-forwarded')
       expect(git(code, 'rev-parse', 'main')).toBe(mainBefore)
@@ -683,7 +683,7 @@ describe('prdt track land', () => {
   test('tests that leave an untracked file behind report failure instead of landing', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     const before = git(code, 'rev-parse', 'dev')
-    const r = cli('track', 'land', 'T-1', '--test', 'echo leftover > stray.txt')
+    const r = cli('track', 'merge', 'T-1', '--test', 'echo leftover > stray.txt')
     expect(r.status).toBe(1)
     expect(r.err).toContain('tests left the merged tree dirty')
     expect(r.err).toContain('stray.txt')
@@ -695,7 +695,7 @@ describe('prdt track land', () => {
   test('red tests on the merged tree: dev is unchanged and the track stays', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     const before = git(code, 'rev-parse', 'dev')
-    const r = cli('track', 'land', 'T-1', '--test', 'exit 1')
+    const r = cli('track', 'merge', 'T-1', '--test', 'exit 1')
     expect(r.status).toBe(1)
     expect(r.err).toContain('tests failed on the merged tree: dev is unchanged')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
@@ -713,7 +713,7 @@ describe('prdt track land', () => {
       '[timeouts]   c.txt > x — test',
       '[timeouts] exit 1 is timeout deaths only — 1 in 1 file(s); nothing else set the exit code',
     ].join('\n')
-    const r = cli('track', 'land', 'T-1', '--test', `printf '%s\\n' '${text.replace(/\n/g, "' '")}'; exit 1`)
+    const r = cli('track', 'merge', 'T-1', '--test', `printf '%s\\n' '${text.replace(/\n/g, "' '")}'; exit 1`)
     expect(r.status).toBe(1)
     expect(r.err).toContain('tests failed on the merged tree: dev is unchanged')
     expect(`${r.out}${r.err}`).not.toMatch(/retry rule|re-running/)
@@ -725,12 +725,12 @@ describe('prdt track land', () => {
   test('a failing test piped into tail still fails the land; a passing piped one lands', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     const before = git(code, 'rev-parse', 'dev')
-    const red = cli('track', 'land', 'T-1', '--test', 'sh -c "echo boom; exit 3" | tail -n 5')
+    const red = cli('track', 'merge', 'T-1', '--test', 'sh -c "echo boom; exit 3" | tail -n 5')
     expect(red.status).toBe(1)
     expect(red.err).toContain('tests failed on the merged tree: dev is unchanged')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
     expect(fs.existsSync(wt())).toBe(true)
-    const green = cli('track', 'land', 'T-1', '--test', 'test -f c.txt && echo ok | tail -n 1')
+    const green = cli('track', 'merge', 'T-1', '--test', 'test -f c.txt && echo ok | tail -n 1')
     expect(green.status).toBe(0)
     expect(git(code, 'rev-parse', 'dev')).not.toBe(before)
   })
@@ -740,7 +740,7 @@ describe('prdt track land', () => {
   test('exit 141 (`| head` cut the run short) fails the land with an extra line; other failures get none; a short pipe lands', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     const before = git(code, 'rev-parse', 'dev')
-    const cut = cli('track', 'land', 'T-1', '--test', 'seq 1 200000 | head -n 1')
+    const cut = cli('track', 'merge', 'T-1', '--test', 'seq 1 200000 | head -n 1')
     expect(cut.status).toBe(1)
     expect(cut.err).toContain('tests failed on the merged tree: dev is unchanged')
     expect(cut.err).toContain('exit 141')
@@ -748,27 +748,27 @@ describe('prdt track land', () => {
     expect(cut.err).toContain('result is unknown')
     expect(cut.err).toContain('write the output to a file')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
-    const plain = cli('track', 'land', 'T-1', '--test', 'false | tail -n 1')
+    const plain = cli('track', 'merge', 'T-1', '--test', 'false | tail -n 1')
     expect(plain.status).toBe(1)
     expect(plain.err).toContain('tests failed on the merged tree: dev is unchanged')
     expect(plain.err).not.toContain('exit 141')
     expect(plain.err).not.toContain('result is unknown')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
-    expect(cli('track', 'land', 'T-1', '--test', 'seq 1 3 | head -n 5').status).toBe(0)
+    expect(cli('track', 'merge', 'T-1', '--test', 'seq 1 3 | head -n 5').status).toBe(0)
     expect(git(code, 'rev-parse', 'dev')).not.toBe(before)
   })
 
   test('the tests run on the MERGED tree (dev\'s change is visible to them)', () => {
     commit(wt(), 'c.txt', 'new\n', 'feat: c')
     commit(code, 'b.txt', 'dev moved\n', 'feat: b')
-    expect(cli('track', 'land', 'T-1', '--test', 'test -f b.txt && test -f c.txt').status).toBe(0)
+    expect(cli('track', 'merge', 'T-1', '--test', 'test -f b.txt && test -f c.txt').status).toBe(0)
   })
 
   test('a merge conflict stops before dev moves and names the file', () => {
     commit(wt(), 'a.txt', 'one\nTRACK\nthree\n', 'feat: track edit')
     commit(code, 'a.txt', 'one\nDEV\nthree\n', 'feat: dev edit')
     const before = git(code, 'rev-parse', 'dev')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status).toBe(1)
     expect(r.err).toContain('conflicts in: a.txt')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
@@ -777,42 +777,63 @@ describe('prdt track land', () => {
 
   test('an unclean worktree, a missing test command and a held land lock are refused', () => {
     fs.writeFileSync(path.join(wt(), 'wip.txt'), 'x\n')
-    expect(cli('track', 'land', 'T-1').err).toContain('has uncommitted changes')
+    expect(cli('track', 'merge', 'T-1').err).toContain('has uncommitted changes')
     fs.rmSync(path.join(wt(), 'wip.txt'))
     setConfig({ track: {} })
-    expect(cli('track', 'land', 'T-1').err).toContain('no test command')
+    expect(cli('track', 'merge', 'T-1').err).toContain('no test command')
     const lock = path.join(code, '.git', 'prdt-track-land.lock')
     fs.writeFileSync(lock, `${process.pid}\n`)
-    const r = cli('track', 'land', 'T-1', '--test', 'true')
+    const r = cli('track', 'merge', 'T-1', '--test', 'true')
     expect(r.status).toBe(1)
     expect(r.err).toContain('another `prdt track merge` is running')
     fs.writeFileSync(lock, '999999\n')   // a dead owner: taken over
-    expect(cli('track', 'land', 'T-1', '--test', 'true').status).toBe(0)
+    expect(cli('track', 'merge', 'T-1', '--test', 'true').status).toBe(0)
     expect(fs.existsSync(lock)).toBe(false)
   })
 })
 
 // T-1264: the user named the command `merge` (「merge전 테스트화 함께 진행하는거잖아」).
-// `prdt track merge` is the command; `land` stays as an alias with identical
-// behavior through v1.16 and is removed in v1.17. Help and messages say `merge`.
-describe('T-1264: prdt track merge (land = alias through v1.16)', () => {
+// `land` was an alias with identical behavior through v1.16; T-1691 removes it in
+// v1.17 — a `land` is refused in one line naming `prdt track merge`.
+describe('T-1264: prdt track merge (land removed in v1.17)', () => {
   const opened = projectTemplate('merge', () => { cli('track', 'open', 'T-1') })
   beforeEach(() => opened())
 
-  for (const spelling of ['merge', 'land']) {
-    test(`\`prdt track ${spelling}\`: tests on the merged tree, dev fast-forwards, branch and worktree gone, says merged`, () => {
+  test('`prdt track merge`: tests on the merged tree, dev fast-forwards, branch and worktree gone, says merged', () => {
+    commit(wt(), 'c.txt', 'new\n', 'feat: c (T-1)')
+    commit(code, 'b.txt', 'dev moved\n', 'feat: b')
+    const r = cli('track', 'merge', 'T-1')
+    expect(r.status, r.err).toBe(0)
+    expect(r.out).toContain('dev fast-forwarded')
+    expect(r.out).toMatch(/^merged T-1: .*nothing pushed$/m)
+    expect(r.out).not.toContain('landed')
+    expect(fs.readFileSync(path.join(code, 'c.txt'), 'utf8')).toBe('new\n')
+    expect(fs.existsSync(wt())).toBe(false)
+    expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/track/T-1'], { cwd: code }).status).not.toBe(0)
+  })
+
+  // T-1691: `land` is gone — one stderr line naming `prdt track merge`, exit 2, nothing merged.
+  for (const argv of [['track', 'land', 'T-1'], ['track', 'land', 'T-1', '--base', 'dev'], ['track', '--base', 'dev', 'land', 'T-1']]) {
+    test(`\`prdt ${argv.join(' ')}\` is refused in one line naming \`prdt track merge\``, () => {
       commit(wt(), 'c.txt', 'new\n', 'feat: c (T-1)')
-      commit(code, 'b.txt', 'dev moved\n', 'feat: b')
-      const r = cli('track', spelling, 'T-1')
-      expect(r.status, r.err).toBe(0)
-      expect(r.out).toContain('dev fast-forwarded')
-      expect(r.out).toMatch(/^merged T-1: .*nothing pushed$/m)
-      expect(r.out).not.toContain('landed')
-      expect(fs.readFileSync(path.join(code, 'c.txt'), 'utf8')).toBe('new\n')
-      expect(fs.existsSync(wt())).toBe(false)
-      expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/track/T-1'], { cwd: code }).status).not.toBe(0)
+      const r = cli(...argv)
+      expect(r.status).toBe(2)
+      expect(r.out).toBe('')
+      const lines = r.err.trimEnd().split('\n')
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('prdt track merge')
+      expect(fs.existsSync(path.join(code, 'c.txt'))).toBe(false)
+      expect(fs.existsSync(wt())).toBe(true)
     })
   }
+
+  test('the Korean catalog refuses `land` in one line too', () => {
+    const r = spawnSync('python3', [PRDT_CLI, 'track', 'land', 'T-1'], { cwd: proj, encoding: 'utf8', env: { ...env(), PRDT_LANG: 'ko' } })
+    expect(r.status).toBe(2)
+    const lines = r.stderr.trimEnd().split('\n')
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('prdt track merge')
+  })
 
   test('merge refusals name `merge`: a held lock and a dirty worktree', () => {
     fs.writeFileSync(path.join(wt(), 'wip.txt'), 'x\n')
@@ -835,16 +856,17 @@ describe('T-1264: prdt track merge (land = alias through v1.16)', () => {
     expect(r.err).toContain('`prdt track merge T-1`')
   })
 
-  test('help names merge and marks land as the alias removed in v1.17', () => {
+  test('help names merge and no longer lists land', () => {
     const top = cli('--help')
     const topFlat = top.out.replace(/\s+/g, ' ')
     expect(topFlat).toContain('track (open|review|merge)')
     expect(topFlat).toContain('merge <T-NNN>')
-    expect(topFlat).toMatch(/land: alias of merge \(same behavior\), removed in v1\.17/)
+    expect(topFlat).not.toMatch(/\bland\b/)
     const h = cli('track', '--help')
     expect(h.status).toBe(0)
     const flat = h.out.replace(/\s+/g, ' ')
-    expect(flat).toMatch(/land: alias of merge.*removed in v1\.17/)
+    expect(flat).not.toMatch(/\bland\b/)
+    expect(flat).toContain('{open,review,merge,drop}')
     expect(flat).not.toMatch(/--test TEST land:/)
     expect(flat).toContain('merge: the test command')
   })
@@ -933,7 +955,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     editA()
     commit(wt(), 'tool.sh', '#!/bin/sh\n', 'feat: tool')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toMatch(/relevant tests: 2 file\(s\) in 1 package\(s\): 0 changed, 1 importing, 1 naming a changed file; 2 changed file\(s\) against dev/)
     expect(r.out).toContain('pkg: test/a.test.ts')
@@ -948,7 +970,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta'] })
     commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('the change reaches command(s) alpha')
     expect(r.out).toContain('pkg: test/cli-alpha.test.ts')
@@ -968,7 +990,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     if (kind === 'empty') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': [] })
     if (kind === 'star') recordCommands({ 'pkg/test/cli-alpha.test.ts': ['alpha'], 'pkg/test/cli-beta.test.ts': ['beta', '*'] })
     commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('return 1', 'return 11'), 'feat: helper (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('the change reaches command(s) alpha')
     expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
@@ -978,7 +1000,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
   test('T-1584: a CLI-body change not attributable to one command (main() dispatch code) runs both wrapper tests, skips none', () => {
     ticket('T-1')
     commit(wt(), 'packages/core/scripts/prdt_cli.py', CLI_BODY.replace('    sub = object()', '    sub = object(); x = 1'), 'feat: dispatch (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('every command (not attributable to one)')
     expect(ran().trim()).toBe('test/cli-alpha.test.ts test/cli-beta.test.ts')
@@ -989,7 +1011,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     commit(wt(), 'pkg/test/s.test.ts', "// uses the widget_tool helper\n", 'test: s')
     commit(wt(), 'lib/widget_tool.py', 'x = 1\n', 'feat: widget (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('pkg: test/s.test.ts')
     expect(ran().trim()).toBe('test/s.test.ts')
@@ -999,7 +1021,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     commit(wt(), 'pkg/package.json', '{"scripts":{"test":"vitest run && echo EXTRA-STEP >> \\"$SHIM_LOG\\""}}\n', 'chore: pkg scripts')
     editA()
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(ran()).toContain('test/a.test.ts')
     expect(ran()).toContain('EXTRA-STEP')
@@ -1018,7 +1040,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       ticket('T-1')
       declare(['test/scan.test.ts'])
       commit(wt(), 'pkg/src/c.ts', 'export const c = 1\n', 'feat: c (T-1)')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toMatch(/relevant tests: 1 file\(s\) in 1 package\(s\): .*1 always-run directory scanner/)
       expect(ran().trim()).toBe('test/scan.test.ts')
@@ -1028,7 +1050,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       ticket('T-1')
       declare(['test/scan.test.ts'])
       commit(wt(), 'other/x.txt', 'x\n', 'feat: x (T-1)')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(ran().trim()).toBe('test/scan.test.ts')
     })
@@ -1037,7 +1059,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       ticket('T-1')
       declare(['test/scan.test.ts'], ['pkg-elsewhere'])
       commit(wt(), 'notes.md', 'x\n', 'docs: notes (T-1)')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(ran()).toBe('')
     })
@@ -1046,7 +1068,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       ticket('T-1')
       commit(wt(), 'pkg/package.json', '{"scripts":{"test":"vitest run && echo EXTRA-STEP >> \\"$SHIM_LOG\\""}}\n', 'chore: pkg scripts')
       commit(wt(), 'pkg/notes.txt', 'x\n', 'docs: notes (T-1)')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain('the package\'s extra test steps still run')
       expect(ran().trim()).toBe('EXTRA-STEP')
@@ -1057,7 +1079,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       declare(['test/gone.test.ts'])
       commit(wt(), 'pkg/src/c.ts', 'export const c = 1\n', 'feat: c (T-1)')
       const before = git(code, 'rev-parse', 'dev')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status).not.toBe(0)
       expect(r.err).toContain('which is not a test of that package')
       expect(git(code, 'rev-parse', 'dev')).toBe(before)
@@ -1069,7 +1091,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
       declare(['test/scan.test.ts'])
       commit(wt(), 'pkg/src/c.ts', 'export const c = 1\n', 'feat: c (T-1)')
       const before = git(code, 'rev-parse', 'dev')
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status).not.toBe(0)
       expect(r.err).toContain('tests failed on the merged tree')
       expect(git(code, 'rev-parse', 'dev')).toBe(before)
@@ -1080,7 +1102,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     commit(wt(), 'pkg/package.json', '{"scripts":{"build":"tsc","test":"vitest run"}}\n', 'chore: pkg build script')
     editA()
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('build (pkg: src/ changed)')
     expect(r.out.indexOf('build (pkg')).toBeLessThan(r.out.indexOf('relevant tests (pkg)'))
@@ -1090,7 +1112,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1')
     commit(wt(), 'pkg/package.json', '{"scripts":{"build":"tsc","test":"vitest run"}}\n', 'chore: pkg build script')
     commit(wt(), 'pkg/test/a.test.ts', "import { a } from '../src/a'\n// tweak\n", 'test: a (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).not.toContain('build (pkg')
   })
@@ -1098,7 +1120,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
   test('an empty relevant set says so and lands', () => {
     ticket('T-1')
     commit(wt(), 'notes.md', 'x\n', 'docs: notes (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('relevant tests: none')
     expect(ran()).toBe('')
@@ -1110,7 +1132,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     fs.writeFileSync(path.join(wt(), 'pkg', 'node_modules', '.bin', 'vitest'), `#!/bin/sh\n${SHIM.replace('run) shift; echo "$@" >> "$SHIM_LOG";;', 'run) exit 1;;')}\n`)
     editA()
     const before = git(code, 'rev-parse', 'dev')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status).not.toBe(0)
     expect(r.err).toContain('tests failed on the merged tree')
     expect(git(code, 'rev-parse', 'dev')).toBe(before)
@@ -1120,7 +1142,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-0', { status: 'done' })
     ticket('T-1', { gate: 'docs/artifacts/g.md', deps: '[T-0]' })
     editA()
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
     expect(ran()).toBe('')
@@ -1136,7 +1158,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     for (const d of ['tickets', 'prd']) fs.renameSync(path.join(proj, 'docs', d), path.join(proj, 'docs', 'x', d))
     fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' }, products: [{ name: 'extra' }] }))
     editA()
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('whole suite: closes lane 기본): pnpm test')
   })
@@ -1146,7 +1168,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
     ticket('T-1', { gate: 'docs/artifacts/g.md', deps: '[T-0]' })
     ticket('T-2', { gate: 'docs/artifacts/g.md', deps: '[T-1]' })
     editA()
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).not.toContain('whole suite')
     expect(ran().trim()).toBe('test/a.test.ts')
@@ -1162,7 +1184,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
           'status: open', 'assignee: po', 'deps: [T-1]', 'lane: 자투리', 'created: 2026-10-15', '---', '', 'x', ''].join('\n'))
       }
       editA()
-      const r = cli('track', 'land', 'T-1')
+      const r = cli('track', 'merge', 'T-1')
       expect(r.status, r.err).toBe(0)
       expect(r.out).not.toContain('whole suite')
       expect(ran().trim()).toBe('test/a.test.ts')
@@ -1172,7 +1194,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
   test('explicit --full runs the whole suite even when the land closes no lane', () => {
     ticket('T-1')
     editA()
-    const r = cli('track', 'land', 'T-1', '--full')
+    const r = cli('track', 'merge', 'T-1', '--full')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('whole suite: --full): pnpm test')
     expect(ran()).toBe('')
@@ -1181,7 +1203,7 @@ describe('T-1268: land runs the relevant test set by default', () => {
   test('--test still overrides everything, relevant set included', () => {
     ticket('T-1')
     editA()
-    const r = cli('track', 'land', 'T-1', '--test', 'echo CUSTOM')
+    const r = cli('track', 'merge', 'T-1', '--test', 'echo CUSTOM')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('whole suite: --test): echo CUSTOM')
     expect(ran()).toBe('')
@@ -1229,7 +1251,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
   test('a probe added on a track is recorded when its land runs it; a later land that breaks the folder runs it and is refused', () => {
     open('T-1')
     commit(wt('T-1'), 'pkg/test/probe.test.ts', PROBE, 'test: config probe (T-1)')
-    const r1 = cli('track', 'land', 'T-1')
+    const r1 = cli('track', 'merge', 'T-1')
     expect(r1.status, r1.err).toBe(0)
     expect(r1.out).toContain('pkg: test/probe.test.ts')
     expect(r1.out).toMatch(/test-read map: 1 test file\(s\) recorded/)
@@ -1239,7 +1261,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     // a new file in the listed folder: no test imports it or names it, and no list declares the folder
     commit(wt('T-2'), 'pkg/config/settings-extra.json', '{ not json\n', 'feat: settings (T-2)')
     const before = git(code, 'rev-parse', 'dev')
-    const r2 = cli('track', 'land', 'T-2')
+    const r2 = cli('track', 'merge', 'T-2')
     expect(r2.out).toContain('pkg: test/probe.test.ts')
     expect(r2.out).toMatch(/1 by recorded file reads/)
     expect(r2.status).not.toBe(0)
@@ -1251,14 +1273,14 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
     open('T-1')
     commit(wt('T-1'), 'notes.md', 'x\n', 'docs: notes (T-1)')
-    const r1 = cli('track', 'land', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run')
+    const r1 = cli('track', 'merge', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run')
     expect(r1.status, r1.err).toBe(0)
     expect(r1.out).toContain('whole suite: --test)')
     expect(r1.out).toMatch(/test-read map: 1 test file\(s\) recorded/)
 
     open('T-2')
     commit(wt('T-2'), 'pkg/config/settings-extra.json', '{"ok": true}\n', 'feat: settings (T-2)')
-    const r2 = cli('track', 'land', 'T-2')
+    const r2 = cli('track', 'merge', 'T-2')
     expect(r2.status, r2.err).toBe(0)
     expect(r2.out).toContain('pkg: test/probe.test.ts')
     expect(r2.out).toContain('relevant tests (1 file(s)) green')
@@ -1280,7 +1302,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
   test('T-1584: a land records the prdt command each test ran (through sh -c, explicit env) and the test text hash', () => {
     open('T-1')
     commit(wt('T-1'), 'pkg/test/cmd.test.ts', CMD_PROBE, 'test: command probe (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(r.out).toContain('pkg: test/cmd.test.ts')
     const [m] = mapFile()
@@ -1306,7 +1328,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
   test('T-1584: a spawn whose argv rebuilds the env records "*" for the test, so a viewer-only change keeps it', () => {
     open('T-1')
     commit(wt('T-1'), 'pkg/test/envi.test.ts', ENV_I_PROBE, 'test: env -i probe (T-1)')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     const [m] = mapFile()
     const e = JSON.parse(fs.readFileSync(m, 'utf8')).tests['pkg/test/envi.test.ts']
@@ -1325,7 +1347,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
       commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
       open('T-1')
       commit(wt('T-1'), 'notes.md', 'x\n', 'docs: notes (T-1)')
-      const first = cli('track', 'land', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run')
+      const first = cli('track', 'merge', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run')
       expect(first.status, first.err).toBe(0)
       expect(mapFile()).toHaveLength(1)
     })
@@ -1334,7 +1356,7 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     const landOverMap = () => {
       open('T-2')
       commit(wt('T-2'), 'pkg/config/settings-extra.json', '{"ok": true}\n', 'feat: settings (T-2)')
-      return cli('track', 'land', 'T-2')
+      return cli('track', 'merge', 'T-2')
     }
 
     test('an unreadable map falls back to the import / name / list selection and still lands', () => {
@@ -1467,7 +1489,7 @@ describe('T-915: a tag named like the base or the track branch never stands in f
       commit(code, 'b.txt', `${base} moved\n`, 'feat: b')
       const moved = git(code, 'rev-parse', 'HEAD')
       git(code, 'checkout', '-q', 'dev')
-      const r = cli('track', 'land', 'T-1', ...flag)
+      const r = cli('track', 'merge', 'T-1', ...flag)
       expect(r.status, r.err).toBe(0)
       expect(r.out).toContain(`merged ${base} (${moved.slice(0, 12)})`)
       expect(r.out).toContain(`${base} fast-forwarded`)
@@ -1484,7 +1506,7 @@ describe('T-915: a tag named like the base or the track branch never stands in f
       git(code, 'checkout', '-q', 'dev')
       git(code, 'branch', '-q', '-D', 'side')
       git(code, 'tag', base, z)
-      const r = cli('track', 'land', 'T-1', ...flag)
+      const r = cli('track', 'merge', 'T-1', ...flag)
       expect(r.status, r.err).toBe(0)
       expect(r.out).not.toContain(`merged ${base} (`)
       expect(has(z, `refs/heads/${base}`)).toBe(false)
@@ -1509,7 +1531,7 @@ describe('T-915: a tag named like the base or the track branch never stands in f
     const tip = git(wt(), 'rev-parse', 'HEAD')
     git(code, 'tag', 'track/T-1', git(code, 'rev-parse', 'refs/heads/dev'))
     expect(cli('track', 'review', 'T-1').out).toContain('1 commit(s) ahead')
-    const r = cli('track', 'land', 'T-1')
+    const r = cli('track', 'merge', 'T-1')
     expect(r.status, r.err).toBe(0)
     expect(git(code, 'rev-parse', 'refs/heads/dev')).toBe(tip)
     expect(r.out).toContain('branch track/T-1 deleted')

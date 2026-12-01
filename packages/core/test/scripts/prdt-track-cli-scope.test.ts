@@ -1,5 +1,5 @@
 /**
- * prdt-track-cli-scope.test.ts — T-1584: `prdt track land` selects the tests of a CLI-body change by the
+ * prdt-track-cli-scope.test.ts — T-1584: `prdt track merge` selects the tests of a CLI-body change by the
  * commands the change reaches, not by the file. In-process over the selection functions themselves
  * (one python run for every case): a change to one command's code still selects that command's tests;
  * a test RECORDED running only other commands is skipped; a test with no usable record always runs;

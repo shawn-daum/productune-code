@@ -2,7 +2,7 @@
  * prdt-cli-parts.test.ts — T-1585: the CLI body executes its per-command parts (prdt_cmd/<name>.py)
  * into its own namespace. In-process: every listed part exists and its names land on the body module;
  * a part never replaces the body's docstring (`prdt --help` description); a missing part fails the
- * load naming the file and the repair; `track land` maps a part change to the wrapper's tests.
+ * load naming the file and the repair; `track merge` maps a part change to the wrapper's tests.
  */
 import fs from 'fs'
 import os from 'os'
