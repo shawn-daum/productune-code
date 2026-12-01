@@ -54,9 +54,10 @@
 set +e
 INPUT="$(cat 2>/dev/null || true)"
 
-CWD=""
+CWD=""; LAUNCH=""
 if [ -n "$INPUT" ] && command -v jq >/dev/null 2>&1; then
   CWD="$(printf '%s' "$INPUT" | jq -r '.workspace.current_dir // .cwd // ""' 2>/dev/null)"
+  LAUNCH="$(printf '%s' "$INPUT" | jq -r '.workspace.project_dir // ""' 2>/dev/null)"
 fi
 [ -z "$CWD" ] && CWD="$(pwd)"
 
@@ -76,18 +77,29 @@ fi
 #     cloned CODE tree (an inner dir by construction under the v1.3 meta split)
 #     take over the display. Legitimate layouts carry exactly one marker on the
 #     chain, so for them outermost == nearest, byte-identical.
-PHYS="$(cd -P -- "$CWD" 2>/dev/null && pwd -P)"
-D="${PHYS:-$CWD}"; ROOT=""
-while [ -n "$D" ] && [ "$D" != "/" ]; do
-  [ -f "$D/.prdt/po-state.json" ] && ROOT="$D"
-  # T-1112: a track worktree (tracks/T-NNN, .git is a file) is a project boundary — never walk out of it
-  if [ -f "$D/.git" ] && [ "$(basename "$(dirname "$D")")" = "tracks" ]; then
-    [[ "${D##*/}" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$ ]] && { ROOT=""; break; }   # T-1298: T-NNN or T-<PREFIX>-<n>
-  fi
-  UP="$(dirname "$D")"
-  [ "$UP" = "$D" ] && break
-  D="$UP"
-done
+find_root() {   # $1 = start dir → ROOT ("" = no project)
+  local CWD="$1" PHYS D UP
+  PHYS="$(cd -P -- "$CWD" 2>/dev/null && pwd -P)"
+  D="${PHYS:-$CWD}"; ROOT=""
+  while [ -n "$D" ] && [ "$D" != "/" ]; do
+    [ -f "$D/.prdt/po-state.json" ] && ROOT="$D"
+    # T-1112: a track worktree (tracks/T-NNN, .git is a file) is a project boundary — never walk out of it
+    if [ -f "$D/.git" ] && [ "$(basename "$(dirname "$D")")" = "tracks" ]; then
+      [[ "${D##*/}" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}$ ]] && { ROOT=""; break; }   # T-1298: T-NNN or T-<PREFIX>-<n>
+    fi
+    UP="$(dirname "$D")"
+    [ "$UP" = "$D" ] && break
+    D="$UP"
+  done
+}
+find_root "$CWD"
+# T-1676: the session's cwd can visit a track worktree (a Bash `cd tracks/T-NNN` carries
+# to the next call) while the session itself belongs to the enclosing project — the
+# boundary above then left ROOT empty and the line went blank for as long as the cwd
+# stayed there (OBSERVED 2026-11-30, 04:11–04:17Z). An empty current_dir answer falls
+# back to `workspace.project_dir` (where the session was launched), through the SAME
+# walk and boundary: a session launched inside a track still resolves to nothing.
+[ -z "$ROOT" ] && [ -n "$LAUNCH" ] && [ "$LAUNCH" != "$CWD" ] && find_root "$LAUNCH"
 [ -z "$ROOT" ] && exit 0
 
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)"
