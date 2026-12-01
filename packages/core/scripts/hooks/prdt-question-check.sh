@@ -1648,12 +1648,19 @@ def body_file_named(reply, open_dec, paths):
 def body_list_lines(text_lines):
     """Lines of a body as shown (fences unwrapped): list or numbered lines that are not an
     option, a table row, a pick (option letter · recommendation · question form) or a line
-    citing a ticket id (a decision named, not body text)."""
-    out = 0
+    citing a ticket id (a decision named, not body text). T-1672 (qa10 c2_1 t2): a list line
+    indented under an option line is that option's detail, not a body line."""
+    out, opt_indent = 0, None
     for _i, raw, ln in body_lines(text_lines):
-        if not (LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw)):
+        indent = len(raw) - len(raw.lstrip())
+        if raw.strip() and opt_indent is not None and indent <= opt_indent:
+            opt_indent = None
+        if OPTION_LINE_RE.match(raw):
+            opt_indent = indent
             continue
-        if OPTION_LINE_RE.match(raw) or TABLE_ROW_RE.match(raw) or _decision_marked(ln) \
+        if opt_indent is not None or not (LIST_ITEM_RE.match(raw) or NUMBERED_LINE_RE.match(raw)):
+            continue
+        if TABLE_ROW_RE.match(raw) or _decision_marked(ln) \
                 or BODY_CONFIRM_OPTION_RE.search(ln) or TICKET_ID_RE.search(raw) \
                 or META_LINE_RE.match(raw) or ATTR_LINE_RE.match(raw) or "](" in raw or MD_FILE_RE.search(raw):
             continue

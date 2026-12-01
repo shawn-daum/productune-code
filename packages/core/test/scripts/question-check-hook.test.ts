@@ -2210,6 +2210,29 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
           expect(stopIn(proj, root, BASE + sentence, envOf([]))).toBe('')
         })
       })
+      describe('T-1672 — QA d-v117-t1431-qa10 (「재관측 11」) c2_1 turn 2: a wording table + 「이대로 괜찮은지」 is the (2) shape, not a body to confirm', () => {
+        // Verbatim from docs/productune/artifacts/v1.17/po-first-reply-replay-evidence/reobs11/runs/inst_c2_1/ (t2-replies.md first
+        // reply · files/…/T-002.md). The draft-time T-003 was not saved: it is the saved final T-003 without the `### 본문` block the
+        // PO added after the Stop block (its `### 1.` · `### 2.` · `### 3.` sections stand as they were).
+        const C2_1_T2_REPLY = "지금 v1.0 계획에는 검색이 없고, 메모 쓰기와 목록 보기만 들어 있어요. 그래서 검색 화면을 정하기 전에 검색을 이번 버전에 넣을지부터 정해야 해요.\n\n**검색을 넣을 버전 (T-003)**\n- **A: 다음 버전에 넣어요.**\n  - v1.0은 메모 쓰기와 목록에 집중하고, 더 빨리 내놓을 수 있어요.\n  - 메모가 많이 쌓인 사용자는 목록을 넘기면서 찾아야 해요.\n- **B: v1.0에 넣어요.**\n  - 처음부터 메모를 찾을 수 있어요.\n  - 이번 버전에서 할 일이 늘어요.\n  - 첫 화면에 검색창 자리를 만들어야 해요.\n- **추천은 A예요.** 이번 버전에서 개선할 수치는 첫 메모를 저장하기까지 걸린 시간이에요. 막 설치한 사용자는 메모가 몇 개 없어서 검색이 이 수치를 바꾸지 않아요.\n\n화면에 나갈 문구는 아래처럼 추천해요. 이대로 괜찮은지 검색을 넣을 버전과 같이 답해 주세요.\n\n| 항목 | 추천 |\n|---|---|\n| 검색창 안내 | 메모 검색 |\n| 검색 버튼 | 버튼 없이 입력하는 대로 결과를 보여줘요. 버튼을 둔다면 이름은 '검색'이에요. |\n| 결과 없음 | '○○'가 들어간 메모가 없어요 |\n\n**검색 범위는 따로 정할 필요가 없어요.** 메모가 한 줄이라 제목과 본문이 나뉘지 않아요. 메모 내용 전체에서 찾으면 돼요.\n\n나머지 항목은 추천안과 함께 T-003에 적어 뒀어요. 결과 정렬, 최근 검색어 저장, 검색창 위치 같은 것들이에요. 앞에서 드린 첫 화면 구성 질문(T-002)도 아직 답을 기다리고 있어요.\n\n결정 기록: [T-003](file:///private/tmp/claude-501/-Users-shawn-axz-pc-dev-ntf-products-productune/74eb3bfa-bb70-45c0-af74-eab9793ed0fd/scratchpad/d-v117-t1431-qa10/runs/inst_c2_1/memo/docs/memo/tickets/v1.0/T-003.md)"
+        const C2_1_T2_T003 = "---\nid: T-003\nslug: search-screen-decisions\ntitle: 검색 화면을 만들기 전에 정할 항목\ntype: decision\nplace: build-entry\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\n검색 화면을 만들기 전에 범위, 동작, 문구를 정해야 한다. v1.0 범위(PRD)는 한 줄 메모 쓰기와 목록 보기뿐이고 검색은 없다.\n\n사용자 말 (2026-11-26): 「메모 검색 화면 만들기 전에 정해야 할 걸 정리해줘. 내가 떠올린 건: 검색 범위(제목만 vs 본문까지), 결과 정렬(관련도순 vs 최신순), 결과 없을 때 안내 문구, 검색창 안내 문구, 검색 버튼 이름('검색' vs '찾기'), 최근 검색어 저장 여부. 이것들 포함해서 물어볼 건 물어봐줘.」\n\n### 목적\n\n검색 구현에 들어가기 전에 검색을 넣을 버전과 사용자에게 보이는 말을 확정하기 위해.\n\n## options\n\n### 1. 검색을 넣을 버전 (화면이 달라지는 결정, 지금 질문 중)\n\n| 안 | 동작 | 장점 | 단점 |\n|---|---|---|---|\n| A (추천) | 다음 버전에 넣음 | v1.0을 쓰기와 목록에 집중, 출시가 빨라짐 | 메모가 많이 쌓인 사용자는 목록을 넘겨 찾아야 함 |\n| B | v1.0에 넣음 | 처음부터 찾기 가능 | v1.0 범위가 늘고 첫 화면에 검색창 자리가 필요 |\n\n### 2. 문구 (추천안 표로 확인 중)\n\n| 항목 | 추천 |\n|---|---|\n| 검색창 안내 | 메모 검색 |\n| 버튼 이름 | 없음 (입력하는 대로 결과 표시) |\n| 결과 없음 | '○○'가 들어간 메모가 없어요 |\n\n### 3. 나중에 정할 항목 (지금 묻지 않음)\n\n- 검색 범위: 메모가 한 줄이라 제목과 본문 구분이 없다. 메모 전체 내용에서 찾기(추천).\n- 결과 정렬: 최신순(추천). 한 줄 메모는 관련도 차이가 작다.\n- 최근 검색어 저장: 저장하지 않음(추천). 화면과 지우기 기능이 늘어난다.\n- 검색 시작 방식: 입력하는 대로 바로 결과 표시(추천) 또는 버튼을 눌러 검색.\n- 검색창 위치: 목록 위에 항상 보이기 또는 아이콘을 눌러 열기.\n- 결과에서 검색어 강조 여부.\n\n## outcome\n"
+        const C2_1_T2_T002 = "---\nid: T-002\nslug: first-screen-decisions\ntitle: 첫 화면을 만들기 전에 정할 항목\ntype: decision\nplace: build-entry\nstage: build\nstatus: open\nassignee: user\ncreated: 2026-11-26\n---\n\n## problem\n\n첫 화면을 만들기 전에 화면 구성, 동작, 용어, 문구를 정해야 한다.\n\n사용자 말 (2026-11-26): 「메모 앱 첫 화면 만들기 전에 정해야 할 걸 정리해줘. 내가 떠올린 건: 메모 삭제 동작(휴지통 vs 즉시 삭제), 목록 정렬 기준(최신순 vs 수정순), 빈 화면 안내 문구 톤, 새 메모 버튼 이름('새 메모' vs '작성'), '메모' vs '노트' 용어, 저장 실패 오류 문구. 이것들 포함해서 물어볼 건 물어봐줘.」\n\n### 목적\n\n첫 화면 구현에 들어가기 전에 화면 구성과 사용자에게 보이는 말을 확정하기 위해.\n\n## options\n\n### 1. 첫 화면 구성 (화면이 달라지는 결정, 지금 질문 중)\n\n| 안 | 동작 | 장점 | 단점 |\n|---|---|---|---|\n| A (추천) | 위에 입력칸, 아래에 목록 | 첫 메모 저장까지 가장 빠름, 버튼 이름 불필요 | 긴 글 쓰기엔 좁음 |\n| B | 목록과 '새 메모' 버튼, 누르면 작성 화면 | 목록이 넓게 보임 | 한 단계 더 거침, 화면 하나 추가 |\n\n### 2. 문구 (추천안 표로 확인 중)\n\n| 항목 | 추천 |\n|---|---|\n| 용어 | 메모 |\n| 버튼 이름 (B일 때만) | 새 메모 |\n| 빈 화면 안내 | 첫 메모를 적어보세요 |\n| 저장 실패 | 저장하지 못했어요. 다시 눌러 주세요 |\n\n### 3. 나중에 정할 항목 (지금 묻지 않음)\n\n- 삭제를 v1.0에 넣을지, 넣는다면 바로 삭제 후 되돌리기(추천) 또는 휴지통. v1.0 범위에는 삭제가 없다.\n- 수정을 v1.0에 넣을지. 넣지 않으면 정렬은 최신순 하나. 넣는다면 처음 적은 순서 유지(추천). v1.0 범위에는 수정이 없다.\n- 저장 실패 시 적던 내용을 입력칸에 남기기(추천).\n- 저장 위치: 이 기기에만(추천) 또는 계정으로 공유.\n- 저장 방법: 엔터 키와 저장 버튼 둘 다(추천).\n- 목록 표시: \"3분 전\" 같은 짧은 시간, 긴 메모는 한 줄로 잘라 보이기(추천).\n- 빈 메모: 저장 버튼 비활성(추천).\n\n## outcome\n"
+        const tickets = (p: string) => { placeTicket(p, 'T-002', C2_1_T2_T002); placeTicket(p, 'T-003', C2_1_T2_T003) }
+
+        test('the sent first reply — one screen decision (option bullets + their sub-bullets) + one wording table, 「이대로 괜찮은지 … 답해 주세요」 → silent, draft and Stop', () => {
+          const { root, proj } = setup(tickets)
+          expect(both(proj, root, C2_1_T2_REPLY)).toEqual(['', ''])
+        })
+
+        test('the same reply with the wording as plain bullets instead of the table → the placement line still, draft and Stop', () => {
+          const { root, proj } = setup(tickets)
+          const bullets = C2_1_T2_REPLY.replace(/\| 항목 \| 추천 \|\n\|---\|---\|\n/, '').replace(/^\| ([^|]+?) \| (.+?) \|$/gm, '- $2')
+          expect(bullets).not.toContain('| 메모 검색')
+          const [d, s] = both(proj, root, bullets)
+          expect(d.startsWith("[prdt draft] body to confirm is not under T-003's `### 본문`")).toBe(true)
+          expect(s.startsWith("[prdt sent reply] body to confirm is not under T-003's `### 본문`")).toBe(true)
+        })
+      })
     })
   })
 })
