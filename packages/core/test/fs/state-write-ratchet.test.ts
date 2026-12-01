@@ -139,7 +139,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::cases_scratch_home': 3, // scratch home settings.json + agent stubs + the arm's doctrine.md over the as-is user settings (qa12 F2)
   'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
   'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
-  'core/scripts/prdt::cases_replay': 5, // per-turn script, jsonl, err, reply, usage in the work/output dirs
+  'core/scripts/prdt::cases_replay': 6, // per-turn script, jsonl, err, reply, usage in the work/output dirs + the VM sample's claude shim (work dir, no secret; T-1679)
   'core/scripts/prdt::cases_record': 1, // grade.json in the run's arm output dir
   'core/scripts/prdt::_cases_write_last': 1, // the cases ledger doc (docs text), not .prdt state
   // home-directory state (~/.prdt, ~/.claude.json) and the git pre-push hook — outside any project's .prdt/

@@ -358,8 +358,9 @@ def cases_changes_from(repo, rev, diff_file):
 # that copy + the prdt agent stubs. The real ~/.prdt and ~/.claude are read (copied from), never written, and no link
 # into the real home is made. Login (T-1517 option A, the user's pick 2026-11-30): a dedicated
 # CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`, T-1675), read by key from the project's `.env.local` or the machine
-# store `~/.prdt/env/.env` and handed to the child only — never printed, logged or written. The child env is an
-# allowlist (`CASES_ENV_PASS`) + CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (its hooks and Bash get no credential), never
+# store `~/.prdt/env/.env` and handed to the child only — never printed or logged, and never written on the host (in
+# the VM: one owner-only file in the guest per sample, `CasesLumeVm.put_token`). The child env is an allowlist
+# (`CASES_ENV_PASS`) + on the host CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (its hooks and Bash get no credential), never
 # os.environ. Docs read 2026-11-30: code.claude.com/docs/en/authentication (precedence: the token ranks above the
 # keychain login; ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN rank above it, so they are kept out) and
 # code.claude.com/docs/en/env-vars.
@@ -819,10 +820,11 @@ def cases_session_env(home, tmp, real_home, token, base=None, scrub=True):
     runner's env; in the VM, `CasesLumeVm.base_env`), HOME ·
     PRDT_HOME · TMPDIR on the scratch side, the real home's prdt bin off PATH, the login token and, with `scrub`
     (the host), CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the session's hooks and Bash get no credential). In the VM
-    (`scrub=False`, T-1517 qa12 F1) the scrub would also strip the token from the hooks, so the hooks' judge model
-    (`claude -p` in prdt-question-check) ran logged out and every re-ask / batch-ask check failed open; there the
-    sandbox unsets the token for every Bash command instead (`cases_vm_sandbox` credentials). DISABLE_AUTOUPDATER=1:
-    an update would write the real install, outside the scratch HOME."""
+    (`scrub=False`) the token is not in this env at all: the sample's claude shim (`cases_vm_shim`) reads it from the
+    sample's token file, for the session and for the hooks' judge model alike — a guest hook gets no token from
+    claude's env with or without the scrub (T-1517 dev18, measured; QA qa13), so qa12 F1's judge failures are fixed by
+    the shim, not by leaving the scrub off. Every sandboxed Bash command gets the token unset (`cases_vm_sandbox`
+    credentials). DISABLE_AUTOUPDATER=1: an update would write the real install, outside the scratch HOME."""
     real_bin = str(Path(real_home) / ".prdt" / "bin")
     base = os.environ if base is None else base
     env = {k: base[k] for k in CASES_ENV_PASS if base.get(k)}
@@ -838,10 +840,12 @@ def cases_session_env(home, tmp, real_home, token, base=None, scrub=True):
 # says (dev7, observed). The guest is another machine: no shared folder, its own (empty) keychain, its own home.
 # In the guest each session also runs under Claude Code's sandbox (`cases_vm_sandbox`), measured there
 # (claude 2.1.332, 2026-11-30, dev10): the session's Bash cannot run /bin/ps (exit 126) and sysctl
-# KERN_PROCARGS2 of the claude process is EPERM, so the token in claude's env is out of its reach (without the
-# sandbox both yield it); no host is reachable from Bash (proxy refuses, DNS and raw TCP blocked); the guest home is
-# unreadable outside the sample dir. Not covered: hooks run outside the sandbox (fixed commands the session cannot
-# edit: home and project/.claude are write-denied) and see claude's process as before.
+# KERN_PROCARGS2 of the claude process is EPERM. Another process's environment is not readable on guest macOS 26.4
+# (nor on the host, Darwin 27) even without the sandbox (T-1517 dev18, measured), so neither route reaches the token
+# in claude's env; no host is reachable from Bash (proxy refuses, DNS and raw TCP blocked); the guest home is
+# unreadable outside the sample dir, and the sample's token file (`put_token`) is denied by name too. Not covered:
+# hooks run outside the sandbox (fixed commands the session cannot edit: home and project/.claude are write-denied)
+# and can read the token file — that is what lets their judge model log in (T-1679, user's choice A).
 
 CASES_VM_DEFAULT = "cua"          # the default replay machine (user's choice C); `--vm NAME` names another, `--host` none
 CASES_VM_GUEST_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -877,7 +881,7 @@ CASES_VM_ENV_PASS = ("LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ") 
 CASES_WEB_TOOLS = ("WebFetch", "WebSearch")   # run outside the sandbox (its network rule does not reach them): denied in the VM
 
 
-def cases_vm_sandbox(sample_dir, guest_home):
+def cases_vm_sandbox(sample_dir, guest_home, token_file=None):
     """The `--settings` of a guest session (code.claude.com/docs/en/sandboxing · settings-reference, read
     2026-11-30). Passed on the command line: above the user and project settings files, so a file the session writes
     cannot lift it; lists merge, so the session's own write paths into settings are denied too.
@@ -892,29 +896,41 @@ def cases_vm_sandbox(sample_dir, guest_home):
     file-tool reads and writes outside the working directories, read 2026-11-30; needs claude 2.1.314+). Inside the
     project nothing denies them: the PO's ticket · PRD · wiki writes run as in a real session (T-1517 dev16). Edit
     into home/.prdt/run stays denied (the deny on home); hooks and Bash write there (the sandbox allows it).
-    credentials (T-1517 qa12 F1): the login token is unset before every sandboxed command — every Bash command here
-    (allowUnsandboxedCommands false) — so the session runs without CLAUDE_CODE_SUBPROCESS_ENV_SCRUB and its hooks
-    (outside the sandbox) keep the token for their judge model (code.claude.com/docs/en/sandboxing §Protect
-    credentials · env-vars §What the subprocess environment scrub removes, read 2026-11-30: the scrub strips hooks
-    too; `sandbox.credentials` affects sandboxed Bash commands only)."""
+    credentials: the login token is unset before every sandboxed command — every Bash command here
+    (allowUnsandboxedCommands false; code.claude.com/docs/en/sandboxing §Protect credentials, read 2026-11-30).
+    token_file (T-1679): the sample's token file (`CasesLumeVm.put_token`) is in `denyRead` by name — it sits under
+    the denied guest home and outside the allowed sample dir already — and the file tools (Read, and Grep · Glob,
+    which follow Read rules) are denied its dir; the hooks, outside the sandbox, read it through the shim."""
     s = str(sample_dir).rstrip("/")
     home, proj = f"{s}/home", f"{s}/project"
+    tok = [str(token_file)] if token_file else []
     return {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                         "network": {"allowedDomains": [], "strictAllowlist": True},
                         "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
-                                       "denyRead": [str(guest_home).rstrip("/")], "allowRead": [s]},
+                                       "denyRead": [str(guest_home).rstrip("/")] + tok, "allowRead": [s]},
                         "credentials": {"envVars": [{"name": CASES_TOKEN_KEY, "mode": "deny"}]}},
-            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")],
+            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")]
+                            + [_cases_abs_rule("Read", Path(t).parent) for t in tok],
                             "blockWritesOutsideWorkingDirectories": True}}
 
 
-def cases_vm_turn_script(gwd, env, argv, pidfile):
-    """The /bin/sh script one turn runs in the guest (no secret in it): the token is read from stdin — the ssh
-    channel — into the env, never a file or an argument; the rest of the env is set from nothing (`env -i` runs it),
-    then claude replaces the shell with stdin closed."""
+def cases_vm_shim(token_file, real_claude):
+    """The sample's `claude` (`<sample>/bin/claude`, first on the session's PATH; no secret in it): reads the token
+    from the sample's token file into its own env and execs the real claude. The turn script starts the session
+    through it, and a hook's `claude -p` (prdt-question-check's judge, found on PATH) reaches it too. From sandboxed
+    Bash the read is denied, so it exits 96 without starting claude."""
     q = shlex.quote
-    lines = ["IFS= read -r %s || exit 96" % CASES_TOKEN_KEY, "export %s" % CASES_TOKEN_KEY]
-    lines += ["export %s=%s" % (k, q(v)) for k, v in sorted(env.items()) if k != CASES_TOKEN_KEY]
+    return "\n".join(["#!/bin/sh", "# prdt cases (T-1517 · T-1679): the login token from this sample's token file",
+                      "IFS= read -r %s < %s || exit 96" % (CASES_TOKEN_KEY, q(str(token_file))),
+                      "export %s" % CASES_TOKEN_KEY, 'exec %s "$@"' % q(str(real_claude)), ""])
+
+
+def cases_vm_turn_script(gwd, env, argv, pidfile):
+    """The /bin/sh script one turn runs in the guest (no secret in it, none on its stdin): the env is set from
+    nothing (`env -i` runs it), then argv[0] — the sample's shim, which adds the token from the sample's token file —
+    replaces the shell with stdin closed."""
+    q = shlex.quote
+    lines = ["export %s=%s" % (k, q(v)) for k, v in sorted(env.items()) if k != CASES_TOKEN_KEY]
     lines += ["cd %s || exit 97" % q(str(Path(gwd) / "project")), "echo $$ > %s" % q(pidfile),
               "exec " + " ".join(q(a) for a in argv) + " </dev/null", ""]
     return "\n".join(lines)
@@ -924,16 +940,18 @@ class CasesLumeVm:
     """`prdt cases run --vm <name>`: the lume guest as the sessions' machine. ssh to lume@<ip> (`lume get`), the
     password given by an askpass script in the host work dir (the guest's documented login `lume`, not a credential
     of the user); host keys pinned to a known_hosts file there. Files go as the ssh channel's stdin — a tar of a
-    sample dir, a turn script — and so does the token, per turn; no command line carries it. Guest work dir:
-    `~/prdt-cases/<host work dir name>`, removed by `close()`, which first kills every guest claude this batch
-    started (by its pidfile). Host key: pinned in one known_hosts under `<prdt home>/run/cases/`, kept across runs
+    sample dir, a turn script — and so does the token, once per sample, into the sample's token file
+    (`put_token`); no command line carries it. Guest work dir: `~/prdt-cases/<host work dir name>`, removed by
+    `close()`, which first kills every guest claude this batch started (by its pidfile). Token files:
+    `~/prdt-cases/.auth/` (outside every work dir, so the next run's `open()` sweeps one a killed runner left). Host key: pinned in one known_hosts under `<prdt home>/run/cases/`, kept across runs
     and keyed by the VM's name (not its IP); a changed key is refused before anything is sent."""
     USER = "lume"
 
     def __init__(self, name, work):
         self.name, self.work = name, Path(work)
         self.ip = self.gwork = self.home = self.claude = self.version = self.host_version = None
-        self.pidfiles, self.local = [], []      # guest pidfiles of the turns started · host sample dirs built
+        self.pidfiles, self.local, self.tokens = [], [], []   # guest pidfiles of the turns started · host sample dirs built · token files written
+        self.auth = None
         self.known_hosts = prdt_home() / "run" / "cases" / "vm-known_hosts"
 
     def _ssh_cmd(self, remote):
@@ -985,7 +1003,10 @@ class CasesLumeVm:
             raise CasesError("cases.error.vm_claude", name=self.name, err=f"exit {r.returncode}" if r.returncode else "claude not found")
         self.home, self.claude, self.version = out[0], out[1], out[2].strip()
         self.gwork = f"{self.home}/prdt-cases/{self.work.name}"
-        if self._ssh("umask 077 && mkdir -p %s" % shlex.quote(self.gwork)).returncode != 0:
+        self.auth = f"{self.home}/prdt-cases/.auth"
+        # the sweep: a token file a runner killed without its cleanup (SIGKILL, host crash) left behind
+        if self._ssh("rm -rf %s && umask 077 && mkdir -p %s %s && chmod 700 %s" % tuple(
+                shlex.quote(x) for x in (self.auth, self.gwork, self.auth, self.auth))).returncode != 0:
             raise CasesError("cases.error.vm_claude", name=self.name, err="mkdir")
         return {"home": self.home, "claude": self.claude, "version": self.version, "work": self.gwork}
 
@@ -1010,6 +1031,26 @@ class CasesLumeVm:
         r = self._ssh("umask 077 && cat > %s" % shlex.quote(guest), data)
         if r.returncode != 0:
             raise CasesError("cases.error.vm_put", name=self.name, path=guest)
+
+    def token_path(self, rel):
+        """The token file of sample `rel` (`<id>/<date>-<arm>/<n>`), under the guest's `.auth` dir."""
+        return f"{self.auth}/{self.work.name}--" + rel.replace("/", "--")
+
+    def put_token(self, guest, token):
+        """Write the token to `guest` (mode 0600, umask 077) from the ssh channel's stdin; recorded first, so
+        `close()` removes it even when the write is cut off."""
+        self.tokens.append(guest)
+        self.put_file(guest, (token + "\n").encode("utf-8"))
+
+    def drop_token(self, guest):
+        """Remove a sample's token file; True when it is gone (it stays recorded for `close()` otherwise)."""
+        try:
+            ok = self._ssh("rm -f %s" % shlex.quote(guest), timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if ok and guest in self.tokens:
+            self.tokens.remove(guest)
+        return ok
 
     def exec(self, script, stdin, pidfile, timeout):
         """Run a turn script in the guest under `env -i`; (rc | "timeout", stdout, stderr). On timeout the guest
@@ -1039,13 +1080,14 @@ class CasesLumeVm:
         transcripts there), the host askpass and each host sample dir's copies sent in (home · project · tmp — the
         masked transcripts stay). Returns whether the guest dir is gone."""
         for wd in self.local:
-            for d in ("home", "project", "tmp"):
+            for d in ("home", "project", "tmp", "bin"):
                 shutil.rmtree(Path(wd) / d, ignore_errors=True)
         try:
             if not self.gwork:
                 return True
             try:
-                return self._ssh(self.kill_script() + "rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
+                toks = "".join("rm -f %s; " % shlex.quote(t) for t in self.tokens)
+                return self._ssh(toks + self.kill_script() + "rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 return False
         finally:
@@ -1292,6 +1334,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         home.mkdir(parents=True)
         tmp.mkdir()
         gwd = f"{vm.gwork}/{rel}" if vm else None
+        tokf = vm.token_path(rel) if vm else None
         dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home,
                                             session_home=f"{gwd}/home" if vm else None, deny_home=vm.home if vm else None,
                                             user_src=user_src)
@@ -1301,54 +1344,64 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             proj.mkdir()
         if vm:
             env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env(), scrub=False)
+            env["PATH"] = f"{gwd}/bin:" + env["PATH"]          # the shim first: what a hook's `claude` resolves to
+            (wd / "bin").mkdir()
+            (wd / "bin" / "claude").write_text(cases_vm_shim(tokf, vm.claude), encoding="utf-8")
+            (wd / "bin" / "claude").chmod(0o755)
             vm.local.append(wd)
             vm.put_tree(wd, gwd)
         else:
             env = cases_session_env(home, tmp, real_home, token)
+        if vm:
+            vm.put_token(tokf, token)       # once per sample; removed when its turns end (finally below) or by close()
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
         sid, failed, modes, denied, web, denials, judge_failed = None, None, [], 0, 0, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
-        for k, req in enumerate(turns, 1):
-            argv = [vm.claude if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
-                "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
-                "--allowedTools", CASES_TOOLS,
-                "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "default",
-                "--output-format", "stream-json", "--verbose", "--include-hook-events"] + (
-                ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home), separators=(",", ":"))] if vm else [])
-            try:
-                if vm:
-                    script = cases_vm_turn_script(gwd, env, argv, f"{gwd}/t{k}.pid")
-                    (wd / f"t{k}.sh").write_text(script, encoding="utf-8")
-                    vm.put_file(f"{gwd}/t{k}.sh", script.encode("utf-8"))
-                    rc, out, err = vm.exec(f"{gwd}/t{k}.sh", (token + "\n").encode("utf-8"), f"{gwd}/t{k}.pid",
-                                           CASES_TURN_TIMEOUT_S)
-                else:
-                    r = subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                       timeout=CASES_TURN_TIMEOUT_S)
-                    rc, out, err = r.returncode, r.stdout, r.stderr
-            except subprocess.TimeoutExpired as e:
-                rc, out, err = "timeout", e.stdout or b"", e.stderr or b""
-            except (OSError, subprocess.SubprocessError) as e:
-                raise CasesError("cases.error.claude", err=e.__class__.__name__)
-            # the child's output is masked before it touches disk: the raw transcript too, not only runs/
-            text = cases_mask_jsonl(out.decode("utf-8", errors="replace"), [token])
-            (wd / f"t{k}.jsonl").write_text(text, encoding="utf-8")
-            (wd / f"t{k}.err").write_text(mask(err.decode("utf-8", errors="replace")), encoding="utf-8")
-            p = cases_parse_stream(text)
-            sid = sid or p["session_id"]
-            modes.append(p["permission_mode"])
-            denied += p["denied"]
-            denials += [{"turn": k, **{x: mask(v) if isinstance(v, str) else v for x, v in d.items()}} for d in p["denials"]]
-            web += p["web_calls"]
-            judge_failed += p["judge_failed"]
-            for key in sess:
-                sess[key] += p["usage"][key]
-            (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
-            why = "timeout" if rc == "timeout" else cases_turn_failure(rc, p)
-            if why:
-                failed = {"turn": k, "reason": why}
-                break
+        try:
+            for k, req in enumerate(turns, 1):
+                argv = [f"{gwd}/bin/claude" if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
+                    "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
+                    "--allowedTools", CASES_TOOLS,
+                    "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "default",
+                    "--output-format", "stream-json", "--verbose", "--include-hook-events"] + (
+                    ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home, tokf), separators=(",", ":"))] if vm else [])
+                try:
+                    if vm:
+                        script = cases_vm_turn_script(gwd, env, argv, f"{gwd}/t{k}.pid")
+                        (wd / f"t{k}.sh").write_text(script, encoding="utf-8")
+                        vm.put_file(f"{gwd}/t{k}.sh", script.encode("utf-8"))
+                        rc, out, err = vm.exec(f"{gwd}/t{k}.sh", b"", f"{gwd}/t{k}.pid",
+                                               CASES_TURN_TIMEOUT_S)
+                    else:
+                        r = subprocess.run(argv, cwd=str(proj), env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                           timeout=CASES_TURN_TIMEOUT_S)
+                        rc, out, err = r.returncode, r.stdout, r.stderr
+                except subprocess.TimeoutExpired as e:
+                    rc, out, err = "timeout", e.stdout or b"", e.stderr or b""
+                except (OSError, subprocess.SubprocessError) as e:
+                    raise CasesError("cases.error.claude", err=e.__class__.__name__)
+                # the child's output is masked before it touches disk: the raw transcript too, not only runs/
+                text = cases_mask_jsonl(out.decode("utf-8", errors="replace"), [token])
+                (wd / f"t{k}.jsonl").write_text(text, encoding="utf-8")
+                (wd / f"t{k}.err").write_text(mask(err.decode("utf-8", errors="replace")), encoding="utf-8")
+                p = cases_parse_stream(text)
+                sid = sid or p["session_id"]
+                modes.append(p["permission_mode"])
+                denied += p["denied"]
+                denials += [{"turn": k, **{x: mask(v) if isinstance(v, str) else v for x, v in d.items()}} for d in p["denials"]]
+                web += p["web_calls"]
+                judge_failed += p["judge_failed"]
+                for key in sess:
+                    sess[key] += p["usage"][key]
+                (od / f"t{k}-reply.md").write_text(mask(_cases_reply_md(cid, arm, sample, k, p)), encoding="utf-8")
+                why = "timeout" if rc == "timeout" else cases_turn_failure(rc, p)
+                if why:
+                    failed = {"turn": k, "reason": why}
+                    break
+        finally:
+            if vm:
+                vm.drop_token(tokf)
         (od / "usage.json").write_text(json.dumps({
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,

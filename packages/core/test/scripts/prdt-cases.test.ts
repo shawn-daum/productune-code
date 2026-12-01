@@ -288,6 +288,9 @@ const FAKE_CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, hashlib, time
 if sys.argv[1:] == ["--version"]:
     print("9.9.9 (Claude Code fake)"); sys.exit(0)
+if sys.argv[1:] == ["--probe-token"]:   # what a hook's judge call gets: the token's sha8 only
+    t = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    print(hashlib.sha256(t.encode()).hexdigest()[:8] if t else "UNSET"); sys.exit(0)
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
 def marker(n):
     p = os.path.join(here, n)
@@ -303,6 +306,14 @@ try:
     probe["settings"] = json.load(open(os.path.join(home, ".claude", "settings.json")))
 except Exception as e:
     probe["settings"] = str(e)
+import shutil, stat, subprocess
+pc = shutil.which("claude")
+probe["path_claude"] = pc
+probe["path_claude_text"] = open(pc).read() if pc else None
+probe["path_claude_token"] = subprocess.run([pc, "--probe-token"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() if pc else None
+if "--settings" in argv:
+    dr = json.loads(argv[argv.index("--settings") + 1]).get("sandbox", {}).get("filesystem", {}).get("denyRead", [])
+    probe["deny_read_files"] = {p: oct(stat.S_IMODE(os.stat(p).st_mode)) for p in dr if os.path.isfile(p)}
 hook = os.path.join(os.environ.get("PRDT_HOME", ""), "hooks", "q.sh")
 probe["hook_text"] = open(hook).read().strip() if os.path.exists(hook) else None
 # what a real session does: write its transcript and run state under HOME
@@ -944,6 +955,8 @@ m.main()
     fs.chmodSync(path.join(bin, 'lume'), 0o755)
     const before = snapshot(real)
     const w = work + '-vm'
+    const auth = path.join(guest, 'prdt-cases', '.auth')
+    put(path.join(auth, 'stale-from-a-killed-run'), 'x')             // a leftover: swept when the next run opens the VM
     const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--vm', 'cua', '--work', w], guest, sshLog)
     expect(r.code, r.err).toBe(0)
     expect(r.out).toContain('running inside VM cua (claude 9.9.9 (Claude Code fake)')
@@ -959,11 +972,19 @@ m.main()
       expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF') && !['PWD', 'OLDPWD', 'SHLVL', '_'].includes(k))).toEqual([])   // PWD · OLDPWD · SHLVL · _: the guest sh's own
       expect(p.env_keys).not.toContain('SSH_CONNECTION')
       expect(p.token_sha).toBe(sha8(TOKEN))
-      // F1 (qa12): no scrub in the guest — the hooks keep the token so the judge model logs in; the sandbox unsets it
-      // for every Bash command instead (sandbox.credentials deny, on --settings); permission mode stays default
+      // T-1679 (A): the hooks get no token from claude's env in the guest; the `claude` on the session's PATH is a
+      // shim that reads the sample's token file (guest work root's .auth, 0600, denied to the sandbox) — so a hook's
+      // judge call logs in. The sandbox unsets the env token for every Bash command (sandbox.credentials deny).
       expect(p.scrub).toBeNull()
       expect(p.argv[p.argv.indexOf('--permission-mode') + 1]).toBe('default')
-      expect(p.path.split(':')[0]).toBe(path.join(p.home, '.prdt', 'bin'))
+      const sdir = path.dirname(p.home)
+      expect(p.path.split(':')[0]).toBe(path.join(sdir, 'bin'))
+      expect(p.path_claude).toBe(path.join(sdir, 'bin', 'claude'))
+      expect(p.path_claude_token).toBe(sha8(TOKEN))
+      const tf = path.join(auth, `${path.basename(w)}--C-001--${today()}-as-is--${path.basename(sdir)}`)
+      expect(p.deny_read_files).toEqual({ [tf]: '0o600' })                 // exists while the sample runs, owner-only
+      expect(p.path_claude_text).not.toContain(TOKEN)                       // the shim names the file, holds no secret
+      expect(p.path_claude_text).toContain(tf)
       expect(p.settings.hooks.Stop[0].hooks[0].command).toBe(`bash ${p.home}/.prdt/hooks/q.sh`)   // the guest copy
       expect(p.settings.permissions.deny).toEqual(expect.arrayContaining([`Read(/${guest}/Library/Keychains/**)`, 'Bash(security *)']))
       // the sandbox rides on --settings (above every settings file the session could write)
@@ -971,9 +992,11 @@ m.main()
       const cli = JSON.parse(p.argv[p.argv.indexOf('--settings') + 1])
       expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
         network: { allowedDomains: [], strictAllowlist: true },
-        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`], denyRead: [guest], allowRead: [sd] },
+        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`],
+          denyRead: [guest, path.join(auth, `${path.basename(w)}--C-001--${today()}-as-is--${path.basename(sd)}`)], allowRead: [sd] },
         credentials: { envVars: [{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' }] } })
-      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`])
+      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`,
+        `Read(//${auth.slice(1)}/**)`])
     }
     expect(ps[1].argv).toContain('--resume')
     // runs/ layout and usage as on the host, plus where it ran
@@ -982,7 +1005,7 @@ m.main()
       turns: 2, denied: 0, arm_home: '~/.prdt', web_blocked: 0 })
     const hs = path.join(w, 'C-001', `${today()}-as-is`, s1)
     expect(fs.existsSync(path.join(hs, 't1.jsonl'))).toBe(true)   // raw transcript came back
-    expect(['home', 'project', 'tmp'].filter((d) => fs.existsSync(path.join(hs, d)))).toEqual([])   // host copies sent in: gone
+    expect(['home', 'project', 'tmp', 'bin'].filter((d) => fs.existsSync(path.join(hs, d)))).toEqual([])   // host copies sent in: gone
     expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
     // the token: never in an ssh command line, never in a file on either side; the guest work dir is gone
     const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
@@ -992,11 +1015,17 @@ m.main()
     expect(remotes.every((x: any) => x.cmd.includes(kh) && x.cmd.includes('HostKeyAlias=prdt-cases-cua')
       && x.cmd.includes('StrictHostKeyChecking=accept-new'))).toBe(true)
     expect(remotes.filter((x: any) => x.remote.includes(TOKEN))).toEqual([])
-    expect(remotes.filter((x: any) => /^\/usr\/bin\/env -i \/bin\/sh /.test(x.remote))).toHaveLength(2)
+    const turnsRun = remotes.filter((x: any) => /^\/usr\/bin\/env -i \/bin\/sh /.test(x.remote))
+    expect(turnsRun).toHaveLength(2)
+    expect(turnsRun.map((x: any) => x.data)).toEqual([0, 0])                  // no token on a turn's stdin any more
+    expect(remotes.filter((x: any) => x.data === TOKEN.length + 1 && x.remote.includes('/.auth/'))).toHaveLength(1)   // written once per sample
+    expect(fs.readdirSync(auth)).toEqual([])                                  // removed when the sample ended; the leftover swept
     expect(holding(w, TOKEN)).toEqual([])
     expect(holding(path.join(sb, 'guest'), TOKEN)).toEqual([])
     expect(fs.existsSync(gw)).toBe(false)
-    expect(fs.readFileSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.sh'), 'utf-8')).toMatch(/^IFS= read -r CLAUDE_CODE_OAUTH_TOKEN/)
+    const t1 = fs.readFileSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.sh'), 'utf-8')
+    expect(t1).not.toMatch(/read -r CLAUDE_CODE_OAUTH_TOKEN|export CLAUDE_CODE_OAUTH_TOKEN/)   // the turn script neither reads nor sets it
+    expect(t1).toMatch(/\nexec '?[^ ]*\/bin\/claude'? -p /)                    // claude starts through the sample's shim
     expect(snapshot(real)).toEqual(before)
     // a guest that is down: refused before any session, nothing sent
     put(path.join(bin, 'vm-down'), '1')
@@ -1180,7 +1209,8 @@ m.main()
       expect(alive).toBe(false)
       expect(fs.existsSync(path.join(guest, 'prdt-cases', path.basename(w)))).toBe(false)
       const hs = path.join(w, 'C-001', `${today()}-as-is`)
-      for (const s of fs.readdirSync(hs)) expect(['home', 'project', 'tmp'].filter((d) => fs.existsSync(path.join(hs, s, d)))).toEqual([])
+      for (const s of fs.readdirSync(hs)) expect(['home', 'project', 'tmp', 'bin'].filter((d) => fs.existsSync(path.join(hs, s, d)))).toEqual([])
+      expect(fs.readdirSync(path.join(guest, 'prdt-cases', '.auth'))).toEqual([])   // the sample's token file: removed on the interrupt
       expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
     }
   }, T * 2)
@@ -1189,9 +1219,12 @@ m.main()
     const help = spawnSync('python3', [CLI, 'cases', '--help'], { encoding: 'utf-8', timeout: subprocessTimeout('cli') })
     const h = help.stdout.replace(/\s+/g, ' ')
     expect(h).toContain('the host keychain and host home are out of its reach')
-    expect(h).toContain('its Bash reaches no host and cannot read the claude process (so not the token in its env)')
-    expect(h).toContain('still not covered: hooks run outside the sandbox')
-    expect(h).toContain('unset for every sandboxed Bash command (sandbox.credentials deny) and kept for hooks')
+    expect(h).toContain('its Bash reaches no host')
+    expect(h).not.toContain('kept for hooks')
+    expect(h).toContain('the token is written once per sample to an owner-only file in the guest')
+    expect(h).toContain('hooks reach it through a claude shim on PATH')
+    expect(h).toContain('sandboxed Bash can read neither that file nor the token in its env')
+    expect(h).toContain('removed when the sample ends')
   }, T)
 
   // ── T-1517 qa12 F1 ~ F4 ──
