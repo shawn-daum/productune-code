@@ -565,7 +565,7 @@ const DEVICE_LABELS = { mobile: '모바일', pc: 'PC' };   /* chip order = this 
 
   document.addEventListener('click', ev => {
     const item = ev.target.closest('[data-screen]');
-    if (item && roster.contains(item)) { ev.preventDefault(); select(item.dataset.screen); return; }
+    if (item && roster && roster.contains(item)) { ev.preventDefault(); select(item.dataset.screen); return; }
     const open = ev.target.closest('[data-open]');
     if (open) { ev.preventDefault(); select(open.dataset.open); return; }
     const go = ev.target.closest('[data-go]');   /* decide-block link under the set: select, then bring the set into view */
@@ -579,7 +579,7 @@ const DEVICE_LABELS = { mobile: '모바일', pc: 'PC' };   /* chip order = this 
     }
   });
 
-  const firstKey = roster.querySelector('.roster-item') && roster.querySelector('.roster-item').dataset.screen;
+  const firstKey = roster && roster.querySelector('.roster-item') && roster.querySelector('.roster-item').dataset.screen;   /* no #set (decision document with no screens) → no roster */
   if (firstKey) select(firstKey, undefined, false);
 })();
 </script>

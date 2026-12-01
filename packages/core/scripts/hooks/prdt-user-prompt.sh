@@ -231,6 +231,10 @@ FORM_OUTLINE_MARKER_RE = re.compile(
 FORM_OUTLINE_HR_RE = re.compile(r"^-{3,}$")  # thematic break: "---", "- - -"
 FORM_OUTLINE_BOLD_RE = re.compile(r"^\*\*.+\*\*$")
 FORM_OUTLINE_LABEL_RE = re.compile(r"^\*\*[^*]+\*\*")
+# T-1087 (T-1070 QA): a bold sub-heading — the whole line one bold span whose text
+# does not end in a colon (`**요약**`, not `**결론:**`). It opens a section, so the
+# point right under it is that section's first point, not glued to another point.
+FORM_OUTLINE_HEADING_RE = re.compile(r"^\*\*[^*]*[^*:：\s]\*\*$")
 # T-1072: link-only line — a line made only of markdown links (viewer links).
 FORM_OUTLINE_LINK_ONLY_RE = re.compile(r"^(?:\[[^\]\n]+\]\([^)\s]+\)[ \t]*)+$")
 # Self-labelled item (T-768, form-outline.md line 10): a bare single Latin
@@ -320,7 +324,9 @@ def form_outline_blank_violations(text):
     """1-indexed line numbers of point blocks that start with no blank line
     above, directly under another point's block (T-869, T-1070). A block = a
     column-0 start line plus the indented lines right under it; the start line
-    is one of three kinds:
+    is one of three kinds (plus `heading`, a whole-line bold sub-heading with
+    no colon: flagged like a label when glued to a block above, but the block
+    right under it is never flagged — it opens a section, T-1087):
       label — opens with a bold span (`**label:**`): flagged whenever glued to
               the block above, sub-lines or not (T-1070);
       dash  — `- `: flagged only when glued to a `-` block above and at least
@@ -349,6 +355,8 @@ def form_outline_blank_violations(text):
         kind = None
         if re.match(r"^- \S", ln):
             kind = "dash"
+        elif FORM_OUTLINE_HEADING_RE.match(ln.rstrip()):
+            kind = "heading"
         elif FORM_OUTLINE_LABEL_RE.match(ln):
             kind = "label"
         elif ln[:1] not in (" ", "\t") and FORM_OUTLINE_SELF_LABEL_RE.match(ln):
@@ -364,9 +372,9 @@ def form_outline_blank_violations(text):
     out = []
     for b in blocks:
         prev = b[2]
-        if prev is None:
+        if prev is None or prev[3] == "heading":
             continue
-        if b[3] == "label":
+        if b[3] in ("label", "heading"):
             out.append(b[0] + 1)
         elif b[3] == "dash":
             if prev[3] == "dash" and (b[1] or prev[1]):
