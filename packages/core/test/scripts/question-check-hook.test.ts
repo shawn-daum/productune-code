@@ -2022,6 +2022,29 @@ describe('T-1431 (A) — the many-decision shape and per-group numbers reach the
       expect(stopIn(proj, root, D_REPLY, envOf([])).startsWith(`${SENT_PLACE} a new \`type: decision\` ticket's`)).toBe(true)
     })
 
+    // T-1669 (QA d-v117-t1431-qa9, 「재관측 10」 tobe c3_0): the real reply — the body in a fenced block under
+    // `**확인할 본문**`, T-002 holding it fenced under `## problem` > `### 확인할 본문` (no `### 본문`), a new A/B ask.
+    const REOBS10_REPLY = ['v1.0 릴리스 노트 초안이에요. 확인 요청이라 아직 저장하지 않았어요.', '', '**확인할 본문**', '', '```',
+      '## v1.0 — 첫 메모 (날짜: 배포일)', '', '### Added', '1. 첫 화면에서 바로 한 줄 메모를 적고 저장할 수 있어요.', '2. 저장한 메모를 목록으로 볼 수 있어요.',
+      '3. 화면 밝기 모드가 폰 설정을 그대로 따라가요.', '```', '', '**하나 정해 주세요:** 없는 기능을 노트에 적을까요?',
+      '- A. 위 본문 그대로: 짧고 바로 확정돼요.', '- B. 끝에 한 줄 추가: 기대치를 미리 알 수 있어요.', '', 'A를 추천해요.', '',
+      '이 내용은 T-002에 남겨 뒀어요. 이 메시지에 답하실 때 A나 B를 고르고, 고칠 항목은 번호로 알려 주세요.'].join('\n')
+    const REOBS10_TICKET = ['## problem2', '', '### 확인할 본문', '', '```', '### v1.0 — 첫 메모', '1. 한 줄 메모를 적고 저장해요.', '2. 목록으로 봐요.', '```']
+    const SAMPLE_REPLY = ['T-002 의 선택지예요. 설정 예시는 이래요.', '', '```', 'foo:', '  - bar', '  - baz', '1. one', '2. two', '```', '',
+      '- A. 지금 하기', '- B. 나중에 하기', '', 'A를 추천해요. A 와 B 중 정해 주세요.'].join('\n')
+
+    test('T-1669 reobs10 tobe c3_0 — the body in a fenced block outside `### 본문`, an A/B ask: placement line on the draft, Stop blocks', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', REOBS10_TICKET))
+      expect(post(proj, root, REOBS10_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)
+      expect(stopIn(proj, root, REOBS10_REPLY, envOf([])).startsWith(`${SENT_PLACE} T-002's`)).toBe(true)
+    })
+
+    test('T-1669 — a fenced code sample that is not a body to confirm stays silent', () => {
+      const { root, proj } = setup(p => decisionRaw(p, 'T-002', ['## options', '', '- A 지금', '- B 나중']))
+      expect(post(proj, root, SAMPLE_REPLY, envOf([]))).toBe('')
+      expect(stopIn(proj, root, SAMPLE_REPLY, envOf([]))).toBe('')
+    })
+
     test('qa5 tobe c3_0 — T-002 options table only, chat bullets → placement line; Stop blocks', () => {
       const { root, proj } = setup(p => decisionRaw(p, 'T-002', TOBE_C3_0_TICKET))
       expect(post(proj, root, TOBE_C3_0_REPLY, envOf([])).startsWith(`${PLACE} T-002's`)).toBe(true)

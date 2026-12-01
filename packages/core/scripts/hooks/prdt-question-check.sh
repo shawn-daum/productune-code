@@ -1586,7 +1586,27 @@ ASIS_KEYWORD_ASK_RE = re.compile(
     r"[^.?!\n]{0,40}?(?:이?라고|하고)\s*(?:만\s*)?" + _ANSWER_ASK)
 
 
+# T-1669 (QA qa9 reobs10 tobe c3_0): a body shown in a fenced block under a line that labels it
+# (「**확인할 본문**」 · 「확인용 초안:」) is a body to confirm although no ask line says so; a fence with
+# no such label (a code sample) is not.
+FENCE_BODY_LABEL_RE = re.compile(r"(?:확인|검토|승인|확정)\s*(?:할|받을|용)\s*(?:본문|초안|내용|문구)|\bbody to (?:confirm|review)\b", re.I)
+
+
+def fenced_body_labeled(lines):
+    prev, fence = "", False
+    for ln in lines:
+        if FENCE_RE.match(ln):
+            if not fence and FENCE_BODY_LABEL_RE.search(prev):
+                return True
+            fence = not fence
+        elif ln.strip() and not fence:
+            prev = ln
+    return False
+
+
 def confirm_body_asked(lines):
+    if fenced_body_labeled(lines):
+        return True
     for _i, raw, ln in visible_lines(lines):
         if CONFIRM_BODY_RE.search(ln) or CONFIRM_ASK_RE.search(ln) or BODY_CONFIRM_OPTION_RE.search(ln) \
                 or ASIS_KEYWORD_ASK_RE.search(ln) or APPROVE_WORD_ASK_RE.search(URL_RE.sub(" ", raw)):
