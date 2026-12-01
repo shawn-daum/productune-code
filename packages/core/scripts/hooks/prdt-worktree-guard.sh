@@ -2797,7 +2797,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         if is_worker and (name == "prdt" or (INTERP_RE.match(name) and ops and os.path.basename(ops[0]) == "prdt")):
             # T-834: `prdt track open|merge|drop` writes or removes the record —
             # PO acts (contracts/git.md); a worker may still run `review`.
-            # T-1264: `land` = the alias of `merge` through v1.16, denied alike.
+            # T-1264: `land` = the alias of `merge` through v1.16 (refused from v1.17, T-1691), still denied alike: an older install or checkout may still run it.
             pa = [a for a in (args if name == "prdt" else args[args.index(ops[0]) + 1:]) if not a.startswith("-")]
             if len(pa) >= 2 and pa[0] == "track" and pa[1] in ("open", "merge", "land", "drop") and same_home(env):
                 deny_tracks(tracks_abs, f"Bash prdt track {pa[1]} (a PO command)")

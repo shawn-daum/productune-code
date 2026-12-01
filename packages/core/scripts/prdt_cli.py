@@ -142,7 +142,7 @@ def _cli_part(name):
     exec(_SourceFileLoader(f"prdt_cmd.{name}", f).get_code(f"prdt_cmd.{name}"), globals())
 
 
-# T-1584: command record for `prdt track land`'s test selection. A land's traced test run hands every
+# T-1584: command record for `prdt track merge`'s test selection. A land's traced test run hands every
 # process a test spawns PRDT_TRACE_CMD = [[trace dir, test file], …] (one pair per traced run it sits
 # under: a land inside a test inside a land has two); a CLI run appends [test, "c", <top-level command>]
 # to each trace dir, and the land records which commands each test ran. "*" = this body was loaded by an
@@ -2954,10 +2954,8 @@ def main():
                                      "drop <T-NNN> [--force] — the worktree is <project>/tracks/<T-NNN> on "
                                      "branch track/<T-NNN> of the code repo; merge merges the base in, runs "
                                      "the tests on the merged tree and fast-forwards the base; drop discards "
-                                     "the worktree and branch instead; neither pushes · land: alias of merge "
-                                     "(same behavior), removed in v1.17")
-    p.add_argument("action", choices=("open", "review", "merge", "land", "drop"),
-                   help="open · review · merge · drop (land: alias of merge, removed in v1.17)")
+                                     "the worktree and branch instead; neither pushes")
+    p.add_argument("action", choices=("open", "review", "merge", "drop"), help="open · review · merge · drop")
     p.add_argument("ticket", help="T-NNN")
     p.add_argument("--base", choices=TRACK_BASES, action="append",
                    help="open: the branch to cut from (default dev) · "
@@ -3147,6 +3145,20 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "settings" and any(a in ("-h", "--help") for a in sys.argv[2:]):
         print(msg(load_messages(), "settings.error.usage"))
         sys.exit(0)
+    # T-1691: `prdt track land` (the T-1264 alias of `merge` through v1.16) is gone in
+    # v1.17 — one catalog line naming `prdt track merge`, not argparse's usage block.
+    if len(sys.argv) >= 3 and sys.argv[1] == "track":
+        pos, skip = [], False
+        for a in sys.argv[2:]:
+            if skip:
+                skip = False
+            elif a in ("--base", "--test"):
+                skip = True
+            elif not a.startswith("-"):
+                pos.append(a)
+        if pos[:1] == ["land"]:
+            print(msg(load_messages(), "track.error.land_removed"), file=sys.stderr)
+            sys.exit(2)
     args = ap.parse_args()
     if args.show_version and not args.cmd:
         v = installed_prdt_version()

@@ -1,7 +1,7 @@
 /**
  * T-1268 — the directory-scanner list is declared in ONE place and kept honest here.
  *
- * `prdt track land` runs a package's relevant tests (changed tests, importers, tests naming a changed
+ * `prdt track merge` runs a package's relevant tests (changed tests, importers, tests naming a changed
  * file). A test that reads a SOURCE directory by listing it (readdir / walk / glob) is reached by none
  * of those: changing a file in that directory lands green, or with no test at all. So a land whose diff
  * touches a package ALWAYS runs that package's directory-scanner tests, read from

@@ -6,8 +6,8 @@
 
 # ── prdt track open | review | merge (T-775, T-681 slice S4) ─────────────────
 # T-1264: the command was `land` until v1.16; the user named it `merge` (it is a
-# merge with the tests in front). `land` stays an alias with identical behavior
-# through v1.16 and is removed in v1.17 (PRD v1.16). The lock file keeps its
+# merge with the tests in front). `land` was an alias with identical behavior
+# through v1.16 and is refused from v1.17 (T-1691). The lock file keeps its
 # old name so a `land` from an older install and a `merge` still exclude each other.
 # Design SoT: docs/artifacts/v1.11/critical-path.html, tab 「체크아웃 격리」.
 # contracts/git.md ③: a parallel track is cut from `dev` by `prdt track open`
@@ -17,7 +17,7 @@
 # meta root, and the worktree sits at `<meta root>/tracks/<T-NNN>`: inside the
 # project (inside a worker's permissions), outside the meta allowlist (the
 # meta repo never tracks it), and not a session scratchpad that disappears.
-# Adopt = PO local review (`review`) → PO commit on the track branch → `land`
+# Adopt = PO local review (`review`) → PO commit on the track branch → `merge`
 # (tests on the merged tree, the base fast-forwards, branch + worktree gone).
 # NO PUSH, NO REMOTE PR (T-748 A): nothing in this section names a remote, and
 # `track` is exempt from the meta backup tick too (maybe_meta_backup), so a
@@ -1362,7 +1362,7 @@ def _track_scanner_list(wt):
 # so a record older than the test's current text is never used to skip it.
 TRACK_TEST_MAP = "test-read-map.json"
 TRACK_FS_TRACER = r"""'use strict'
-// prdt test-read trace (T-1286) — written by `prdt track land`, loaded by `--require` via NODE_OPTIONS.
+// prdt test-read trace (T-1286) — written by `prdt track merge`, loaded by `--require` via NODE_OPTIONS.
 // The output dir and repo root are baked in, not read from env: turbo's strict env mode passes
 // NODE_OPTIONS to its tasks but drops undeclared variables.
 ;(() => {
@@ -2017,6 +2017,6 @@ def cmd_track(args):
         if len(args.base) > 1:
             _track_die(msg(load_messages(), "track.error.base_twice"), 2)
         args.base = args.base[0]
-    # T-1264: `land` = alias of `merge` through v1.16, removed in v1.17.
+    # T-1264 / T-1691: `land` (alias of `merge` through v1.16) is refused before argparse.
     {"open": cmd_track_open, "review": cmd_track_review, "merge": cmd_track_merge,
-     "land": cmd_track_merge, "drop": cmd_track_drop}[args.action](args)
+     "drop": cmd_track_drop}[args.action](args)
