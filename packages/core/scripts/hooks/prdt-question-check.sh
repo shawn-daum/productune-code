@@ -1375,7 +1375,7 @@ def decision_units(lines):
 # Stop hit joins the block reasons like every other finding.
 K2_MODE = "notify"
 # Any depth under `artifacts/` (a version dir, none, or nested dirs); `%20`-encoded names count.
-K2_ART_RE = re.compile(r"artifacts/(?:[\w.%-]+/)*([\w.%-]+\.(?:html|png|svg|jpe?g|webp|md))(?![\w.%-])", re.I)
+K2_ART_RE = re.compile(r"(artifacts/(?:[\w.%-]+/)*([\w.%-]+\.(?:html|png|svg|jpe?g|webp|md)))(?![\w.%-])", re.I)
 K2_PARA_RE = re.compile(r"\n[ \t]*\n")
 K2_LOG_RE = re.compile(r"^##[ \t]+log[ \t]*$", re.M | re.I)
 K2_OPTIONS_RE = re.compile(r"^##[ \t]+options[ \t]*$", re.M | re.I)
@@ -1420,6 +1420,41 @@ def k2_name_in(name, text):
     return False
 
 
+def k2_path_in(rel, text):
+    """T-1681: the `artifacts/…/<file>` path `rel` (or its `%`-decoded form) appears in
+    `text` whole — any prefix before `artifacts/` (project-root, docs/<product>/ or absolute)."""
+    import urllib.parse
+    for n in {rel, urllib.parse.unquote(rel)}:
+        if re.search(r"(?<![\w%-])" + re.escape(n) + r"(?![\w%-]|\.[\w])", text):
+            return True
+    return False
+
+
+def k2_recorded_in_version(rel, path, cache):
+    """T-1681: True when the ticket file `path` or a sibling ticket of its version dir
+    holds the `artifacts/…/<file>` path `rel` anywhere (the `## log` included)."""
+    d = os.path.dirname(path)
+    if d not in cache:
+        texts = []
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            names = []
+        for fn in names:
+            if not TICKET_FILE_RE.match(fn):
+                continue
+            fp = os.path.join(d, fn)
+            try:
+                if not stat.S_ISREG(os.stat(fp).st_mode):
+                    continue
+                with open(fp, encoding="utf-8", errors="replace") as f:
+                    texts.append(f.read(K2_TICKET_READ_MAX))
+            except OSError:
+                continue
+        cache[d] = texts
+    return any(k2_path_in(rel, t) for t in cache[d])
+
+
 def artifact_link_hits(reply, tickets, paths):
     """T-1424 K2: [(ticket id, file name)] — a reply paragraph holding exactly one
     `artifacts/…/<file>` path and exactly one known ticket id of any type (none in the
@@ -1441,10 +1476,12 @@ def artifact_link_hits(reply, tickets, paths):
         t = ticket(tid)
         return bool(t) and (t[0] == "decision" or t[2])
 
+    vcache = {}
     whole = None  # the reply's eligible ids, computed only when a paragraph needs the fallback
     hits = []
     for para in K2_PARA_RE.split(reply):
-        files = {m.group(1) for m in K2_ART_RE.finditer(para)}
+        found = {m.group(2): m.group(1) for m in K2_ART_RE.finditer(para)}
+        files = set(found)
         if len(files) != 1:
             continue
         ids = {m.group(1) for m in TICKET_ID_RE.finditer(para) if m.group(1) in tickets}
@@ -1459,7 +1496,9 @@ def artifact_link_hits(reply, tickets, paths):
         tid, fname = ids.pop(), files.pop()
         if not eligible(tid):
             continue
-        if not k2_name_in(fname, ticket(tid)[1]) and (tid, fname) not in hits:
+        if k2_name_in(fname, ticket(tid)[1]) or k2_recorded_in_version(found[fname], paths[tid], vcache):
+            continue  # T-1681: recorded in the cited ticket or in a sibling of its version
+        if (tid, fname) not in hits:
             hits.append((tid, fname))
     return hits
 
