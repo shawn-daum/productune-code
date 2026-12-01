@@ -2182,6 +2182,64 @@ def _git(args, cwd, timeout=10):
 #     can't be neutralised by name, so an unknown key refuses the run.
 META_GIT_HARDEN = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                    "-c", "commit.gpgsign=false"]
+
+# T-1693: the hooks that read the CODE repo (prdt-prior-tickets.sh → `tickets prior --hook`,
+# prdt-worktree-guard.sh → `tickets effect-check --gate`) run git outside any sandbox, on a repo
+# whose `.git/config` a sandboxed session can write. Every git run they reach goes through
+# `hook_git_argv` (one helper, not per module — QA d-v117-t1693-qa1 found a second module
+# still bare). Observed by running (git 2.54) on read commands: `core.fsmonitor` (status ·
+# ls-files), `log.showSignature` + `gpg.program` / `gpg.ssh.program` (log), `filter.<x>.clean`
+# (status hashing a stat-dirty tracked file) each RUN a command; textconv is the caller's
+# `--no-textconv`. A filter driver can't be pinned by a fixed `-c` (its name is the repo's),
+# so each name the repo's OWN config defines (scope local · worktree, includes followed) gets
+# its clean · smudge · process emptied and required=false — an empty driver is a pass-through,
+# so status still lists the changed file. Filters the user's global/system config defines
+# (git-lfs) stay live: the session cannot write those, and dropping them would change status.
+HOOK_GIT_HARDEN = [*META_GIT_HARDEN, "-c", "log.showSignature=false"]
+_GIT_LOCATION_OPTS = ("-C", "--git-dir", "--work-tree")
+_hook_git_filter_cache = {}
+
+
+def _hook_git_filter_off(loc, cwd, timeout):
+    """`-c` pairs emptying every filter driver the repo's own config names. Raises
+    subprocess.SubprocessError when that config cannot be read or names a driver no `-c`
+    can address — the caller then runs nothing (fails open as "not checked")."""
+    key = (tuple(loc), str(cwd))
+    if key in _hook_git_filter_cache:
+        return _hook_git_filter_cache[key]
+    r = subprocess.run(["git", *HOOK_GIT_HARDEN, *loc, "config", "-z", "--name-only", "--show-scope",
+                        "--get-regexp", r"^filter\."], cwd=str(cwd), env=_scrubbed_git_env(),
+                       capture_output=True, text=True, errors="replace", timeout=timeout,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode not in (0, 1):
+        raise subprocess.SubprocessError(f"git config exit {r.returncode}")
+    names = []
+    items = r.stdout.split("\0")
+    for scope, name in zip(items[0::2], items[1::2]):
+        m = re.fullmatch(r"filter\.(.+)\.[a-z]+", name, re.S)
+        if scope in ("global", "system") or not m:
+            continue
+        if "=" in m.group(1) or "\n" in m.group(1):
+            raise subprocess.SubprocessError("a filter driver name no -c can address")
+        if m.group(1) not in names:
+            names.append(m.group(1))
+    off = [a for n in names for v in ("clean=", "smudge=", "process=", "required=false")
+           for a in ("-c", f"filter.{n}.{v}")]
+    _hook_git_filter_cache[key] = off
+    return off
+
+
+def hook_git_argv(args, cwd, timeout=5):
+    """The argv of a git run a hook reaches: HOOK_GIT_HARDEN + the repo's own filter drivers
+    emptied, then `args` (which may open with -C / --git-dir / --work-tree). Run it with
+    env=_scrubbed_git_env(). Raises subprocess.SubprocessError (see _hook_git_filter_off)."""
+    loc, i = [], 0
+    while i + 1 < len(args) and args[i] in _GIT_LOCATION_OPTS:
+        loc += args[i:i + 2]
+        i += 2
+    return ["git", *HOOK_GIT_HARDEN, *_hook_git_filter_off(loc, cwd, timeout), *args]
+
+
 _META_CONFIG_ALLOWED = re.compile(
     r"(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase"
     r"|precomposeunicode|symlinks|worktree|hookspath)"
@@ -2285,7 +2343,8 @@ def meta_git_trust_problem(root):
         return "cannot read .prdt/meta.git/config"
     if key in _meta_trust_cache:
         return _meta_trust_cache[key]
-    r = _git(["config", "--file", str(gd / "config"), "--no-includes", "--list", "-z"], root)
+    # T-1693: hooks reach this (effect check) — the shared hook-git flags; a `config --file` read runs no filter
+    r = _git([*HOOK_GIT_HARDEN, "config", "--file", str(gd / "config"), "--no-includes", "--list", "-z"], root)
     if r.returncode != 0:
         prob = "cannot parse .prdt/meta.git/config"
     else:

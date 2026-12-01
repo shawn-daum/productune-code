@@ -23,6 +23,8 @@ from prdt_lanes import (
     _scrubbed_git_env,
     _git,
     META_GIT_HARDEN,
+    HOOK_GIT_HARDEN,
+    hook_git_argv,
     _META_CONFIG_ALLOWED,
     _meta_trust_cache,
     _META_URL_SCHEMES,

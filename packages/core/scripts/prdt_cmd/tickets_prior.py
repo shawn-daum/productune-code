@@ -45,9 +45,11 @@ _PRIOR_GIT_TIMEOUT_S = 5
 
 
 def _prior_git(croot, args):
+    # T-1693: reached by prdt-prior-tickets.sh outside any sandbox → the shared hook-git hardening
     try:
-        r = subprocess.run(["git", "-C", str(croot)] + args, capture_output=True, text=True,
-                           timeout=_PRIOR_GIT_TIMEOUT_S, errors="replace")
+        r = subprocess.run(hook_git_argv(["-C", str(croot)] + args, croot, _PRIOR_GIT_TIMEOUT_S), cwd=str(croot),
+                           env=_scrubbed_git_env(), capture_output=True, text=True,
+                           timeout=_PRIOR_GIT_TIMEOUT_S, errors="replace", stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode in (0, 1) else None

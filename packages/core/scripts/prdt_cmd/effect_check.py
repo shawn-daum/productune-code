@@ -76,10 +76,10 @@ class _EffectGitError(Exception):
 
 def _effect_git(args, cwd):
     """stdout of one git run, else _EffectGitError (spawn failure · timeout · non-zero exit). Every run pins the
-    hook / fsmonitor knobs (META_GIT_HARDEN, T-1693): hooks reach this outside any sandbox, so a `core.fsmonitor`
-    a session planted in the code repo's config must not run here."""
+    hook-git hardening (`hook_git_argv`, T-1693): hooks reach this outside any sandbox, so a `core.fsmonitor`,
+    signature program or filter driver a session planted in the code repo's config must not run here."""
     try:
-        r = subprocess.run(["git", *META_GIT_HARDEN, *args], cwd=str(cwd), env=_scrubbed_git_env(), capture_output=True, text=True,
+        r = subprocess.run(hook_git_argv(args, cwd, _EFFECT_GIT_TIMEOUT_S), cwd=str(cwd), env=_scrubbed_git_env(), capture_output=True, text=True,
                            errors="replace", timeout=_EFFECT_GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise _EffectGitError(f"git timed out after {_EFFECT_GIT_TIMEOUT_S} s")
@@ -179,7 +179,11 @@ class _EffectBlobs:
 
     def _proc(self, mode):
         if mode not in self.procs:
-            self.procs[mode] = subprocess.Popen(["git", *META_GIT_HARDEN, "-C", str(self.croot), "cat-file", mode], cwd=str(self.croot),
+            try:
+                argv = hook_git_argv(["-C", str(self.croot), "cat-file", mode], self.croot)
+            except subprocess.SubprocessError as e:
+                raise OSError(f"git config: {e}")   # the readers' own failure type (`broken` · show fallback)
+            self.procs[mode] = subprocess.Popen(argv, cwd=str(self.croot),
                                                 env=_scrubbed_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                 stderr=subprocess.DEVNULL, bufsize=0)
         return self.procs[mode]
