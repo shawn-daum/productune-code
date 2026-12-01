@@ -8,9 +8,9 @@ def releases_pending_between(code_root, installed_version, timeout=None):
     """(new_version, [(version, section_text), ...]) — every REMOTE RELEASES.md
     section strictly above `installed_version`, newest first; `new_version` is
     the newest of those. `(None, [])` on any fetch failure or when nothing
-    qualifies. T-749: the update prompt (explicit `prdt update` and the run-time
-    nudge) must show the notes of EVERY version between installed and new, not
-    just the newest one — same remote-read rationale T-393 set
+    qualifies. T-749: `prdt update` shows the notes of EVERY version between
+    installed and new, not just the newest one, then installs without asking
+    (T-1624; the run-time nudge is gone, T-1614) — same remote-read rationale T-393 set
     (an out-of-date install's LOCAL RELEASES.md carries no pending
     section, so the notes must come from the new version's copy, not the
     pre-update local one). `installed_version` unparseable/None → every
@@ -150,8 +150,9 @@ def _render_update_notes(m, installed, new_version, sections):
     `new_version`.
 
     T-785 F4: `sections`/`new_version` come straight off a REMOTE
-    `docs/RELEASES.md` (`git show origin/<branch>:…`) shown on a consent
-    screen before the user has approved anything — a control character in
+    `docs/RELEASES.md` (`git show origin/<branch>:…`) printed right before the
+    install runs (T-749 showed it on a consent screen; no question since
+    T-1624) — a control character in
     there (cursor move, alt-screen switch, an OSC sequence) would otherwise
     land on the terminal verbatim. Every piece taken from that remote text is
     run through `_strip_control_chars` first; the box's own drawing (the
@@ -162,7 +163,7 @@ def _render_update_notes(m, installed, new_version, sections):
     print(rule)
     if not sections:
         # T-749b: origin ahead in git but no qualifying RELEASES.md section —
-        # still show the box and still ask, just with no notes to print.
+        # still show the box and install (T-1624: no question), just with no notes.
         print(f"  {msg(m, 'update.no-notes')}")
     for idx, (_version, text) in enumerate(sections):
         lines = text.splitlines()

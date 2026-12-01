@@ -204,8 +204,9 @@ def _parse_all_releases(text):
     """Every `## <version>` section in a RELEASES.md body, as
     `[(version, section_text), ...]` in file order (newest first, by the format's
     own convention). Same anchor as `_parse_releases` (T-394): section boundary
-    `^## `, version = first whitespace token after `## `. T-749: the update
-    prompt shows every version BETWEEN installed and new, not just the newest."""
+    `^## `, version = first whitespace token after `## `. T-749: `prdt update`
+    shows every version BETWEEN installed and new, not just the newest, before it
+    installs (no question since T-1624)."""
     lines = text.splitlines()
     starts = [i for i, l in enumerate(lines) if l.startswith("## ")]
     out = []

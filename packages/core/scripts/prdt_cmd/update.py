@@ -19,12 +19,12 @@ def _resolve_prdt_repo():
 
 
 def _run_pull_install(repo, *, pull=True, target_sha=None):
-    """Re-run `<repo>/scripts/install.sh` — the mechanics `cmd_update` needs once
-    its choice is "update" (the run-time nudge that also called this is gone,
-    T-1614). T-749b: pulled out of `cmd_update`
-    so the nudge never calls `cmd_update(None)` again after already asking —
-    that re-entry re-ran the whole version check and rendered the box +
-    question a SECOND time (QA grill finding #1). Exits the process on any
+    """Re-run `<repo>/scripts/install.sh` — the mechanics `cmd_update` runs
+    after showing the notes (no question since T-1624; the run-time nudge that
+    also called this is gone, T-1614). T-749b: pulled out of `cmd_update` back
+    when the nudge asked first — calling `cmd_update(None)` after that re-ran
+    the whole version check and rendered the box + question a SECOND time (QA
+    grill finding #1). Exits the process on any
     failure (dirty tree / non-fast-forward pull / install.sh failure) — the
     same fatal-on-failure contract `cmd_update` always had.
 
@@ -115,14 +115,14 @@ def _remote_git_timeout(timeout=None):
 def _remote_target_sha(code_root, timeout=None):
     """Full SHA of `origin/<current-branch>` — the exact ref `remote_ahead` /
     `releases_pending_between` already read to compute
-    the version + notes an update prompt shows. `_run_pull_install` pulls to
+    the version + notes `cmd_update` shows. `_run_pull_install` pulls to
     exactly this sha (never `@{upstream}`, which can point somewhere else
     entirely — e.g. a `dev` branch whose upstream is set to `origin/main`) and
     refuses to install if the pull lands anywhere else. Plain local
     `rev-parse` (no fetch): the objects are already local by the time this is
     called: both `remote_ahead` and `releases_pending_between` already
     fetched `origin/<branch>`. Its first 7 characters are also the "new
-    version" label of the no-release-notes prompt (T-749b). None on any failure —
+    version" label of the no-release-notes box (T-749b). None on any failure —
     caller degrades the same way `ahead is None` does."""
     timeout = _remote_git_timeout(timeout)
     try:
