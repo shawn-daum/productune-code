@@ -36,6 +36,8 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -53,11 +55,11 @@ let env: NodeJS.ProcessEnv
 interface Ticket { id: string; version: string; feature: string; status: 'open' | 'done' | 'dropped' }
 
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-featseam-'))
+  sandbox = tmpDir('prdt-featseam-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),
@@ -95,14 +97,10 @@ function spec(name: string): void {
   fs.writeFileSync(path.join(projectRoot, 'docs', 'features', `${name}.md`), `# ${name}\n`)
 }
 
-/** Only the seam's own lines. Everything else doctor says is another check's. */
+/** Only the seam's own lines, from the seam's own function (T-1636), not a whole `prdt doctor` run. */
 function featureWarnings(): string[] {
-  const out = execFileSync('python3', [PRDT_CLI, 'doctor'],
-    { cwd: projectRoot, encoding: 'utf8', env, timeout: subprocessTimeout('doctor') })
-  // proof the run reached the end rather than dying early — silence below is
-  // then a verdict, not a dead code path
-  expect(out).toMatch(/^doctor: (clean|\d+ warning\(s\)) \(non-blocking\)$/m)
-  return out.split('\n').filter(l => l.startsWith('⚠ feature:')).map(l => l.replace(/^⚠ /, ''))
+  return doctorLines(prdtCall(projectRoot, 'feature_seam_warnings(root, trows)', env))
+    .filter(l => l.startsWith('⚠ feature:')).map(l => l.replace(/^⚠ /, ''))
 }
 
 beforeEach(() => { if (CAN_RUN) { nextId = 100; makeFixture() } })
@@ -296,15 +294,15 @@ describe.skipIf(!CAN_RUN)('T3 is computed over ROWS, not over an id-keyed map (T
     // half — it would break the silence here AND double the count there.
     ticket({ id: 'T-200', version: 'v1.1', feature: 'real-mech', status: 'done' })
     ticket({ id: 'T-200', version: 'v1.2', feature: 'real-mech', status: 'done' })
-    const out = execFileSync('python3', [PRDT_CLI, 'doctor'],
-      { cwd: projectRoot, encoding: 'utf8', env, timeout: subprocessTimeout('doctor') })
-    const lines = out.split('\n').filter(l => l.startsWith('⚠ '))
+    const lines = doctorLines(prdtCall(projectRoot, ['duplicate_ticket_id_warnings(trows)', 'feature_seam_warnings(root, trows)'], env))
     expect(lines.filter(l => l.startsWith('⚠ feature:') && /duplicate/i.test(l))).toEqual([])
     expect(lines.filter(l => /^⚠ ticket: duplicate id T-200 /.test(l))).toHaveLength(1)
     // and the seam still says its own piece in the same run, unchanged by T-551
     expect(lines.filter(l => l.startsWith('⚠ feature:') && l.includes('promotion candidate')))
       .toHaveLength(1)
-    expect(out).toContain('(non-blocking)')   // still exit 0 with both firing
+    // still exit 0 with both firing (execFileSync throws on a non-zero exit) - the one whole-command run here
+    expect(execFileSync('python3', [PRDT_CLI, 'doctor'],
+      { cwd: projectRoot, encoding: 'utf8', env, timeout: subprocessTimeout('doctor') })).toContain('(non-blocking)')
   })
 
   test('the collapse does not silence the negative set either — a 1-dir dup stays silent', () => {

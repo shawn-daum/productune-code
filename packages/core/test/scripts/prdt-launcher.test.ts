@@ -10,6 +10,7 @@ import path from 'path'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { copyPrdtCli } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 
@@ -18,7 +19,7 @@ let bin: string
 let cwd: string
 let env: NodeJS.ProcessEnv
 beforeEach(() => {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1170-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1170-'))
   bin = path.join(tmp, 'bin')
   cwd = path.join(tmp, 'cwd')
   fs.mkdirSync(bin)

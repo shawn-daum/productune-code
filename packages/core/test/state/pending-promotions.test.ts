@@ -16,9 +16,10 @@ import fs from 'fs'
 import os from 'os'
 import { test, expect } from 'vitest'
 import { appendPendingPromotion, listPendingPromotions } from '../../src/state/pending-promotions'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function makeProject(subdirs: string[]): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-pending-promotions-'))
+  const root = tmpDir('core-pending-promotions-')
   for (const s of subdirs) fs.mkdirSync(path.join(root, s), { recursive: true })
   return root
 }

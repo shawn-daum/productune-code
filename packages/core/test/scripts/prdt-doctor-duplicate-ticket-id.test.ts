@@ -36,6 +36,8 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -71,12 +73,12 @@ function fakeUptimeBinDir(dir: string): string {
 }
 
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dupid-'))
+  sandbox = tmpDir('prdt-dupid-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   const binDir = fakeUptimeBinDir(sandbox)
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),
@@ -129,12 +131,10 @@ function doctorOut(): string {
     { cwd: projectRoot, encoding: 'utf8', env, timeout: subprocessTimeout('doctor') })
 }
 
-/** Only the duplicate-id lines. Proof-of-completion first, so a silence below is a
- *  verdict rather than a run that died before reaching the check. */
+/** Only the duplicate-id lines, from the check's own function (T-1636). The whole `prdt doctor` runs stay in
+ *  `doctorOut()` for the exit-code and cross-check (blast-radius) tests below. */
 function dupWarnings(): string[] {
-  const out = doctorOut()
-  expect(out).toMatch(/^doctor: (clean|\d+ warning\(s\)) \(non-blocking\)$/m)
-  return out.split('\n')
+  return doctorLines(prdtCall(projectRoot, 'duplicate_ticket_id_warnings(trows)', env))
     .filter(l => l.startsWith('⚠ ticket: duplicate id '))
     .map(l => l.replace(/^⚠ /, ''))
 }

@@ -28,6 +28,7 @@ import path from 'path'
 import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import { describe, test, expect, afterAll } from 'vitest'
+import { tmpDir } from './helpers/tmp-dir'
 
 const SRC = path.resolve(__dirname, '..', 'src')
 const FIXTURES = path.resolve(__dirname, 'fixtures')
@@ -50,7 +51,7 @@ const cleanup: string[] = []
 afterAll(() => { for (const p of cleanup.splice(0)) fs.rmSync(p, { recursive: true, force: true }) })
 
 function mkTmp(prefix: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const d = tmpDir(prefix)
   cleanup.push(d)
   return d
 }

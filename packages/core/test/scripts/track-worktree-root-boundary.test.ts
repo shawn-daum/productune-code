@@ -9,6 +9,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 let tmp: string
@@ -29,7 +30,7 @@ function marker(dir: string) {
   fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), '{}')
 }
 
-beforeEach(() => { tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-trackroot-'))) })
+beforeEach(() => { tmp = fs.realpathSync(tmpDir('prdt-trackroot-')) })
 afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }) })
 
 test('cwd inside a linked track worktree does not reach the enclosing project', () => {
@@ -82,7 +83,7 @@ test('init and bare auto-init refuse inside a track worktree, writing nothing (F
     let err = ''; let status = 0
     try {
       execFileSync('python3', [PRDT_CLI, ...argv], { cwd: wt, input: '', encoding: 'utf-8', stdio: 'pipe',
-        env: { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt') }, timeout: subprocessTimeout('cli') })
+        env: { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'), PRDT_LANG: 'en' }, timeout: subprocessTimeout('cli') })
     } catch (e: any) { status = e.status; err = String(e.stderr) }
     expect(status, argv.join(' ')).not.toBe(0)
     expect(err).toContain('track worktree')

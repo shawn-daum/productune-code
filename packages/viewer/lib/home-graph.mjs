@@ -7,8 +7,6 @@
 //   - which stage segment each ticket sits in (stage bar)
 //   - which tickets are the 메인 패스 (the open tickets that lead to the gate
 //     ticket) and which is the 크리티컬 패스 (the longest dependency chain)
-//   - where each node and arrow goes (column = dependency depth, row = a
-//     barycenter sweep, so a plain chain stays one straight lane)
 //   - the decision / user-task wait lists
 
 export const HOME_STAGES = ['define', 'build', 'ship', 'retro']
@@ -244,8 +242,9 @@ export function buildHomeGraph({ tickets, gatePath = '', riderKey = 'riders' }) 
       sp: spine.has(id),
       cp: cp.has(id) && (!cpIsSpine || spine.has(id)),
       rider: key === riderKey && !spine.has(id),
-      // a ticket the user must answer or do: an open decision, open assignee: user, or a work ticket whose options fork is unanswered (T-1491)
-      waits: fm.status === 'open' && (fm.type === 'decision' || fm.assignee === 'user' || workTicketWaitsOnOptions(fm.type, byId.get(id).body)),
+      // a ticket the user must answer or do: an open decision, or `waitsOnUserNow` (assignee: user or an unanswered
+      // options fork, T-1491, with every dep closed — T-1583; deps read among this graph's tickets)
+      waits: fm.status === 'open' && (fm.type === 'decision' || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
     }
   })
   return { connected, nodes, edges, spine, cp, cpIsSpine, empty: open.length === 0 }
@@ -270,6 +269,15 @@ function lineHoldsUserQuote(line) {
   return QUOTE_RE.test(l)
 }
 
+// T-1653: the gate's user-started test — `*"…"*` or curly quotes only; 「…」 alone is a PO label.
+const STARTED_QUOTE_RE = /\x01[^\x01\x02]*[^ \t\x01\x02][^\x01\x02]*\x02/
+function lineHoldsUserStartedQuote(line) {
+  const l = line
+    .replace(/`[^`]*`/g, ' ')
+    .replaceAll('*"', '\x01').replaceAll('"*', '\x02').replaceAll('\u201c', '\x01').replaceAll('\u201d', '\x02')
+  return STARTED_QUOTE_RE.test(l)
+}
+
 export function ticketBodyWaitsOnOptions(body) {
   let inFence = false, inOptions = false, inConfirm = false, seenSep = false, pending = null, filled = false, quoted = false
   // `pending` = the last table row, not yet known to be a header (a separator right after makes it one)
@@ -292,159 +300,43 @@ export function ticketBodyWaitsOnOptions(body) {
   return filled && !quoted
 }
 
-/** An open work ticket (design|impl|qa) whose options fork is unanswered; `body` = the ticket's markdown body. */
+// JS twin of prdt_lanes.ticket_body_waits_on_readback (T-1653): a user-started design|impl ticket (a `*"…"*`
+// or curly user quote in `## problem` outside its `### 확인` slice — 「…」 alone is a PO label) with no user
+// quote (「…」 too) under that slice yet waits on the user's reply to the request read-back.
+const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
+const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
+
+export function ticketBodyWaitsOnReadback(body) {
+  let inFence = false, inProblem = false, inConfirm = false, asked = false, answered = false
+  for (const ln of String(body || '').split(/\r?\n/)) {
+    if (/^[ \t]*(```|~~~)/.test(ln)) { inFence = !inFence; continue }
+    if (inFence) continue
+    if (/^##[ \t]/.test(ln)) { inProblem = PROBLEM_H2_RE.test(ln.trimEnd()); inConfirm = false; continue }
+    if (/^###[ \t]/.test(ln)) { inConfirm = CONFIRM_H3_RE.test(ln); continue }
+    if (inProblem && inConfirm && lineHoldsUserQuote(ln)) answered = true
+    else if (inProblem && !inConfirm && lineHoldsUserStartedQuote(ln)) asked = true
+  }
+  return asked && !answered
+}
+
+/** An open work ticket (design|impl|qa) whose options fork is unanswered, or (design|impl) whose request
+ *  read-back awaits its `### 확인` reply (T-1653); `body` = the ticket's markdown body. */
 export function workTicketWaitsOnOptions(type, body) {
-  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' && ticketBodyWaitsOnOptions(body)
+  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' &&
+    (ticketBodyWaitsOnOptions(body) || (READBACK_TICKET_TYPES.has(type) && ticketBodyWaitsOnReadback(body)))
 }
 
-// ---------- layout ----------
-export const NODE_W = 112
-export const NODE_H = 40
-export const COL_PITCH = 140
-/** Per extra edge into one node: the gap between neighbouring vertical channels. */
-const CHANNEL_STEP = 7
-const CHANNEL_LEAD = 12
-export const ROW_PITCH = 72
-const PAD_X = 6
-const PAD_TOP = 36
-
-/** Weakly connected components, each `{ids}`, in the order of their smallest member. */
-function components(ids, edges) {
-  const parent = new Map(ids.map((i) => [i, i]))
-  const find = (x) => {
-    while (parent.get(x) !== x) {
-      parent.set(x, parent.get(parent.get(x)))
-      x = parent.get(x)
-    }
-    return x
-  }
-  for (const e of edges) parent.set(find(e.from), find(e.to))
-  const groups = new Map()
-  for (const i of ids) {
-    const r = find(i)
-    if (!groups.has(r)) groups.set(r, [])
-    groups.get(r).push(i)
-  }
-  return [...groups.values()].map((g) => g.sort(compareTicketIds))
-}
-
-/** Column (dependency depth) and row for the members of one component. */
-function layoutComponent(ids, edges, priority) {
-  const set = new Set(ids)
-  const preds = new Map(ids.map((i) => [i, []]))
-  for (const e of edges) if (set.has(e.from) && set.has(e.to)) preds.get(e.to).push(e.from)
-  const col = new Map()
-  const stack = new Set()
-  const depth = (id) => {
-    if (col.has(id)) return col.get(id)
-    if (stack.has(id)) return 0
-    stack.add(id)
-    let d = 0
-    for (const p of preds.get(id)) d = Math.max(d, depth(p) + 1)
-    stack.delete(id)
-    col.set(id, d)
-    return d
-  }
-  for (const id of ids) depth(id)
-  const maxCol = Math.max(...ids.map((i) => col.get(i)))
-  const row = new Map()
-  let rows = 0
-  for (let c = 0; c <= maxCol; c++) {
-    const here = ids.filter((i) => col.get(i) === c)
-    const want = (id) => {
-      const ps = preds.get(id).filter((p) => row.has(p))
-      return ps.length === 0 ? Infinity : ps.reduce((s, p) => s + row.get(p), 0) / ps.length
-    }
-    here.sort((a, b) => (priority(b) - priority(a)) * (c === 0 ? 1 : 0) || want(a) - want(b) || compareTicketIds(a, b))
-    let prev = -1
-    for (const id of here) {
-      const w = want(id)
-      const r = Math.max(prev + 1, w === Infinity ? prev + 1 : Math.round(w))
-      row.set(id, r)
-      prev = r
-    }
-    rows = Math.max(rows, prev + 1)
-  }
-  return { col, row, cols: maxCol + 1, rows }
-}
-
+// ---------- waiting on the user now (T-1583) ----------
 /**
- * Positions for `graph.nodes`. The 메인 패스 lanes sit on top, then the other
- * chains; single-ticket lanes pack into columns to the right so the diagram
- * stays as tall as its chains. Returns `{ nodes:[{...node, x, y}], edges:[{...edge, d}], width, height }`.
+ * JS twin of prdt_lanes.waits_on_user_now — the ONE rule for the viewer 요청사항 list, the lane
+ * `request` blocker, the statusline `req` and the PO's per-turn `[prdt state] req=` (user-confirmed
+ * 2026-11-20): an OPEN ticket waits on the user now when it is not a decision, is `assignee: user` or
+ * an unanswered options fork (`optionsWait()`, read only when needed, T-1491), and no id in `deps`
+ * is still open (`depOpen(id)`). Parity: packages/core/test/scripts/req-waits-on-user-rule.test.ts.
  */
-export function layoutHomeGraph(graph) {
-  const ids = graph.nodes.map((n) => n.id)
-  const byId = new Map(graph.nodes.map((n) => [n.id, n]))
-  const priority = (id) => (byId.get(id).sp ? 2 : byId.get(id).cp ? 1 : 0)
-  const comps = components(ids, graph.edges)
-  const rank = (g) => Math.max(...g.map(priority)) * 1000 + g.length
-  const multi = comps.filter((g) => g.length > 1).sort((a, b) => rank(b) - rank(a) || compareTicketIds(a[0], b[0]))
-  const singles = comps.filter((g) => g.length === 1).map((g) => g[0]).sort((a, b) => priority(b) - priority(a) || compareTicketIds(a, b))
-
-  const pos = new Map()
-  let rowBase = 0
-  let maxCol = 0
-  for (const g of multi) {
-    const lay = layoutComponent(g, graph.edges, priority)
-    for (const id of g) pos.set(id, { col: lay.col.get(id), row: rowBase + lay.row.get(id) })
-    rowBase += lay.rows
-    maxCol = Math.max(maxCol, lay.cols - 1)
-  }
-  const mainRows = Math.max(rowBase, singles.length > 0 && multi.length === 0 ? Math.min(singles.length, 6) : 0)
-  const perCol = Math.max(mainRows, 1)
-  const startCol = multi.length > 0 ? maxCol + 1 : 0
-  singles.forEach((id, i) => pos.set(id, { col: startCol + Math.floor(i / perCol), row: i % perCol }))
-
-  const cols = Math.max(...[...pos.values()].map((p) => p.col)) + 1
-  const rows = Math.max(...[...pos.values()].map((p) => p.row)) + 1
-  // A node with many incoming edges needs one vertical channel per edge in the gap
-  // before its column; widen the column pitch until every channel clears the source column.
-  const fanIn = new Map()
-  for (const e of graph.edges) fanIn.set(e.to, (fanIn.get(e.to) || 0) + 1)
-  const maxIn = Math.max(1, ...fanIn.values())
-  const pitch = Math.max(COL_PITCH, NODE_W + CHANNEL_LEAD + CHANNEL_STEP * (maxIn - 1) + 2 * 5 + 6)
-  const nodes = graph.nodes.map((n) => ({ ...n, x: PAD_X + pos.get(n.id).col * pitch, y: PAD_TOP + pos.get(n.id).row * ROW_PITCH }))
-  const nodeById = new Map(nodes.map((n) => [n.id, n]))
-
-  // arrows: leave the right edge, enter the left edge; ports of one node fan out evenly
-  const outs = new Map()
-  const ins = new Map()
-  for (const e of graph.edges) {
-    if (!outs.has(e.from)) outs.set(e.from, [])
-    if (!ins.has(e.to)) ins.set(e.to, [])
-    outs.get(e.from).push(e)
-    ins.get(e.to).push(e)
-  }
-  const port = (list, e, node) => {
-    const sorted = list.slice().sort((a, b) => nodeById.get(a.from).y - nodeById.get(b.from).y || nodeById.get(a.to).y - nodeById.get(b.to).y || compareTicketIds(a.from, b.from))
-    const i = sorted.indexOf(e)
-    return node.y + NODE_H / 2 + (i - (sorted.length - 1) / 2) * 6.7
-  }
-  const R = 5
-  const edges = graph.edges.map((e) => {
-    const a = nodeById.get(e.from)
-    const b = nodeById.get(e.to)
-    const sx = a.x + NODE_W
-    const sy = port(outs.get(e.from), e, a)
-    const tx = b.x
-    const ty = port(ins.get(e.to), e, b)
-    const incoming = ins.get(e.to).slice().sort((p, q) => nodeById.get(p.from).y - nodeById.get(q.from).y)
-    const mx = tx - CHANNEL_LEAD - CHANNEL_STEP * (incoming.length - 1 - incoming.indexOf(e))
-    const fx = (n) => Number(n.toFixed(1))
-    let d
-    if (Math.abs(sy - ty) < 0.05 || tx - sx < 2 * R + 2) {
-      d = `M${fx(sx)},${fx(sy)} L${fx(tx)},${fx(ty)}`
-    } else {
-      const dir = ty > sy ? 1 : -1
-      d =
-        `M${fx(sx)},${fx(sy)} L${fx(mx - R)},${fx(sy)} Q${fx(mx)},${fx(sy)} ${fx(mx)},${fx(sy + dir * R)} ` +
-        `L${fx(mx)},${fx(ty - dir * R)} Q${fx(mx)},${fx(ty)} ${fx(mx + R)},${fx(ty)} L${fx(tx)},${fx(ty)}`
-    }
-    const bothSpine = graph.spine.has(e.from) && graph.spine.has(e.to)
-    return { ...e, d, sp: bothSpine, cp: graph.cp.has(e.from) && graph.cp.has(e.to) && !bothSpine }
-  })
-  return { nodes, edges, width: PAD_X * 2 + (cols - 1) * pitch + NODE_W, height: PAD_TOP + (rows - 1) * ROW_PITCH + NODE_H + 8 }
+export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait = () => false }) {
+  if (type === 'decision' || deps.some((d) => depOpen(d))) return false
+  return assignee === 'user' || Boolean(optionsWait())
 }
 
 // ---------- wait lists ----------
@@ -469,7 +361,30 @@ export function waitLists(rows, allRows = rows) {
   return {
     dec: pick((fm) => fm.type === 'decision'),
     req: open
-      .filter((r) => r.fm.type !== 'decision' && (r.fm.assignee === 'user' || workTicketWaitsOnOptions(r.fm.type, r.body)) && !ticketDeps(r.fm).some((d) => openIds.has(d)))
+      .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body) }))
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
   }
+}
+
+/**
+ * T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice records of the schedule JSON (`early`, computed once by
+ * prdt_lanes.early_slices — never re-derived here) → what the home line draws: the patch version, the ops ticket, each
+ * slice ticket with done or not, n/m, and the deploy day (`null` before deploy, '' shipped without a day). [] when absent.
+ * Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
+ */
+export function earlySlices(schedule) {
+  const raw = schedule && Array.isArray(schedule.early) ? schedule.early : []
+  return raw
+    .filter((e) => e && typeof e.ticket === 'string' && typeof e.version === 'string')
+    .map((e) => {
+      const deps = Array.isArray(e.deps) ? e.deps.filter((d) => d && typeof d.id === 'string').map((d) => ({ id: d.id, done: d.status === 'done' })) : []
+      return {
+        ticket: e.ticket,
+        version: e.version,
+        deps,
+        done: deps.filter((d) => d.done).length,
+        total: deps.length,
+        deployed: typeof e.deployed === 'string' ? e.deployed : null,
+      }
+    })
 }

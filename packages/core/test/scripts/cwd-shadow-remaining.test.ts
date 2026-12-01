@@ -7,6 +7,7 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -19,7 +20,7 @@ let marker: string
 const marked = () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '')
 
 beforeEach(() => {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1195-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1195-'))
   decoy = path.join(tmp, 'decoy-cwd')
   marker = path.join(tmp, 'MARKER')
   fs.mkdirSync(path.join(decoy, '.prdt'), { recursive: true })

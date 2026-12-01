@@ -23,6 +23,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const STATUSLINE_SH = path.join(CORE_ROOT, 'scripts', 'statusline-prdt.sh')
@@ -36,7 +37,7 @@ const PYTHON3 = which('python3')
 let root: string
 
 function makeProject(stage: string): string {
-  const r = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t755-sl-')))
+  const r = fs.realpathSync(tmpDir('prdt-t755-sl-'))
   fs.mkdirSync(path.join(r, '.prdt'), { recursive: true })
   fs.writeFileSync(
     path.join(r, '.prdt', 'po-state.json'),

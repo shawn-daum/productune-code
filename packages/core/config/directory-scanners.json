@@ -1,5 +1,5 @@
 {
-  "_doc": "T-1268. A `prdt track land` whose diff touches any path in a package's `scans` ALWAYS runs that package's `tests` (tests that read a SOURCE directory by listing it — a change there is reached by no import and no name), and a diff touching the package itself ALSO runs the package's own extra test steps (core: schema-v-guard.mjs). `exempt` = reviewed test files that list a sandbox they built, not repo source. test/scripts/directory-scanner-list.test.ts keeps this honest: it fails when a test file reads a source dir and is in neither list.",
+  "_doc": "T-1268. A `prdt track merge` whose diff touches any path in a package's `scans` ALWAYS runs that package's `tests` (tests that read a SOURCE directory by listing it — a change there is reached by no import and no name), and a diff touching the package itself ALSO runs the package's own extra test steps (core: schema-v-guard.mjs). `exempt` = reviewed test files that list a sandbox they built, not repo source. test/scripts/directory-scanner-list.test.ts keeps this honest: it fails when a test file reads a source dir and is in neither list.",
   "packages": {
     "packages/core": {
       "scans": ["packages/core", "packages/gui", "packages/viewer"],
@@ -12,14 +12,19 @@
         "test/scripts/audience-inject-hook.test.ts",
         "test/scripts/directory-scanner-list.test.ts",
         "test/scripts/install-register-tmp-symlink.test.ts",
+        "test/scripts/lockstep-copies-parity.test.ts",
         "test/scripts/no-unsafe-tmp-write.test.ts",
         "test/scripts/prdt-doctor-discipline-delivery.test.ts",
         "test/scripts/prdt-wiki-machine-store.test.ts",
         "test/scripts/question-check-hook.test.ts",
+        "test/scripts/session-start-moments.test.ts",
         "test/scripts/session-start-parts.test.ts",
         "test/scripts/session-start-self-load.test.ts"
       ],
-      "exempt": {}
+      "exempt": {
+        "test/scripts/install-atomic-write.test.ts": "lists the files of a sandbox PRDT_HOME and of payload copies it built in a temp dir, not a repo directory",
+        "test/scripts/prdt-cases.test.ts": "lists temp-dir fixture trees and scratch homes/arm dirs that prdt cases built (snapshot, readdir of run output), not a repo directory"
+      }
     },
     "packages/gui": {
       "scans": ["packages/gui"],

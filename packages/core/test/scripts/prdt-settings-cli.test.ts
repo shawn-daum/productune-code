@@ -22,6 +22,7 @@ import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -35,7 +36,7 @@ const READY = has('python3') && has('jq')
 const catalog = JSON.parse(fs.readFileSync(CATALOG, 'utf8'))
 
 let prdtHome: string
-beforeEach(() => { prdtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-settings-cli-')) })
+beforeEach(() => { prdtHome = tmpDir('prdt-settings-cli-') })
 afterEach(() => { fs.rmSync(prdtHome, { recursive: true, force: true }) })
 
 function prdt(lang: 'ko' | 'en', ...args: string[]) {
@@ -258,7 +259,7 @@ describe.skipIf(!READY)('prdt settings — set / unset', () => {
     fs.writeFileSync(file('auto-open'), 'off\n')
     const r = prdt('ko', 'settings', 'set', 'viewer.auto-open', 'maybe')
     expect(r.status).toBe(1)
-    expect(r.err.trim()).toBe("prdt settings: 'viewer.auto-open' 는 on 또는 off 만 돼요 — 'maybe' 는 거부했어요. (현재 값 그대로: off)")
+    expect(r.err.trim()).toBe("prdt settings: 'viewer.auto-open' 는 on 또는 off 만 돼요. 'maybe' 는 거부했어요. (현재 값 그대로: off)")
     expect(read('auto-open')).toBe('off\n')
     const p = prdt('en', 'settings', 'set', 'plan.tier', 'pro')
     expect(p.status).toBe(1)
@@ -277,9 +278,9 @@ describe.skipIf(!READY)('prdt settings — set / unset', () => {
   test('bad key: refused naming every key (en + ko screen lines)', () => {
     const r = prdt('en', 'settings', 'set', 'viewer.auto-pen', 'on')
     expect(r.status).toBe(1)
-    expect(r.err.trim()).toBe(`prdt settings: 'viewer.auto-pen' isn't a setting — it must be one of ${KEYS.join(', ')}.`)
+    expect(r.err.trim()).toBe(`prdt settings: 'viewer.auto-pen' isn't a setting. It must be one of ${KEYS.join(', ')}.`)
     expect(prdt('ko', 'settings', 'set', 'viewer.auto-pen', 'on').err.trim())
-      .toBe(`prdt settings: 'viewer.auto-pen' 은 없는 설정이에요 — ${KEYS.join(', ')} 중 하나여야 해요.`)
+      .toBe(`prdt settings: 'viewer.auto-pen' 은 없는 설정이에요. ${KEYS.join(', ')} 중 하나여야 해요.`)
     expect(fs.readdirSync(prdtHome)).toEqual([])
   })
   test('usage error on missing arguments', () => {

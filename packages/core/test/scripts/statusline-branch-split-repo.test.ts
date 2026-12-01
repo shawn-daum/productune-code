@@ -19,6 +19,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const STATUSLINE_SH = path.join(CORE_ROOT, 'scripts', 'statusline-prdt.sh')
@@ -52,7 +53,7 @@ function runStatusline(): string {
 }
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-t426-'))
+  projectDir = tmpDir('statusline-t426-')
   fs.mkdirSync(path.join(projectDir, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(projectDir, '.prdt', 'po-state.json'), JSON.stringify({ stage: 'build' }))
 })

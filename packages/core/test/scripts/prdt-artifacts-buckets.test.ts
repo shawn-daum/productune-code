@@ -27,6 +27,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -90,7 +91,7 @@ function ticketFile(id: string, version: string): void {
 
 describe('T-512 artifacts live in version buckets', () => {
   beforeEach(() => {
-    projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-artifacts-'))
+    projectDir = tmpDir('prdt-artifacts-')
     fs.mkdirSync(`${projectDir}/docs/prd`, { recursive: true }) // T-1104: legacy fixture
     runPrdt(['init', '--json', '--slug', 'proj', '--yes'])
   })

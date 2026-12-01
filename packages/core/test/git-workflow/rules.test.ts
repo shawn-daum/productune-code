@@ -11,9 +11,10 @@ import fs from 'fs'
 import os from 'os'
 import { test, expect } from 'vitest'
 import { saveRules, loadRules, getDefault } from '../../src/git-workflow/rules'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function makeProject(subdirs: string[]): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-rules-'))
+  const root = tmpDir('core-rules-')
   for (const s of subdirs) fs.mkdirSync(path.join(root, s), { recursive: true })
   return root
 }

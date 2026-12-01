@@ -1,0 +1,1225 @@
+# prdt CLI part `settings` (T-1585): statusline registration (T-500) · register (T-586) · settings (T-750)
+# Not a standalone module — prdt_cli.py executes this file into its own namespace at the point
+# `_cli_part("settings")` sits (shared names, imports and import-time order are prdt_cli.py's).
+# No module docstring here: it would overwrite prdt_cli's __doc__ (the `prdt --help` description).
+
+
+# ── statusline registration (T-500) ────────────────────────────────────────────
+# install.sh §6 preserves any existing `statusLine` (ours or a custom one) by
+# default and only ever logs one install-time line about it — nothing re-checks
+# after that, so a machine that diverged once (something else already
+# registered when install.sh first ran) stays diverged forever with zero
+# ongoing signal. This is the same silent-registration class as T-445 (roster
+# drift) and T-498 (a misspelled hook event accepted with no warning): the only
+# fix is a standing doctor check, not a better one-time install message.
+#
+# Four states, per the ticket's acceptance:
+#   healthy   — registered, pointing at $PRDT_HOME/bin/statusline-prdt.sh, and
+#               that file exists + is executable.
+#   absent    — no statusLine registered anywhere reachable for this project.
+#   not-prdt  — a statusLine IS registered, but it points at something else
+#               (vanilla Claude's, or a real custom one) — never clobbered
+#               here; the repair this prints is an explicit, hand-run command,
+#               never an automatic rewrite (ticket's last acceptance line).
+#   broken    — registered AT the prdt path, but the file there is missing or
+#               not executable (a half-finished install, a chmod that didn't
+#               stick, a $PRDT_HOME move).
+#
+# Project-level coverage: `.claude/settings.local.json` and `.claude/settings.json`
+# in the project silently outrank the user-level registration install.sh writes
+# (~/.claude/settings.json) — a reporter that only read the user level would be
+# narrower than the thing it reports on, the exact defect the two prior tickets
+# this round shipped (and had to fix) once each. Checked at BOTH projectRoot and
+# codeRoot when the project is physically split (v1.3 #4): T-408 measured that
+# Claude Code's trust dialog is keyed by exact cwd and covers both roots
+# independently, so a developer session opened at either is equally real, and a
+# check anchored to only one would again be narrower than what it reports on.
+
+def statusline_prdt_path():
+    """Where install.sh mirrors the prdt statusline script (§1) and the only
+    path a HEALTHY registration may point at."""
+    return prdt_home() / "bin" / "statusline-prdt.sh"
+
+
+def prdt_repo_from_env():
+    """PRDT_REPO out of $PRDT_HOME/prdt.env (written by install.sh §2) — the one
+    place an installed machine still remembers where its own installer source
+    lives, so a repair line can name install.sh by an ABSOLUTE path rather than
+    assume the reader's cwd. None when the file/key is absent (never raises —
+    same posture as the rest of doctor)."""
+    try:
+        text = (prdt_home() / "prdt.env").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("PRDT_REPO="):
+            v = line.split("=", 1)[1].strip()
+            return v or None
+    return None
+
+
+def _statusline_install_cmd(flag=""):
+    """The exact, copy-pasteable install.sh invocation, or None when
+    PRDT_REPO isn't known (the common case still requires an install to
+    exist at all, but prdt.env can be missing/stripped of that one line).
+
+    B2: this used to return a fallback string in that case that mixed
+    human-readable parenthetical text INSIDE what every call site then
+    wrapped in backticks as if it were a runnable command — e.g. `install.sh
+    --statusline  (PRDT_REPO not found in ... — locate install.sh in the
+    prdt repo checkout)`. A real shell raises a syntax error on the literal
+    `(` in that string the moment anyone actually runs it, and the test
+    suite never caught it because its harness always seeds PRDT_REPO (see
+    `seedMachine()` in prdt-doctor-statusline.test.ts) — this path was
+    unreachable in tests. Returning None instead forces every caller to
+    branch explicitly rather than silently embedding a broken string in a
+    warning line; use `_statusline_repair_phrase` below for the common
+    'repair (...): `cmd`' shape."""
+    repo = prdt_repo_from_env()
+    if repo:
+        return f"{repo}/scripts/install.sh{(' ' + flag) if flag else ''}"
+    return None
+
+
+def _statusline_repair_phrase(desc, flag=""):
+    """'repair (<desc>): `<install.sh invocation>`' — the shape almost every
+    non-healthy statusline warning ends on — or, when `_statusline_install_cmd`
+    can't determine the command (PRDT_REPO missing from prdt.env), a plain
+    English statement saying so and what to do instead (B2), never a
+    command-shaped string a real shell would choke on. `desc` may be "" for
+    the bare "repair: `cmd`" phrasing this ticket's acceptance names."""
+    cmd = _statusline_install_cmd(flag)
+    prefix = f"repair ({desc})" if desc else "repair"
+    if cmd is not None:
+        return f"{prefix}: `{cmd}`"
+    return (f"{prefix} — doctor could not determine the exact command (PRDT_REPO not "
+            f"found in {prdt_home()}/prdt.env) — locate install.sh in the prdt repo "
+            f"checkout and run it there"
+            f"{(' with ' + flag) if flag else ''}")
+
+
+def _statusline_command(settings):
+    """Raw `statusLine.command` string out of a parsed settings dict, or None
+    (kind "malformed" — missing/non-string `command`, e.g. D1's bare-string
+    or no-`command`-key shapes).
+
+    N1/B1 history: an empty or whitespace-only string used to be rejected
+    HERE too (`not cmd.strip()`), so it never even reached kind "cmd". That
+    guard is now dead: B1 moved the blank/unresolvable-value boundary into
+    `statusline_classify` itself — a present, non-blank raw string that
+    still tokenizes to no real executable (a blank command included: `""`
+    tokenizes to one empty-string token, `"   "` tokenizes to zero tokens)
+    returns "malformed" there and routes through the exact same
+    `_statusline_malformed_warning` this guard used to reach by a different
+    path — byte-identical message, so removing the guard changes nothing
+    observable. Kept as a blank string returned here (not rejected) so kind
+    "cmd" always means "the value was a string, unconditionally" and B1's
+    boundary is the ONE place that decides usable vs. not."""
+    if not isinstance(settings, dict):
+        return None
+    sl = settings.get("statusLine")
+    cmd = sl.get("command") if isinstance(sl, dict) else None
+    if not isinstance(cmd, str):
+        return None
+    return cmd
+
+
+class _StatuslineUnparseable(Exception):
+    """N2: raised by `_statusline_command_exe` when `shlex.split` cannot parse
+    the raw command at all (unbalanced quoting). The old fallback here —
+    `cmd_raw.strip().strip('"').split()` — guessed a token out of the damaged
+    string, and on two natural damage shapes (a trailing unterminated quote
+    after the path; a leading quote with the closing one truncated) that
+    guess can accidentally recover the real prdt path as its first token,
+    so a value doctor cannot actually parse gets reported healthy — the
+    check goes silent on exactly the kind of damage it exists to catch. A
+    value we cannot parse is not evidence of health (same rule D1 settled
+    for a present-but-unusable value: where the two directions differ,
+    warn), so this must propagate as its own outcome rather than being
+    swallowed into a guessed token."""
+
+
+def _statusline_command_exe(cmd_raw):
+    """The executable token out of a statusLine command string, tokenized the
+    way a shell would (D3) rather than split on whitespace. install.sh (and
+    Claude Code itself, measured live: this machine's own
+    ~/.claude/settings.json) stores the value with the executable wrapped in a
+    literal pair of escaped quotes baked INTO the JSON string —
+    `"\\"/path\\""` — so the parsed Python string starts and ends with a real
+    `"` character. A plain `.split()` on that string cuts a PRDT_HOME path
+    containing a space at the first whitespace token even though the quoting
+    marks it as one path — a correctly-registered machine judged not-prdt
+    forever, and the repair doctor prints never changes anything because the
+    registration was already correct (D3, measured repro: PRDT_HOME with a
+    space). `shlex.split` parses the quoting the way a POSIX shell would
+    instead, so a quoted path with an internal space stays one token. A real
+    custom statusLine may carry arguments after the executable; only the
+    first token is taken, same convention `hook_registration_warnings` uses
+    for hook commands above.
+
+    Raises `_StatuslineUnparseable` (N2) on unbalanced quoting rather than
+    guessing a token via a naive fallback split — see that class's docstring
+    for why a guess here is worse than surfacing the failure."""
+    if not cmd_raw:
+        return None
+    try:
+        tok = shlex.split(cmd_raw)
+    except ValueError:
+        raise _StatuslineUnparseable(cmd_raw)
+    return tok[0] if tok else None
+
+
+def statusline_classify(cmd_raw, anchor=None):
+    """(state, exe_path) for one statusLine command string already known to be
+    present and well-formed (the "cmd" kind from `_statusline_layer_state`).
+    state is one of "malformed" / "healthy" / "not-prdt" / "broken" /
+    "unparseable" (N2: `shlex.split` could not tokenize the raw command at
+    all — exe_path is None for this one, same as "malformed", but it must
+    never be CONFUSED with "absent": the key is present and has a value, we
+    simply cannot read it, which is not evidence of health either).
+
+    B1 (the classification boundary): "absent" must mean exactly one thing
+    everywhere in this check — the `statusLine` key is not present in a
+    settings file at all (`_statusline_layer_state`'s "no-opinion" kind, the
+    only path that ever reaches `_statusline_state_warning("absent", ...)`).
+    This function is only ever called on a value `_statusline_layer_state`
+    already classified "cmd" — the key IS present and its raw string is
+    non-blank — so nothing in here may return "absent" no matter how the
+    value fails to resolve to a real executable. `shlex.split` can still
+    tokenize a present, non-blank string down to an empty first token (a
+    bare quote pair — `'""'`, `"''"` — tokenizes to one token, the empty
+    string) or no tokens at all; that is a malformed VALUE, exactly the same
+    "key present, unusable" bucket `_statusline_layer_state`'s own
+    "malformed" kind covers for a missing/non-string `command` (D1), not a
+    missing key. Four rounds of shape-specific patches here (blank string,
+    whitespace-only, unbalanced quoting) each blocked one input shape while
+    this boundary kept relabeling "no executable could be extracted" as "the
+    key is absent" for whatever shape they missed — the fix is this
+    boundary, once, for the whole input CLASS: any value this function
+    cannot resolve to an executable returns "malformed", never "absent".
+    See the module-comment above for what each state means and how it is
+    repaired.
+
+    `anchor`: directory a RELATIVE registered path resolves against. Decision
+    (D4): anchor at the project root the check is running for — matching
+    Claude Code's own session cwd (a session's hooks run with PWD == session
+    cwd per docs/wiki/fact--claude-hooks.md, and the statusLine command is the
+    same kind of harness-spawned process) — rather than doctor's OWN process
+    cwd, which can be an arbitrary nested subdirectory under the project and
+    previously made a relative registration judge differently run to run.
+    None only when no project root applies; a relative path then resolves
+    against doctor's own cwd (undocumented, but no worse than before).
+
+    `~/...` and `$VAR/...` are expanded first (D4) so a hand-written
+    registration using either form is judged by the same rule as a plain
+    absolute path — both used to be misjudged not-prdt even when they pointed
+    exactly at the prdt statusline."""
+    try:
+        exe = _statusline_command_exe(cmd_raw)
+    except _StatuslineUnparseable:
+        return "unparseable", None
+    if not exe:
+        return "malformed", None
+    exe = os.path.expandvars(os.path.expanduser(exe))
+    target = statusline_prdt_path()
+    p = Path(exe)
+    if not p.is_absolute() and anchor is not None:
+        p = Path(anchor) / p
+    try:
+        is_prdt = p.resolve() == target.resolve()
+    except OSError:
+        is_prdt = str(p) == str(target)
+    if not is_prdt:
+        return "not-prdt", exe
+    # target, not p/exe: is_prdt already proves they resolve to the same
+    # place, and target is always absolute — sidesteps re-deriving existence
+    # from a possibly-relative exe string against whatever cwd happens to be
+    # live at check time (the same class of bug D4 fixes above).
+    if not (target.is_file() and os.access(target, os.X_OK)):
+        return "broken", exe
+    return "healthy", exe
+
+
+def _statusline_layer_state(path):
+    """Everything one settings file has to say about statusLine, teasing apart
+    three things a single None from `read_json` used to conflate (D1/D2):
+
+      - "no-opinion": the file doesn't exist, or parses as a JSON object with
+        no `statusLine` key at all. Falls through to the next layer down.
+      - "corrupt": the file EXISTS but isn't parseable JSON (or isn't a JSON
+        object) — a different, worse problem than "nothing registered": the
+        content is simply unknown. For the user-level file this matters
+        operationally too (D2) — `install.sh --statusline`'s jq merge cannot
+        even parse this file, so the "absent" repair doctor used to print
+        here never converges; it must be named and repaired differently.
+      - "malformed": a `statusLine` key IS present but its value can't be
+        read as a usable command (bare string, object with no/non-string
+        `command`). Per Claude Code's documented per-key shallow merge, a
+        higher layer overrides the same-named key at a lower layer purely by
+        being SET — so this key's mere PRESENCE shadows whatever is
+        registered below it, even though the value itself is unusable (D1).
+        DECISION: this always warns rather than silently falling through.
+        The alternative — treating a malformed-but-present key as
+        "no-opinion" — is exactly the false negative D1 reported: a dead
+        statusline with a healthy layer sitting unreachable underneath it,
+        and doctor silent. [Residue: Claude Code's own live behavior on this
+        exact malformed shape is undocumented and could not be
+        render-verified on this machine (headless, sandbox HOME can't log
+        in) — where the two possible readings differ, this takes the one
+        that WARNS, never the one that stays silent. Same note in T-500's
+        `## Outcome`.]
+
+    Returns (kind, raw_cmd) — raw_cmd is only ever non-None for kind == "cmd"."""
+    p = Path(path)
+    if not p.is_file():
+        return "no-opinion", None
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError:
+        return "no-opinion", None
+    try:
+        settings = json.loads(text)
+    except ValueError:
+        return "corrupt", None
+    if not isinstance(settings, dict):
+        return "corrupt", None
+    if "statusLine" not in settings:
+        return "no-opinion", None
+    cmd = _statusline_command(settings)
+    if cmd is None:
+        return "malformed", None
+    return "cmd", cmd
+
+
+def _statusline_project_override(root_dir):
+    """(layer_path, kind, raw_cmd) for the first of settings.local.json /
+    settings.json under root_dir/.claude that has an OPINION (local wins per
+    Claude Code's own documented precedence) — kind is "corrupt" / "malformed"
+    / "cmd", never "no-opinion" when layer_path is not None. (None, None,
+    None) means neither file has any opinion at all, and the caller falls
+    through to the user-level file."""
+    for name in ("settings.local.json", "settings.json"):
+        p = Path(root_dir) / ".claude" / name
+        kind, cmd = _statusline_layer_state(p)
+        if kind != "no-opinion":
+            return p, kind, cmd
+    return None, None, None
+
+
+def _statusline_state_warning(state, exe, source, is_project, project_root=None):
+    """One warning line for a non-healthy state at one source file, or None for
+    healthy. Every branch names the exact repair command per the ticket's
+    acceptance; project-level "not-prdt" is the one case install.sh cannot
+    repair (it never touches project files) — that line prints an explicit,
+    hand-run jq command instead of inventing a second silent-clobber path."""
+    target = statusline_prdt_path()
+    if state == "healthy":
+        return None
+    if state == "absent":
+        return (f"statusline: not registered anywhere for this project (no statusLine in "
+                f"{source}, and no project-level override) — "
+                f"{_statusline_repair_phrase('', '--statusline')}")
+    if state == "unparseable":
+        # N2: shlex couldn't tokenize the raw command at all (unbalanced
+        # quoting) — never treat that as evidence of health. Same repair
+        # split as "not-prdt": project-level files are never touched by
+        # install.sh, so only an explicit hand-run jq command converges there.
+        if is_project:
+            return (f"statusline: {source} statusLine command could not be parsed (unbalanced "
+                     f"quoting) — doctor cannot tell whether this project-level entry is the "
+                     f"prdt statusline or something else, and an unparseable value is not "
+                     f"evidence of health — repair (explicit, edits only this file): "
+                     f"`t=$(mktemp) && jq 'del(.statusLine)' {source} > \"$t\" && mv \"$t\" {source}`")
+        return (f"statusline: {source} statusLine command could not be parsed (unbalanced "
+                f"quoting) — doctor cannot tell whether it points at the prdt statusline "
+                f"({target}) or something else, and an unparseable value is not evidence of "
+                f"health — {_statusline_repair_phrase('force re-registers, overwrites the current entry', '--statusline')}")
+    if state == "not-prdt":
+        if is_project:
+            return (f"statusline: {source} statusLine points at {exe} — this project-level "
+                     f"entry silently wins over any user-level prdt registration for sessions "
+                     f"opened at {project_root} — repair (explicit, edits only this file): "
+                     f"`t=$(mktemp) && jq 'del(.statusLine)' {source} > \"$t\" && mv \"$t\" {source}`")
+        return (f"statusline: {source} statusLine points at {exe} — not the prdt statusline "
+                f"({target}) — {_statusline_repair_phrase('explicit force, overwrites the current entry', '--statusline')}")
+    # broken: registered AT the prdt path, but the file is missing/not executable
+    reason = "missing" if not target.exists() else "not executable"
+    return (f"statusline: {source} statusLine points at the prdt statusline path ({exe}), but "
+            f"that file is {reason} — {_statusline_repair_phrase('re-mirrors + chmods it')}")
+
+
+def _statusline_corrupt_warning(source, is_project):
+    """D2: the file exists but isn't parseable JSON (or isn't a JSON object) —
+    reported as its own state, distinct from "absent", because the repair for
+    "absent" (`install.sh --statusline`) does not converge here: its jq merge
+    step cannot even parse this file (rc=1), so printing that command alone
+    repeats the same warning forever. Project-level files are never touched by
+    install.sh at all (same posture as the not-prdt project branch), so that
+    repair is hand-editing either way; only the user-level file gets a repair
+    that reaches all the way to healthy in one line."""
+    if is_project:
+        return (f"statusline: {source} is not valid JSON — doctor cannot tell whether a "
+                f"statusLine is registered here (this is \"corrupt\", not \"absent\"); project "
+                f"files are never touched automatically — hand-repair the JSON, or if it isn't "
+                f"recoverable, move it aside: `mv {source} {source}.corrupt-$(date +%s)`")
+    install_cmd = _statusline_install_cmd('--statusline')
+    # N3: a plain `cp {source} {source}.bak` overwrites an existing .bak
+    # unrecoverably (the corrupt file itself survives either way, but a prior
+    # backup does not) — walk .bak, .bak.1, .bak.2, ... until an unused name
+    # is found, same one-line copy-pasteable shape as the rest of this repair.
+    backup = (f"b={source}.bak; n=1; while [ -e \"$b\" ]; do b={source}.bak.$n; "
+              f"n=$((n+1)); done; cp {source} \"$b\"")
+    reset = f"{backup} && echo '{{}}' > {source}"
+    if install_cmd is None:
+        # B2: install_cmd unknown (PRDT_REPO missing from prdt.env) — the old
+        # code still spliced it into TWO backtick-wrapped spots below (a
+        # prose reference and the tail of a compound `&&` chain) regardless,
+        # so the broken fallback text corrupted both. State plainly instead:
+        # doctor can still hand over the runnable reset-and-backup half, but
+        # not the registration half.
+        return (f"statusline: {source} is not valid JSON — doctor cannot tell whether a statusLine "
+                f"is registered here (this is \"corrupt\", not \"absent\"), and install.sh's "
+                f"settings merge (jq) fails to parse this file as-is (rc=1) without fixing it, so "
+                f"repair needs two steps: reset the file first (backup picks an unused name so it "
+                f"never clobbers an existing .bak): `{reset}` — then register, but doctor could not "
+                f"determine the exact command (PRDT_REPO not found in {prdt_home()}/prdt.env) — "
+                f"locate install.sh in the prdt repo checkout and run it there with --statusline")
+    return (f"statusline: {source} is not valid JSON — doctor cannot tell whether a statusLine "
+            f"is registered here (this is \"corrupt\", not \"absent\"), and `{install_cmd}`'s "
+            f"settings merge (jq) fails to parse this file as-is (rc=1) without fixing it, so "
+            f"that command alone never converges — reset the file first, then register (backup "
+            f"picks an unused name so it never clobbers an existing .bak): "
+            f"`{reset} && {install_cmd}`")
+
+
+def _statusline_malformed_warning(source, is_project, project_root=None):
+    """D1: a `statusLine` key IS present but its value can't be read as a
+    usable command. See the DECISION note in `_statusline_layer_state` for why
+    this always warns rather than falling through, and the residue note about
+    Claude Code's unverified live behavior on this shape."""
+    if is_project:
+        return (f"statusline: {source} has a `statusLine` key present but its `command` is "
+                 f"missing or not a string (malformed) — this key's mere presence shadows any "
+                 f"statusLine registered at a lower-priority level for sessions opened at "
+                 f"{project_root}, even though the value itself is unusable — repair (explicit, "
+                 f"edits only this file): `t=$(mktemp) && jq 'del(.statusLine)' {source} > \"$t\" "
+                 f"&& mv \"$t\" {source}`")
+    return (f"statusline: {source} has a `statusLine` key present but its `command` is missing "
+            f"or not a string (malformed) — nothing prdt-controlled is confirmed registered here "
+            f"— {_statusline_repair_phrase('force re-registers, overwrites the malformed value', '--statusline')}")
+
+
+def _statusline_layer_warning(kind, cmd, source, is_project, project_root=None, anchor=None):
+    """One warning line for a non-healthy layer, or None. Dispatches on the
+    `_statusline_layer_state` kind: "corrupt" and "malformed" get their own
+    messages (D2/D1); "cmd" goes through classify + the existing per-state
+    messages (healthy/not-prdt/broken) — plus classify's OWN "malformed"
+    outcome (B1: a present, non-blank value that still tokenizes to no
+    executable, e.g. a bare quote pair), routed to the exact same
+    `_statusline_malformed_warning` as the "malformed" kind above so both
+    "key present, value unusable" paths converge on one message that names
+    the file/key that's actually the problem, never "absent"."""
+    if kind == "corrupt":
+        return _statusline_corrupt_warning(source, is_project)
+    if kind == "malformed":
+        return _statusline_malformed_warning(source, is_project, project_root)
+    state, exe = statusline_classify(cmd, anchor=anchor)
+    if state == "malformed":
+        return _statusline_malformed_warning(source, is_project, project_root)
+    return _statusline_state_warning(state, exe, source, is_project, project_root)
+
+
+def statusline_warnings(root):
+    # Same early-out idiom as hook_registration_warnings above: no install
+    # mirror on this machine at all (never ran install.sh — e.g. running
+    # straight out of a repo checkout, which most of this file's own tests
+    # do) is "not yet installed", not "installation drifted" — not this
+    # check's business. Gated on hooks/, mirrored in the SAME install.sh §1
+    # step as bin/statusline-prdt.sh, so its presence is the one signal this
+    # machine ever ran install.sh at all. (D5: an installed machine — hooks/
+    # present — whose statusline was simply never registered must still fall
+    # THROUGH this gate and warn; the gate only silences a machine with no
+    # install mirror at all, never a real absent-registration defect on one
+    # that has it.)
+    if not (prdt_home() / "hooks").is_dir():
+        return Skipped(f"no install mirror at {prdt_home() / 'hooks'} — this machine never ran "
+                       "install.sh, so there is no registration to check")
+    root = Path(root)
+    roots = [root]
+    cr = code_root(root)
+    if cr.resolve() != root.resolve():
+        roots.append(cr)  # physically split (v1.3 #4) — both are real dev cwds (T-408)
+
+    warns = []
+    falls_through = False
+    for r in roots:
+        layer_path, kind, cmd = _statusline_project_override(r)
+        if layer_path is None:
+            falls_through = True
+            continue
+        w = _statusline_layer_warning(kind, cmd, layer_path, is_project=True, project_root=r, anchor=r)
+        if w:
+            warns.append(w)
+
+    if falls_through:
+        user_path = claude_settings_path()
+        kind, cmd = _statusline_layer_state(user_path)
+        if kind == "no-opinion":
+            w = _statusline_state_warning("absent", None, user_path, is_project=False)
+        else:
+            w = _statusline_layer_warning(kind, cmd, user_path, is_project=False, anchor=root)
+        if w:
+            warns.append(w)
+    return warns
+
+
+def override_warnings(root):
+    """Override files are injected once per session start (and after a compaction)
+    as their own hook output — NOT on every turn (T-586: the "every turn" this
+    docstring used to claim was one machine's unregistered shim). Both layers get
+    the same cap as a curation budget for that block, and a project line that has
+    become a verbatim restatement of a machine line is pure waste in it — flag it
+    for the Retro align step. Register rules (voice, form, structure, address) do
+    not belong here at all; they are the register object (`register_warnings`)."""
+    warns = []
+    layers = (("machine", prdt_home() / "overrides"),
+              ("project", root / ".prdt" / "overrides"))
+    for persona in PERSONAS:
+        seen = {}
+        for label, d in layers:
+            f = d / f"{persona}.md"
+            if not f.is_file():
+                continue
+            lines = f.read_text(encoding="utf-8").splitlines()
+            if len(lines) > CAPS["override"]:
+                warns.append(f"override: {label} {persona}.md is {len(lines)} lines "
+                             f"(cap {CAPS['override']}) — curate down")
+            for n, raw in enumerate(lines, 1):
+                key = normalize_rule_line(raw)
+                if not is_rule_line(raw, key):
+                    continue
+                prev = seen.get(key)
+                if prev and prev[0] != label:
+                    warns.append(f"override: {persona} — {prev[0]} L{prev[1]} and {label} L{n} "
+                                 f"are the same rule after normalization; drop the project line "
+                                 f"or give it a reason for diverging")
+                elif not prev:
+                    seen[key] = (label, n)
+    # T-586: the playbook-scoped machine store, `overrides/playbooks/<name>.md`.
+    # Same line cap (it is one more block a worker reads). A name that is no
+    # persona's playbook is the silent failure the inject hook's index cannot
+    # show: the index walks canonical playbook names, so such a file is never
+    # listed and binds nobody — name it here.
+    store = prdt_home() / "overrides" / "playbooks"
+    if store.is_dir():
+        droot = discipline_root()
+        for f in sorted(store.glob("*.md")):
+            name = f.stem
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            if len(lines) > CAPS["override"]:
+                warns.append(f"override: machine playbooks/{name}.md is {len(lines)} lines "
+                             f"(cap {CAPS['override']}) — curate down")
+            owners = [p for p in PERSONAS
+                      if droot is not None and (droot / p / "playbooks" / f"{name}.md").is_file()]
+            if not owners:
+                warns.append(f"override: playbooks/{name}.md names no playbook of any persona — "
+                             f"the session index never lists it, so it binds nobody (typo? "
+                             f"the legal names are the persona `playbooks/_index.md` menus)")
+    return warns
+
+
+# ── register (T-586) — the PO's conversational register as an object ─────────
+
+def _register_hook_path():
+    """prdt-audience-inject.sh — named for the key it started with (T-326), now the
+    resolver for the whole register object. The hook that is actually BOUND
+    (install mirror) first, the repo copy next to this file as fallback — same
+    preference order as `_session_start_hook_path()`."""
+    for cand in (prdt_home() / "hooks" / "prdt-audience-inject.sh",
+                 Path(__file__).resolve().parent / "hooks" / "prdt-audience-inject.sh"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolver_timeout_s():
+    """The resolver call's budget: 10 s, or `PRDT_RESOLVER_TIMEOUT_S` when set (T-1274 —
+    one resolver run is ~1 s of jq spawns idle and passes 10 s on a loaded machine, and a
+    timeout reads as `None`, i.e. "resolver not found"; the test harness scales it)."""
+    try:
+        v = float(os.environ.get("PRDT_RESOLVER_TIMEOUT_S", ""))
+        return v if v > 0 else 10
+    except ValueError:
+        return 10
+
+
+# Why the last `register_query` returned None: "missing" (no hook file, or an answer
+# that could not be read — a pre-T-586 mirror) or "timeout" (the hook is there but did
+# not finish inside `_resolver_timeout_s()`). T-1274: a timeout used to be reported as
+# "not found — re-run install.sh", sending the person to reinstall on a busy machine.
+_REGISTER_FAILURE = {"reason": None}
+
+
+def register_failure_reason():
+    return _REGISTER_FAILURE["reason"] or "missing"
+
+
+def _register_not_found_exit():
+    if register_failure_reason() == "timeout":
+        sys.exit(msg(load_messages(), "register.error.resolver_timeout", seconds=f"{_resolver_timeout_s():g}"))
+    sys.exit(msg(load_messages(), "register.error.resolver"))
+
+
+def register_query(mode, droot=None):
+    """Ask the resolver — `--list` (the domain) or `--resolve` (values + warnings).
+    The hook is the single source of truth for what is legal; this CLI never
+    re-implements the domain. None when the hook is absent, its answer could
+    not be read (a pre-T-586 mirror prints nothing for either flag), or it timed
+    out — `register_failure_reason()` tells which."""
+    _REGISTER_FAILURE["reason"] = None
+    hook = _register_hook_path()
+    if hook is None:
+        _REGISTER_FAILURE["reason"] = "missing"
+        return None
+    env = dict(os.environ)
+    env["PRDT_HOME"] = str(prdt_home())
+    if droot is not None:
+        env["PRDT_DISCIPLINE"] = str(droot)
+    try:
+        r = subprocess.run(["bash", str(hook), mode], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env=env, timeout=_resolver_timeout_s())
+        out = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except subprocess.TimeoutExpired:
+        _REGISTER_FAILURE["reason"] = "timeout"
+        return None
+    except (OSError, ValueError):
+        out = None
+    if not isinstance(out, dict):
+        _REGISTER_FAILURE["reason"] = "missing"
+        return None
+    return out
+
+
+REGISTER_BODY_FM_KEYS = ("key", "value", "governs")
+
+
+def register_warnings(droot):
+    """The register file as the resolver reads it (unknown key · out-of-domain value
+    · off-shape address · malformed line — each names its LINE so the person can
+    fix it; the resolver already kept every one of them away from the PO), plus
+    the bodies' byte budget and their `governs:` frontmatter (a body that does not
+    state its surfaces has lost the property the object exists for)."""
+    warns = []
+    res = register_query("--resolve", droot)
+    if res is None:
+        if register_failure_reason() == "timeout":
+            return Skipped(f"register resolver (prdt-audience-inject.sh) did not answer within "
+                           f"{_resolver_timeout_s():g} s — the machine is busy; re-run prdt doctor later")
+        return Skipped("register resolver (prdt-audience-inject.sh) not found or pre-T-586 — "
+                       "re-run install.sh")
+    for w in res.get("warnings") or []:
+        warns.append(f"register: {res.get('file', '~/.prdt/register')} {w}")
+    for w in res.get("body_warnings") or []:
+        warns.append(f"register: {w}")
+    rdir = (droot / "register") if droot else None
+    if rdir is not None and rdir.is_dir():
+        for p in sorted(rdir.glob("*.md")):
+            size = p.stat().st_size
+            if size > CAPS["register_body_bytes"]:
+                warns.append(f"register: body {p.name} is {size:,} B (budget {CAPS['register_body_bytes']:,} B) — "
+                             f"it is spliced raw into the PO's session start; curate down")
+            text = p.read_text(encoding="utf-8")
+            fm = text.split("---\n", 2)[1] if text.startswith("---\n") and text.count("---\n") >= 2 else ""
+            missing = [k for k in REGISTER_BODY_FM_KEYS if not re.search(rf"^{k}:", fm, re.M)]
+            if missing:
+                warns.append(f"register: body {p.name} lacks frontmatter {', '.join(missing)} — "
+                             f"a register body states its own scope (`governs:`) or it is prose, not an object")
+    return warns
+
+
+def _ascii_strip(s):
+    """ASCII-only strip, matching prdt-audience-inject.sh's `trim()` (which runs
+    under `LC_ALL=C`, so its POSIX `[:space:]` class is exactly these six bytes)
+    byte for byte. Python's bare `str.strip()` treats far more as whitespace
+    (NBSP U+00A0, the Unicode space separators, …) — that gap used to let
+    `prdt register set address` silently drop a leading/trailing NBSP the
+    resolver would have counted toward the byte cap and rejected (T-586 QA
+    delta-grill defect). The resolver is canonical (contracts.md); this is what
+    keeps the CLI's own trim from re-widening past it."""
+    return s.strip(" \t\n\r\x0b\x0c")
+
+
+def register_value_error(spec, value):
+    """Why `value` is illegal for register key `spec` (a resolver `--list` key
+    entry): "domain" · "shape" · None when legal. The one judgment both
+    `prdt register set` and `prdt settings set register.*` apply (T-750)."""
+    if spec["kind"] == "enum" and value not in spec["domain"]:
+        return "domain"
+    if spec["kind"] == "text":
+        # Same three literals prdt-audience-inject.sh's address_ok bans
+        # (T-586 QA defect 1): they would forge the binding/session
+        # line's own key=value grammar. Both gates refuse identically --
+        # a hand-edited register line is judged the same way.
+        bad = (len(value.encode("utf-8")) > spec["max_bytes"]
+               or re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", value)
+               or '"' in value or '\u00b7' in value or '[prdt' in value)
+        if bad:
+            return "shape"
+    return None
+
+
+def register_write(dom, key, value):
+    """Set (`value` non-empty) or remove (`value` "") one key in the register
+    file, keeping every other line as written. Returns the file path."""
+    path = Path(dom["file"])
+    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    out, placed = [], False
+    for raw in (existing.rstrip("\n").split("\n") if existing else []):
+        line = raw.rstrip("\r")
+        t = _ascii_strip(line)
+        k = _ascii_strip(t.split("=", 1)[0]) if ("=" in t and not t.startswith("#")) else None
+        if k == key:
+            if not placed and value:
+                out.append(f"{key}={value}")
+                placed = True
+            continue
+        out.append(line)
+    if not placed and value:
+        out.append(f"{key}={value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, ("\n".join(out) + "\n") if out else "", mode=0o600)
+    return path
+
+
+def cmd_register(args):
+    """`prdt register` — show · set <key> <value> · unset <key> · --list. Legality is
+    the resolver's judgment (`--list`), never this function's: `set` refuses what
+    the domain does not contain, so the one way an illegal value gets into
+    ~/.prdt/register stays a hand edit, and `prdt doctor` names that line."""
+    droot = discipline_root()
+    if args.list:
+        dom = register_query("--list", droot)
+        if dom is None:
+            _register_not_found_exit()
+        if args.json:
+            print(json.dumps(dom, ensure_ascii=False))
+            return
+        m = load_messages()  # T-1521: human lines from prdt-messages.json; key names and values stay as-is
+        print(msg(m, "register.list.file", file=dom["file"], bodies=dom["bodies_dir"]))
+        print(msg(m, "register.list.header"))
+        for k in dom["keys"]:
+            if k["kind"] == "enum":
+                bodies = " ".join(f"{v}{'✓' if k['bodies'].get(v) else '·'}" for v in k["domain"])
+                print(f"{k['key']:<10} {' | '.join(k['domain']):<28} {k['default']:<10} {bodies}")
+            else:
+                print(msg(m, "register.list.shape_row", key=k["key"], shape=k["shape"]))
+        return
+    action = args.action or "show"
+    if action == "show":
+        res = register_query("--resolve", droot)
+        if res is None:
+            _register_not_found_exit()
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+            return
+        m = load_messages()
+        print(msg(m, "register.show.file", file=res["file"],
+                  state=msg(m, "register.show.present" if res["present"] else "register.show.absent")))
+        for k, v in res["values"].items():
+            d = res["defaults"][k]
+            tag = "" if v == d else "   (set)"
+            print(f"  {k:<10} {v if v is not None else 'none'}{tag}")
+        print(f"  governs    {res['governs']}")
+        print(f"  binding    {res['binding'] or msg(m, 'register.show.silent')}")
+        for w in res.get("warnings") or []:
+            print(f"  warning    {w}")
+        return
+    if action in ("set", "unset"):
+        rest = list(args.rest or [])
+        if action == "set" and len(rest) != 2:
+            sys.exit(msg(load_messages(), "register.usage.set"))
+        if action == "unset" and len(rest) != 1:
+            sys.exit(msg(load_messages(), "register.usage.unset"))
+        key = rest[0]
+        value = _ascii_strip(rest[1]) if action == "set" else ""
+        # T-586 item 4 (pinned decision): an empty or whitespace-only `set` value
+        # is refused, not treated as a delete -- a setter that silently removes a
+        # key on an empty/unset variable is a footgun for any caller. Removal has
+        # its own explicit verb.
+        if action == "set" and not value:
+            sys.exit(msg(load_messages(), "register.error.empty", key=key))
+        dom = register_query("--list", droot)
+        if dom is None:
+            _register_not_found_exit()
+        spec = next((k for k in dom["keys"] if k["key"] == key), None)
+        if spec is None:
+            sys.exit(msg(load_messages(), "register.error.badkey", key=key,
+                         keys=", ".join(k["key"] for k in dom["keys"])))
+        if value:
+            bad = register_value_error(spec, value)
+            if bad == "domain":
+                sys.exit(msg(load_messages(), "register.error.baddomain", key=key, value=value,
+                             domain=" | ".join(spec["domain"])))
+            if bad == "shape":
+                sys.exit(msg(load_messages(), "register.error.badshape", shape=spec["shape"]))
+        path = register_write(dom, key, value)
+        # confirm through the resolver — the write is only as good as what it reads back
+        res = register_query("--resolve", droot) or {}
+        shown = (res.get("values") or {}).get(key)
+        print(msg(load_messages(), "register.set.done", key=key,
+                  value=shown if shown is not None else "none", path=path))
+        return
+    sys.exit(msg(load_messages(), "register.error.action", action=action))
+
+
+# ── settings (T-750) — every machine setting behind one command ─────────────
+#
+# `prdt settings` lists and changes the machine settings that used to live
+# behind separate paths (register → `prdt register`, auto-open / plan-tier →
+# hand edits). Keys are dot-scoped `<area>.<key>` (T-759). A new setting is ONE
+# more entry in `settings_entries()` plus its catalog lines — never a new
+# subcommand. Every line this command prints comes from `prdt-messages.json`
+# (T-757); the language is `PRDT_LANG` when set (ko | en), else the persisted
+# `cli.lang` setting (default ko, T-767) — OS `LANG` is never read.
+
+MESSAGES_FILE = "prdt-messages.json"
+AUTO_OPEN_DOMAIN = ("on", "off")
+# the legal set prdt-plan-tier-inject.sh's `case` and settings/plan-tier.ts accept
+PLAN_TIER_DOMAIN = ("max-x20", "team-premium", "other")
+CLI_LANG_DOMAIN = ("ko", "en")
+# T-1094: the stages the PO's spare-capacity rider fill runs in. Ship stays out
+# (its patch loop has its own rules). Stored canonical (stage order) in
+# `$PRDT_HOME/rider-stages`; no file or an off-shape one = the default, build only.
+# KEEP in lockstep with `rider_stages` in hooks/prdt-user-prompt.sh.
+RIDER_STAGE_DOMAIN = ("define", "build")
+RIDER_STAGES_DEFAULT = "build"
+
+
+def _rider_stages_canon(value):
+    """'build, define' → 'define,build'; None when empty or any name is outside the domain."""
+    names = {n.strip() for n in value.split(",")} - {""}
+    if not names or not names <= set(RIDER_STAGE_DOMAIN):
+        return None
+    return ",".join(s for s in RIDER_STAGE_DOMAIN if s in names)
+
+
+def cli_lang():
+    env = (os.environ.get("PRDT_LANG") or "").strip().lower()
+    if env.startswith("en"):
+        return "en"
+    if env.startswith("ko"):
+        return "ko"
+    # T-767: no PRDT_LANG override — the device-persisted choice, default ko.
+    # OS `LANG` is deliberately never consulted here.
+    return "en" if _read_token("cli-lang") == "en" else "ko"
+
+
+def load_messages(lang=None):
+    """The catalog for `lang` — the script's sibling file, which install.sh
+    mirrors next to `bin/prdt`. A missing file or key prints the key itself,
+    so a gap is visible rather than silently hardcoded."""
+    data = read_json(Path(__file__).resolve().parent / MESSAGES_FILE) or {}
+    table = data.get(lang or cli_lang())
+    return table if isinstance(table, dict) else {}
+
+
+def msg(table, mkey, /, **kw):
+    text = table.get(mkey, mkey)
+    try:
+        return text.format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return text
+
+
+def _display_width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
+
+
+def _pad(s, width):
+    return s + " " * max(1, width - _display_width(s))
+
+
+def _token_file(name):
+    return prdt_home() / name
+
+
+def _read_token(name):
+    """Whitespace-stripped content, the way the bash hooks read it
+    (`cat | tr -d '[:space:]'`); "" when the file is missing/unreadable."""
+    try:
+        return "".join(_token_file(name).read_text(encoding="utf-8", errors="replace").split())
+    except OSError:
+        return ""
+
+
+USER_LANG_RE = re.compile(r"\A[a-z]{2,3}\Z")
+# T-1281: the codes a user may CHOOSE (onboarding answer · `settings set user.lang`);
+# reading a stored value stays shape-only (USER_LANG_RE). Pinned list: the languages
+# the catalogs/wordlists cover plus common ISO 639-1 codes.
+USER_LANG_CODES = frozenset("ko en ja zh es fr de pt ru it ar hi vi th id tr nl pl sv uk he fa".split())
+
+
+def _lang_primary(tag):
+    """'ko-KR' · 'ko_KR.UTF-8' · 'ko' → 'ko'; None when `tag` opens with no 2-3 letter subtag."""
+    m = re.match(r"\s*([A-Za-z]{2,3})(?:[-_.@]|\s*\Z)", tag) if isinstance(tag, str) else None
+    return m.group(1).lower() if m else None
+
+
+def device_lang():
+    """The OS language: macOS AppleLanguages[0] (global preferences plist), else
+    LC_ALL · LC_MESSAGES · LANG. None when none of them names a language.
+    KEEP in lockstep with `device_lang` in hooks/prdt-user-prompt.sh (T-1116)."""
+    try:
+        import plistlib
+        p = Path.home() / "Library" / "Preferences" / ".GlobalPreferences.plist"
+        with open(p, "rb") as f:
+            langs = plistlib.load(f).get("AppleLanguages")
+        if isinstance(langs, list) and langs and _lang_primary(langs[0]):
+            return _lang_primary(langs[0])
+    except Exception:
+        pass
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = _lang_primary(os.environ.get(k) or "")
+        if v:
+            return v
+    return None
+
+
+def stored_user_lang():
+    """The chat language the hooks read (`~/.prdt/user-lang`); None when nothing valid is stored.
+    The device language is only the onboarding default — no hook falls back to it (T-1281)."""
+    v = _read_token("user-lang")
+    return v if USER_LANG_RE.match(v) else None
+
+
+# Language names a user may type (non-ASCII as escapes: the settings code holds no literal).
+LANG_NAMES = {
+    "ko": "ko", "korean": "ko", "\ud55c\uad6d\uc5b4": "ko", "\ud55c\uae00": "ko", "\ud55c\uad6d\ub9d0": "ko",
+    "en": "en", "english": "en", "\uc601\uc5b4": "en", "\uc601\ubb38": "en",
+    "ja": "ja", "japanese": "ja", "\u65e5\u672c\u8a9e": "ja", "\uc77c\ubcf8\uc5b4": "ja", "\u306b\u307b\u3093\u3054": "ja",
+    "zh": "zh", "chinese": "zh", "\u4e2d\u6587": "zh", "\uc911\uad6d\uc5b4": "zh",
+}
+
+
+def lang_answer_code(ans):
+    """An answer → a language code (a code itself, or a common language name); None when neither."""
+    a = _ascii_strip(ans).lower()
+    if a in LANG_NAMES:
+        return LANG_NAMES[a]
+    return a if a in USER_LANG_CODES else None
+
+
+def ask_user_lang_once():
+    """T-1116 onboarding: ask the chat language once per machine — only while
+    `~/.prdt/user-lang` holds no valid value. A bare Enter accepts the device
+    language shown as the default; a language name maps to its code; any other
+    answer is re-asked once with a one-line reason, then nothing is stored
+    (T-1281: never a value the user did not choose). KeyboardInterrupt propagates."""
+    if USER_LANG_RE.match(_read_token("user-lang")):
+        return
+    m = load_messages()
+    default = device_lang()
+    default = default if default in USER_LANG_CODES else "en"
+    for attempt in range(2):
+        if attempt:
+            print(msg(m, "lang.ask.retry"))
+        raw = input(msg(m, "lang.ask.prompt", default=default))
+        code = default if not _ascii_strip(raw) else lang_answer_code(raw)
+        if code:
+            _write_token("user-lang", code)
+            return
+
+
+def _write_token(name, value):
+    path = _token_file(name)
+    if value is None:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, value + "\n", mode=0o644)
+
+
+# T-896: the dispatch gate's cap keys (prdt-dispatch-gate.sh · `dispatch-caps.json`),
+# settable as `dispatch.<key>`. Numbers only: non-negative and finite; the memory
+# floor is a percentage.
+DISPATCH_CAP_KEYS = ("load_ratio", "mem_free_pct_min", "inflight_max", "suites_max", "vms_max",
+                     "inflight_sonnet_max", "inflight_opus_max", "inflight_haiku_max",
+                     "inflight_fable_max", "inflight_default_max")
+
+
+def _dispatch_caps_file():
+    return prdt_home() / "dispatch-caps.json"
+
+
+def _dispatch_caps_read():
+    """The caps file's object ({} when absent); None when present but not a JSON
+    object — the caller refuses to overwrite what it cannot read."""
+    path = _dispatch_caps_file()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dispatch_cap_number(text):
+    try:
+        n = float(text)
+    except ValueError:
+        return None
+    return n if math.isfinite(n) and n >= 0 else None
+
+
+def _dispatch_cap_check(key, text):
+    n = _dispatch_cap_number(text)
+    if n is None or (key == "mem_free_pct_min" and n > 100):
+        return "shape"
+    return None
+
+
+def _dispatch_cap_get(key):
+    data = _dispatch_caps_read()
+    v = (data or {}).get(key)
+    return None if isinstance(v, bool) or not isinstance(v, (int, float)) else str(v)
+
+
+def _dispatch_cap_put(key, text):
+    data = _dispatch_caps_read()
+    if data is None:
+        sys.exit(msg(load_messages(), "settings.error.capsfile", path=str(_dispatch_caps_file())))
+    if text is None:
+        data.pop(key, None)
+    else:
+        n = _dispatch_cap_number(text)
+        data[key] = int(n) if n == int(n) else n
+    path = _dispatch_caps_file()
+    if not data:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+
+
+# T-1247: `priority.projects` — project slugs, first listed goes first. Known
+# projects = slugs of the roots tooling already saw on this machine (no registry):
+# run/open-roots lines + run/dispatches/*.json `project_root` + the cwd project.
+def _known_project_roots():
+    roots = set()
+    try:
+        for ln in (prdt_home() / "run" / "open-roots").read_text(encoding="utf-8", errors="replace").split("\n"):
+            if ln.strip():
+                roots.add(ln.strip())
+    except OSError:
+        pass
+    d = prdt_home() / "run" / "dispatches"
+    if d.is_dir():
+        for f in d.glob("*.json"):
+            try:
+                pr = (json.loads(f.read_text(encoding="utf-8")) or {}).get("project_root")
+            except Exception:
+                continue
+            if isinstance(pr, str) and pr:
+                roots.add(pr)
+    cwd_root = find_project_root()
+    if cwd_root:
+        roots.add(str(cwd_root))
+    return roots
+
+
+def _known_project_slugs():
+    slugs = {project_slug(r) for r in _known_project_roots()}
+    return sorted(x for x in slugs if x)
+
+
+def _priority_names(value):
+    return [n for n in (x.strip() for x in value.split(",")) if n]
+
+
+def _priority_refuse(value):
+    """(catalog key, fields) for the first failing set check, else None."""
+    names = _priority_names(value)
+    if not names:
+        return "settings.error.empty", {"key": "priority.projects"}
+    known = _known_project_slugs()
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        return "settings.error.priority.unknown", {"names": ", ".join(unknown), "known": " · ".join(known)}
+    for i, n in enumerate(names):
+        if n in names[:i]:
+            return "settings.error.priority.duplicate", {"name": n}
+    return None
+
+
+def _priority_report(m, key, before, now):
+    order = " · ".join(f"{i} {n}" for i, n in enumerate(now.split(","), 1))
+    return [msg(m, "settings.priority.after", key=key, before=before, now=now),
+            msg(m, "settings.priority.order", order=order)]
+
+
+def settings_entries(droot):
+    """Every machine setting: key · kind (enum|text) · domain/shape · get() ·
+    put(value or None to reset). None when the register resolver is absent."""
+    dom = register_query("--list", droot)
+    if dom is None:
+        return None
+    entries = []
+    # T-1274: one `--resolve` answers every register.* get() until a register put
+    # changes the file — a listing used to run the resolver once per register key
+    # (5 runs of ~0.3–1 s idle, ×10 on a loaded machine), each with the same answer.
+    resolved = {}
+
+    def reg_values():
+        if "values" not in resolved:
+            resolved["values"] = (register_query("--resolve", droot) or {}).get("values") or {}
+        return resolved["values"]
+
+    def reg_get(k):
+        return lambda: reg_values().get(k)
+
+    def reg_put(k, v):
+        resolved.clear()
+        return register_write(dom, k, v or "")
+
+    for spec in dom["keys"]:
+        k = spec["key"]
+        entries.append({
+            "key": f"register.{k}", "kind": spec["kind"], "domain": spec.get("domain"),
+            "shape": spec.get("shape"), "check": (lambda v, spec=spec: register_value_error(spec, v)),
+            "get": reg_get(k), "put": (lambda v, k=k: reg_put(k, v)),
+        })
+    # prdt-auto-open.sh: exactly "off" (whitespace-stripped) disables; anything
+    # else — missing file included — is on.
+    entries.append({
+        "key": "viewer.auto-open", "kind": "enum", "domain": list(AUTO_OPEN_DOMAIN),
+        "check": lambda v: None if v in AUTO_OPEN_DOMAIN else "domain",
+        "get": lambda: "off" if _read_token("auto-open") == "off" else "on",
+        "put": lambda v: _write_token("auto-open", v),
+    })
+    # prdt-plan-tier-inject.sh: a value outside the domain reads as unset.
+    entries.append({
+        "key": "plan.tier", "kind": "enum", "domain": list(PLAN_TIER_DOMAIN),
+        "check": lambda v: None if v in PLAN_TIER_DOMAIN else "domain",
+        "get": lambda: (lambda t: t if t in PLAN_TIER_DOMAIN else None)(_read_token("plan-tier")),
+        "put": lambda v: _write_token("plan-tier", v),
+    })
+    # T-767: the catalog language this CLI prints in, when PRDT_LANG is unset —
+    # `cli_lang()` reads this same token; default ko, never unset in the UI.
+    entries.append({
+        "key": "cli.lang", "kind": "enum", "domain": list(CLI_LANG_DOMAIN),
+        "check": lambda v: None if v in CLI_LANG_DOMAIN else "domain",
+        "get": lambda: "en" if _read_token("cli-lang") == "en" else "ko",
+        "put": lambda v: _write_token("cli-lang", v),
+    })
+    # T-1116: the user's chat language — machine-level, asked once (`prdt init`),
+    # read by the PO hooks; never collected → the device language.
+    entries.append({
+        "key": "user.lang", "kind": "text", "domain": None,
+        "shape": "a language code: " + ", ".join(sorted(USER_LANG_CODES)),
+        "check": lambda v: None if lang_answer_code(v) else "shape",
+        "get": stored_user_lang,
+        "none_key": "settings.value.none.user.lang",
+        "put": lambda v: _write_token("user-lang", v if v is None else lang_answer_code(v)),
+    })
+    entries.append({
+        "key": "priority.projects", "kind": "text", "domain": None,
+        "shape": "comma-separated project slugs",
+        "check": lambda v: None, "refuse": _priority_refuse, "report": _priority_report,
+        "get": lambda: _read_token("priority-projects") or None,
+        "put": lambda v: _write_token("priority-projects", v if v is None else ",".join(_priority_names(v))),
+    })
+    # T-1094: which stages rider fill runs in; read by prdt-user-prompt.sh's state line.
+    entries.append({
+        "key": "rider.stages", "kind": "text", "domain": None,
+        "shape": "comma-separated stages from: " + ", ".join(RIDER_STAGE_DOMAIN),
+        "check": lambda v: None if _rider_stages_canon(v) else "shape",
+        "get": lambda: _rider_stages_canon(_read_token("rider-stages")) or RIDER_STAGES_DEFAULT,
+        "put": lambda v: _write_token("rider-stages", v if v is None else _rider_stages_canon(v)),
+    })
+    for ck in DISPATCH_CAP_KEYS:
+        entries.append({
+            "key": f"dispatch.{ck}", "kind": "number", "domain": None,
+            "shape": "a non-negative number" + (" up to 100" if ck == "mem_free_pct_min" else ""),
+            "check": (lambda v, ck=ck: _dispatch_cap_check(ck, v)),
+            "get": (lambda ck=ck: _dispatch_cap_get(ck)),
+            "put": (lambda v, ck=ck: _dispatch_cap_put(ck, v)),
+        })
+    return entries
+
+
+def _join_or(items, word):
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} {word} {items[-1]}"
+
+
+def cmd_settings(args):
+    """`prdt settings` — list · set <key> <value> · unset <key> (T-750)."""
+    m = load_messages()
+    entries = settings_entries(discipline_root())
+    if entries is None:
+        if register_failure_reason() == "timeout":
+            sys.exit(msg(m, "settings.error.resolver_timeout", seconds=f"{_resolver_timeout_s():g}"))
+        sys.exit(msg(m, "settings.error.resolver"))
+    none = msg(m, "settings.value.none")
+    shown = lambda v, e=None: (msg(m, e["none_key"]) if e and e.get("none_key") else none) if v is None else v
+    action = args.action or "list"
+    rest = list(args.rest or [])
+    if action not in ("list", "set", "unset"):
+        # argparse `choices` used to reject this itself, in English, before
+        # cmd_settings ever ran (T-750 QA grill) — the parser now accepts any
+        # token here and this is the catalog-driven refusal instead.
+        sys.exit(msg(m, "settings.error.usage"))
+    if action == "list":
+        if rest:
+            sys.exit(msg(m, "settings.error.usage"))
+        rows = [(e["key"], shown(e["get"](), e), msg(m, f"settings.list.desc.{e['key']}")) for e in entries]
+        if args.json:
+            print(json.dumps([{"key": e["key"], "value": e["get"](), "domain": e.get("domain"),
+                               "shape": e.get("shape")} for e in entries], ensure_ascii=False))
+            return
+        head = (msg(m, "settings.list.header.key"), msg(m, "settings.list.header.value"),
+                msg(m, "settings.list.header.desc"))
+        kw = max(_display_width(r[0]) for r in [head, *rows]) + 5
+        vw = max(17, max(_display_width(r[1]) for r in [head, *rows]) + 3)
+        for r in [head, *rows]:
+            print(f"{_pad(r[0], kw)}{_pad(r[1], vw)}{r[2]}")
+        print()
+        print(msg(m, "settings.list.hint"))
+        return
+    if (action == "set" and len(rest) != 2) or (action == "unset" and len(rest) != 1):
+        sys.exit(msg(m, "settings.error.usage"))
+    key = rest[0]
+    entry = next((e for e in entries if e["key"] == key), None)
+    if entry is None:
+        sys.exit(msg(m, "settings.error.badkey", key=key, keys=", ".join(e["key"] for e in entries)))
+    current = shown(entry["get"](), entry)
+    if action == "unset":
+        entry["put"](None)
+        print(msg(m, "settings.change.unset", key=key, value=shown(entry["get"](), entry)))
+        return
+    value = _ascii_strip(rest[1])
+    if not value:
+        sys.exit(msg(m, "settings.error.empty", key=key))
+    bad = entry["check"](value)
+    if bad == "domain":
+        sys.exit(msg(m, "settings.error.badvalue", key=key, value=value, current=current,
+                     allowed=_join_or(entry["domain"], msg(m, "settings.or"))))
+    if bad:
+        sys.exit(msg(m, "settings.error.badshape", key=key, value=value, current=current,
+                     shape=entry.get("shape") or ""))
+    refuse = entry.get("refuse") and entry["refuse"](value)
+    if refuse:
+        sys.exit(msg(m, refuse[0], **refuse[1]))
+    entry["put"](value)
+    now = shown(entry["get"](), entry)
+    if entry.get("report"):
+        for line in entry["report"](m, key, current, now):
+            print(line)
+        return
+    polished = f"settings.{key}.{now}"
+    print(msg(m, polished) if polished in m else msg(m, "settings.change.done", key=key, value=now))

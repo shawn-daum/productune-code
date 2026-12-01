@@ -21,6 +21,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { createWorktree } from '../../src/git-workflow/worktree'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function which(bin: string): string | null {
   try { return execFileSync('which', [bin], { encoding: 'utf8' }).trim() || null } catch { return null }
@@ -58,7 +59,7 @@ function seedMeta(root: string, codeDir: string | null): void {
 
 describe.skipIf(!GIT)('createWorktree — code-repo anchor (T-377)', () => {
   test('SPLIT: code.dir set, code `.git` under code/ → worktree created (anchored at codeRoot)', async () => {
-    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-split-')), 'proj')
+    const root = path.join(tmpDir('wt-split-'), 'proj')
     fs.mkdirSync(root, { recursive: true })
     seedMeta(root, 'code')
     initRepo(path.join(root, 'code')) // code repo lives at codeRoot, NOT projectRoot
@@ -82,7 +83,7 @@ describe.skipIf(!GIT)('createWorktree — code-repo anchor (T-377)', () => {
   })
 
   test('SPLIT: dirty code repo → base-dirty (isBaseDirty reads codeRoot status)', async () => {
-    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-dirty-')), 'proj')
+    const root = path.join(tmpDir('wt-dirty-'), 'proj')
     fs.mkdirSync(root, { recursive: true })
     seedMeta(root, 'code')
     initRepo(path.join(root, 'code'))
@@ -101,7 +102,7 @@ describe.skipIf(!GIT)('createWorktree — code-repo anchor (T-377)', () => {
   })
 
   test('LEGACY: no code.dir, git at projectRoot → worktree created (unchanged)', async () => {
-    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-legacy-')), 'proj')
+    const root = path.join(tmpDir('wt-legacy-'), 'proj')
     fs.mkdirSync(root, { recursive: true })
     seedMeta(root, null)
     initRepo(root) // legacy: code repo IS projectRoot

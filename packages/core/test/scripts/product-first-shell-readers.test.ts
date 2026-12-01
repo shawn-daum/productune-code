@@ -18,6 +18,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
@@ -82,7 +83,7 @@ print(json.dumps([m.project_products(root), [[p, str(d)] for p, d in m.product_d
 }
 
 beforeAll(() => {
-  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1104-shell-')))
+  tmp = fs.realpathSync(tmpDir('prdt-t1104-shell-'))
   home = path.join(tmp, 'home')
   fs.mkdirSync(home, { recursive: true })
 })

@@ -34,6 +34,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -92,11 +93,12 @@ function pinnedLang(projectDir: string): string {
   const home = path.join(path.dirname(projectDir), 'prdt-home')
   fs.mkdirSync(home, { recursive: true })
   fs.writeFileSync(path.join(home, 'user-lang'), 'ko\n')
-  return `set env(PRDT_HOME) "${home}"`
+  // T-1521: the prompts come from prdt-messages.json; this suite matches their English lines.
+  return `set env(PRDT_HOME) "${home}"\nset env(PRDT_LANG) "en"`
 }
 
 function mkProject(prefix: string): string {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const sandbox = tmpDir(prefix)
   const projectDir = path.join(sandbox, 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   return projectDir

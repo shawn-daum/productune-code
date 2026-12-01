@@ -21,6 +21,7 @@ import path from 'path'
 import { execFileSync } from 'child_process'
 import { createRequire } from 'node:module'
 import { test, expect, describe, beforeEach, afterEach, vi } from 'vitest'
+import { tmpDir } from './helpers/tmp-dir'
 
 const cjs = createRequire(import.meta.url)
 const tripwire = cjs('../../../scripts/vitest-cwd-tripwire.cjs') as {
@@ -31,7 +32,7 @@ const tripwire = cjs('../../../scripts/vitest-cwd-tripwire.cjs') as {
 let decoy: string
 
 beforeEach(() => {
-  decoy = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cwd-tripwire-decoy-'))
+  decoy = tmpDir('prdt-cwd-tripwire-decoy-')
   execFileSync('git', ['init', '--quiet'], { cwd: decoy })
   // Config identity only — no commit needed; an empty repo's `git status
   // --porcelain` is already the empty string, i.e. already a clean baseline.
@@ -140,7 +141,7 @@ describe('cwd tripwire (T-703) — armed against a decoy repo, never the real on
   })
 
   test('F8: an inherited baseline for a DIFFERENT root is not silently adopted', () => {
-    const decoyB = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cwd-tripwire-f8b-'))
+    const decoyB = tmpDir('prdt-cwd-tripwire-f8b-')
     try {
       execFileSync('git', ['init', '--quiet'], { cwd: decoyB })
       execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: decoyB })
@@ -198,7 +199,7 @@ describe('cwd tripwire (T-703) — armed against a decoy repo, never the real on
 
   describe('F1: a probe error fails closed instead of throwing (grill high)', () => {
     test('verifyTripwire() itself returns ok:false, never throws, when the baseline root has vanished', () => {
-      const vanished = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cwd-tripwire-vanish-'))
+      const vanished = tmpDir('prdt-cwd-tripwire-vanish-')
       execFileSync('git', ['init', '--quiet'], { cwd: vanished })
       tripwire.armTripwire('fixture: F1 vanished root', vanished)
       fs.rmSync(vanished, { recursive: true, force: true })
@@ -240,7 +241,7 @@ describe('cwd tripwire (T-703) — armed against a decoy repo, never the real on
         // Force the CWD module's OWN probe to error for real: arm against a
         // decoy whose root then vanishes before verify runs (same shape as
         // the standalone F1 test above).
-        const vanished = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-cwd-tripwire-vanish2-'))
+        const vanished = tmpDir('prdt-cwd-tripwire-vanish2-')
         execFileSync('git', ['init', '--quiet'], { cwd: vanished })
         tripwire.armTripwire('fixture: F1 grill repro', vanished)
         fs.rmSync(vanished, { recursive: true, force: true })

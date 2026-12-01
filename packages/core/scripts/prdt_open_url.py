@@ -17,8 +17,19 @@ homeEnvDir · lineEnvDir). Opened only when ALL hold:
     project (`.prdt/po-state.json` a regular file) AND recorded by our own
     tooling (a line of $PRDT_HOME/run/open-roots, written by the viewer
     generator) — a planted dir with a po-state.json is not a project here;
-  - file matches `.env` / `.env.<suffix>` ([A-Za-z0-9_.-]), no separator;
-  - the file in that code folder is a regular file, not a symlink.
+  - the name is not a production env file, any case (T-1349, is_prod_env_name);
+  - file is exactly one of ENV_NAMES (`.env.dev` · `.env.local` · `.env`,
+    T-1349 direction D) or the SAMPLE_NAMES sample `.env.example` (T-1629, the
+    viewer's sample card) — no other name, no separator;
+  - the code folder is walked from `/` one part at a time with
+    openat(O_DIRECTORY|O_NOFOLLOW) — a symlink at any part is refused — and the
+    file is opened in that pinned folder fd with O_NOFOLLOW (`identify`): a
+    regular file with one name (st_nlink 1), no path part matching the prod
+    rule, its (dev, ino) no prod-named entry's (or that entry's target) in the
+    folders walked from the project root down.
+Remaining window: `open -t` takes a PATH, so the editor re-resolves it after
+the fd is closed — a folder or file swapped in that instant is what the
+editor opens (the bytes still go to the user's own screen, never to prdt).
 Anything else is refused and logged; the file's bytes are never read here —
 `open -t` hands it to the user's default text editor on their own screen.
 
@@ -34,13 +45,95 @@ import sys
 import time
 from urllib.parse import parse_qs, urlsplit
 
-ENV_NAME_RE = re.compile(r"\A\.env(\.[A-Za-z0-9_.-]+)?\Z")
+ENV_NAMES = (".env.dev", ".env.local", ".env")  # T-1349 (D): twin of prdt_cli.ENV_NAMES
+SAMPLE_NAMES = (".env.example",)  # T-1629: the viewer's sample card link; twin of env-status.mjs SAMPLE_NAMES
+OPEN_NAMES = ENV_NAMES + SAMPLE_NAMES
 LINE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 LOG_CAP = 256 * 1024
 
 
 class Refused(Exception):
     pass
+
+
+def is_prod_env_name(name):
+    """T-1349: a production env file name — never opened. One rule, any case (a
+    case-insensitive disk opens `.env.PROD` as `.env.prod`): `.env.` then either
+    the `prod*` glob (`.env.prod*` · `.env.production*`) or a dot-part `prod` /
+    `production`. Kept here, not imported: this handler runs `python3 -I`, which
+    drops the script folder from sys.path. Twin of prdt_cli._env_is_prod_name and
+    env-status.mjs isProdEnvFile — prod-env-guard.test.ts pins all three to one
+    spec table."""
+    n = name.lower()
+    if not n.startswith(".env."):
+        return False
+    rest = n[5:]
+    return rest.startswith("prod") or any(seg in ("prod", "production") for seg in rest.split("."))
+
+
+def _prod_ids_fd(dfd):
+    """{(st_dev, st_ino)} of every prod-named entry (the entry, and what a link
+    points at — stat only) in the folder held by `dfd`. Twin of prdt_cli._env_prod_ids_fd."""
+    ids = set()
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return ids
+    for n in names:
+        if is_prod_env_name(n):
+            for follow in (False, True):
+                try:
+                    st = os.stat(n, dir_fd=dfd, follow_symlinks=follow)
+                    ids.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
+    return ids
+
+
+def identify(root, rel, name):
+    """T-1349 (D): open the code folder `root/rel` pinned — `root` (canonical,
+    checked by the caller) walked from `/`, then each `rel` part, every step
+    openat(O_DIRECTORY|O_NOFOLLOW) — then `name` in that fd O_NOFOLLOW, and
+    decide on the opened file. Twin of prdt_cli._env_open_folder +
+    _env_read_fixed. Nothing is read; the fds are closed before the editor gets
+    the path (`open -t` can only take a path). Returns that path."""
+    top = [p for p in root.split(os.sep) if p]
+    parts = top + [p for p in re.split(r"[/\\]+", rel) if p not in ("", ".")]
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open("/", flags)
+    ids = set()
+    shown = [""]
+    try:
+        for i, part in enumerate(parts):
+            if is_prod_env_name(part):
+                raise Refused("production env files are not opened")
+            if i >= len(top):
+                ids |= _prod_ids_fd(fd)
+            try:
+                nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                raise Refused("code folder missing, or a symlink in its path")
+            os.close(fd)
+            fd = nfd
+            shown.append(part)
+        ids |= _prod_ids_fd(fd)
+        try:
+            ffd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError:
+            raise Refused("env file missing, a symlink, or not a regular file")
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused("env file missing, a symlink, or not a regular file")
+            if st.st_nlink != 1:
+                raise Refused("env file has another name (hard link)")
+            if (st.st_dev, st.st_ino) in ids:
+                raise Refused("production env files are not opened")
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(fd)
+    return os.sep.join(shown + [name])
 
 
 def _home():
@@ -149,8 +242,10 @@ def resolve(url):
         raise Refused("root is not a prdt project")
     if line and not LINE_RE.match(line):
         raise Refused("bad line name")
-    if not ENV_NAME_RE.match(name) or ".." in name:
-        raise Refused("file is not an env file name")
+    if is_prod_env_name(name):
+        raise Refused("production env files are not opened")  # T-1349: any case, before the name check
+    if name not in OPEN_NAMES:
+        raise Refused("file is not one of " + " · ".join(OPEN_NAMES))
     cfg = {}
     cfg_path = os.path.join(root, ".prdt", "config.json")
     if _regular(cfg_path):
@@ -162,10 +257,10 @@ def resolve(url):
     rel = _code_dir(root, cfg, line)
     if rel is None:
         raise Refused("no code folder for that line")
-    target = os.path.join(os.path.realpath(os.path.join(root, rel)), name)
-    if not _regular(target):
-        raise Refused("env file missing, or not a regular file")
-    return target
+    if ".." in re.split(r"[/\\]+", rel):
+        rel = os.path.relpath(os.path.normpath(os.path.join(root, rel)), "/")
+        return identify("/", rel, name)  # a line folder climbing out: walked from / all the same
+    return identify(root, rel, name)  # T-1349 (D): pinned folder fd, nothing followed
 
 
 def main(argv):

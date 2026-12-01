@@ -38,6 +38,7 @@ import crypto from 'crypto'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
@@ -47,7 +48,7 @@ let root: string
 let prdtHome: string
 
 function tmp(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  return tmpDir(prefix)
 }
 
 function makeProject(currentTask: Record<string, unknown> | null = null): string {
@@ -424,6 +425,25 @@ describe('T-682 slice 3 — the ticket id at SubagentStart (no [ctx] in that eve
     expect(readMarker(prdtHome, 'agent-none').stopped_at).toBeDefined()
   })
 
+  test('T-1599: `[ctx].ticket` wins over a slug that names another ticket and over every token heuristic', () => {
+    const d = path.join(root, 'docs', 'tickets', 'v1.10')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, 'T-700.md'), '---\nid: T-700\nslug: other-thing\nstatus: open\n---\n')
+    const transcript = writeTranscript([
+      { toolUse: 'toolu_t1', ctx: { ticket: 'T-1581', slug: 'other-thing', goal: 'T-111', dispatch_id: 'd-T222-x' } },
+      { toolUse: 'toolu_t2', ctx: { ticket: 'not-an-id', slug: 'other-thing', goal: 'g', dispatch_id: 'd-nomatch' } },
+    ])
+    for (const a of ['agent-t1', 'agent-t2']) expectSilent(subagentStart({ agentId: a, transcriptPath: transcript }))
+    expect(readMarker(prdtHome, 'agent-t1').ticket_id).toBe('T-1581')
+    expect(readMarker(prdtHome, 'agent-t2').ticket_id).toBe('T-700') // a malformed ticket value falls back to the slug
+  })
+
+  test('T-1599: `[ctx].ticket` "none" is recorded as `none` on the marker, never guessed from tokens', () => {
+    const transcript = writeTranscript([{ toolUse: 'toolu_n1', ctx: { ticket: 'none', slug: 's', goal: 'T-111', dispatch_id: 'd-T222-x' } }])
+    expectSilent(subagentStart({ agentId: 'agent-n1', transcriptPath: transcript }))
+    expect(readMarker(prdtHome, 'agent-n1').ticket_id).toBe('none')
+  })
+
   test('heuristic order and F9 boundaries: dispatch_id (hyphen-less) > goal > slug; "GPT-4" is not T-4; "t444" is not a ticket', () => {
     const transcript = writeTranscript([
       { toolUse: 'toolu_1', ctx: { slug: 's', goal: 'T-111: unrelated', dispatch_id: 'd-T222-x' } },
@@ -459,6 +479,25 @@ describe('T-682 slice 3 — F10: stale markers leave the disk through this hook,
     expect(markerExists(prdtHome, 'young-live')).toBe(true)
     expect(fs.existsSync(path.join(dir, 'garbage.json'))).toBe(true) // unparseable: left alone, not this hook's to judge
     expect(markerExists(prdtHome, 'agent-trigger')).toBe(true)
+  })
+})
+
+describe('T-1659 — a stopped marker whose project root is gone leaves with the next event', () => {
+  test('stopped + root gone → removed now; stopped + root present, and unstopped + root gone, stay', () => {
+    const dir = path.join(prdtHome, 'run', 'dispatches')
+    fs.mkdirSync(dir, { recursive: true })
+    const gone = path.join(root, 'deleted-scratch-project')
+    const write = (aid: string, body: Record<string, unknown>) =>
+      fs.writeFileSync(markerPath(prdtHome, aid), JSON.stringify({ agent_id: aid, persona: 'developer', dispatch_id: null, ticket_id: 'T-1', tool_use_id: null, project_root: root, since: isoAgo(3600_000), ...body }))
+    write('stopped-gone', { project_root: gone, stopped_at: isoAgo(60_000) })
+    write('stopped-here', { stopped_at: isoAgo(60_000) })
+    write('live-gone', { project_root: gone })
+
+    expectSilent(subagentStart({ agentId: 'agent-trigger-1659' }))
+
+    expect(markerExists(prdtHome, 'stopped-gone')).toBe(false)
+    expect(markerExists(prdtHome, 'stopped-here')).toBe(true)
+    expect(markerExists(prdtHome, 'live-gone')).toBe(true) // may still be running: never judged by root alone
   })
 })
 

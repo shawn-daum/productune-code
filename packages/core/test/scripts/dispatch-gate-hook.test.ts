@@ -35,13 +35,14 @@ import os from 'os'
 import { spawn, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-dispatch-gate.sh')
 const CONTRACTS = path.join(CORE_ROOT, 'discipline', 'contracts.md')
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 /** A project dir carrying the `.prdt/po-state.json` marker the hooks up-walk for. */
@@ -194,7 +195,8 @@ function shimBin(m: Machine = {}): string {
   return bin
 }
 
-interface RunEnv { machine?: Machine; home?: string }
+/** `stderr`: the exact stderr expected (T-1613: a skipped marker file is named there); default ''. */
+interface RunEnv { machine?: Machine; home?: string; stderr?: string }
 
 // The under-cap machine and the empty home are built ONCE per file: a run
 // under every cap writes nothing under its home, so the pair is shareable —
@@ -215,7 +217,7 @@ function envFor(r: RunEnv = {}): { env: NodeJS.ProcessEnv; home: string } {
  *  leak a byte of noise, including from a failed redirect. */
 function run(o: EventOpts, r: RunEnv = {}): string {
   const res = spawnSync('bash', [HOOK], { input: eventJson(o), encoding: 'utf8', env: envFor(r).env })
-  expect(res.stderr).toBe('')
+  expect(res.stderr).toBe(r.stderr ?? '')
   expect(res.status).toBe(0)
   return res.stdout
 }
@@ -224,7 +226,7 @@ function run(o: EventOpts, r: RunEnv = {}): string {
  *  (what `prdt dispatch caps` shows); no event, no judgment. */
 function report(r: RunEnv = {}, extra: NodeJS.ProcessEnv = {}): string {
   const res = spawnSync('bash', [HOOK], { input: '', encoding: 'utf8', env: { ...envFor(r).env, PRDT_GATE_CAPS_REPORT: '1', ...extra } })
-  expect(res.stderr).toBe('')
+  expect(res.stderr).toBe(r.stderr ?? '')
   expect(res.status).toBe(0)
   return res.stdout
 }
@@ -237,6 +239,10 @@ function decision(o: EventOpts, r: RunEnv = {}): { deny?: string; warn?: string 
   if (h.permissionDecision === 'deny') return { deny: h.permissionDecisionReason as string }
   return { warn: h.additionalContext as string }
 }
+
+/** T-1613: the stderr line naming the fixture's half-written marker file. */
+const skipped = (home: string) =>
+  `[prdt dispatch gate] dispatch marker skipped (not a JSON object): ${path.join(home, 'run', 'dispatches', 'half-written.json')}\n`
 
 function denyReason(o: EventOpts, r: RunEnv = {}): string {
   const d = decision(o, r)
@@ -1081,7 +1087,7 @@ describe('T-695: the machine resource cap', () => {
     fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 7 }))
     marker(home, 'one', 10)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const r = report({ home })
+    const r = report({ home, stderr: skipped(home) })
     expect(r).toContain('in-flight dispatches: unmeasured')
     expect(r).toContain('cap key: inflight_max (dispatch-caps.json)')
     expect(r).toContain('cap key: suites_max (default)')
@@ -1091,7 +1097,7 @@ describe('T-695: the machine resource cap', () => {
     const home = tmp('prdt-t893-home-')
     marker(home, 'one', 10)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const d = denyReason({ cwd: proj, sessionId: 'sess-T893' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home })
+    const d = denyReason({ cwd: proj, sessionId: 'sess-T893' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr: skipped(home) })
     const [first, second, ...more] = d.split('\n')
     expect(first).toBe('[prdt dispatch gate] WAITING — not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5. Re-dispatch the same prompt once freed — `prdt dispatch wait` (Bash, `run_in_background`) exits when it is; detail: `prdt dispatch caps`.')
     expect(second).toContain('[prdt dispatch gate] resource check: unmeasured dispatches')
@@ -1275,15 +1281,16 @@ describe('T-695: the machine resource cap', () => {
     const home = tmp('prdt-t695-home-')
     marker(home, 'fine', 60)
     fs.writeFileSync(path.join(home, 'run', 'dispatches', 'half-written.json'), '{"agent_id": "x", "since": "2026-09-26T0')
-    const d = denyReason({ cwd: proj, sessionId: 'sess-C' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home })
+    const stderr = skipped(home)
+    const d = denyReason({ cwd: proj, sessionId: 'sess-C' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr })
     expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5.')
     expect(d).toContain('unmeasured dispatches')
-    expect(report({ home })).toContain('in-flight dispatches: unmeasured')
-    // under cap: the note once, then silence for that session
-    const w = decision({ cwd: proj, sessionId: 'sess-D' }, { home })
+    expect(report({ home, stderr })).toContain('in-flight dispatches: unmeasured')
+    // under cap: the note once, then silence for that session (the skipped file stays named on stderr)
+    const w = decision({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })
     expect(w.deny).toBeUndefined()
     expect(w.warn).toContain('unmeasured dispatches')
-    expect(run({ cwd: proj, sessionId: 'sess-D' }, { home })).toBe('')
+    expect(run({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })).toBe('')
   })
 
   test('full test suites: only the vitest ENTRY process counts — pnpm shim, pnpm-exe, pool workers, editor helpers and args merely containing "vitest" count 0', () => {
@@ -1382,7 +1389,9 @@ describe('T-695: the machine resource cap', () => {
     fsCaps(-1)
     const count = (ps: string) => Number(/running full test suites: (-?\d+) \//.exec(report({ machine: { ps: [PS_QUIET, ps].join('\n') }, home: capsHome }))![1])
     // never `detached` (T-442 isolation rule): the tree is reaped by walking `ps` from the child's pid
-    const child = spawn(cmd, cmdArgs, { cwd: root, stdio: 'ignore', env: { ...process.env, CI: '1' } })
+    // the child vitest is SIGKILLed below, so it never removes its `<nanoid>/ssr` module dir:
+    // its TMPDIR is a tmp() dir removed with this file, not the run's TMPDIR (T-1632)
+    const child = spawn(cmd, cmdArgs, { cwd: root, stdio: 'ignore', env: { ...process.env, CI: '1', TMPDIR: tmp('prdt-t695-vt-tmp-') } })
     try {
       // wait until the vitest entry process of THIS tree is up (ps shows the entry script)
       const deadline = Date.now() + 30_000
@@ -1936,28 +1945,22 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     expect(dispatchOn(proj, SLUG, 'prdt-designer', 'docs/prd/PRD.md#v1.7').deny).toBeTruthy()
   })
 
+  // T-1599: a slug no ticket carries, an ambiguous slug and a non-kebab slug
+  // used to pass here (fail open) — they are denied now (the T-1599 block
+  // below); only an unreadable tickets dir or ticket file still fails open.
   describe('fail open', () => {
-    test('no ticket carries the slug: pass', () => {
-      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
-      expect(dispatchOn(proj, 'some-other-slug')).toEqual({})
-    })
     test('no tickets dir at all: pass', () => {
       expect(dispatchOn(makeProject(), SLUG)).toEqual({})
     })
-    test('two tickets carry the slug: ambiguous, pass', () => {
-      const t = ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH)
-      const proj = projWith({ [REL]: t, 'docs/productune/tickets/backlog/T-1180.md': t.replace('T-1179', 'T-1180') })
-      expect(dispatchOn(proj, SLUG)).toEqual({})
-    })
-    test('a slug that is not kebab-case is never used as a pattern: pass', () => {
-      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
-      expect(dispatchOn(proj, 'viewer-home-.*')).toEqual({})
-    })
-    test('an unreadable ticket: pass', () => {
+    test('an unreadable ticket named by id: the frame check passes (a slug alone cannot prove it: denied, T-1599)', () => {
       const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH) })
       const f = path.join(proj, REL)
       fs.chmodSync(f, 0o000)
-      try { expect(dispatchOn(proj, SLUG)).toEqual({}) } finally { fs.chmodSync(f, 0o644) }
+      try {
+        const named = decision({ cwd: proj, subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, ticket: 'T-1179', slug: SLUG, prd_path: PRD14 }) })
+        expect(named.deny).toBeUndefined()
+        expect(dispatchOn(proj, SLUG).deny).toContain('no ticket')
+      } finally { fs.chmodSync(f, 0o644) }
     })
   })
 
@@ -1972,6 +1975,162 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG, type: 'impl' }, T1179_AT_DISPATCH) })
     const d = denyReason({ cwd: proj, prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14, dispatch_id: '' }) })
     expect(d).toContain(CLAUSE_DISPATCH_ID)
+  })
+})
+
+// ── T-1599: the dispatch names its ticket by id; a hand-made slug never decides ──
+// 2026-11-18: the PO named `[ctx].slug` itself (T-1581 = deploy-run-and-product-
+// tag, sent as deploy-remote-tag-promote); the gate failed open on zero matches,
+// the marker's ticket was `-`, the lane check reported a live lane idle at every
+// Stop and the problem-frame check was off. Now `[ctx].ticket` names an existing
+// ticket file (the enum), the gate reads slug/frame from THAT file, a slug that
+// disagrees is ignored with a one-line notice, an unknown id or a slug no ticket
+// carries is denied before spawn naming open tickets that fit. A correct slug
+// with no ticket still works (backward compatible); only an unreadable tickets
+// dir fails open.
+describe('T-1599: `[ctx].ticket` names the ticket; a made-up slug is denied', () => {
+  const PRD = 'docs/productune/prd/PRD.md#v1.17'
+  const DIRV = 'docs/productune/tickets/v1.17'
+  function tk(id: string, slug: string, o: { status?: string; type?: string; body?: string } = {}): string {
+    return ['---', `id: ${id}`, `slug: ${slug}`, `type: ${o.type ?? 'ops'}`, `status: ${o.status ?? 'open'}`,
+      'assignee: developer', 'created: 2026-11-18', '---', '', o.body ?? '## problem\n\n- plain\n'].join('\n')
+  }
+  function proj(): string {
+    const p = makeProject()
+    const files: Record<string, string> = {
+      [`${DIRV}/T-1581.md`]: tk('T-1581', 'deploy-run-and-product-tag'),
+      [`${DIRV}/T-1599.md`]: tk('T-1599', 'dispatch-slug-ticket-match'),
+      [`${DIRV}/T-1500.md`]: tk('T-1500', 'deploy-old-thing', { status: 'done' }),
+      'docs/productune/tickets/backlog/T-1600.md': tk('T-1600', 'deploy-tag-cleanup'),
+    }
+    for (const [rel, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(p, rel)), { recursive: true })
+      fs.writeFileSync(path.join(p, rel), text)
+    }
+    return p
+  }
+  const send = (p: string, ctx: Ctx, sub = 'prdt-developer', tail = '') =>
+    decision({ cwd: p, subagentType: sub, prompt: `${ctxLine({ ...VALID_CTX, prd_path: PRD, ...ctx })}\n\n${tail}` })
+  const noSlug = (c: Ctx) => { const o = { ...VALID_CTX, prd_path: PRD, ...c }; delete (o as Ctx).slug; return o }
+
+  test('a ticket id alone (no slug) passes — slug is not required once the ticket is named', () => {
+    const p = proj()
+    const d = decision({ cwd: p, prompt: ctxLine(noSlug({ ticket: 'T-1581' })) })
+    expect(d).toEqual({})
+  })
+
+  test('the ticket\'s own slug beside the id: silent pass', () => {
+    expect(send(proj(), { ticket: 'T-1581', slug: 'deploy-run-and-product-tag' })).toEqual({})
+  })
+
+  test('a hand-typed slug that disagrees with the ticket is ignored with ONE notice line naming the ticket\'s slug — never a deny', () => {
+    const d = send(proj(), { ticket: 'T-1581', slug: 'deploy-remote-tag-promote-fix' })
+    expect(d.deny).toBeUndefined()
+    expect(d.warn).toContain('T-1581')
+    expect(d.warn).toContain('deploy-run-and-product-tag')
+    expect(d.warn).not.toContain('deploy-remote-tag-promote-fix') // payload never echoed
+    expect(d.warn!.split('\n')).toHaveLength(1)
+  })
+
+  test('an unknown ticket id is denied before spawn, naming open tickets that fit (prompt-named first, then slug words); done tickets never listed', () => {
+    const d = send(proj(), { ticket: 'T-9999', slug: 'deploy-remote-tag-promote' }, 'prdt-developer', 'Ticket: T-1599 maybe')
+    expect(d.deny).toContain('`[ctx].ticket`')
+    expect(d.deny).toContain('nothing spent')
+    expect(d.deny).toContain('T-1599 (dispatch-slug-ticket-match)')
+    expect(d.deny).toContain('T-1581 (deploy-run-and-product-tag)')
+    expect(d.deny).toContain('T-1600 (deploy-tag-cleanup)')
+    expect(d.deny).not.toContain('T-1500')
+    expect(d.deny).not.toContain('T-9999')
+    expect(d.deny).not.toContain('deploy-remote-tag-promote')
+    expect(d.deny).toContain('prdt dispatch ctx')
+    expect(d.deny!.indexOf('T-1599')).toBeLessThan(d.deny!.indexOf('T-1581'))
+  })
+
+  test('a malformed ticket value is denied and never echoed', () => {
+    for (const t of ['1581', 'T-15x', 'T-1581; rm -rf /', 42]) {
+      const d = send(proj(), { ticket: t })
+      expect(d.deny, String(t)).toContain('`[ctx].ticket`')
+      expect(d.deny).not.toContain('rm -rf')
+    }
+  })
+
+  test('no ticket and a slug no ticket carries (the T-1581 case): denied, naming the ticket that fits', () => {
+    const d = send(proj(), { slug: 'deploy-remote-tag-promote' }, 'prdt-developer', 'Ticket: docs/productune/tickets/v1.17/T-1581.md')
+    expect(d.deny).toContain('T-1581 (deploy-run-and-product-tag)')
+    expect(d.deny).toContain('`[ctx].ticket`')
+  })
+
+  test('the same holds for prdt-designer and prdt-qa dispatches (every marker reads the ticket)', () => {
+    for (const sub of ['prdt-designer', 'prdt-qa']) {
+      expect(send(proj(), { slug: 'made-up-slug' }, sub).deny, sub).toBeTruthy()
+      expect(send(proj(), { ticket: 'T-1599' }, sub).deny, sub).toBeUndefined()
+    }
+  })
+
+  test('`"ticket":"none"` (stage ritual) passes for designer · developer · qa; any other unknown id or a slug alone still denies', () => {
+    for (const sub of ['prdt-designer', 'prdt-developer', 'prdt-qa']) {
+      expect(send(proj(), { ticket: 'none', slug: 'ship-security' }, sub), sub).toEqual({})
+      expect(send(proj(), { ticket: 'None', slug: 'ship-security' }, sub).deny, sub).toContain('not a ticket id')
+      expect(send(proj(), { ticket: 'T-9999' }, sub).deny, sub).toContain('names no ticket file')
+      expect(send(proj(), { slug: 'ship-security' }, sub).deny, sub).toBeTruthy()
+    }
+  })
+
+  test('a non-prdt dispatch and prdt-po are never judged on the ticket', () => {
+    expect(send(proj(), { slug: 'made-up-slug' }, 'prdt-po')).toEqual({})
+  })
+
+  test('backward compatible: a correct slug and no ticket still passes', () => {
+    expect(send(proj(), { slug: 'dispatch-slug-ticket-match' })).toEqual({})
+  })
+
+  test('two tickets carry the slug: denied, naming both — `[ctx].ticket` picks one', () => {
+    const p = proj()
+    fs.writeFileSync(path.join(p, 'docs/productune/tickets/backlog/T-1601.md'), tk('T-1601', 'dispatch-slug-ticket-match'))
+    const d = send(p, { slug: 'dispatch-slug-ticket-match' })
+    expect(d.deny).toContain('T-1599')
+    expect(d.deny).toContain('T-1601')
+    expect(send(p, { ticket: 'T-1601', slug: 'dispatch-slug-ticket-match' })).toEqual({})
+  })
+
+  test('a non-kebab slug is never used as a pattern: denied as matching no ticket', () => {
+    const d = send(proj(), { slug: 'dispatch-.*' })
+    expect(d.deny).toBeTruthy()
+    expect(d.deny).not.toContain('.*')
+  })
+
+  test('fail open only when the project has no readable tickets dir', () => {
+    expect(send(makeProject(), { ticket: 'T-9999' })).toEqual({})
+    expect(send(makeProject(), { slug: 'made-up-slug' })).toEqual({})
+  })
+
+  test('F1: an unreadable version dir and an id not found elsewhere → fail open (not a wrong deny)', () => {
+    const p = proj()
+    const hid = path.join(p, 'docs/productune/tickets/v9.9')
+    fs.mkdirSync(hid, { recursive: true })
+    fs.writeFileSync(path.join(hid, 'T-7777.md'), tk('T-7777', 'hidden-one'))
+    fs.chmodSync(hid, 0o000)
+    try {
+      expect(send(p, { ticket: 'T-7777' })).toEqual({})
+    } finally { fs.chmodSync(hid, 0o755) }
+  })
+
+  test('F2: a ticket path that is a symlink is never followed — treated as no ticket file', () => {
+    const p = proj()
+    const out = path.join(p, 'outside.md')
+    fs.writeFileSync(out, tk('T-7778', 'linked-one'))
+    fs.symlinkSync(out, path.join(p, `${DIRV}/T-7778.md`))
+    const d = send(p, { ticket: 'T-7778' })
+    expect(d.deny).toContain('names no ticket file')
+  })
+
+  test('the problem-frame check reads the ticket the id names, whatever the slug says', () => {
+    const body = '## problem\n\n- 션님 *"레인이 안 보여"*\n\n## acceptance\n\n- x\n'
+    const p = proj()
+    fs.writeFileSync(path.join(p, `${DIRV}/T-1602.md`), tk('T-1602', 'lane-row-missing', { type: 'impl', body }))
+    const d = send(p, { ticket: 'T-1602', slug: 'something-else' })
+    expect(d.deny).toContain('T-1602')
+    expect(d.deny).toContain('### 목적')
   })
 })
 
@@ -2182,5 +2341,57 @@ describe('T-1248: priority slot order', () => {
   test('a designer dispatch is not held by the slot order', () => {
     const home = homeWith('naro-proto,productune')
     expect(run({ cwd: lo, subagentType: 'prdt-designer' }, { machine: suiteIn(hi), home })).toBe('')
+  })
+})
+
+describe('T-1666: a project root with a newline is still matched', () => {
+  // A newline-named project with a code checkout and an explicit slug, under a per-run parent.
+  const oddProject = (slug: string) => {
+    const parent = tmp('prdt-t1666-nl-')
+    const root = path.join(parent, 'line1\nline2')
+    fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'code'))
+    fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.7', current_task: null }))
+    fs.writeFileSync(path.join(root, '.prdt', 'config.json'), JSON.stringify({ slug, code: { dir: 'code' } }))
+    return { parent, root }
+  }
+
+  test('checkout clash rule: a live developer marker whose `project_root` has a newline holds a second developer dispatch', () => {
+    const { parent, root } = oddProject('x')
+    try {
+      const home = tmp('prdt-t1666-home-')
+      const dir = path.join(home, 'run', 'dispatches')
+      const tdir = path.join(home, 'transcripts', 'sess', 'subagents')
+      fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(tdir, { recursive: true })
+      const t = path.join(tdir, 'agent-ag1.jsonl')
+      fs.writeFileSync(t, '{"type":"assistant","message":{"model":"claude-sonnet-5","role":"assistant","content":[{"type":"text","text":"Working."}]}}\n')
+      const since = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      fs.writeFileSync(path.join(dir, 'ag1.json'), JSON.stringify({
+        agent_id: 'ag1', persona: 'developer', ticket_id: 'T-7', since, transcript: t, project_root: root,
+        model: 'default', pairing: 'confirmed', checkout: 'code',
+      }))
+      expect(denyReason({ cwd: root }, { home })).toContain('the shared code checkout already has a live developer dispatch (T-7)')
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true })
+    }
+  })
+
+  test('priority yield: a running suite whose cwd lsof prints with `\\n` is attributed to its project', () => {
+    const { parent, root } = oddProject('naro-proto')
+    try {
+      const lo = makeProject()
+      fs.writeFileSync(path.join(lo, '.prdt', 'config.json'), JSON.stringify({ slug: 'productune' }))
+      const home = tmp('prdt-t1666-home-')
+      fs.writeFileSync(path.join(home, 'priority-projects'), 'naro-proto,productune')
+      const machine: Machine = {
+        ps: [PS_QUIET, VITEST_ROOT].join('\n'),
+        psPid: ` 4200 ${VITEST_ROOT}`,
+        // real `lsof -Fn` prints a newline inside a name as the two characters `\n`
+        lsof: `p4200\nfcwd\nn${root.replace(/\n/g, '\\n')}/code`,
+      }
+      expect(denyReason({ cwd: lo }, { machine, home })).toContain('full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it.')
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true })
+    }
   })
 })

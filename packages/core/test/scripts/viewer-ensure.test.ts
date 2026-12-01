@@ -19,6 +19,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -95,7 +96,7 @@ function ensure(mode: string, args: string[] = []) {
 }
 
 beforeEach(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t983-')))
+  sb = fs.realpathSync(tmpDir('prdt-t983-'))
   home = path.join(sb, 'home')
   fs.mkdirSync(home, { recursive: true })
   root = path.join(sb, 'proj')

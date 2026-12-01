@@ -20,6 +20,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -85,7 +86,7 @@ con.close()
 }
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-decision-type-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-decision-type-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
 })
 

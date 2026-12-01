@@ -48,13 +48,15 @@ import { IDLE,
   IDENTITY,
   setViewerLang,
   lang as viewerLang,
-  JATTURI_LANE_RECORD,
+  ARCHIVE,
 } from './labels.mjs'
+import { shipDate, versionSummary } from './version-archive.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
-import { HOME_STAGES, stageSegments, buildHomeGraph, layoutHomeGraph, waitLists, compareTicketIds, NODE_W, NODE_H } from './home-graph.mjs'
+import { HOME_STAGES, stageSegments, waitLists, compareTicketIds } from './home-graph.mjs'
+import { buildLaneGraph } from './lane-graph.mjs'
 import { disciplineLoadCard, DISCIPLINE_LOAD_CSS, disciplineLoadScript } from './discipline-load.mjs'
-import { renderPrdReading, openDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
+import { renderPrdReading, openDecisionTickets, answeredDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
 
 function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -424,6 +426,8 @@ let pageDocFiles = null
 let pageDocsLayout = null
 // T-1165: the sidebar identity line · tool version · progress card, derived once per renderPage from `data` (see `pageIdentityOf`).
 let pageIdentity = null
+// T-1612: the page data the 「지난 버전」 blocks read (set by renderPage).
+let pageArchiveData = null
 
 /** The anchor-table key a path written in a body names: itself, else (product layout) its To-Be form (③ As-Is paths in closed PRDs · tickets · wiki). */
 function docTargetKey(text) {
@@ -809,9 +813,15 @@ export function pageIdentityOf(data) {
   const version = data.currentVersion || ''
   const project = data.project || IDENTITY.tool
   const toolVersion = data.toolVersion || ''
+  // T-1519: a multi-product page names the project only on top; each product's card (keyed by its progress group key) sits under its own 진행 상황 item.
+  if (Array.isArray(data.lines) && data.lines.length > 0) {
+    const cards = {}
+    for (const v of lineViews(data)) cards[`${v.prefix}progress`] = pageIdentityOf({ ...lineData(data, v), lines: undefined }).card
+    return { project, version: '', stage: '', idle: false, multi: true, toolVersion, card: null, cards }
+  }
   const idle = stage === 'idle' || !version
   if (idle) return { project, version, stage, idle, toolVersion, card: null }
-  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isJatturiRecord(t))
+  const currentTickets = currentVersionTickets(data.tickets, version).filter((t) => !isNotWork(data, t))
   const seg = stageSegments(currentTickets, data.stageHistory).find((x) => x.stage === stage)
   const stageDone = seg ? seg.tickets.filter((t) => t.done).length : 0
   const stageTotal = seg ? seg.tickets.length : 0
@@ -821,6 +831,7 @@ export function pageIdentityOf(data) {
 }
 
 function sidebarIdentityHtml(id) {
+  if (id.multi) return `<div class="sidebar-id" title="${escapeHtml(IDENTITY.projectTitle(id.project))}"><b>${escapeHtml(id.project)}</b></div>`
   const run = id.idle
     ? `<span class="sid-sep">·</span> <span class="sid-st">${escapeHtml(IDENTITY.idle)}</span>`
     : `<span class="sid-sep">·</span> <span class="sid-v">${escapeHtml(id.version)}</span> <span class="sid-st">${escapeHtml(id.stage)}</span>`
@@ -1123,6 +1134,7 @@ function ticketRowsTable(tickets) {
  */
 function ticketStoreInner(tickets, currentVersion) {
   const { groups, defaultKey } = ticketGroups(tickets, currentVersion)
+  appendToGroup(groups, defaultKey, ticketArchive(archiveCtx(null)))
   return groupedStore({
     sidebarSubLabel: TICKET.sidebarLabel,
     crumbLabel: TICKET.sidebarLabel,
@@ -1165,6 +1177,7 @@ function ticketGroups(tickets, currentVersion, idle = false) {
       }
       const o = tickets.omitted.find((b) => b.bucket === bucket)
       return {
+        past: isPastKey(o.bucket, currentVersion, idle),
         key: o.bucket,
         label: o.bucket,
         count: o.tickets.length,
@@ -1279,10 +1292,107 @@ export function pastTicketDataContent(bucket, payload) {
 
 function ticketSection(tickets, currentVersion, views = []) {
   if (views.length > 0) {
-    const groups = lineSectioned(views, (v) => ticketGroups(v.tickets, v.currentVersion, isIdleView(v)))
-    return storeSection('ticket', { innerHtml: groupedStore({ sidebarSubLabel: TICKET.sidebarLabel, crumbLabel: TICKET.sidebarLabel, groups, noGroupUnit: TICKET.countUnit, defaultKey: groups.defaultKey }) })
+    const groups = lineSectioned(views, (v) => {
+      const r = ticketGroups(v.tickets, v.currentVersion, isIdleView(v))
+      appendToGroup(r.groups, r.defaultKey, ticketArchive(archiveCtx(v)))
+      return r
+    })
+    return storeSection('ticket', { innerHtml: groupedStore({ sidebarSubLabel: TICKET.sidebarLabel, crumbLabel: TICKET.sidebarLabel, groups, noGroupUnit: TICKET.countUnit, defaultKey: groups.defaultKey, pastToggle: true }) })
   }
   return storeSection('ticket', { innerHtml: ticketStoreInner(tickets, currentVersion) })
+}
+
+// ---------- 「지난 버전」 archive (T-1612) ----------
+// Hi-fi docs/productune/artifacts/v1.17/viewer-past-versions-archive.html: under the current version's
+// pane, a collapsed block with one row per past version (version · summary · count · ship date). A row's
+// body is NOT in the page twice: `data-arc-src="<store>|<group key>"` names the pane that already holds
+// that version, and the interaction script clones it on first open (decision rows, which no pane holds,
+// ride in an inert <template>). Only versions older than the current one with content on that screen.
+const versionIdOf = (key) => String(key).slice(String(key).lastIndexOf('/') + 1)
+function isPastKey(key, current, idle = false) {
+  const id = versionIdOf(key)
+  if (!isVersionBucket(id) || !current) return false
+  const c = compareVersionIdsDesc(id, current)
+  return idle ? c >= 0 : c > 0
+}
+
+/** One product's archive context: single-product page (`v` null) or one line view. */
+function archiveCtx(v) {
+  const data = pageArchiveData || {}
+  if (!v) return { line: null, prefix: '', name: data.project || '', currentVersion: data.currentVersion, idle: data.poState?.stage === 'idle', prd: data.prd, tickets: data.tickets, meta: data.versionMeta || null }
+  const idle = isIdleView(v)
+  return { line: v.line, prefix: v.prefix, name: v.name, currentVersion: idle ? idleVersion(v) : v.currentVersion, idle, prd: v.prd, tickets: v.tickets, meta: v.versionMeta || null }
+}
+
+function archiveBlock(ctx, rows) {
+  if (rows.length === 0) return ''
+  const A = ARCHIVE
+  const row = (r) => {
+    const v = versionIdOf(r.key)
+    const sum = versionSummary(v, { closed: ctx.prd?.closed || [], meta: ctx.meta })
+    const d = shipDate(v, ctx.meta)
+    const date = d
+      ? `<span class="arc-d mono" title="${escapeHtml(d.source === 'tag' ? A.fromTag(v) : A.fromReleases)}">${escapeHtml(d.date)}</span>`
+      : `<span class="arc-d mono arc-none">${escapeHtml(A.noDate)}</span>`
+    const meta = r.kind === 'prd' ? (sum.prdSection ? '' : `<span class="arc-tag">${escapeHtml(A.noSection)}</span>`) : r.meta
+    const src = r.tpl === undefined ? ` data-arc-src="${escapeHtml(`${r.kind}|${r.key}`)}"` : ''
+    return `<details class="arc-row"${src}><summary><span class="arc-chev" aria-hidden="true"></span><span class="arc-v mono">${escapeHtml(v)}</span><span class="arc-t${sum.text ? '' : ' arc-none'}">${escapeHtml(sum.text || A.noSummary)}</span><span class="arc-m">${meta}</span>${date}</summary><div class="arc-body">${r.tpl === undefined ? '' : `<template>${r.tpl}</template>`}</div></details>`
+  }
+  const sorted = [...rows].sort((a, b) => compareVersionIdsDesc(versionIdOf(a.key), versionIdOf(b.key)))
+  return `<details class="arc"><summary class="arc-h"><span class="arc-chev" aria-hidden="true"></span><span class="arc-title">${escapeHtml(A.title)}</span><span class="arc-n mono">${rows.length}</span>${ctx.name ? `<span class="arc-prod mono">${escapeHtml(ctx.name)}</span>` : ''}<span class="arc-hint">${escapeHtml(A.hint)}</span></summary><div class="arc-list">${sorted.map(row).join('')}</div></details>`
+}
+
+const countMeta = (n, unit) => `<span class="arc-c mono">${n}</span><span>${escapeHtml(unit)}</span>`
+
+function prdArchive(ctx) {
+  const rows = (ctx.prd?.closed || []).map((c) => c.name.replace(/\.md$/, '')).filter((id) => isPastKey(id, ctx.currentVersion, ctx.idle)).map((id) => ({ kind: 'prd', key: `${ctx.prefix}${id}` }))
+  return archiveBlock(ctx, rows)
+}
+
+function ticketArchive(ctx) {
+  const rows = (ctx.tickets?.omitted || []).filter((o) => isPastKey(o.bucket, ctx.currentVersion, ctx.idle)).map((o) => {
+    const done = o.tickets.filter((t) => t.frontmatter.status === 'done').length
+    return { kind: 'ticket', key: `${ctx.prefix}${o.bucket}`, meta: `<span class="arc-c mono">${done}/${o.tickets.length}</span> <span>${escapeHtml(ARCHIVE.done)}</span>` }
+  })
+  return archiveBlock(ctx, rows)
+}
+
+/** `entries` = this product's artifact entries; bucket keys already carry the line (`<line>/<v>`). */
+function artifactArchive(ctx, entries) {
+  const counts = new Map()
+  for (const e of entries) counts.set(e.fields.bucket, (counts.get(e.fields.bucket) || 0) + 1)
+  const rows = [...counts].filter(([b]) => isPastKey(b, ctx.currentVersion, ctx.idle)).map(([b, n]) => ({ kind: 'artifact', key: b, meta: countMeta(n, ARCHIVE.unit) }))
+  return archiveBlock(ctx, rows)
+}
+
+function decisionArchive(ctx) {
+  const pages = (pageArchiveData && pageArchiveData.wiki) || []
+  const rows = []
+  for (const o of ctx.tickets?.omitted || []) {
+    if (!isPastKey(o.bucket, ctx.currentVersion, ctx.idle)) continue
+    const tix = o.tickets.filter((t) => t.frontmatter.type === 'decision').map((t) => ({ ...t, bucket: o.bucket, body: o.bodies && Object.hasOwn(o.bodies, t.rel) ? o.bodies[t.rel] : '' }))
+    const own = lineDecisionPages(pages, { line: ctx.line, currentVersion: o.bucket, stage: '' })
+    if (tix.length + own.length === 0) continue
+    rows.push({ kind: 'decision', key: o.bucket, meta: countMeta(tix.length + own.length, ARCHIVE.unit), tpl: decisionRowsTable(tix, own) })
+  }
+  return archiveBlock(ctx, rows)
+}
+
+/** Appends `html` to the group keyed `key` (no-op when absent or html empty). */
+function appendToGroup(groups, key, html) {
+  if (!html) return groups
+  const g = groups.find((x) => x.key === key)
+  if (g) g.bodyHtml += html
+  return groups
+}
+
+/** Home's 아티팩트 · PRD · 티켓 · 결정 panes each get their block (진행 상황 none — hi-fi). */
+function homeArchives(groups, ctx, artifactEntries) {
+  appendToGroup(groups, 'artifact', artifactArchive(ctx, artifactEntries))
+  appendToGroup(groups, 'prd', prdArchive(ctx))
+  appendToGroup(groups, 'ticket', ticketArchive(ctx))
+  appendToGroup(groups, 'decision', decisionArchive(ctx))
+  return groups
 }
 
 // ---------- release lines (T-961; release-lines.md §6b) ----------
@@ -1298,10 +1408,10 @@ export const LINE_SECTIONED_STORES = ['home', 'prd', 'ticket', 'feature', 'artif
  */
 export function lineViews(data) {
   if (!Array.isArray(data.lines) || data.lines.length === 0) return []
-  const home = { line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [] }
+  const home = { workPaths: data.workPaths, line: null, name: data.project || '', prefix: '', currentVersion: data.currentVersion, stage: data.poState?.stage || '', tickets: data.tickets, prd: data.prd, lanes: data.lanes, schedule: data.schedule, closedLanes: data.closedLanes, deployed: data.deployed || null, stageHistory: data.stageHistory || [], versionMeta: data.versionMeta || null }
   return [
     home,
-    ...data.lines.map((l) => ({ line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [] })),
+    ...data.lines.map((l) => ({ workPaths: data.workPaths, line: l.name, name: l.name, prefix: `${l.name}/`, currentVersion: l.version, stage: l.stage, tickets: l.tickets, prd: l.prd, lanes: l.lanes, schedule: l.schedule, closedLanes: l.closedLanes, deployed: l.deployed || null, stageHistory: l.stageHistory || [], versionMeta: l.versionMeta || null })),
   ]
 }
 
@@ -1336,7 +1446,7 @@ function productRowsOf(data, selected) {
 
 /** `data` with tickets · PRD · version · stage scoped to one line. */
 function lineData(data, v) {
-  return { ...data, tickets: v.tickets, prd: v.prd, lanes: v.lanes, stageHistory: v.stageHistory || [], currentVersion: v.currentVersion, poState: { ...(data.poState || {}), stage: v.stage }, dgId: v.line ? `home-dg-${v.line}` : undefined, project: v.name || data.project, deployed: v.deployed || null, productRows: productRowsOf(data, v), listPrefix: v.prefix, allLineTickets: allLineTickets(data) }
+  return { ...data, tickets: v.tickets, prd: v.prd, lanes: v.lanes, schedule: v.schedule, stageHistory: v.stageHistory || [], currentVersion: v.currentVersion, poState: { ...(data.poState || {}), stage: v.stage }, dgId: v.line ? `home-dg-${v.line}` : undefined, project: v.name || data.project, deployed: v.deployed || null, productRows: productRowsOf(data, v), listPrefix: v.prefix, allLineTickets: allLineTickets(data) }
 }
 
 /** Flattens per-line `{groups, defaultKey}` into one group list: keys prefixed `<line>/` (home line bare), the first group of each line carrying the section head. `defaultKey` = the home line's default. */
@@ -1392,7 +1502,7 @@ function allLineTickets(data) {
 // its own, so it cannot guess one.
 // T-958: `alwaysButtons` keeps a one-group sidebar clickable (env: one file is
 // still a file row, never 「그룹 없음」); a group's `dim` greys its row.
-function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', defaultKey, topHtml = '', alwaysButtons = false, noCard = false }) {
+function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', defaultKey, topHtml = '', alwaysButtons = false, noCard = false, pastToggle = false }) {
   const singleGroup = groups.length === 1 && !alwaysButtons
   const defaultIndex = defaultKey === undefined ? 0 : Math.max(0, groups.findIndex((g) => g.key === defaultKey))
   const identity = pageIdentity
@@ -1416,9 +1526,20 @@ function groupedStore({ sidebarSubLabel, crumbLabel, groups, noGroupUnit = '', d
           const crumbAttr = g.crumb ? ` data-crumb="${escapeHtml(g.crumb)}"` : ''
           const dim = g.dim ? ' nav-dim' : ''
           // T-1165: the progress card sits right under the home store's 진행 상황 item.
-          const card = !noCard && g.key === 'progress' && !cardPlaced ? ((cardPlaced = true), sidebarCardHtml(identity?.card, g.key)) : ''
+          const card = identity?.multi
+            ? (!noCard && Object.hasOwn(identity.cards, g.key) ? sidebarCardHtml(identity.cards[g.key], g.key) : '')
+            : !noCard && g.key === 'progress' && !cardPlaced ? ((cardPlaced = true), sidebarCardHtml(identity?.card, g.key)) : ''
           return `${head}<button type="button" class="nav-item nav-item-clickable${dim}${active}" data-group-select="${escapeHtml(g.key)}"${crumbAttr}><span>${escapeHtml(g.label)}</span>${countHtml}</button>${card}`
         })
+        .reduce((out, html, i) => {
+          // T-1612: with 2+ products, each product's run of past versions folds into one 「지난 버전 N」 toggle.
+          const g = groups[i]
+          if (!pastToggle || !g.past) return out.concat([html])
+          const prev = out[out.length - 1]
+          if (prev && typeof prev === 'object') { prev.items.push(html); if (i === defaultIndex) prev.open = true; return out }
+          return out.concat([{ items: [html], open: i === defaultIndex }])
+        }, [])
+        .map((x) => (typeof x === 'string' ? x : `<details class="nav-past"${x.open ? ' open' : ''}><summary><span class="arc-chev" aria-hidden="true"></span><span>${escapeHtml(ARCHIVE.title)}</span><span class="nav-item-count">${x.items.length}</span></summary>${x.items.join('\n')}</details>`))
         .join('\n')
   // T-1165: a store without a 진행 상황 item (every store but home) puts the card under its title.
   const tool = identity ? toolVersionText(identity) : ''
@@ -2025,12 +2146,23 @@ export function specTruthCount(body) {
   return found ? n : null
 }
 
+/** T-1085: the spec body minus its `## 지금 참인 것` heading line — the fold's summary already names it (the file keeps the heading: specTruthCount parses it). Fenced lines are never touched. */
+export function specBodyWithoutTruthHeading(body) {
+  let fence = false
+  return String(body || '').split('\n').filter((line) => {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; return true }
+    if (fence) return true
+    const h = /^##\s+(.*?)\s*$/.exec(line)
+    return !(h && h[1] === FEATURE.specTruthHeading)
+  }).join('\n')
+}
+
 /** T-964: the spec link under 동작 방식 — a fold, collapsed, that opens the spec body in place. */
 function featureSpecFold(e, repoRootHref) {
   if (!e.spec) return ''
   const n = specTruthCount(e.spec.body)
   const label = n === null ? FEATURE.specLinkBare : FEATURE.specLink(n)
-  return `<details class="fd-spec"><summary class="fd-more">${escapeHtml(label)}</summary><div class="v-body">${md(e.spec.body, path.dirname(e.spec.rel), repoRootHref)}</div></details>`
+  return `<details class="fd-spec"><summary class="fd-more">${escapeHtml(label)}</summary><div class="v-body">${md(specBodyWithoutTruthHeading(e.spec.body), path.dirname(e.spec.rel), repoRootHref)}</div></details>`
 }
 
 /**
@@ -2150,6 +2282,7 @@ function prdOpenBody(prd, repoRootHref, { tickets, currentVersion, idPrefix, lin
     body: prd.current.body,
     currentVersion,
     decisionTickets: openDecisionTickets(tickets),
+    answeredTickets: answeredDecisionTickets(tickets, currentVersion, sameVersion),
     idPrefix,
     deps: { md: (t) => md(t, sourceDir, repoRootHref, { discipline: true }), inline: inlineMd, esc: escapeHtml, sameVersion, ticketPill: ticketRolePill },
     ...(line ? { line } : {}),
@@ -2170,7 +2303,7 @@ function prdOpenBody(prd, repoRootHref, { tickets, currentVersion, idPrefix, lin
  * text was never needed as a list column once the row IS the document.
  */
 function prdStoreInner(prd, currentVersion, repoRootHref, tickets) {
-  return groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups: prdGroups(prd, currentVersion, repoRootHref, tickets) })
+  return groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups: appendToGroup(prdGroups(prd, currentVersion, repoRootHref, tickets), 'open', prdArchive(archiveCtx(null))) })
 }
 
 /**
@@ -2200,7 +2333,7 @@ function prdGroups(prd, currentVersion, repoRootHref, tickets, line = null, name
     openGroup,
     ...closedRounds.map((c) => {
       const id = c.name.replace(/\.md$/, '')
-      return { key: id, label: id, bodyHtml: `<div class="v-body">${md(c.body, closedRoundBaseDir(c.rel), repoRootHref, { discipline: true })}</div>` }
+      return { past: isPastKey(id, currentVersion, idle), key: id, label: id, bodyHtml: `<div class="v-body">${md(c.body, closedRoundBaseDir(c.rel), repoRootHref, { discipline: true })}</div>` }
     }),
   ]
   return groups
@@ -2208,8 +2341,8 @@ function prdGroups(prd, currentVersion, repoRootHref, tickets, line = null, name
 
 function prdSection(prd, currentVersion, repoRootHref, tickets, views = []) {
   if (views.length > 0) {
-    const groups = lineSectioned(views, (v) => ({ groups: prdGroups(v.prd, v.currentVersion, repoRootHref, v.tickets, v.line, v.name, isIdleView(v)) }))
-    return storeSection('prd', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups }) })
+    const groups = lineSectioned(views, (v) => ({ groups: appendToGroup(prdGroups(v.prd, v.currentVersion, repoRootHref, v.tickets, v.line, v.name, isIdleView(v)), 'open', prdArchive(archiveCtx(v))) }))
+    return storeSection('prd', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.prd, crumbLabel: STORE_LABEL.prd, groups, pastToggle: true }) })
   }
   return storeSection('prd', { innerHtml: prdStoreInner(prd, currentVersion, repoRootHref, tickets) })
 }
@@ -2257,14 +2390,17 @@ function artifactStoreInner(artifacts, currentVersion) {
     if (!byBucket.has(bucket)) byBucket.set(bucket, [])
     byBucket.get(bucket).push(e)
   }
+  // T-1612: the current version leads (an empty bucket too), then every other bucket newest first.
+  if (currentVersion && !byBucket.has(currentVersion)) byBucket.set(currentVersion, [])
   const keys = [...byBucket.keys()]
   const defaultKey = keys.includes(currentVersion) ? currentVersion : keys[0]
-  const ordered = defaultKey === undefined ? keys : [defaultKey, ...keys.filter((k) => k !== defaultKey)]
+  const ordered = defaultKey === undefined ? keys : [defaultKey, ...keys.filter((k) => k !== defaultKey).sort((a, b) => compareVersionIdsDesc(versionIdOf(a), versionIdOf(b)))]
   const groups = ordered.map((key) => {
     const items = byBucket.get(key)
     const badgeLabel = `${key}${ARTIFACT.bucketSuffix}`
-    return { key, label: key, count: items.length, bodyHtml: countBadge(badgeLabel, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
+    return { past: isPastKey(key, currentVersion), key, label: key, count: items.length, bodyHtml: countBadge(badgeLabel, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
   })
+  appendToGroup(groups, defaultKey, artifactArchive(archiveCtx(null), artifacts.entries))
   return groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit })
 }
 
@@ -2292,7 +2428,7 @@ function artifactDetailEntries(artifacts, artifactsBaseHref, repoRootHref) {
       created: f.added_at || '',
       path: e.diskRel,
       body: e.inlined ? md(e.body, path.dirname(e.diskRel), repoRootHref) : undefined,
-      fileHref: e.inlined ? undefined : containedFileHref(`${artifactsBaseHref}/${encodeFsPathHref(`${f.bucket}/${f.path}`)}`, repoRootHref),
+      fileHref: e.inlined ? undefined : containedFileHref(e.ownManifest ? `${repoRootHref}/${encodeFsPathHref(e.diskRel)}` : `${artifactsBaseHref}/${encodeFsPathHref(`${f.bucket}/${f.path}`)}`, repoRootHref),
       // T-1010: an .html artifact whose file existed at generation time is shown in the panel (iframe).
       frame: !e.inlined && e.bytes !== undefined && !e.unreadable && /\.html?$/i.test(f.path) ? true : undefined,
     }
@@ -2447,12 +2583,16 @@ function artifactLineGroups(artifacts, v, views) {
     if (!byBucket.has(e.fields.bucket)) byBucket.set(e.fields.bucket, [])
     byBucket.get(e.fields.bucket).push(e)
   }
+  // T-1612: the current version leads (an empty bucket too), then every other bucket newest first.
+  if (!isIdleView(v) && !byBucket.has(cur)) byBucket.set(cur, [])
   const keys = [...byBucket.keys()]
   const first = keys.includes(cur) ? cur : keys[0]
-  const groups = [first, ...keys.filter((k) => k !== first)].map((key) => {
+  const ctx = archiveCtx(v)
+  const groups = [first, ...keys.filter((k) => k !== first).sort((a, b) => compareVersionIdsDesc(versionIdOf(a), versionIdOf(b)))].map((key) => {
     const items = byBucket.get(key)
-    return { key, label: key, count: items.length, bodyHtml: countBadge(`${key}${ARTIFACT.bucketSuffix}`, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
+    return { past: isPastKey(key, ctx.currentVersion, ctx.idle), key, label: key, count: items.length, bodyHtml: countBadge(`${key}${ARTIFACT.bucketSuffix}`, items.length, ARTIFACT.countUnit) + artifactRowsTable(items) }
   })
+  appendToGroup(groups, first, artifactArchive(ctx, entries))
   return { groups }
 }
 
@@ -2461,7 +2601,7 @@ function artifactsSection(artifacts, currentVersion, views = []) {
     // Bucket keys already carry the line (`<line>/<version>`), so the group
     // key stays the bucket — the anchor table's `g: bucket` still resolves.
     const groups = lineSectioned(views, (v) => artifactLineGroups(artifacts, v, views), { prefixKeys: false })
-    return storeSection('artifact', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit }) })
+    return storeSection('artifact', { innerHtml: groupedStore({ sidebarSubLabel: STORE_LABEL.artifact, crumbLabel: STORE_LABEL.artifact, groups, noGroupUnit: ARTIFACT.countUnit, pastToggle: true }) })
   }
   return storeSection('artifact', { innerHtml: artifactStoreInner(artifacts, currentVersion) })
 }
@@ -2504,6 +2644,8 @@ function envActions(f, where) {
 }
 
 function envFileBody(f, dir, where) {
+  // T-1349: a production-named file is never opened — its card is the name and one line.
+  if (f.prod) return `<div class="dash-card env-card"><div class="env-h"><b>${escapeHtml(f.name)}</b><span class="env-dir">${escapeHtml(dir || '')}</span></div><p class="env-note">${ENV.prodFile}</p></div>`
   const set = envSetCount(f)
   // A sample file counts no set / empty (every key reads empty by design): names only.
   const tags = (k) => (k.codeWins ? `<span class="tagw">${ENV.codeWins}</span>` : '') + (k.plain ? `<span class="tagw">${ENV.plainValue}</span>` : '')
@@ -2595,19 +2737,16 @@ function homeEnvGroup(data, v, hasLines) {
  * @param {Array} currentTickets current-version tickets (any status)
  * @returns {{done: number, total: number}}
  */
-/** T-1514: the 자투리 lane record — the rule is stated once in prdt_lanes.py (`is_jatturi_record`); this is its
- *  JS twin: key `lane` exact (frontmatter.mjs, last duplicate wins), value = trim whitespace (ASCII + Unicode
- *  space separators), cut a trailing `# comment`, trim, drop every leading/trailing quote char, trim; === 자투리.
- *  Its `deps` are the 자투리 tickets; it is no work itself. */
-const LANE_WS = ' \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000'
-const LANE_TRIM_RE = new RegExp(`^[${LANE_WS}]+|[${LANE_WS}]+$`, 'g')
-const LANE_COMMENT_RE = new RegExp(`(?:^|[${LANE_WS}])#.*$`)
-export function isJatturiRecord(t) {
-  const lane = t && t.frontmatter ? t.frontmatter.lane : undefined
-  if (typeof lane !== 'string') return false
-  const trim = (v) => v.replace(LANE_TRIM_RE, '')
-  const v = trim(trim(lane).replace(LANE_COMMENT_RE, '')).replace(/^['"]+|['"]+$/g, '')
-  return trim(v) === JATTURI_LANE_RECORD
+/** T-1518: is this open|done ticket left out of the work count? The judge lives in prdt_lanes.py
+ *  (`work_ticket_paths`: first file per id, open|done, not a 자투리 record); collect.mjs hands its result here as
+ *  `workPaths` (repo-relative paths) and this only looks the ticket's file up by `rel` — no `lane:` value and no id is
+ *  read, no rule repeated. `source` = anything carrying `workPaths` (`data`, a line view). No result (python3 absent)
+ *  = nothing excluded. A 자투리 record is no work; its `deps` are the 자투리 tickets. */
+export function isNotWork(source, t) {
+  const paths = source && Array.isArray(source.workPaths) ? source.workPaths : null
+  if (!paths) return false
+  const status = t && t.frontmatter ? t.frontmatter.status : undefined
+  return (status === 'open' || status === 'done') && !paths.includes(t.rel)
 }
 
 export function versionProgressCounts(currentTickets) {
@@ -2653,14 +2792,34 @@ function ticketButtonAttrs(id) {
  * No gate lanes → one default line holding every ticket of the version.
  */
 function homeScope(data, currentTickets) {
+  const html = homeScopeBody(data, currentTickets)
+  const warn = homeUnassigned(data, currentTickets)
+  return warn ? html.replace(/<\/div>$/, `${warn}</div>`) : html
+}
+
+/** T-1608: the 레인 미배정 warning — the schedule's own `unassigned` ids (open, in no lane, not in 자투리), each a ticket button. */
+function homeUnassigned(data, currentTickets) {
+  const open = new Set(currentTickets.map((t) => t.frontmatter.id))
+  const ids = (Array.isArray(data.schedule?.unassigned) ? data.schedule.unassigned : []).filter((id) => open.has(id))
+  if (ids.length === 0) return ''
+  const btn = (id) => `<span class="mono sc-btn" ${ticketButtonAttrs(id)}>${escapeHtml(id)}</span>`
+  return `<p class="e-note e-warn" data-lane-unassigned>${escapeHtml(HOME.unassigned(ids.length))} · ${ids.map(btn).join(' ')} · ${escapeHtml(HOME.unassignedHint)}</p>`
+}
+
+function homeScopeBody(data, currentTickets) {
+  const grouped = laneGroups(data)
+  if (grouped) return homeLaneScope(data, currentTickets, grouped)
   const openItems = data.prd.openItems || []
   const work = currentTickets.filter((t) => t.frontmatter.status === 'open' || t.frontmatter.status === 'done')
   const byId = new Map(work.map((t) => [t.frontmatter.id, t]))
   const lanes = Array.isArray(data.lanes) ? data.lanes : []
-  // T-1513: a version with no lane record and no 합격선 row arrives as one computed 「기본 레인」 — no fallback line here.
-  // T-1524: an empty lane list while the version has work = the lane read failed — one 기본 레인 over every ticket (the statusline's fallback, same d/t)
-  const lines = lanes.length === 0 && work.length > 0
-    ? [{ name: HOME.laneDefault, tickets: work, done: work.filter((t) => t.frontmatter.status === 'done').length, total: work.length }]
+  // T-1662: an open decision no live ticket names in deps is no lane work (prdt_lanes._decision_orphan) — the fallback skips it too
+  const named = new Set(work.flatMap((t) => (Array.isArray(t.frontmatter.deps) ? t.frontmatter.deps : [])))
+  const laneWork = work.filter((t) => !(t.frontmatter.type === 'decision' && t.frontmatter.status === 'open' && !named.has(t.frontmatter.id)))
+  // T-1513: a version with no lane record and no 합격선 row arrives as one computed 「기본」 — no fallback line here.
+  // T-1524: an empty lane list while the version has work = the lane read failed — one 기본 over every ticket (the statusline's fallback, same d/t)
+  const lines = lanes.length === 0 && laneWork.length > 0
+    ? [{ name: HOME.laneDefault, tickets: laneWork, done: laneWork.filter((t) => t.frontmatter.status === 'done').length, total: laneWork.length }]
     : lanes.map((l) => ({ name: l.name, tickets: l.tickets.map((id) => byId.get(id)).filter(Boolean), done: l.done, total: l.total }))
   const row = (l) => {
     const sorted = [...l.tickets.filter((t) => t.frontmatter.status === 'done'), ...l.tickets.filter((t) => t.frontmatter.status !== 'done')]
@@ -2673,8 +2832,48 @@ function homeScope(data, currentTickets) {
   return `<div class="sc-e"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSub(openItems.length)}</span></div><div class="e-rows">${lines.map(row).join('')}</div></div>`
 }
 
-/** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call. */
-function homeWaitLists(data) {
+/**
+ * T-1546 (T-1467 I4, approved screen docs/productune/artifacts/v1.17/v117-screen-set.html home-progress): the lanes of the
+ * version grouped by `lane_no`. The ONE computation is prdt_lanes.compute_lanes (T-1545: `lane_no` · `lane_pos` · `lane_record` ·
+ * `current` · `finished` on each bundle dict, handed over by collect.mjs); this only groups and draws them — no lane is derived
+ * from ticket records here. A bundle lane without an integer `lane_no` (no lane record, or collect not passing it) → null:
+ * the scope block is drawn as before, one row per lane.
+ * @returns {null | {groups: Array<{no: number, bundles: object[], finished: boolean}>, extras: object[], bundleCount: number}}
+ */
+function laneGroups(data) {
+  const graph = buildLaneGraph({ lanes: Array.isArray(data.lanes) ? data.lanes : [] })
+  if (graph.lanes.length === 0 || graph.lanes.some((l) => l.no === null)) return null
+  const groups = graph.lanes.map((l) => ({ no: l.no, name: l.name || '', bundles: l.bundles.map((n) => ({ lane: n, finished: n.finished, current: n.current })), finished: l.bundles.every((n) => n.finished) }))
+  return { groups, extras: graph.besteffort, bundleCount: graph.lanes.reduce((n, l) => n + l.bundles.length, 0) }
+}
+
+function homeLaneScope(data, currentTickets, { groups, extras, bundleCount }) {
+  const byId = new Map(currentTickets.map((t) => [t.frontmatter.id, t]))
+  const squares = (l) =>
+    l.tickets
+      .map((id) => byId.get(id))
+      .filter(Boolean)
+      .sort((x, y) => (x.frontmatter.status === 'done' ? 0 : 1) - (y.frontmatter.status === 'done' ? 0 : 1) || compareTicketIds(x.frontmatter.id, y.frontmatter.id))
+      .map((t) => `<span class="stage-sq sc-btn${t.frontmatter.status === 'done' ? ' sq-done' : ''}" ${ticketButtonAttrs(t.frontmatter.id)} aria-label="${escapeHtml(t.frontmatter.id)}" title="${escapeHtml(t.frontmatter.id)}"></span>`)
+      .join('')
+  const box = (l, cls, mark) => {
+    const sp = splitBundleName(l.name)
+    const num = sp.rest ? sp.head : ''
+    const title = sp.rest || sp.head
+    return `<div class="bd ${cls}" data-lane-bundle="${escapeHtml(l.name)}"><div class="bd-h">${mark ? '<span class="bd-ok" aria-hidden="true">✓</span>' : ''}${num ? `<b class="bd-n">${escapeHtml(num)}</b>` : ''}<span class="bd-t">${escapeHtml(title)}</span></div><div class="bd-f"><span class="sqs">${squares(l)}</span><span class="bd-c">${l.done}/${l.total}</span></div></div>`
+  }
+  const laneRow = (g) => {
+    const cells = g.bundles.map((b) => box(b.lane, b.finished ? 'bd-done' : b.current ? 'bd-active' : 'bd-queued', b.finished)).join('<span class="lr-ar" aria-hidden="true">→</span>')
+    return `<div class="lr${g.finished ? ' lr-done' : ''}" data-lane-no="${g.no}"><div class="lr-h"><span class="lr-l">${escapeHtml(g.name || HOME.laneNo(g.no))}</span>${g.finished ? `<span class="lr-end">${HOME.laneEnd}</span>` : ''}</div><div class="lr-b${g.bundles.length === 1 ? ' lr-b1' : ''}">${cells}</div></div>`
+  }
+  const jat = extras.find((l) => l.name === HOME.jatturi)
+  const jatRow = jat ? `<div class="lr lr-j"><div class="lr-h"><span class="lr-l">${HOME.jatturi}</span></div><div class="lr-b lr-b1"><div class="bd bd-j"><div class="bd-h"><span class="bd-t">${HOME.jatturiNote}</span></div><div class="bd-f"><span class="sqs">${squares(jat)}</span><span class="bd-c">${jat.done}/${jat.total}</span></div></div></div></div>` : ''
+  return `<div class="sc-e sc-lanes"><div class="cp-h">${HOME.scope} <span class="cp-sub">${HOME.scopeSubLanes(groups.length, bundleCount)}</span></div><div class="lrs">${groups.map(laneRow).join('')}${jatRow}</div></div>`
+}
+
+/** dec · req wait lists of `data.tickets`; the sidebar card (T-1165) and Home's wait block share this one call
+ *  (exported for the T-1583 parity test: the 요청사항 list as the viewer builds it). */
+export function homeWaitLists(data) {
   // T-961: a blocking dep may be an open ticket in another line's folder — blockers are read across every line.
   const all = (data.allLineTickets || allLineTickets(data)).flatMap(allTicketRows)
   return waitLists(allTicketRows(data.tickets), all)
@@ -2693,8 +2892,9 @@ function homeWaits(data) {
   return `<div class="sc-waits">${block(HOME.waitDec, dec, HOME.waitDecEmpty)}${block(HOME.waitReq, req, HOME.waitReqEmpty)}</div>`
 }
 
-// ---- dependency diagram ----
-const DG_ID = 'home-dg'
+// ---- dependency block (T-1572, option A of the v1.17 screen set) ----
+// Lane rows of bundle nodes, solid → inside a lane, waits between lanes, the critical path in the accent colour.
+// The shapes come from lane-graph.mjs (the schedule's own critical path and waits) — nothing is computed here.
 function textWidth(str) {
   let w = 0
   for (const ch of str) w += /[\u0000-ÿ]/.test(ch) ? 5.4 : 10.5
@@ -2709,127 +2909,179 @@ function fitText(str, max) {
   }
   return out + '…'
 }
-/** How far a wrapped chip row may run past a box's right edge — the column gap is 28px. */
-const CHIP_OVERHANG = 20
-function chipWidth(label) {
-  let w = 14
-  for (const ch of label) w += ch === ' ' ? 3 : 9
-  return w
-}
-function diagramChip(kind, label, x, y) {
-  const w = chipWidth(label)
-  return `<rect class="dg-chip dg-chip-${kind}" height="15" rx="7.5" width="${w}" x="${x.toFixed(1)}" y="${y.toFixed(1)}"></rect><text class="dg-chip-t dg-chip-t-${kind}" text-anchor="middle" x="${(x + w / 2).toFixed(1)}" y="${(y + 10.5).toFixed(1)}">${escapeHtml(label)}</text>`
-}
-function diagramRole(role, x, y) {
-  const w = Number((5.4 * role.length + 8).toFixed(1))
-  const rx = x + NODE_W - 5 - w
-  const cls = ['po', 'designer', 'developer', 'qa', 'user'].includes(role) ? role : 'other'
-  return `<rect class="dg-role-bg dg-role-${cls}" height="13" rx="6.5" width="${w}" x="${rx.toFixed(1)}" y="${y + 4}"></rect><text class="dg-role dg-role-${cls}" text-anchor="middle" x="${(rx + w / 2).toFixed(1)}" y="${y + 13.5}">${escapeHtml(role)}</text>`
+
+/** `묶음 4 Define 의 …` → the bundle number and the lane-record title; any other name stays whole in `head` (a lane name is data). Shared by the lane rows and the dependency block. */
+function splitBundleName(name) {
+  const m = /^(묶음\s*\d+)\s+(\S[\s\S]*)$/.exec(name)
+  return m ? { head: m[1], rest: m[2] } : { head: name, rest: '' }
 }
 
-/** The ticket diagram's markup, and which legend entries it needs. */
-function dependencyDiagram(graph, layout, DG_ID = 'home-dg') {
-  const nodes = layout.nodes
-  const firstBy = (pred, key) => nodes.filter(pred).sort(key)[0]
-  const topLeft = (a, b) => a.y - b.y || a.x - b.x
-  const leftTop = (a, b) => a.x - b.x || a.y - b.y
-  const spineFirst = graph.cpIsSpine || graph.spine.size > 0 ? firstBy((n) => n.sp, topLeft) : null
-  const cpFirst = graph.cpIsSpine ? null : firstBy((n) => n.cp && !n.sp, leftTop)
-  const uses = { gate: false, rider: false, turn: false, done: false }
-  const marker = (suffix) =>
-    `<marker id="${DG_ID}${suffix}" markerheight="6" markerunits="userSpaceOnUse" markerwidth="6" orient="auto" refx="9" refy="5" viewBox="0 0 10 10"><path class="dg-ah${suffix ? `-${suffix.slice(1)}` : ''}" d="M0,0 L10,5 L0,10 z"></path></marker>`
-  const edgeSvg = layout.edges
-    .map((e) => {
-      const kind = e.sp ? 'sp' : e.cp ? 'cp' : ''
-      return `<path class="dg-e${kind ? ` dg-e-${kind}` : ''}" d="${e.d}" marker-end="url(#${DG_ID}${kind ? `-${kind}` : ''})"></path>`
-    })
-    .join('')
-  const nodeSvg = nodes
-    .map((n) => {
-      const cls = `dg-n${n.sp ? ' dg-n-sp' : n.cp ? ' dg-n-cp' : ''}${n.gate ? ' dg-n-gate' : ''}${n.done ? ' dg-n-done' : ''}`
-      const chips = []
-      // Chips sit on the row above the box. State chips (사용자를 기다림 · 합격선 · 라이더) and the
-      // route label (메인 패스 / 크리티컬 패스) share it: label left, state chips right-aligned
-      // when they all fit; otherwise they flow left to right from the box's left edge, 사용자를
-      // 기다림 first, and what does not fit moves up one row — never over another chip.
-      const state = []
-      if (n.waits) { state.push(['turn', HOME.chipTurn]); uses.turn = true }
-      if (n.gate) { state.push(['gate', HOME.chipGate]); uses.gate = true }
-      if (n.rider) { state.push(['rider', HOME.chipRider]); uses.rider = true }
-      if (n.done) uses.done = true
-      let label = null
-      if (spineFirst && n.id === spineFirst.id) label = ['sp', HOME.chipMain]
-      else if (cpFirst && n.id === cpFirst.id) label = ['cp', HOME.chipCritical]
-      const rightW = state.reduce((s, [, l]) => s + chipWidth(l) + 4, -4)
-      const leftW = label ? chipWidth(label[1]) : 0
-      if (!label || state.length === 0 || leftW + rightW + 4 <= NODE_W) {
-        let right = n.x + NODE_W
-        for (const [kind, l] of state) {
-          const w = chipWidth(l)
-          chips.push(diagramChip(kind, l, right - w, n.y - 15))
-          right -= w + 4
-        }
-        if (label) chips.push(diagramChip(label[0], label[1], n.x, n.y - 15))
-      } else {
-        // The gap between rows fits two chip rows, never three. When wrapping inside the box's own
-        // width would take a third row, the rows may run past the box's right edge (into the column
-        // gap, short of the next box) so they stay at two.
-        const order = [...state, label]
-        const flow = (limit) => {
-          const placed = []
-          let x = n.x
-          let row = 0
-          for (const [kind, l] of order) {
-            const w = chipWidth(l)
-            if (x > n.x && x + w > limit) { row += 1; x = n.x }
-            placed.push([kind, l, x, row])
-            x += w + 4
-          }
-          return { placed, rows: row + 1 }
-        }
-        let flowed = flow(n.x + NODE_W)
-        if (flowed.rows > 2) {
-          const wide = flow(n.x + NODE_W + CHIP_OVERHANG)
-          if (wide.rows < flowed.rows) flowed = wide
-        }
-        for (const [kind, l, x, row] of flowed.placed) chips.push(diagramChip(kind, l, x, n.y - 15 - row * 17))
+// Two forms of one diagram (T-1572 QA r1): the WIDE form (one row per lane, bundles left → right, as the approved screen)
+// is shown only when the card holds it at full size; otherwise the STACKED form (each lane's bundles top → bottom, the
+// lane rows' own narrow-screen arrangement) — never a scaled-down or clipped picture. The choice is a container query on
+// `.dg-wrap` (TEMPLATE_CSS, one rule per column count up to DG_WIDE_COLS; more columns → always stacked).
+const DG = { gutter: 96, nodeW: 244, nodeH: 58, colPitch: 288, rowPitch: 76, top: 7, channel: 26, step: 7 }
+const DGS = { width: 264, labelH: 20, gap: 22, laneGap: 12, step: 6, chMin: 22, chMax: 46 }
+const DG_WIDE_COLS = 8
+const dgWideWidth = (cols) => DG.gutter + (cols - 1) * DG.colPitch + DG.nodeW
+
+/** One bundle node: number + n/m, the lane-record title (자투리: its note), 「합격선 T-xxxx」; a node with a gate ticket opens it. */
+function dgNode(b, p, nodeW, cls) {
+  const { head, rest: title } = splitBundleName(b.name)
+  const rest = title || (b.besteffort && b.name === HOME.jatturi ? HOME.jatturiNote : '')
+  const gate = b.gate || ''
+  const y1 = rest || gate ? 19 : DG.nodeH / 2 + 4
+  const btn = gate ? ` ${ticketButtonAttrs(gate)} aria-label="${escapeHtml(HOME.depOpen(gate))}"` : ''
+  const gateSvg = gate ? `<text class="dg-g" x="12" y="${rest ? 50 : 38}"><tspan>${escapeHtml(HOME.depGate)}</tspan> <tspan class="dg-gid">${escapeHtml(gate)}</tspan></text>` : ''
+  return `<g class="${cls}${gate ? ' dg-btn' : ''}" transform="translate(${p.x},${p.y})"${btn}><title>${escapeHtml(b.name)}</title><rect class="dg-box" width="${nodeW}" height="${DG.nodeH}" rx="8"></rect><text class="dg-id" x="12" y="${y1}">${escapeHtml(fitText(head, nodeW - 24 - 44))}</text><text class="dg-c" x="${nodeW - 12}" y="${y1}" text-anchor="end">${b.done}/${b.total}</text>${rest ? `<text class="dg-t" x="12" y="35">${escapeHtml(fitText(rest, nodeW - 24))}</text>` : ''}${gateSvg}</g>`
+}
+
+/** The dependency block's two SVGs (wide · stacked) from `buildLaneGraph`'s output; `cols` picks the container rule. */
+function laneDiagramSvg(graph, dgId) {
+  const rows = [...graph.lanes.map((l) => ({ label: l.no !== null ? l.name || HOME.depLane(l.no) : '', bundles: l.bundles })), ...graph.besteffort.map((n) => ({ label: n.name, bundles: [n] }))]
+  const cols = Math.max(1, ...rows.map((r) => r.bundles.length))
+  const cpBundles = new Set(graph.criticalPath.map((n) => n.bundle).filter(Boolean))
+  // a step of the schedule's critical path from one bundle into the next (T-1502 in 묶음 4 → T-1529 in 묶음 6)
+  const cpSteps = new Set(graph.criticalPath.slice(1).map((n, i) => `${graph.criticalPath[i].bundle}\u0000${n.bundle}`))
+  const nodeCls = (b) => `dg-n${cpBundles.has(b.name) ? ' dg-n-cp' : ''}${b.besteffort ? ' dg-n-j' : ''}${b.total > 0 && b.done === b.total ? ' dg-n-done' : ''}`
+  const orderPairs = rows.flatMap((r) => r.bundles.slice(1).map((b, i) => [r.bundles[i], b]))
+  const orderCls = (a, b) => (cpSteps.has(`${a.name}\u0000${b.name}`) ? ['dg-e dg-e-cp', 'ahc'] : ['dg-e', 'ah'])
+  const marker = (form, suffix, cls) => `<marker id="${dgId}-${form}${suffix}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8 z" class="${cls}"></path></marker>`
+  const svg = (form, width, height, body) =>
+    `<svg class="dg-svg dg-${form}" data-form="${form}" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHtml(HOME.depAria)}"><defs>${marker(form, 'ah', 'dg-ah')}${marker(form, 'ahc', 'dg-ah-cp')}${marker(form, 'ahw', 'dg-ah')}</defs>${body}</svg>`
+  const waitPath = (w, d, form) => `<path class="dg-e ${w.critical ? 'dg-e-cp' : 'dg-e-w'}" d="${d}" marker-end="url(#${dgId}-${form}${w.critical ? 'ahc' : 'ahw'})"></path>`
+
+  // ---- wide: one row per lane
+  const wide = (() => {
+    const width = dgWideWidth(cols)
+    const height = DG.top + (rows.length - 1) * DG.rowPitch + DG.nodeH + 2
+    const pos = new Map()
+    rows.forEach((r, ri) => r.bundles.forEach((b, ci) => pos.set(b.name, { x: DG.gutter + ci * DG.colPitch, y: DG.top + ri * DG.rowPitch, col: ci })))
+    const cy = (p) => p.y + DG.nodeH / 2
+    const labels = rows.map((r, ri) => (r.label ? `<text class="dg-lane" x="0" y="${DG.top + ri * DG.rowPitch + DG.nodeH / 2 + 4}">${escapeHtml(r.label)}</text>` : '')).join('')
+    const nodes = rows.flatMap((r) => r.bundles).map((b) => dgNode(b, pos.get(b.name), DG.nodeW, nodeCls(b))).join('')
+    const order = orderPairs
+      .map(([a, b]) => {
+        const pa = pos.get(a.name)
+        const pb = pos.get(b.name)
+        const [cls, m] = orderCls(a, b)
+        return `<path class="${cls}" d="M${pa.x + DG.nodeW} ${cy(pa)} H${pb.x - 6}" marker-end="url(#${dgId}-w${m})"></path>`
+      })
+      .join('')
+    // waits between lanes: one edge per (waiting bundle, waited bundle) pair, one channel per edge in the gap left of the target
+    const used = new Map()
+    const waits = graph.waitGroups
+      .map((w) => {
+        const from = pos.get(w.depBundle)
+        const to = pos.get(w.bundle)
+        if (!from || !to) return ''
+        const k = used.get(to.col) || 0
+        used.set(to.col, k + 1)
+        const chx = to.x - DG.channel + Math.min(DG.step * k, DG.channel - 10)
+        const tail = `H${chx} V${cy(to)} H${to.x - 6}`
+        const d = from.col === to.col
+          ? `M${from.x} ${cy(from)} ${tail}`
+          : to.y > from.y
+            ? `M${from.x + DG.nodeW / 2} ${from.y + DG.nodeH} V${from.y + DG.nodeH + 9} ${tail}`
+            : `M${from.x + DG.nodeW / 2} ${from.y} V${from.y - 9} ${tail}`
+        return waitPath(w, d, 'w')
+      })
+      .join('')
+    return svg('w', width, height, labels + nodes + order + waits)
+  })()
+
+  // ---- stacked: lanes top → bottom, each lane's label over its bundles, waits in channels on the left
+  const stacked = (() => {
+    const n = graph.waitGroups.length
+    const left = Math.min(DGS.chMax, Math.max(DGS.chMin, 10 + DGS.step * n))
+    const lanesK = Math.floor((left - 10) / DGS.step) + 1
+    const nodeW = DGS.width - left
+    const pos = new Map()
+    const labels = []
+    let y = 2
+    rows.forEach((r, ri) => {
+      if (ri > 0) y += DGS.laneGap
+      if (r.label) {
+        labels.push(`<text class="dg-lane" x="${left}" y="${y + 13}">${escapeHtml(r.label)}</text>`)
+        y += DGS.labelH
       }
-      const idText = `${n.id}${n.done ? ' ✓' : ''}`
-      return (
-        `<g class="dg-a dg-btn" ${ticketButtonAttrs(n.id)} aria-label="${escapeHtml(HOME.nodeOpen(n.id))}"><title>${escapeHtml(`${n.id} ${n.name}`.trim())}</title>` +
-        `<g class="${cls}"><rect class="dg-box" height="${NODE_H}" rx="8" width="${NODE_W}" x="${n.x}" y="${n.y}"></rect>` +
-        `<text class="dg-id" x="${n.x + 8}" y="${n.y + 14}">${escapeHtml(idText)}</text>` +
-        `<text class="dg-t" x="${n.x + 8}" y="${n.y + 31}">${escapeHtml(fitText(n.name, NODE_W - 16))}</text>` +
-        `${diagramRole(n.assignee, n.x, n.y)}</g>${chips.join('')}</g>`
-      )
+      r.bundles.forEach((b, i) => {
+        if (i > 0) y += DGS.gap
+        pos.set(b.name, { x: left, y })
+        y += DG.nodeH
+      })
     })
-    .join('')
-  const svg = `<svg class="dg" height="${layout.height}" style="width:${layout.width}px;height:${layout.height}px;max-width:none" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}"><defs>${marker('')}${marker('-cp')}${marker('-sp')}</defs>${edgeSvg}${nodeSvg}</svg>`
-  const sw = (cls) => `<i class="lg ${cls}"></i>`
-  const legend = []
-  if (graph.spine.size > 0 && graph.connected) {
-    legend.push(graph.cpIsSpine ? `<span>${sw('lg-sp')}${HOME.legendMainCritical}</span>` : `<span>${sw('lg-sp')}${HOME.chipMain}</span><span>${sw('lg-cp')}${HOME.chipCritical}</span>`)
-  } else {
-    legend.push(`<span>${sw('lg-cp')}${HOME.chipCritical}</span>`)
+    const cy = (p) => p.y + DG.nodeH / 2
+    const nodes = rows.flatMap((r) => r.bundles).map((b) => dgNode(b, pos.get(b.name), nodeW, nodeCls(b))).join('')
+    const order = orderPairs
+      .map(([a, b]) => {
+        const pa = pos.get(a.name)
+        const pb = pos.get(b.name)
+        const [cls, m] = orderCls(a, b)
+        return `<path class="${cls}" d="M${left + 28} ${pa.y + DG.nodeH} V${pb.y - 6}" marker-end="url(#${dgId}-s${m})"></path>`
+      })
+      .join('')
+    const waits = graph.waitGroups
+      .map((w, k) => {
+        const from = pos.get(w.depBundle)
+        const to = pos.get(w.bundle)
+        if (!from || !to) return ''
+        const chx = left - 8 - DGS.step * (k % lanesK)
+        return waitPath(w, `M${from.x} ${cy(from) + 6} H${chx} V${cy(to)} H${to.x - 6}`, 's')
+      })
+      .join('')
+    return svg('s', DGS.width, y + 2, labels.join('') + nodes + order + waits)
+  })()
+
+  return { cols, svg: wide + stacked }
+}
+
+/** TEMPLATE_CSS: the wide form wins once `.dg-wrap` holds it at full size (one rule per column count). */
+const DG_FORM_CSS = Array.from({ length: DG_WIDE_COLS }, (_, i) => `@container dg (min-width: ${dgWideWidth(i + 1)}px) { .dg-c${i + 1} > .dg-w { display: block; } .dg-c${i + 1} > .dg-s { display: none; } }`).join('\n')
+
+function depTicketButton(id) {
+  return `<span class="mono dg-tid dg-btn" ${ticketButtonAttrs(id)} aria-label="${escapeHtml(HOME.depOpen(id))}">${escapeHtml(id)}</span>`
+}
+
+/** The wait pairs of a lane graph: every wait of one (waiting bundle, waited bundle) pair becomes one group; critical when one of its waits is two neighbours on the schedule's critical path. */
+function waitGroups(graph) {
+  const cpIndex = new Map(graph.criticalPath.map((n, i) => [n.id, i]))
+  const groups = new Map()
+  for (const w of graph.waits) {
+    const key = `${w.bundle}\u0000${w.depBundle}`
+    if (!groups.has(key)) groups.set(key, { bundle: w.bundle, depBundle: w.depBundle, tickets: [], deps: [], critical: false })
+    const g = groups.get(key)
+    if (!g.tickets.includes(w.ticket)) g.tickets.push(w.ticket)
+    if (!g.deps.includes(w.dep)) g.deps.push(w.dep)
+    if (cpIndex.has(w.dep) && cpIndex.has(w.ticket) && cpIndex.get(w.ticket) === cpIndex.get(w.dep) + 1) g.critical = true
   }
-  if (uses.gate) legend.push(`<span><span class="lgc lgc-gate">${HOME.chipGate}</span></span>`)
-  if (uses.done) legend.push(`<span>${sw('lg-done')}${HOME.legendDone}</span>`)
-  if (uses.rider) legend.push(`<span><span class="lgc lgc-rider">${HOME.chipRider}</span> ${HOME.legendRider}</span>`)
-  if (uses.turn) legend.push(`<span><span class="lgr">user</span><span class="lgc lgc-turn">${HOME.chipTurn}</span></span>`)
-  return `<div class="dg-wrap">${svg}</div><div class="dg-legend">${legend.join('')}</div>`
+  return [...groups.values()]
+}
+
+const DEP_IDS_SHOWN = 4
+function depTicketList(ids) {
+  const shown = ids.slice(0, DEP_IDS_SHOWN).map(depTicketButton).join(' · ')
+  return ids.length > DEP_IDS_SHOWN ? `${shown} <span class="dg-more">${escapeHtml(HOME.depMore(ids.length - DEP_IDS_SHOWN))}</span>` : shown
 }
 
 function homeDependency(data, currentTickets) {
-  const dgId = data.dgId || DG_ID
-  const graph = buildHomeGraph({ tickets: currentTickets, gatePath: data.prd.gatePathAlt ? [data.prd.gatePath, data.prd.gatePathAlt] : data.prd.gatePath || '' })
-  const drawable = graph.connected && graph.spine.size > 0
-  const stage = data.poState?.stage
-  const sub = !graph.connected && stage === 'define' && graph.nodes.length > 0 ? ` <span class="cp-sub">${HOME.beforeBuild}</span>` : ''
-  const head = `<div class="cp-h">${HOME.dependency}${sub}</div>`
-  const notice = graph.connected || graph.nodes.length === 0 ? '' : `<div class="cp-spine-none">${stage === 'define' ? HOME.notConnected : HOME.notConnectedBuilt}</div>`
-  if (graph.nodes.length === 0) return `<div class="cp-block">${head}${notice}<p class="cp-empty">${HOME.dependencyEmpty}</p></div>`
-  void drawable
-  return `<div class="cp-block">${head}${notice}${dependencyDiagram(graph, layoutHomeGraph(graph), dgId)}</div>`
+  const head = (sub) => `<div class="cp-h">${HOME.dependency}${sub ? ` <span class="cp-sub">${sub}</span>` : ''}</div>`
+  const open = currentTickets.some((t) => t.frontmatter.status === 'open')
+  const lanes = Array.isArray(data.lanes) ? data.lanes : []
+  const graph = buildLaneGraph({ lanes, schedule: data.schedule || {} })
+  graph.waitGroups = waitGroups(graph)
+  const bundleCount = graph.lanes.reduce((n, l) => n + l.bundles.length, 0)
+  if (!open || bundleCount + graph.besteffort.length === 0) return `<div class="cp-block">${head('')}<p class="cp-empty">${HOME.dependencyEmpty}</p></div>`
+  const dgId = data.dgId || 'home-dg'
+  const isJ = new Map([...graph.lanes.flatMap((l) => l.bundles), ...graph.besteffort].map((b) => [b.name, b.besteffort]))
+  const short = (name) => (isJ.get(name) ? name : splitBundleName(name).head)
+  const sw = (cls) => `<i class="${cls}"></i>`
+  const legend = [`<span>${sw('lg-cp')}${HOME.depLegCp}</span>`, `<span>${sw('lg-ar')}${HOME.depLegOrder}</span>`, `<span>${sw('lg-w')}${HOME.depLegWait}</span>`]
+  const waits = graph.waitGroups
+    .map((w) => `<li>${escapeHtml(HOME.depOwner(short(w.bundle), isJ.get(w.bundle) === true))} ${depTicketList(w.tickets)} ${escapeHtml(HOME.depWaitMid(short(w.depBundle), isJ.get(w.depBundle) === true))} ${depTicketList(w.deps)} ${escapeHtml(HOME.depWaitEnd)}</li>`)
+  if (graph.criticalPath.length > 0) waits.push(`<li class="dg-cpl">${escapeHtml(HOME.depCpLine)} ${graph.criticalPath.map((n) => depTicketButton(n.id)).join(' → ')}</li>`)
+  const dg = laneDiagramSvg(graph, dgId)
+  return `<div class="cp-block">${head(HOME.depSub(graph.hasLanes ? graph.lanes.length : 0, bundleCount))}<div class="dg-wrap dg-c${dg.cols}">${dg.svg}</div><div class="dg-legend">${legend.join('')}</div>${waits.length ? `<ul class="dg-waits">${waits.join('')}</ul>` : ''}</div>`
 }
 
 /**
@@ -2855,14 +3107,32 @@ function homeDeployHead(data) {
   return `${head}<hr class="vh-sep"><div class="vh-lines"><div class="vh-lines-h">${V.linesHead}<small>${rows.length}</small></div><table class="vh-table"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div><hr class="vh-sep">`
 }
 
+/** T-1567 (deploy design I6 §4.2): one line per 「먼저」 slice record, above the scope card — `data.schedule.early` as
+ *  collect.mjs stored it (`scheduleForView` mapped it once; never re-mapped here). */
+function homeEarly(data) {
+  const rows = Array.isArray(data.schedule?.early) ? data.schedule.early : []
+  if (rows.length === 0) return ''
+  const E = HOME.early
+  const line = (e) => {
+    const cells = e.deployed !== null
+      ? [`${E.head} ${e.version}`, E.shipped(e.deployed), E.measuring(e.ticket)]
+      : [`${E.head} ${e.version} ${e.ticket}`, `${E.depsLabel(e.done, e.total)} (${e.deps.map((d) => `${d.id} ${d.done ? E.done : E.open}`).join(' · ')})`, E.pending]
+    return `<div class="home-early">${cells.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</div>`
+  }
+  return rows.map(line).join('')
+}
+
 function homeProgressBody(data) {
   // T-1514: the `lane: 자투리` record is no work — never a square, a count or a graph node
-  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isJatturiRecord(t))
+  const currentTickets = currentVersionTickets(data.tickets, data.currentVersion).filter((t) => !isNotWork(data, t))
+  const scope = homeScope(data, currentTickets)
+  // T-1546: with lane records the lane rows take the card's width and the two wait lists sit under them (approved screen)
+  const scopeBlock = scope.startsWith('<div class="sc-e sc-lanes">') ? `<div class="sc sc-lanes-wrap">${scope}<div class="sc-waits-row">${homeWaits(data)}</div></div>` : `<div class="sc sc-grid">${homeWaits(data)}${scope}</div>`
   return `<div class="dash-card">
 <div class="dash-card-title">${svgIcon(STORE_ICON_PATHS.home, 14)} <span>${HOME.working}</span></div>
 ${homeDeployHead(data)}
 ${homeStageBar(currentTickets, data.poState?.stage || '?', data.stageHistory)}
-<div class="sc sc-grid">${homeWaits(data)}${homeScope(data, currentTickets)}</div>
+${homeEarly(data)}${scopeBlock}
 ${homeDependency(data, currentTickets)}
 </div>`
 }
@@ -2890,6 +3160,7 @@ function homeLineGroups(data, v, views, repoRootHref) {
     homeEnvGroup(data, v, true),
     glossaryGroup(data.wiki),
   ]
+  homeArchives(groups, archiveCtx(v), lineArtifactEntries(data.artifacts, v, views))
   return { groups, defaultKey: 'progress' }
 }
 
@@ -2904,7 +3175,7 @@ function idleLastVersionHtml(v) {
   const closed = lastClosedId(v)
   if (!closed) return ''
   // T-1524: the `lane: 자투리` record is no work — not in this card's count either
-  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isJatturiRecord(t))
+  const tickets = homeTickets_({ ...v, currentVersion: closed }).filter((t) => !isNotWork(v, t))
   const lanes = (Array.isArray(v.closedLanes) ? v.closedLanes : []).filter((l) => l.linked)
   const laneRows = lanes
     .map((l) => {
@@ -2962,6 +3233,7 @@ function homeSection(data, repoRootHref) {
     homeEnvGroup(data, { line: null }, false),
     glossaryGroup(data.wiki),
   ]
+  homeArchives(groups, archiveCtx(null), data.artifacts.entries)
   // T-796: the tab and its heading name the version (「현재 버전 · v1.12」).
   const heading = `${STORE_LABEL.home} · ${data.currentVersion}`
   return storeSection('home', { active: true, innerHtml: groupedStore({ sidebarSubLabel: heading, crumbLabel: heading, groups, topHtml: hashNoticeHtml() }) })
@@ -3139,6 +3411,9 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .vh-none { font-size: 12px; color: var(--text-tertiary); border: 1px dashed var(--border-item); border-radius: 100px; padding: 0 8px; }
 .vh-m { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); }
 .vh-hint { margin: -4px 0 var(--space-12); font-size: 12px; color: var(--text-tertiary); }
+/* T-1567: the 「먼저」 slice line above the scope card — existing tokens only. */
+.home-early { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: var(--space-12) 0 0; font-size: 12px; color: var(--text-secondary); }
+.home-early span:first-child { font-weight: 600; color: var(--text-primary); }
 .vh-sep { border: none; border-top: 1px solid var(--border-item); margin: 14px 0; }
 .vh-lines-h { font-size: 12px; font-weight: 600; margin-bottom: var(--space-8); }
 .vh-lines-h small { margin-left: 6px; color: var(--text-tertiary); font-weight: 400; }
@@ -3184,6 +3459,40 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .e-sq .stage-sq { cursor: pointer; }
 .stage-sq.sc-btn:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 1px; }
 @media (max-width: 600px) { .e-row { grid-template-columns: minmax(0, 1fr) auto; } .e-row .e-sq { grid-column: 1 / -1; grid-row: 2; padding-top: 6px; } .e-row .e-n { grid-column: 2; grid-row: 1; } .e-lab { grid-column: 1; grid-row: 1; } }
+.sc-lanes-wrap { border-top: 1px solid var(--border-item); margin: var(--space-16) 0 0; padding: var(--space-16) 0 0; }
+.sc-lanes .lrs { border-top: 1px solid var(--border-section); }
+.lr { display: grid; grid-template-columns: 3.6em minmax(0, 1fr); column-gap: var(--space-10); align-items: center; padding: var(--space-10) 0; border-bottom: 1px solid var(--border-item); }
+.lr-h { display: flex; flex-direction: column; gap: 2px; }
+.lr-l { font-size: 13px; font-weight: 700; color: var(--text-primary); line-height: 1.4; white-space: nowrap; }
+.lr-end { font-size: 10.5px; font-weight: 600; color: var(--status-done); }
+.lr-b { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-8); min-width: 0; }
+.lr-b > .bd { flex: 1 1 0; min-width: 0; }
+/* T-1546: a lane of 2+ bundles never squeezes a box below 120px (fits a 2-word title); when they don't fit, the row scrolls sideways inside itself */
+.lr-b:not(.lr-b1) { overflow-x: auto; padding: 3px; margin: -3px; }
+.lr-b:not(.lr-b1) > .bd { min-width: 120px; }
+.lr-b1 > .bd { flex: 0 1 calc((100% - 2 * var(--space-8)) / 3); }
+.lr-ar { flex: 0 0 auto; color: var(--text-quaternary); font-size: 14px; }
+.bd { border: 1px solid var(--border-item); border-radius: var(--radius-8); background: var(--bg-surface-on); padding: var(--space-8) var(--space-10); min-width: 0; display: flex; flex-direction: column; gap: var(--space-6); }
+.bd-active { border-color: var(--status-in-progress); }
+.bd-queued { background: transparent; border-style: dashed; border-color: var(--text-tertiary); }
+.bd-queued .bd-t, .bd-queued .bd-n { color: var(--text-tertiary); }
+.bd-done { background: transparent; }
+.bd-done .bd-t, .bd-done .bd-n, .bd-done .bd-c { color: var(--text-tertiary); }
+.bd-j { border-style: dashed; background: transparent; }
+.bd-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-6); line-height: 1.4; }
+.bd-n { font-size: 12.5px; font-weight: 700; color: var(--text-primary); white-space: nowrap; }
+.bd-t { font-size: 12px; color: var(--text-secondary); word-break: keep-all; overflow-wrap: anywhere; }
+.bd-ok { color: var(--status-done); font-weight: 700; }
+.bd-f { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.bd-c { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--text-primary); white-space: nowrap; }
+.sqs { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.sqs .stage-sq { cursor: pointer; }
+.e-note { font-size: 11px; color: var(--text-quaternary); margin: var(--space-10) 0 0; }
+.e-warn { color: var(--text-secondary); }
+.sc-waits-row { margin: var(--space-16) 0 0; padding: var(--space-16) 0 0; border-top: 1px solid var(--border-item); }
+.sc-waits-row .sc-waits { flex-direction: row; gap: var(--space-24); border-right: 0; padding-right: 0; }
+.sc-waits-row .sc-waits > div { flex: 1 1 0; min-width: 0; }
+@media (max-width: 600px) { .lr { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-6); } .lr-b:not(.lr-b1) { overflow-x: visible; padding: 0; margin: 0; } .lr-b:not(.lr-b1) > .bd { min-width: 0; } .lr-h { flex-direction: row; align-items: baseline; gap: var(--space-8); } .lr-b, .lr-b1 { flex-direction: column; align-items: stretch; gap: var(--space-4); } .lr-b > .bd, .lr-b1 > .bd { flex: 0 0 auto; } .lr-ar { align-self: center; line-height: 1; transform: rotate(90deg); } .sc-waits-row .sc-waits { flex-direction: column; gap: var(--space-12); } }
 .sc-btn { cursor: pointer; }
 .sc-btn.is-open { outline: 2px solid var(--text-primary); outline-offset: 1px; }
 .sc-waits { min-width: 0; display: flex; flex-direction: column; gap: var(--space-16); border-right: 1px solid var(--border-item); padding-right: var(--space-24); }
@@ -3198,70 +3507,42 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
 .cp-went .cp-wid { flex: none; white-space: nowrap; }
 .cp-went .cp-wslug { min-width: 0; overflow-wrap: anywhere; }
 .cp-went.is-open { border-color: var(--text-primary); box-shadow: 0 0 0 1px var(--text-primary); }
-.cp-spine-none { font-size: 12px; color: var(--text-primary); background: var(--bg-interaction-subtle); border: 1px dashed var(--border-inline); border-radius: var(--radius-8); padding: var(--space-6) var(--space-10); margin: 0 0 var(--space-12); }
-.dg { display: block; overflow: visible; }
-.dg-wrap { overflow-x: auto; min-width: 0; max-width: 100%; }
+.dg-wrap { container: dg / inline-size; overflow-x: auto; min-width: 0; max-width: 100%; }
+.dg-svg { display: block; max-width: 100%; height: auto; }
+.dg-w { display: none; }
+${DG_FORM_CSS}
 .dg-n .dg-box { fill: var(--bg-surface-base); stroke: var(--border-inline); stroke-width: 1; }
-.dg-n-sp .dg-box { fill: color-mix(in srgb, var(--accent) 22%, var(--bg-surface-base)); stroke: var(--accent); stroke-width: 2; }
-.dg-n-cp .dg-box { fill: var(--bg-surface-base); stroke: var(--text-quaternary); stroke-width: 1.5; }
-.dg-n-gate .dg-box { stroke: var(--status-done); stroke-width: 2; fill: color-mix(in srgb, var(--status-done) 14%, var(--bg-surface-base)); }
-.dg-n-done .dg-box { fill: var(--bg-interaction-subtle); stroke: var(--text-quaternary); stroke-dasharray: 3 2; }
-.dg-id { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; fill: var(--text-secondary); }
-.dg-n-sp .dg-id { fill: color-mix(in srgb, var(--accent) 50%, var(--text-primary)); }
-.dg-n-sp .dg-t { font-weight: 600; }
-.dg-t { font-family: var(--font-family); font-size: 10.5px; fill: var(--text-primary); }
-.dg-n-done .dg-t, .dg-n-done .dg-id { fill: var(--text-tertiary); }
+.dg-n-cp .dg-box { stroke: var(--accent); stroke-width: 2; fill: color-mix(in srgb, var(--accent) 10%, var(--bg-surface-base)); }
+.dg-n-j .dg-box { stroke-dasharray: 4 3; }
+.dg-n-done .dg-box { fill: var(--bg-interaction-subtle); }
+.dg-id, .dg-c { font-family: var(--font-mono); font-size: 11px; font-weight: 700; fill: var(--text-primary); }
+.dg-t { font-family: var(--font-family); font-size: 11px; fill: var(--text-secondary); }
+.dg-g { font-family: var(--font-family); font-size: 11px; fill: var(--text-tertiary); }
+.dg-gid { font-family: var(--font-mono); font-weight: 600; fill: var(--text-primary); }
 .dg-btn { cursor: pointer; }
-.dg-btn:hover .dg-box { stroke-width: 2.5; }
-.dg-btn:focus { outline: none; }
-.dg-btn:focus-visible .dg-box { stroke: var(--accent); stroke-width: 2.5; }
-.dg-btn.is-open .dg-box { stroke: var(--text-primary); stroke-width: 2.5; }
-.dg-e { fill: none; stroke: var(--text-quaternary); stroke-width: 1; }
-.dg-e-sp { stroke: var(--accent); stroke-width: 1.25; }
-.dg-e-cp { stroke: var(--text-tertiary); stroke-width: 1; }
+.dg-n.dg-btn:hover .dg-gid, .dg-n.is-open .dg-gid { text-decoration: underline; }
+.dg-n.dg-btn:focus { outline: none; }
+.dg-n.dg-btn:focus-visible .dg-box { stroke: var(--accent); stroke-width: 2; }
+.dg-n-done .dg-id, .dg-n-done .dg-c, .dg-n-done .dg-t, .dg-n-done .dg-gid { fill: var(--text-tertiary); }
+.dg-lane { font-family: var(--font-family); font-size: 12px; font-weight: 700; fill: var(--text-primary); }
+.dg-e { fill: none; stroke: var(--text-quaternary); stroke-width: 1.25; }
+.dg-e-cp { stroke: var(--accent); stroke-width: 2; }
+.dg-e-w { stroke-dasharray: 4 3; stroke: var(--text-tertiary); }
 .dg-ah { fill: var(--text-quaternary); }
-.dg-ah-cp { fill: var(--text-tertiary); }
-.dg-ah-sp { fill: var(--accent); }
-.dg-chip-t { font-family: var(--font-family); font-size: 9.5px; font-weight: 600; }
-.dg-chip-sp { fill: var(--accent); }
-.dg-chip-t-sp { fill: var(--accent-contrast); }
-.dg-chip-cp { fill: var(--bg-surface-base); stroke: var(--text-quaternary); stroke-width: 1; }
-.dg-chip-t-cp { fill: var(--text-secondary); }
-.dg-chip-gate { fill: color-mix(in srgb, var(--status-done) 22%, var(--bg-surface-base)); stroke: var(--status-done); stroke-width: 1.5; }
-.dg-chip-t-gate { fill: var(--text-primary); }
-.dg-chip-rider { fill: var(--bg-interaction-neutral); }
-.dg-chip-t-rider { fill: var(--text-primary); }
-.dg-chip-turn { fill: color-mix(in srgb, var(--status-review) 18%, var(--bg-surface-base)); stroke: var(--status-review); }
-.dg-chip-t-turn { fill: var(--text-primary); }
-.dg-role { font-family: var(--font-mono); font-size: 9px; font-weight: 600; }
-.dg-role-bg { stroke: none; }
-.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 14%, transparent); }
-.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 14%, transparent); }
-.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 14%, transparent); }
-.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 80%, var(--text-primary)); }
-.dg-role-bg.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 14%, transparent); }
-.dg-n-sp text.dg-role-po { fill: color-mix(in srgb, var(--persona-po) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-designer { fill: color-mix(in srgb, var(--persona-designer) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-developer { fill: color-mix(in srgb, var(--persona-dev) 60%, var(--text-primary)); }
-.dg-n-sp text.dg-role-qa { fill: color-mix(in srgb, var(--persona-qa) 60%, var(--text-primary)); }
-.dg-role-user { fill: var(--bg-surface-base); }
-.dg-role-bg.dg-role-user { fill: var(--text-primary); }
-.dg-role-other { fill: var(--text-secondary); }
-.dg-role-bg.dg-role-other { fill: var(--bg-interaction-neutral); }
+.dg-ah-cp { fill: var(--accent); }
 .dg-legend { display: flex; flex-wrap: wrap; gap: var(--space-6) var(--space-16); font-size: 11px; color: var(--text-tertiary); margin: var(--space-10) 0 0; align-items: center; }
 .dg-legend span { display: inline-flex; align-items: center; gap: var(--space-6); }
-.lg { display: inline-block; width: 18px; height: 10px; border-radius: 3px; border: 1px solid var(--border-inline); background: var(--bg-surface-base); }
-.lg.lg-sp { border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--bg-surface-base)); }
-.lg.lg-cp { border: 1.5px solid var(--text-quaternary); background: var(--bg-surface-base); }
-.lg.lg-done { border: 1px dashed var(--text-quaternary); background: var(--bg-interaction-subtle); }
-.lgc { font-size: 10px; font-weight: 600; border-radius: var(--radius-100); padding: 0 7px; line-height: 15px; color: var(--text-primary); }
-.lgc-rider { background: var(--bg-interaction-neutral); }
-.lgc-gate { border: 1.5px solid var(--status-done); background: color-mix(in srgb, var(--status-done) 22%, var(--bg-surface-base)); }
-.lgc-turn { border: 1px solid var(--status-review); background: color-mix(in srgb, var(--status-review) 18%, var(--bg-surface-base)); }
-.lgr { font-family: var(--font-mono); font-size: 9px; font-weight: 600; border-radius: var(--radius-100); padding: 0 6px; line-height: 13px; margin-right: 4px; color: var(--bg-surface-base); background: var(--text-primary); }
+.dg-legend i { display: inline-block; width: 22px; height: 0; border-top: 2px solid var(--text-quaternary); }
+.dg-legend .lg-cp { border-top-color: var(--accent); }
+.dg-legend .lg-w { border-top: 2px dashed var(--text-tertiary); }
+.dg-waits { margin: var(--space-8) 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-secondary); }
+.dg-waits li { padding: 2px 0; }
+.dg-waits .dg-tid, .dg-waits .dg-more { white-space: nowrap; }
+.dg-tid { color: var(--text-primary); font-weight: 600; cursor: pointer; }
+.dg-tid:hover { text-decoration: underline; }
+.dg-tid:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dg-tid.is-open { text-decoration: underline; }
+.dg-cpl .dg-tid { color: var(--accent); }
 /* T-796: role pills read lowercase everywhere (the base .pill uppercases); the user pill is a solid ink chip. */
 .pill-user-ink { background: var(--text-primary); color: var(--bg-surface-base); }
 .pill[class*="pill-role-"], .pill-user-ink { text-transform: none; letter-spacing: 0; font-family: var(--font-mono); }
@@ -3399,9 +3680,6 @@ details.v-fold[open] summary { color: var(--text-primary); }
    under their text; the sheet's approved step is --bg-surface-onlayer (text-secondary 7.1:1, tertiary 5.8:1). */
 :root[data-theme="dark"] .pill-neutral, :root[data-theme="dark"] .pill-type, :root[data-theme="dark"] .pill-heading-1,
 :root[data-theme="dark"] .pill-heading-2, :root[data-theme="dark"] .pill-heading-3, :root[data-theme="dark"] .pill-status-todo { background: var(--bg-surface-onlayer); }
-/* T-887 (viewer-polish sheet): dark rider chip + legend fill = the sheet value, a token mix of 75% neutral and 25% onlayer (no literal). */
-:root[data-theme="dark"] .lgc-rider { background: color-mix(in srgb, var(--bg-interaction-neutral) 75%, var(--bg-surface-onlayer)); }
-:root[data-theme="dark"] .dg-chip-rider { fill: color-mix(in srgb, var(--bg-interaction-neutral) 75%, var(--bg-surface-onlayer)); }
 /* docs/design.md 8.4 Banner: severity tint + a full 1px border, no side stripe (T-756). */
 .notice { display: flex; gap: 10px; align-items: flex-start; position: relative;
   background: color-mix(in srgb, var(--health-info) 10%, var(--bg-surface-onlayer));
@@ -3565,6 +3843,45 @@ a.dl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; bord
 .store-section[data-store="disc"] .empty-note span { font-size: 11px; }
 .store-section[data-store="disc"] .sidebar .nav-item:not(.nav-item-clickable) { cursor: default; }
 ${PRD_READING_CSS}
+
+/* ---------- 「지난 버전」 archive (T-1612, hi-fi docs/productune/artifacts/v1.17/viewer-past-versions-archive.html) ---------- */
+.arc { margin: var(--space-40) 0 0; border-top: 1px solid var(--border-section); padding-top: var(--space-12); }
+.arc > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: var(--space-8); padding: var(--space-8) var(--space-8); border-radius: var(--radius-8); }
+.arc > summary::-webkit-details-marker, .arc-row > summary::-webkit-details-marker, .nav-past > summary::-webkit-details-marker { display: none; }
+.arc > summary:hover { background: var(--bg-state-hover); }
+.arc > summary:focus-visible, .arc-row > summary:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 1px; }
+.arc-chev { display: inline-block; width: 10px; flex: 0 0 10px; color: var(--text-tertiary); font-size: 10px; transition: transform 120ms; }
+.arc-chev::before { content: "\\25B8"; }
+details[open] > summary > .arc-chev { transform: rotate(90deg); }
+.arc-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+.arc-n { font-size: 11px; color: var(--text-tertiary); background: var(--bg-interaction-neutral); border-radius: var(--radius-100); padding: 0 7px; line-height: 18px; }
+.arc-prod { font-size: 11px; color: var(--text-tertiary); }
+.arc-hint { margin-left: auto; font-size: 11.5px; color: var(--text-quaternary); }
+.arc[open] .arc-hint { display: none; }
+.arc-list { margin: var(--space-4) 0 0; border: 1px solid var(--border-item); border-radius: var(--radius-8); background: var(--bg-surface-base); overflow: hidden; }
+.arc-row + .arc-row { border-top: 1px solid var(--border-item); }
+.arc-row > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: 10px 64px minmax(0, 1fr) auto 112px; align-items: baseline; gap: var(--space-10); padding: var(--space-8) var(--space-12); font-size: 13px; color: var(--text-secondary); }
+.arc-row > summary:hover { background: var(--bg-state-hover); }
+.arc-row[open] > summary { background: var(--bg-surface-on); color: var(--text-primary); }
+.arc-v { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+.arc-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arc-row[open] .arc-t { white-space: normal; }
+.arc-m { font-size: 11.5px; color: var(--text-tertiary); white-space: nowrap; }
+.arc-c { color: var(--text-secondary); margin-right: 2px; }
+.arc-tag { font-size: 10.5px; color: var(--text-tertiary); border: 1px solid var(--border-inline); border-radius: var(--radius-4); padding: 0 5px; }
+.arc-d { font-size: 11.5px; color: var(--text-tertiary); text-align: right; white-space: nowrap; }
+.arc-none { color: var(--text-quaternary); }
+.arc-body { padding: var(--space-16) var(--space-20) var(--space-20) calc(var(--space-12) + 10px + var(--space-10)); border-top: 1px solid var(--border-item); background: var(--bg-surface-base); }
+.arc-body:empty { display: none; }
+.arc-body .v-body > h2.pill:first-child { display: none; }
+.nav-past { margin: 2px 0 0; }
+.nav-past > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: var(--space-6); padding: var(--space-6) var(--space-8); border-radius: var(--radius-8); font-size: 12.5px; color: var(--text-tertiary); }
+.nav-past > summary:hover { background: var(--bg-state-hover); color: var(--text-secondary); }
+.nav-past > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.nav-past > summary .nav-item-count { margin-left: auto; font-family: var(--font-mono); font-size: 10px; color: var(--text-quaternary); }
+.nav-past > summary .arc-chev { font-size: 11px; color: var(--text-tertiary); }
+.nav-past > .nav-item { padding-left: calc(var(--space-8) + 10px + var(--space-6)); }
+@media (max-width: 700px) { .arc-row > summary { grid-template-columns: 10px 56px minmax(0, 1fr) auto; } .arc-d { grid-column: 3 / -1; text-align: left; } }
 ${DISCIPLINE_LOAD_CSS}
 /* phone width: the viewer has no phone layout today — minimum stacking so the three new parts fit (mock ① 폭 · 폰 390) */
 @media (max-width: 700px) {
@@ -3575,7 +3892,8 @@ ${DISCIPLINE_LOAD_CSS}
   .rail-tool { display: flex; align-items: center; flex: 0 0 auto; padding-left: var(--space-6); font-family: var(--font-mono); font-size: 10.5px; color: var(--text-tertiary); white-space: nowrap; }
   .sidebar { width: auto; flex: 0 0 auto; max-height: 360px; border-right: none; border-bottom: 1px solid var(--border-item); }
   .sidebar-foot { display: none; }
-  .frame-main-col { flex: 0 0 auto; min-height: 420px; overflow: visible; width: 100%; }
+  /* T-1282: overflow-x stays clipped (T-909) — overflow: visible let the closed detail panel parked at translateX(100%) add its 331px to .app-shell's scrollWidth (691 at 360), a sideways scroll under the page. */
+  .frame-main-col { flex: 0 0 auto; min-height: 420px; overflow-x: clip; overflow-y: visible; width: 100%; }
   .main-inner { min-width: 0; }
   .table-wrap { overflow-x: auto; }
   /* T-1391: the fixed 230 + 112 px term/category columns left the 정의 column ~48px at 390 — one glyph a line. Phone: narrower leading columns, a table floor so 정의 keeps >= 220px (the wrap scrolls sideways), Korean wraps by phrase. */
@@ -3691,6 +4009,34 @@ const interactionScript = () => `
   }
 
 ${PRD_READING_SCRIPT}
+
+  // T-1612: a 「지난 버전」 row fills on its first open — from its inline template, else by cloning the
+  // pane that already holds that version (data-arc-src = store|group key); cloned ids are dropped.
+  if (typeof document.addEventListener === 'function') document.addEventListener('toggle', function (ev) {
+    var row = ev.target;
+    if (!row || !row.matches || !row.matches('details.arc-row') || !row.open) return;
+    var body = row.querySelector(':scope > .arc-body');
+    if (!body || body.getAttribute('data-filled')) return;
+    var frag = null;
+    var tpl = body.querySelector(':scope > template');
+    if (tpl) frag = tpl.content.cloneNode(true);
+    else {
+      var src = String(row.getAttribute('data-arc-src') || '');
+      var cut = src.indexOf('|');
+      var sec = cut > 0 ? document.querySelector('.store-section[data-store="' + src.slice(0, cut) + '"]') : null;
+      var key = src.slice(cut + 1);
+      var from = null;
+      if (sec) sec.querySelectorAll('.view-pane').forEach(function (v) { if (v.getAttribute('data-group') === key) from = v; });
+      if (from) {
+        frag = document.createDocumentFragment();
+        Array.prototype.forEach.call(from.childNodes, function (n) { if (!(n.classList && n.classList.contains('arc'))) frag.appendChild(n.cloneNode(true)); });
+      }
+    }
+    if (!frag) return;
+    frag.querySelectorAll('[id]').forEach(function (n) { n.removeAttribute('id'); });
+    body.setAttribute('data-filled', '1');
+    body.replaceChildren(frag);
+  }, true);
   function closeDetailPanel(section) {
     if (!section) return;
     var panel = section.querySelector('.detail-panel');
@@ -3911,6 +4257,7 @@ ${PRD_READING_SCRIPT}
     section.querySelectorAll('[data-group-select]').forEach(function (b) {
       if (b.getAttribute('data-group-select') === group) groupBtn = b;
     });
+    if (groupBtn) { var pastFold = groupBtn.closest('details.nav-past'); if (pastFold) pastFold.open = true; }
     section.querySelectorAll('.nav-item-clickable').forEach(function (b) { b.classList.toggle('active', b === groupBtn); });
     section.querySelectorAll('.view-pane').forEach(function (v) { v.classList.toggle('active', v.dataset.group === group); });
     var label = section.querySelector('.js-group-label');
@@ -4437,6 +4784,7 @@ export function renderPage({
   const anchors = buildAnchors(data)
   pageDocsLayout = data.docsLayout ?? null
   pageIdentity = pageIdentityOf(data)
+  pageArchiveData = data
   pageDocTargets = buildDocPathTargets(data, anchors)
   pageDocFiles = buildDocFileSet(data)
   pageTicketIds = ticketIdsOf(pageDocTargets)

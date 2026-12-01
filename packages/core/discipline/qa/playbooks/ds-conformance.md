@@ -20,7 +20,7 @@ From the producer's `designer/style-library/anti-default.md` — Tailwind tells 
 ## Three independent axes
 - **AI-slop index** /10, higher = worse. Bands: 0–2 almost no tells + clear signature (or tidy restraint on utility UI) · 3–5 tells present but largely deliberate · 6–8 many + unmotivated · 9–10 the default itself. One-line band reason; a score contradicting its band is invalid.
 - **System & finish** /5 — token system vs magic numbers; same-meaning→same-token; hierarchy; spacing rhythm, type pairing, alignment.
-- **A11y & usability** /5 — contrast, focus ring, touch targets, affordance, empty/error states, multi-width legibility. This axis owns the scored legibility judgment: render across habit's width set and JUDGE the rendered text at each; every text-crush item there costs the score.
+- **A11y & usability** /5 — contrast, focus ring, touch targets, affordance, empty/error states, multi-width legibility. Contrast is computed, never judged: WCAG ratio per text/background pair — token pairs light · dark from the DS, other pairs pixel-sampled from the screenshot — ≥4.5:1 text · ≥3:1 large text and non-text UI; each finding names pair + ratio. This axis owns the scored legibility judgment: render across habit's width set and JUDGE the rendered text at each; every text-crush item there costs the score.
 
 ## Signature bar
 - Marketing / landing / entry → signature required; absence is a hit.

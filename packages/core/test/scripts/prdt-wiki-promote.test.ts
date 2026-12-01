@@ -8,6 +8,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 let sandbox: string, proj: string, other: string, home: string, env: NodeJS.ProcessEnv
@@ -30,7 +31,7 @@ const PAGE = '---\ntitle: APFS 대소문자 (APFS case)\ntype: fact\nstatus: liv
   '# APFS\n\nintro\n\n## 증상\n\nsymptom text\n\n### 세부\n\ndetail\n\n## 대응\n\nfix text\n'
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-promote-'))
+  sandbox = tmpDir('prdt-promote-')
   home = path.join(sandbox, 'home')
   fs.mkdirSync(path.join(home, '.prdt', 'wiki'), { recursive: true })
   env = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt') }

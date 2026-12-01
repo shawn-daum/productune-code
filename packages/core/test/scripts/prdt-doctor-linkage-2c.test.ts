@@ -32,6 +32,8 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, prdtDoctorSubset, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -71,7 +73,12 @@ function runPrdt(args: string[]): { out: string; code: number } {
   }
 }
 
-const doctor = () => runPrdt(['doctor']).out
+/** Whole `prdt doctor`: only where the run itself is the subject (a cold open that derives index.db). */
+const wholeDoctor = () => runPrdt(['doctor']).out
+
+/** The two checks this file reads (wiki lint over docs/**, shared-discipline machine-page citations), each by its
+ *  own function, printed the way doctor prints them (T-1636). */
+const doctor = () => doctorLines(prdtCall(projectRoot, ['wiki_lint(root)', 'discipline_machine_citation_warnings(droot)'], env)).join('\n')
 
 function poState(version: string): void {
   fs.writeFileSync(path.join(projectRoot, '.prdt', 'po-state.json'),
@@ -129,7 +136,7 @@ function edgeRows(dir: string): Array<{ src: string; rel: string; dst: string; r
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-linkage-2c-'))
+  sandbox = tmpDir('prdt-linkage-2c-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   disciplineDir = path.join(sandbox, 'discipline')
@@ -137,6 +144,7 @@ beforeEach(() => {
   const binDir = fakeUptimeBinDir(sandbox)
   env = {
     ...process.env,
+    PRDT_LANG: 'en', // T-1521: the `index rebuild` line below is pinned in English
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: disciplineDir,
@@ -181,7 +189,7 @@ describe('T-674 slice 2c — edges table, `prdt index rebuild`', () => {
 
   test('a cold derive and `prdt index rebuild` produce identical edges, all six rels present and resolved', () => {
     seedAllSixEdges()
-    const before = doctor() // cold open — derives index.db from nothing
+    const before = wholeDoctor() // cold open — derives index.db from nothing
     expect(before).toBeDefined()
     const rowsBefore = edgeRows(projectRoot)
     expect(rowsBefore.length).toBeGreaterThan(0)
@@ -209,7 +217,7 @@ describe('T-674 slice 2c — edges table, `prdt index rebuild`', () => {
     ticket('T-1', 'v1.10', {}, 'dropped')
     ticket('T-10', 'v1.10', { feature: 'not-a-vocab-key', deps: '[T-999]', prd_item: 'v1.10#no-such-item' })
     wikiPage('decision--a', { type: 'decision', status: 'live', ticket: 'T-1', version: 'v9.9' })
-    doctor()
+    wholeDoctor()
     const rowsBefore = edgeRows(projectRoot)
     const byRel = Object.fromEntries(rowsBefore.map((e) => [e.rel, e]))
     expect(byRel.feature.resolved).toBe(0)
@@ -340,13 +348,16 @@ describe('T-674 slice 2c — C2: [[machine:<page>]] resolution + discipline cita
   })
 
   test('C2 is Advisory (design linkage §2: "doctor warns") — a hit prints a ⚠ line but never moves the FAMILY_DE violation count', () => {
-    const before = doctor()
+    // the one check's own verdict output (⚠ lines, then the verdict tail counted over it): the claim is about THIS
+    // check's weight on `violations=`, so the whole roster adds nothing to it
+    const cite = [{ name: 'discipline machine-page citation', expr: 'discipline_machine_citation_warnings(droot)' }]
+    const before = prdtDoctorSubset(projectRoot, cite, env).join('\n')
     const beforeLine = before.split('\n').find((l) => l.includes('[verdict='))!
     const beforeViolations = Number(beforeLine.match(/violations=(\d+)/)![1])
 
     const habitPath = path.join(disciplineDir, 'developer', 'habit.md')
     fs.appendFileSync(habitPath, '\nSee machine:fact--qa-cua-vm for the VM stop command.\n')
-    const after = doctor()
+    const after = prdtDoctorSubset(projectRoot, cite, env).join('\n')
     expect(after).toContain(`discipline: ${habitPath} cites machine:fact--qa-cua-vm`)
     const afterLine = after.split('\n').find((l) => l.includes('[verdict='))!
     const afterViolations = Number(afterLine.match(/violations=(\d+)/)![1])

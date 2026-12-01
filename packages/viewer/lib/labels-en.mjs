@@ -29,6 +29,7 @@ const ENV = {
   copied: 'Path copied',
   sampleKeys: (n) => `sample · ${n} keys`,
   sampleNote: 'Sample files are not counted as set or unset.',
+  prodFile: 'Production file · not opened',
   homeNone: 'No env file in the code folder.',
   machineScope: 'Machine scope',
   machineNoKey: 'No keys',
@@ -64,26 +65,36 @@ const HOME = {
   },
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
-  laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  early: { head: 'Early deploy', pending: 'Not deployed', shipped: (at) => (at ? `Deployed ${at}` : 'Deployed'), measuring: (t) => `Measuring ${t} acceptance`, depsLabel: (done, total) => `Prerequisites ${done}/${total} done`, done: 'done', open: 'open' },
+  laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
+  laneNo: (n) => `레인${n}`,
+  laneEnd: 'Done ✓',
+  unassigned: (n) => `unassigned ${n}`, // T-1608: same words as the statusline `lane.unassigned`
+  unassignedHint: 'Put each in a lane record or the 자투리 record',
+  jatturi: '자투리', // the lane name prdt_lanes.LANE_BESTEFFORT_NAME gives it (data, not translated)
+  jatturiNote: 'Tickets that do not block the gate',
   scopeSub: (n) => `${n} PRD items this version`,
   waitDec: 'Waiting for my decision',
   waitDecEmpty: 'No decision is waiting.',
   waitReq: 'Waiting for user work',
   waitReqEmpty: 'Nothing to do right now.',
   dependency: 'dependency',
-  beforeBuild: 'Before Build',
-  notConnected: 'The main path is not connected yet. Gate tickets and the design → implement → QA → deploy deps appear when Build starts. Only the "critical path" shows for now.',
-  notConnectedBuilt: 'The main path is not connected yet. Gate tickets and the design → implement → QA → deploy deps do not exist yet. Only the "critical path" shows for now.',
+  // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: 'No open tickets.',
-  chipMain: 'Main path',
-  chipCritical: 'Critical path',
-  chipGate: 'Gate',
-  chipRider: 'Rider',
-  chipTurn: 'Waiting for the user',
-  legendMainCritical: 'Main path · critical path',
-  legendRider: 'Best-effort work off the main path',
-  legendDone: 'Finished tickets',
-  nodeOpen: (id) => `Open ${id} details`,
+  depSub: (lanes, bundles) => (lanes > 0 ? `${lanes} ${lanes === 1 ? 'lane' : 'lanes'} · ${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits` : `${bundles} ${bundles === 1 ? 'bundle' : 'bundles'} · order and waits`),
+  depLane: (n) => `레인${n}`,
+  depAria: 'Lane and bundle order, and waits',
+  depLegCp: 'Critical path',
+  depLegOrder: 'Bundle order inside one lane',
+  depLegWait: 'Waits on a ticket of another lane',
+  depOwner: (name) => `${name}'s`,
+  depWaitMid: (name) => `waits on ${name}'s`,
+  depWaitEnd: '.',
+  depMore: (n) => `+${n} more`,
+  depGate: 'Gate',
+  depCpLine: 'Critical path',
+  depOpen: (id) => `Open ${id} details`,
 }
 
 
@@ -256,7 +267,7 @@ const IDLE = {
   prdDetail: (lastClosed) => `${lastClosed ? `The finished ${lastClosed} is in the list on the left. ` : ''}An in-progress section appears once a new version starts.`,
   prdSideLabel: 'No section in progress',
   lastHead: (version) => `Finished version ${version} · progress at completion`,
-  lastLane: (name) => `Lane ${name}`,
+  lastLane: (name) => name, // T-1608: a lane name is data (기본 · 레인N · 자투리), not prefixed
   lastGatePass: 'Gate passed',
   lastGateOpen: 'Gate not passed',
   lastDetail: (backlog) => `${backlog > 0 ? `${backlog} backlog ticket${backlog === 1 ? ' is' : 's are'} waiting. ` : ''}Once a new version starts, this screen shows that version's progress.`,
@@ -277,6 +288,7 @@ const PRD_READING = {
   noQuestions: 'No open questions.',
   noTickets: 'No decision tickets are waiting.',
   reviewQuestions: (n) => `${n} to check at screen approval`,
+  answeredQuestions: (n) => `${n} answered`,
   cardsHeading: (n) => `${n} item${n === 1 ? '' : 's'}`,
   lineCount: (n) => `${n} line${n === 1 ? '' : 's'}`,
   metaSummary: 'About this document: created · status · file layout',
@@ -293,6 +305,7 @@ const PRD_READING = {
   questionsSection: /^Open Questions(\s|$)/,
   whatSection: /^What(\s|$)/,
   reviewGroup: /승인|컨펌|approv|confirm/i,
+  answeredGroup: /답이 난|답이난|결정된|answered|decided/i,
 }
 
 const FRAME = {
@@ -315,6 +328,7 @@ const IDENTITY = {
   cardLabel: 'Version progress summary',
   ticketBar: (done, total) => `Tickets done ${done}/${total}`,
   stage: { define: 'define', build: 'build', ship: 'ship', retro: 'retro', idle: 'idle' },
+  projectTitle: (project) => `${project} = .prdt/config.json slug`,
   idTitle: (project, version, stage) => `${project} = .prdt/config.json slug · ${version} = po-state.version · ${stage} = po-state.stage`,
   idIdleTitle: (project) => `${project} = .prdt/config.json slug · idle = po-state.stage is idle or there is no version`,
   cardTopTitle: (stageName, stage, done, total) => `${stageName} = the status line's name for po-state.stage(${stage}) · ${done}/${total} = done / all of this version's tickets that belong to the current stage (status line "stage: ${stageName} ${done}/${total}", stageOfTicketType rule)`,
@@ -353,8 +367,20 @@ const LINKS = {
   menuSuffix: ' menu',
 }
 
+const ARCHIVE = {
+  title: 'Past versions',
+  hint: 'version · summary · ship date',
+  noSection: 'no PRD section',
+  noSummary: 'no summary recorded',
+  noDate: 'no ship date recorded',
+  done: 'done',
+  unit: '',
+  fromReleases: 'RELEASES.md date',
+  fromTag: (v) => `date git tag ${v} was made`,
+}
+
 export default {
   STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
   GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
 }

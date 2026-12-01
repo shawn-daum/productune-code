@@ -39,6 +39,7 @@ import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const POST_DISPATCH_FIXED = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
@@ -48,7 +49,7 @@ const PRE_T647_POST_DISPATCH_FIXTURE = path.join(FIXTURES, 'pre-t647-post-dispat
 const PRE_T647_RETURN_CHECK_FIXTURE = path.join(FIXTURES, 'pre-t647-return-check.sh')
 
 function tmp(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  return tmpDir(prefix)
 }
 
 /** A project dir carrying the `.prdt/po-state.json` marker both hooks up-walk for. */

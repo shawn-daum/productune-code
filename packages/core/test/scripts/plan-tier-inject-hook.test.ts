@@ -19,6 +19,11 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PLAN_TIER_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-plan-tier-inject.sh')
@@ -29,7 +34,7 @@ function hasJq(): boolean {
 }
 
 function makePrdtHome(opts: { tier?: string } = {}): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t423-'))
+  const home = tmpDir('prdt-t423-')
   if (opts.tier !== undefined) {
     fs.writeFileSync(path.join(home, 'plan-tier'), opts.tier)
   }
@@ -37,7 +42,7 @@ function makePrdtHome(opts: { tier?: string } = {}): string {
 }
 
 function runHook(script: string, prdtHome: string, agentType: string): string {
-  const event = { hook_event_name: 'SessionStart', agent_type: agentType, cwd: os.tmpdir() }
+  const event = { hook_event_name: 'SessionStart', agent_type: agentType, cwd: SCRATCH_CWD }
   return execFileSync('bash', [script], {
     input: JSON.stringify(event),
     encoding: 'utf8',

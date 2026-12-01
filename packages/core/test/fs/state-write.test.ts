@@ -8,6 +8,7 @@ import os from 'os'
 import path from 'path'
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import { stateWriteFileSync, StateWriteRefused } from '../../src/fs/state-write'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let root: string
 let outside: string
@@ -20,8 +21,8 @@ const MODES: Array<{ name: string; opts: Parameters<typeof stateWriteFileSync>[3
 ]
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sw-root-')))
-  outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sw-out-')))
+  root = fs.realpathSync(tmpDir('sw-root-'))
+  outside = fs.realpathSync(tmpDir('sw-out-'))
 })
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true })

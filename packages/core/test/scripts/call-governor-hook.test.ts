@@ -40,6 +40,7 @@ import { spawnSync } from 'child_process'
 import { createRequire } from 'node:module'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-call-governor.sh')
@@ -47,7 +48,7 @@ const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-call-governor.sh')
 const SID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 
 function tmp(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  return tmpDir(prefix)
 }
 
 /** A project dir carrying the `.prdt/po-state.json` marker the hooks up-walk for. */
@@ -1047,5 +1048,82 @@ describe('counter tamper: rm, truncate, symlink (T-567)', () => {
     const out = JSON.parse(run(home, 'PreToolUse', w))
     expect(out.hookSpecificOutput.permissionDecision).toBeUndefined()
     expect(out.hookSpecificOutput.additionalContext).toContain('40 API turns')
+  })
+})
+
+// ── cwd JSON escapes are decoded (T-1353) ────────────────────────────────────
+
+describe('T-1353: cwd is read with JSON escapes decoded', () => {
+  /** A project whose root dir NAME carries `name`; the marker sits in that dir
+   *  itself, so a mis-decoded cwd cannot reach it by walking up. */
+  function weirdProject(name: string): string {
+    const base = tmp('prdt-t1353-')
+    const dir = path.join(base, name)
+    fs.mkdirSync(path.join(dir, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.prdt', 'po-state.json'), '{}')
+    return dir
+  }
+
+  /** The event with its cwd value replaced by RAW JSON text. */
+  function runRawCwd(home: string, rawCwd: string): string {
+    const json = eventJson('PostToolBatch', worker('/x', 'prdt-developer')).replace(
+      '"cwd":"/x"',
+      `"cwd":${rawCwd}`,
+    )
+    expect(json).toContain(`"cwd":${rawCwd}`)
+    const res = spawnSync('bash', [HOOK], {
+      input: json,
+      encoding: 'utf8',
+      env: { ...process.env, PRDT_HOME: home },
+      timeout: subprocessTimeout('hook'),
+    })
+    expect(res.status).toBe(0)
+    return res.stdout
+  }
+
+  const fired = (home: string) => fs.existsSync(path.join(runDir(home), '.fired-PostToolBatch'))
+
+  test('a plain path behaves as before', () => {
+    const home = tmp('prdt-t1353-home-')
+    runRawCwd(home, JSON.stringify(weirdProject('plain')))
+    expect(fired(home)).toBe(true)
+  })
+
+  test.each([
+    ['newline', 'a\nb'],
+    ['backslash', 'a\\b'],
+    ['quote', 'a"b'],
+    ['tab', 'a\tb'],
+  ])('%s in the cwd path is decoded', (_n, name) => {
+    const home = tmp('prdt-t1353-home-')
+    runRawCwd(home, JSON.stringify(weirdProject(name)))
+    expect(fired(home)).toBe(true)
+  })
+
+  test('\\uXXXX in the cwd path is decoded (BMP and surrogate pair)', () => {
+    for (const [name, esc] of [
+      ['café', 'caf\\u00e9'],
+      ['한글', '\\ud55c\\uae00'],
+      ['x\u{1F600}y', 'x\\ud83d\\ude00y'],
+    ]) {
+      const home = tmp('prdt-t1353-home-')
+      const dir = weirdProject(name)
+      const raw = JSON.stringify(dir).replace(name, esc)
+      expect(raw).toContain(esc)
+      runRawCwd(home, raw)
+      expect(fired(home)).toBe(true)
+    }
+  })
+
+  test('an escaped slash (\\/) in the cwd is decoded', () => {
+    const home = tmp('prdt-t1353-home-')
+    runRawCwd(home, JSON.stringify(weirdProject('plain')).replace(/\//g, '\\/'))
+    expect(fired(home)).toBe(true)
+  })
+
+  test('a malformed \\u escape fails open, silently', () => {
+    const home = tmp('prdt-t1353-home-')
+    expect(runRawCwd(home, '"/tmp/\\u12zz"')).toBe('')
+    expect(fired(home)).toBe(false)
   })
 })

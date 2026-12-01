@@ -23,6 +23,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -34,9 +35,10 @@ const PYTHON3 = which('python3')
 
 let projectDir: string
 
-function runPrdt(args: string[]): string {
+function runPrdt(args: string[], env?: Record<string, string>): string {
   return execFileSync('python3', [PRDT_CLI, ...args], {
     cwd: projectDir,
+    env: env ? { ...process.env, ...env } : undefined,
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('cli'),
@@ -47,9 +49,9 @@ function runInit(): any {
   return JSON.parse(runPrdt(['init', '--json', '--slug', 'proj', '--yes']))
 }
 
-function doctor(): string {
+function doctor(env?: Record<string, string>): string {
   try {
-    return runPrdt(['doctor'])
+    return runPrdt(['doctor'], env)
   } catch (e: any) {
     throw new Error(`prdt doctor failed: ${e.stderr || e.message}`)
   }
@@ -85,7 +87,7 @@ const GAP = /release-notes: tag\(s\) .* cut with no matching/
 const gapLine = (out: string) => out.split('\n').find((l) => GAP.test(l)) as string
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-releases-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-doctor-releases-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
 })
 
@@ -129,6 +131,16 @@ describe.skipIf(!PYTHON3)('prdt doctor — release-notes gap on a cut tag (T-465
     expect(line).not.toMatch(/v1\.4/)
     // `v1.5.1` contains `v1.5`; assert the covered tag is not listed on its own.
     expect(line.split(/\s+/)).not.toContain('v1.5')
+  })
+
+  test('T-1340: a git call that times out is reported as a named skip, never as "no gap"', () => {
+    runInit()
+    gitRepoWithCommit(path.join(projectDir, 'code'))('tag', 'v1.5.1') // would raise the gap if git answered
+    const out = doctor({ PRDT_DOCTOR_GIT_TIMEOUT_S: '0.001' })
+    const named = out.split('\n').filter((l) => /release-notes:/.test(l) && /did not answer within 0\.001 s/.test(l))
+    expect(named, out).toHaveLength(1)
+    expect(named[0]).toMatch(/git tag/)
+    expect(out).not.toMatch(GAP)
   })
 
   test('silent: a v-prefixed non-release tag is not a release cut', () => {

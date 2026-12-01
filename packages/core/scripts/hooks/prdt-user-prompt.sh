@@ -52,6 +52,14 @@ esac
 # resolver hook next to this file — the mirror dir, so both come from one install.
 PRDT_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 export PRDT_HOOK_DIR
+# T-1553: dir of prdt_safe_fs.py (installed mirror $PRDT_HOME/bin, or a source
+# checkout one level up from hooks/) — the moment stage-state write goes through
+# it; empty when absent, and the `stage` moment then stays silent.
+PRDT_SAFE_DIR=""
+for _d in "$PRDT_HOOK_DIR/../bin" "$PRDT_HOOK_DIR/.."; do
+  [ -f "$_d/prdt_safe_fs.py" ] && { PRDT_SAFE_DIR="$(cd -P -- "$_d" 2>/dev/null && pwd -P)"; break; }
+done
+export PRDT_SAFE_DIR
 printf '%s' "$EVENT_JSON" | python3 -I -c "$(sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d')"
 exit 0
 # The heredoc below is never executed (`exit 0` above): it only keeps the python
@@ -223,6 +231,10 @@ FORM_OUTLINE_MARKER_RE = re.compile(
 FORM_OUTLINE_HR_RE = re.compile(r"^-{3,}$")  # thematic break: "---", "- - -"
 FORM_OUTLINE_BOLD_RE = re.compile(r"^\*\*.+\*\*$")
 FORM_OUTLINE_LABEL_RE = re.compile(r"^\*\*[^*]+\*\*")
+# T-1087 (T-1070 QA): a bold sub-heading — the whole line one bold span whose text
+# does not end in a colon (`**요약**`, not `**결론:**`). It opens a section, so the
+# point right under it is that section's first point, not glued to another point.
+FORM_OUTLINE_HEADING_RE = re.compile(r"^\*\*[^*]*[^*:：\s]\*\*$")
 # T-1072: link-only line — a line made only of markdown links (viewer links).
 FORM_OUTLINE_LINK_ONLY_RE = re.compile(r"^(?:\[[^\]\n]+\]\([^)\s]+\)[ \t]*)+$")
 # Self-labelled item (T-768, form-outline.md line 10): a bare single Latin
@@ -312,7 +324,9 @@ def form_outline_blank_violations(text):
     """1-indexed line numbers of point blocks that start with no blank line
     above, directly under another point's block (T-869, T-1070). A block = a
     column-0 start line plus the indented lines right under it; the start line
-    is one of three kinds:
+    is one of three kinds (plus `heading`, a whole-line bold sub-heading with
+    no colon: flagged like a label when glued to a block above, but the block
+    right under it is never flagged — it opens a section, T-1087):
       label — opens with a bold span (`**label:**`): flagged whenever glued to
               the block above, sub-lines or not (T-1070);
       dash  — `- `: flagged only when glued to a `-` block above and at least
@@ -341,6 +355,8 @@ def form_outline_blank_violations(text):
         kind = None
         if re.match(r"^- \S", ln):
             kind = "dash"
+        elif FORM_OUTLINE_HEADING_RE.match(ln.rstrip()):
+            kind = "heading"
         elif FORM_OUTLINE_LABEL_RE.match(ln):
             kind = "label"
         elif ln[:1] not in (" ", "\t") and FORM_OUTLINE_SELF_LABEL_RE.match(ln):
@@ -356,9 +372,9 @@ def form_outline_blank_violations(text):
     out = []
     for b in blocks:
         prev = b[2]
-        if prev is None:
+        if prev is None or prev[3] == "heading":
             continue
-        if b[3] == "label":
+        if b[3] in ("label", "heading"):
             out.append(b[0] + 1)
         elif b[3] == "dash":
             if prev[3] == "dash" and (b[1] or prev[1]):
@@ -398,6 +414,74 @@ def reply_hot_line():
     return REPLY_HOT_LINE.replace("--lang <user_lang> ", "")
 
 
+# T-1672 (T-1684 B): a request that lists >= MANY_DECISIONS_MIN things to decide gets the
+# first-reply shape ONE line, only on that prompt (0 B otherwise). PO only; never an agent's
+# message; needs a decide/ask verb AND >= 4 listed candidates (commas · `·` · bullet or
+# numbered lines). Wording = designer artifacts/v1.17/t1672-many-decisions-line.md.
+MANY_DECISIONS_MIN = 4  # = prdt-question-check.sh BATCH_ASK_MIN
+MANY_DECISIONS_LINE = (
+    "[prdt many decisions] this request lists %d items to decide. Each reply on them: ask only "
+    "the one screen-changing decision; wording-only ones \u2192 one table (item \u00b7 recommended "
+    "wording); the rest go in the decision ticket, unasked."
+)
+MANY_DECISIONS_VERB_RE = re.compile(r"정해|정하|결정|골라|고르|물어|\b(?:decide|choose|pick|ask)", re.I)
+_MD_BULLET_RE = re.compile(r"^[ \t]*(?:[-*\u2022]|\d+[.)])[ \t]+\S", re.M)
+_MD_SENT_END_RE = re.compile(r"(?<=[.!?\u3002])(?:\s|\Z)")
+MANY_DECISIONS_ITEM_MAX = 40
+MANY_DECISIONS_BULLET_MAX = 70
+MANY_DECISIONS_ITEM_MIN = 3  # \"2\" · \"3..\" in \"묶음1,2,3..\" is not an item
+# a pasted document (markdown heading or table rule line) is not a request listing candidates
+MANY_DECISIONS_DOC_RE = re.compile(r"^(?:#{1,6}[ \t]|[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*\|)", re.M)
+# a resumed session's auto summary is the harness's text, not the user's request
+MANY_DECISIONS_SUMMARY_RE = re.compile(r"(?:<artifact-content-authored-by-others/>\s*)?(?:The summarized conversation|This session is being continued)")
+
+
+def _md_split_top(text):
+    """Split on commas · `·` · `、` outside brackets."""
+    out, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "([{\uff08\u300c":
+            depth += 1
+        elif ch in ")]}\uff09\u300d":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in ",\u00b7\u3001\uff0c":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return [x.strip() for x in out if x.strip()]
+
+
+def many_decisions_count(prompt):
+    """Listed candidates of the user's own text, 0 unless a decide/ask verb is present."""
+    if not isinstance(prompt, str):
+        return 0
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    if not rest or AGENT_PROMPT_RE.match(rest) or MANY_DECISIONS_SUMMARY_RE.match(rest):
+        return 0
+    # like user_own_text, but a quoted span / inline code inside an item stays one placeholder
+    # instead of a line break, so it does not cut the item list in two
+    text = rest[:CHAT_LANG_SCAN_CAP]
+    for i, rx in enumerate(_NOT_OWN_TEXT_RES):
+        text = rx.sub(" _ " if i >= len(_NOT_OWN_TEXT_RES) - 3 else "\n", text)
+    if not MANY_DECISIONS_VERB_RE.search(text) or MANY_DECISIONS_DOC_RE.search(text):
+        return 0
+    best = 0
+    bullets = [ln for ln in text.split("\n") if _MD_BULLET_RE.match(ln)]
+    if all(len(b.strip()) <= MANY_DECISIONS_BULLET_MAX for b in bullets):  # long bullets = a pasted document
+        best = len(bullets)
+    for line in text.split("\n"):
+        for sent in _MD_SENT_END_RE.split(line):
+            m = re.search(r"[:\uff1a]", sent)
+            seg = sent[m.end():] if m else sent
+            items = _md_split_top(seg)
+            if len(items) >= MANY_DECISIONS_MIN and all(
+                    MANY_DECISIONS_ITEM_MIN <= len(i) <= MANY_DECISIONS_ITEM_MAX for i in items):
+                best = max(best, len(items))
+    return best if best >= MANY_DECISIONS_MIN else 0
+
+
 # T-1116: the final-reply language check (Stop, PO only). Wording settled under
 # the discipline-wording module (T-1245). %s = the stored language code.
 LANG_CHECK_NOTICE = (
@@ -411,22 +495,30 @@ LANG_MIDTURN_NOTICE = (
     "[prdt lang check] your text before this tool call is not in lang=%s. Write this "
     "turn's remaining user-chat text in that language; code, paths, ids, quoted text unchanged."
 )
-# T-1317 (decision A): a language the user asks for in chat outranks the stored
-# `user.lang` for the rest of that session. UserPromptSubmit records the latest request
-# in `$PRDT_HOME/run/session-lang/<session_id>`; the Stop and PostToolUse checks read it.
+# T-1317 · T-1644 · T-1656 (decision A, split by wording): a language the user asks for in
+# chat outranks the stored `user.lang`. A one-off ask ("영어로 설명해줘", "answer in English")
+# holds for the reply to THAT message only: `$PRDT_HOME/run/session-lang/<sid>.reply`, removed
+# by the user's next message. A lasting ask (앞으로 · 계속 · 지금부터 right before "X로", or
+# "from now on" · "going forward" … leading or closing the ask — CHAT_LANG_*_LASTING_*_RE)
+# sets the session language:
+# `…/session-lang/<sid>`, kept until a later lasting ask replaces it. The stored `user.lang`
+# is never written. The Stop and PostToolUse checks read `.reply` first, then `<sid>`.
+# Only the user's own words count: a prompt that is an agent's message (a worker hand-back,
+# a cross-session relay, a task-notification — AGENT_PROMPT_RE) neither sets nor clears
+# either entry, whatever it quotes.
 # Only a request addressed to the assistant about the CHAT counts (T-1307 QA): an
 # imperative verb at a clause start or after please / can you / let's / from now on …,
 # then `in X` ("switch to X", bare "speak X"); "X로(만) 답해/대답해/말해/대화하자 …";
 # "X로 해줘" only as a whole clause. A task on text ("translate your answer to
 # English", "write a reply in English", "이 문장 영어로 바꿔줘", "영어로 답장 써줘"), a how-to
 # ("영어로 말하는 법", "how do I talk to Korean users") or a negated ask ("Don't reply in
-# English") does not. Unsure → no switch: a missed switch costs one rewrite, a wrong one
-# flags the user's own language for the whole session.
+# English") does not. Unsure → no switch (and unsure → one-off, never lasting): a missed
+# switch costs one rewrite, a wrong one flags the user's own language.
 CHAT_LANG_CODE = {"english": "en", "korean": "ko", "영어": "en", "한국어": "ko", "한글": "ko"}
 _CHAT_LANG_LEAD = (r"(?:\A|[.!?;,\n]|\b(?:please|pls|kindly|just|now|and|then|from\s+now\s+on|"
                    r"let['’]?s|let\s+us|(?:can|could|would|will)\s+you|you\s+(?:should|must)))\s*")
 CHAT_LANG_KO_RE = re.compile(r"(영어|한국어|한글)\s*로\s*(?:만\s*)?"
-                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화)\s*(?:해|하자|합시다)"
+                             r"(?:답|대답|답변|응답|말|얘기|이야기|대화|설명)\s*(?:해|하자|합시다)"
                              r"(?!\s*(?:주지|서|야|도|봐도|본|보는))")
 CHAT_LANG_RES = (
     re.compile(_CHAT_LANG_LEAD +
@@ -438,12 +530,66 @@ CHAT_LANG_RES = (
     re.compile(r"(?:\A|[.!?;,\n]|\b(?:please|pls|just|now|from\s+now\s+on))\s*"
                r"speak\s+(?:only\s+)?(english|korean)\b", re.I),
     CHAT_LANG_KO_RE,
-    # "X로 해줘" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an object
-    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속)\s*)*"
-               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?해\s*(?:줘|주세요|줄래|요)?\s*[.!~]*\s*(?=\Z|\n)"),
+    # "X로 (해줘)" only as the whole clause (adverbs allowed): "커밋 메시지는 영어로 해줘" has an
+    # object. Verb-less "앞으로 영어로(만)" · "앞으로는 한국어로" · bare "영어로" count (T-1656's wording).
+    re.compile(r"(?:\A|(?<=[.!?;,\n]))\s*(?:(?:앞으로|이제부터|이제|지금부터|다시|그냥|계속|항상)\s*[은는]?\s*)*"
+               r"(영어|한국어|한글)\s*로\s*(?:만\s*)?(?:해\s*(?:줘|주세요|줄래|요)?|요)?\s*[.!~]*\s*(?=\Z|\n)"),
 )
 # An object right before "X로" makes it a task on that text ("이거 영어로 말해줘").
 CHAT_LANG_KO_OBJECT_RE = re.compile(r"(?:이거|이걸|이것|그거|그걸|저거|문장|단어|표현|메일|글)\S*\s*\Z")
+# A lasting-ask marker counts only where it governs the language phrase itself (T-1648 qa2):
+# Korean — directly before "X로", optionally with 은/는/도/부터 ("앞으로 영어로", "앞으로는
+# 한국어로", "지금부터 영어로 답해줘"); English — leading the ask ("from now on, answer in
+# English") or closing it ("reply in English from now on."). A marker on another clause
+# ("계속 진행해, 영어로 설명해줘", "always run the tests, answer in English") leaves the ask
+# one-off: unsure → one-off, since a wrong lasting switch flags every later reply.
+_KO_LASTING_MARK = (r"(?:앞으로|이제부터|지금부터|계속|항상|쭉|끝까지|(?:이번|이)\s*세션\s*(?:내내|동안)?|"
+                    r"세션\s*내내|대화\s*내내)\s*(?:[은는도]|부터)?\s*")
+CHAT_LANG_KO_LASTING_BEFORE_RE = re.compile(
+    r"(?<![가-힣])" + _KO_LASTING_MARK + r"(?:(?:" + _KO_LASTING_MARK + r"|(?:다시|그냥|좀|꼭|이제)\s*))*\Z")
+_EN_LASTING_MARK = (r"(?:from\s+now\s+on|from\s+here\s+on|going\s+forward|henceforth|always|every\s+time|"
+                    r"for\s+the\s+rest\s+of\s+(?:this|the)\s+(?:session|conversation|chat)|"
+                    r"for\s+(?:this|the)\s+(?:whole\s+|entire\s+)?(?:session|conversation|chat)|"
+                    r"until\s+I\s+say\s+otherwise)")
+CHAT_LANG_EN_LASTING_BEFORE_RE = re.compile(
+    r"(?:\A|[.!?;,:\n]|\b(?:please|ok(?:ay)?|so|and|now))\s*" + _EN_LASTING_MARK +
+    r"\s*,?\s*(?:(?:please|pls|kindly|just)\s+)?\Z", re.I)
+CHAT_LANG_EN_LASTING_LEAD_RE = re.compile(r"[\s,]*from\s+now\s+on\b", re.I)
+CHAT_LANG_EN_LASTING_AFTER_RE = re.compile(
+    r"\A\s*,?\s*" + _EN_LASTING_MARK + r"\s*,?\s*(?:please\s*)?(?:[.!?;\n]|\Z)", re.I)
+# The prompt is an agent's message, not the user typing: a worker's hand-back
+# (`<agent-message from=…>`, `[Subagent hand-back]`), the cross-session relay line,
+# another session's `<cross-session-message …>`, or a background task's notification.
+_AGENT_FRAME = (r"Another Claude session sent a message:|<agent-message\b|\[Subagent hand-back\]|"
+                r"<cross-session-message\b|<task-notification\b")
+AGENT_PROMPT_RE = re.compile(r"\A(?:" + _AGENT_FRAME + ")")
+# What leads a prompt without being the user's words: a BOM, whitespace, system-reminder blocks.
+_PROMPT_LEAD_RE = re.compile(r"\A(?:[\s﻿]+|<system-reminder>.*?(?:</system-reminder>|\Z))*", re.S)
+# T-1648: text that is not the user's own sentence, removed before any ask is looked for —
+# the shared root of T-1307 · T-1648's repeat fails (raw prompt text ≠ the user's ask).
+# Order matters: frames (which may hold fences or quotes) first, then fences, quotes.
+_NOT_OWN_TEXT_RES = (
+    # a pasted agent frame wherever it starts, through its closing tag (none → to the end);
+    # an untagged frame header (relay line, hand-back marker) runs to the end of the prompt
+    re.compile(r"<(system-reminder|agent-message|cross-session-message|task-notification)\b.*?(?:</\1>|\Z)", re.S),
+    re.compile(r"(?:Another Claude session sent a message:|\[Subagent hand-back\]).*", re.S),
+    re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)", re.S | re.M),   # fenced code block
+    re.compile(r"^[ \t]*>.*$", re.M),                                   # blockquote line
+    re.compile(r"`[^`\n]*`"),                                           # inline code
+    re.compile(r"\"[^\"]*\"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’"),       # quoted span
+    re.compile(r"(?<![\w'])'[^'\n]*\s[^'\n]*'(?![\w'])"),               # '…' wrapping a sentence
+)
+
+
+def user_own_text(prompt):
+    """The prompt with quoted, fenced, blockquoted and pasted text removed (T-1648). Each
+    removed span leaves a line break, so it never joins the text around it into one clause."""
+    text = prompt
+    for rx in _NOT_OWN_TEXT_RES:
+        text = rx.sub("\n", text)
+    return text
+CHAT_LANG_SCAN_CAP = 8000
+_WS_RUN_RE = re.compile(r"\s{2,}")
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 SESSION_LANG_KEEP_S = 30 * 86400
 
@@ -456,26 +602,70 @@ def _session_lang_path():
     return os.path.join(home, "run", "session-lang", sid)
 
 
-def chat_lang_request(prompt):
-    """The language code the LAST chat-language ask in `prompt` names, else None."""
+def chat_lang_ask(prompt):
+    """(code, lasting) for the LAST chat-language ask in the user's own text of `prompt`
+    (user_own_text), else None. `lasting` = a lasting marker governs that ask's language
+    phrase (CHAT_LANG_*_LASTING_*_RE)."""
     if not isinstance(prompt, str):
         return None
+    # own text first, on the whole prompt; the cap applies to what is left (T-1648 qa2), so a
+    # long quote never pushes the ask out and a cut never splits a quoted span
+    # (whitespace runs fold to one char first: the removed spans leave line breaks, and a long
+    # run of them makes the `\s*` after each boundary in CHAT_LANG_RES quadratic)
+    text = _WS_RUN_RE.sub(lambda w: "\n" if "\n" in w.group(0) else " ", user_own_text(prompt))
+    text = text[-CHAT_LANG_SCAN_CAP:]
     best = None
     for rx in CHAT_LANG_RES:
-        for m in rx.finditer(prompt[:8000]):
-            if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(prompt[max(0, m.start() - 12):m.start()]):
+        for m in rx.finditer(text):
+            if rx is CHAT_LANG_KO_RE and CHAT_LANG_KO_OBJECT_RE.search(text[max(0, m.start() - 12):m.start()]):
                 continue
-            if best is None or best[0] < m.end():
-                best = (m.end(), CHAT_LANG_CODE[m.group(1).lower()])
-    return best[1] if best else None
+            if best is None or best.end() < m.end():
+                best = m
+    if not best:
+        return None
+    m = best
+    code = CHAT_LANG_CODE[m.group(1).lower()]
+    if m.group(1) in ("영어", "한국어", "한글"):  # a Korean-worded ask
+        lasting = bool(CHAT_LANG_KO_LASTING_BEFORE_RE.search(text[:m.start(1)]))
+    else:
+        lasting = bool(CHAT_LANG_EN_LASTING_LEAD_RE.match(m.group(0))
+                       or CHAT_LANG_EN_LASTING_BEFORE_RE.search(text[:m.start()])
+                       or CHAT_LANG_EN_LASTING_AFTER_RE.search(text[m.end():]))
+    return code, lasting
+
+
+def chat_lang_request(prompt):
+    """The language code the LAST chat-language ask in `prompt` names, else None."""
+    a = chat_lang_ask(prompt)
+    return a[0] if a else None
+
+
+def _session_lang_drop(p):
+    try:  # the entry itself (a symlink is removed, never followed); a directory stays
+        if not stat.S_ISDIR(os.lstat(p).st_mode):
+            os.unlink(p)
+    except OSError:
+        pass
 
 
 def note_chat_lang():
-    """UserPromptSubmit: record this session's chat-language ask (writes only on a match)."""
-    lang = chat_lang_request(ev.get("prompt"))
+    """UserPromptSubmit: the user's own message → drop the previous one-off ask, then record
+    this message's ask: one-off → `<sid>.reply`, lasting → `<sid>` (T-1656 A). An agent's
+    message (AGENT_PROMPT_RE, also behind a BOM or system-reminder block) touches nothing."""
+    prompt = ev.get("prompt")
     p = _session_lang_path()
-    if not (lang and p):
+    if not p or not isinstance(prompt, str):
         return
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    if not rest or AGENT_PROMPT_RE.match(rest):
+        return
+    once = p + ".reply"
+    _session_lang_drop(once)
+    ask = chat_lang_ask(prompt)
+    if not ask:
+        return
+    lang, lasting = ask
+    target = p if lasting else once
     d = os.path.dirname(p)
     os.makedirs(d, exist_ok=True)
     now = time.time()
@@ -486,19 +676,25 @@ def note_chat_lang():
                 os.remove(q)
         except OSError:
             pass
-    tmp = "%s.tmp%d" % (p, os.getpid())
-    with open(tmp, "w") as f:
+    tmp = "%s.tmp%d" % (target, os.getpid())
+    try:  # T-1693: an entry pre-placed at the temp name (a symlink) is removed, never followed
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
         f.write(lang + "\n")
-    os.replace(tmp, p)
+    os.replace(tmp, target)
 
 
 def session_lang():
-    """T-1317: this session's chat-language ask, else the stored `user.lang`, else None."""
+    """T-1317 · T-1644 · T-1656: the latest user message's one-off ask, else the session's
+    lasting ask, else the stored `user.lang`, else None."""
     p = _session_lang_path()
-    if p:
+    for q in ((p + ".reply", p) if p else ()):
         try:  # a regular file only: a symlink, FIFO or directory there is never read
-            if stat.S_ISREG(os.lstat(p).st_mode):
-                fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if stat.S_ISREG(os.lstat(q).st_mode):
+                fd = os.open(q, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as f:
                     v = "".join(f.read(16).decode("utf-8", "replace").split())
                 if USER_LANG_RE.match(v):
@@ -816,9 +1012,590 @@ def post_tool_main():
             ctx += "\n" + LANG_MIDTURN_NOTICE % lang
     except Exception:
         pass
+    mctx = moment_ctx("PostToolUse")
+    if mctx:
+        ctx += "\n" + mctx
+    sa = stage_act_line()
+    if sa:
+        ctx += "\n" + sa
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
+
+
+# ── T-1618: the stage-act line ───────────────────────────────────────────────
+# After a PO tool call that starts work of another stage or version than po-state
+# records for that product, ONE line names both — never a block. Acts: a new
+# `## v<N>.<m>` PRD heading (define of it), a ticket opened in a version folder
+# (Write, or the path `prdt tickets new` printed), retro material (`wiki/retro--v…`
+# or the PRD close into `prd/versions/v….md`). Patch versions (x.y.z) on either
+# side are exempt. Said once per session per (record, act): run/stage-act/<sid>.
+# Any failure → "" (the rest of the output stands).
+SA_TAG = "[prdt stage-act]"
+SA_PRD_HEAD = re.compile(r"^##[ \t]+(v[0-9]{1,4}\.[0-9]{1,4})(?![0-9.])", re.M)
+SA_TICKET_NEW = re.compile(r"\bprdt\s+tickets\s+new\b")
+SA_TICKET_OUT = re.compile(r"(?:file://)?([^\s()\[\]]*docs/(?:[^/\s()]+/)?tickets/v[0-9.]+/T-[A-Z0-9-]+\.md)")
+
+
+def _sa_ver(v):
+    """(N, m) of a non-patch version id, None for a patch or a non-version."""
+    if not (isinstance(v, str) and re.match(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z", v)):
+        return None
+    parts = [int(x) for x in v[1:].split(".")]
+    if len(parts) == 3 and parts[2] != 0:
+        return None
+    return tuple((parts + [0])[:2])
+
+
+def _sa_acts(root):
+    """[(product|None, kind, version)] this tool call starts; kind ∈ define · ticket · retro."""
+    tool = ev.get("tool_name")
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    paths = []
+    if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str):
+        paths.append(("write", ti["file_path"]))
+    elif tool == "Bash" and isinstance(ti.get("command"), str) and SA_TICKET_NEW.search(ti["command"]) \
+            and "--dry-run" not in ti["command"]:
+        for m in SA_TICKET_OUT.finditer(_moment_tool_text(ev)):
+            from urllib.parse import unquote
+            paths.append(("new", unquote(m.group(1))))
+    acts = []
+    for how, p in paths:
+        ap = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
+        rel = os.path.relpath(ap, root)
+        if rel.startswith(".."):
+            continue
+        parts = rel.split(os.sep)
+        if len(parts) < 3 or parts[0] != "docs":
+            continue
+        prod, rest = (None, parts[1:]) if parts[1] in ("prd", "tickets", "wiki") else (parts[1], parts[2:])
+        if prod is not None and prod.startswith("_"):
+            continue
+        if rest[:2] == ["prd", "PRD.md"] and how == "write":
+            if tool == "Write":
+                new, old = ti.get("content") or "", ""
+            elif tool == "Edit":
+                new, old = ti.get("new_string") or "", ti.get("old_string") or ""
+            else:
+                eds = ti.get("edits") if isinstance(ti.get("edits"), list) else []
+                new = "\n".join(e.get("new_string") or "" for e in eds if isinstance(e, dict))
+                old = "\n".join(e.get("old_string") or "" for e in eds if isinstance(e, dict))
+            had = set(SA_PRD_HEAD.findall(old if isinstance(old, str) else ""))
+            for v in SA_PRD_HEAD.findall(new if isinstance(new, str) else ""):
+                if v not in had:
+                    acts.append((prod, "define", v))
+        elif len(rest) == 3 and rest[0] == "prd" and rest[1] == "versions" and rest[2].endswith(".md"):
+            acts.append((prod, "retro", rest[2][:-3]))
+        elif len(rest) == 2 and rest[0] == "wiki" and rest[1].startswith("retro--") and rest[1].endswith(".md"):
+            acts.append((prod, "retro", rest[1][7:-3]))
+        elif len(rest) == 3 and rest[0] == "tickets" and rest[2].endswith(".md") \
+                and (tool == "Write" or how == "new"):
+            acts.append((prod, "ticket", rest[1]))
+    return acts
+
+
+def _sa_mismatch(stage, rec, kind, ver):
+    """The line's tail for (record, act), or None when they fit."""
+    r, a = _sa_ver(rec), _sa_ver(ver)
+    if r is None or a is None or stage not in MOMENT_STAGES:
+        return None
+    if kind in ("define", "ticket"):
+        if a <= r or stage not in ("define", "build", "ship"):
+            return None
+        hint = {"build": " %s ship · 회고 먼저." % rec, "ship": " %s 회고 먼저." % rec}.get(stage, "")
+        return "이 일은 %s define 일.%s" % (ver, hint)
+    if a < r or (a == r and stage in ("retro", "idle")):
+        return None
+    return "이 일은 %s retro 일." % ver
+
+
+def stage_act_line():
+    try:
+        root = os.path.dirname(os.path.dirname(state_path))
+        acts = _sa_acts(root)
+        if not acts:
+            return ""
+        with open(state_path) as f:
+            st_ = json.load(f)
+        if not isinstance(st_, dict):
+            return ""
+        prods = project_products(root)   # first = the config slug's product, at po-state's top level
+        pk = "products" if "products" in st_ or "lines" not in st_ else "lines"
+        ps = st_.get(pk) if isinstance(st_.get(pk), dict) else {}
+        for prod, kind, ver in acts:
+            if prods and prod not in prods:
+                continue
+            src = ps.get(prod) if prods and prod != prods[0] else st_
+            if not isinstance(src, dict):
+                continue
+            stage, rec = src.get("stage"), src.get("version")
+            tail = _sa_mismatch(stage, rec, kind, ver)
+            if not tail:
+                continue
+            label = ("%s %s" % (prod, rec)) if len(prods) > 1 else rec
+            line = "%s 기록은 %s %s. %s" % (SA_TAG, label, stage, tail)
+            sid = ev.get("session_id")
+            if isinstance(sid, str) and MOMENT_SID_RE.match(sid) and _sa_seen(sid, line):
+                return ""
+            return line
+    except Exception:
+        return ""
+    return ""
+
+
+def _sa_seen(sid, line):
+    """True when this session already carried `line`; records it otherwise (best effort)."""
+    key = hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
+    p = os.path.join(_moment_home(), "run", "stage-act", sid)
+    try:
+        with open(p, encoding="utf-8") as f:
+            seen = f.read().split()
+    except OSError:
+        seen = []
+    if key in seen:
+        return True
+    try:
+        sfs = _moment_safe_fs()
+        if sfs is not None:
+            dfd = sfs.open_dir(_moment_home(), ("run", "stage-act"), create=True)
+            try:
+                sfs.write_atomic(dfd, sid, ("\n".join((seen + [key])[-64:]) + "\n").encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
+        pass
+    return False
+
+
+# ── T-1553 (T-1207 M3): the situation moments ─────────────────────────────────
+# `discipline/moments/<moment>.md` (the T-1552 registry) names this hook for
+# reply · stage · dispatch · rule-text · return. When the moment arrives and its
+# file is installed, the file's body rides this hook's additionalContext, once per
+# session (the per-session mark `prdt moment mark` writes; a compaction empties
+# it, so the next arrival renders again) — `stage` alone re-arrives whenever the
+# stage key changes. The mark is written FIRST and a refusal (exit != 0: no such
+# moment file, bad session id, no run dir) keeps the moment silent.
+# Round 2 (QA round 1): the once-per-session moments CLAIM their mark
+# (`prdt moment mark --claim`, dev's moment_mark claim=True, O_EXCL): of N hook
+# runs racing on one first arrival exactly one gets exit 0 and renders; the
+# others get MOMENT_LOST_EXIT (a distinct code, not an error) and stay silent.
+# Every mark call and the return-queue lock wait share ONE deadline per hook run
+# (MOMENT_BUDGET_S); past it the remaining moments are skipped and the hook's
+# other output stands. The CLI runs with PRDT_META_BACKUP=0 (contracts §Git: a
+# per-turn hook never triggers the meta backup tick).
+# Fail closed (the M2 rule): ANY failure in this code returns "" — the prompt and
+# its existing [prdt …] lines are never touched by a moment. With no moment file
+# installed the function returns "" before reading anything else, so the hook's
+# output is byte-identical to the one before this ticket.
+MOMENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
+MOMENT_SID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+# the PostToolUse path exits before the module-level STAGES · VERSION_RE · TICKET_RE
+# below exist, so the moment code carries its own copies (same shapes)
+MOMENT_STAGES = ("define", "build", "ship", "retro", "idle")
+MOMENT_VERSION_RE = re.compile(r"\Av[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z")
+MOMENT_TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
+MOMENT_READ_MAX = 65536
+MOMENT_BUDGET_S = 4.0        # all moment marks + queue lock wait in one hook run, together
+MOMENT_LOST_EXIT = 3         # `prdt moment mark --claim`: the mark already existed (lost claim)
+MOMENT_LOCK_WAIT_S = 1.0     # return-queue lock: bounded LOCK_NB retry, then skip
+MOMENT_LOCK_STEP_S = 0.05
+MOMENT_RESP_MAX = 20000
+# a cross-session relay wraps the hand-back: "Another Claude session sent a
+# message:\n<agent-message from=…>" (1 061 of 1 084 relayed prompts measured on
+# this machine, 2026-11-17, are hand-backs in that shape). The prefix is dropped
+# before the shape check; a `<cross-session-message …>` after it is another
+# SESSION talking, not a worker's return, and is deliberately not a `return`.
+MOMENT_RELAY_PREFIX = re.compile(r"\AAnother Claude session sent a message:[ \t]*\r?\n?")
+MOMENT_QUEUE_FILE = "return-queue"   # T-1554's writer, prdt-return-check.sh
+MOMENT_STAGE_FILE = "stage-state"   # in the session's mark dir; emptied with the marks
+MOMENT_REPLY_CMD = re.compile(r"\bprdt\s+wordlist\s+check\b")
+MOMENT_DISPATCH_CMD = re.compile(
+    r"\bprdt\s+(?:tickets\s+(?:new|fmt|options)|track\s+open|schedule|wiki\s+refs|dispatch\s+caps)\b")
+MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
+MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
+MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
+
+
+def _moment_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def _moment_disc():
+    d = os.environ.get("PRDT_DISCIPLINE")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.join(_moment_home(), "discipline")
+
+
+def _moment_file(name):
+    """Body of `moments/<name>.md` for PO, the sections session start already
+    carries for po dropped ('' when that leaves nothing), or None: absent,
+    unreadable, no frontmatter, `moment:` not naming the file, persona not po."""
+    if not MOMENT_NAME_RE.match(name):
+        return None
+    path = os.path.join(_moment_disc(), "moments", name + ".md")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        text = f.read(MOMENT_READ_MAX).decode("utf-8", "replace")
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 3)
+    if end < 0:
+        return None
+    fm = {}
+    for ln in text[4:end].split("\n"):
+        m = re.match(r"\A([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)\Z", ln)
+        if m:
+            fm[m.group(1)] = m.group(2).strip()
+    if fm.get("moment") != name:
+        return None
+    if "po" not in re.findall(r"[a-z]+", fm.get("persona", "")):
+        return None
+    hot = set()   # `hot_for: {shared: [po, …]}` — headings whose section po's session start carries
+    for k, ps in re.findall(r"([A-Za-z0-9_-]+)\s*:\s*\[([^\]]*)\]", fm.get("hot_for", "")):
+        if "po" in re.findall(r"[a-z]+", ps):
+            hot.add(k.lower())
+    out, skip = [], False
+    for ln in text[end + 5:].split("\n"):
+        if ln.startswith("## "):
+            skip = ln[3:].strip().lower() in hot
+        if not skip:
+            out.append(ln)
+    # T-1413: a valid file whose every section po already carries is '' (its
+    # frame still carries the menu rows), never None
+    return "\n".join(out).strip()
+
+
+# T-1413: the menus the po session start leaves out (prdt-session-start.sh,
+# PRDT_PARTS_PY) ride these frames: stage → the po menu, dispatch → the three
+# worker menus. Rows only (lines opening with `|`), same form as the dispatch gate.
+MOMENT_MENUS = {"stage": ("po",), "dispatch": ("designer", "developer", "qa")}
+
+
+def _moment_menu_rows(name):
+    blocks = []
+    for p in MOMENT_MENUS.get(name, ()):
+        try:
+            with open(os.path.join(_moment_disc(), p, "playbooks", "_index.md"), "rb") as f:
+                rows = [ln.rstrip() for ln in f.read(MOMENT_READ_MAX).decode("utf-8", "replace").split("\n")
+                        if ln.startswith("|")]
+        except OSError:
+            continue
+        if rows:
+            blocks.append("prdt-%s playbook menu:\n%s" % (p, "\n".join(rows)))
+    return "\n\n".join(blocks)
+
+
+def _moment_dir(sid):
+    return os.path.join(_moment_home(), "run", "moments", sid)
+
+
+def _moment_cli():
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    for c in (os.path.join(hd, "..", "bin", "prdt"), os.path.join(hd, "..", "prdt"),
+              os.path.join(_moment_home(), "bin", "prdt")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _moment_left(deadline):
+    return deadline - time.monotonic()
+
+
+def _moment_mark(name, sid, deadline, claim=True):
+    """'claimed' (this run recorded the first arrival — render), 'lost' (the mark
+    already existed: a parallel run claimed it), 'error' (refused, no CLI, timed
+    out) or 'budget' (the run's moment deadline is spent — nothing called)."""
+    cli = _moment_cli()
+    if not cli:
+        return "error"
+    left = _moment_left(deadline)
+    if left <= 0.05:
+        return "budget"
+    env = dict(os.environ, PRDT_META_BACKUP="0")
+    argv = [sys.executable, cli, "moment", "mark", name, "--session", sid] + (["--claim"] if claim else [])
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=left, env=env)
+    except subprocess.TimeoutExpired:
+        return "budget"
+    if r.returncode == 0:
+        return "claimed"
+    return "lost" if r.returncode == MOMENT_LOST_EXIT else "error"
+
+
+def _moment_return_queued(sid, deadline):
+    """True when the session's return-queue holds at least one row. Read under a
+    SHARED lock taken with a bounded non-blocking retry (MOMENT_LOCK_WAIT_S, and
+    never past the run's deadline); a lock held past that, an absent queue, a
+    link anywhere on the path or any read failure → False (skip, never wait)."""
+    import fcntl
+    d = _moment_dir(sid)
+    if os.path.islink(d) or not os.path.isdir(d):
+        return False
+    try:
+        fd = os.open(os.path.join(d, MOMENT_QUEUE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        stop = min(time.monotonic() + MOMENT_LOCK_WAIT_S, deadline)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if stop - time.monotonic() < MOMENT_LOCK_STEP_S:
+                    return False
+                time.sleep(MOMENT_LOCK_STEP_S)
+        data = os.read(fd, 1 << 20).decode("utf-8", "replace")
+    finally:
+        os.close(fd)   # closing drops the lock
+    for line in data.splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("agent_id"), str):
+            return True
+    return False
+
+
+def _moment_stage_read(sid):
+    try:
+        fd = os.open(os.path.join(_moment_dir(sid), MOMENT_STAGE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, 128).decode("utf-8", "replace").strip()
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+
+
+def _moment_safe_fs():
+    """prdt_safe_fs (link-refusing walk + atomic write), or None when not installed."""
+    sd = os.environ.get("PRDT_SAFE_DIR")
+    if not sd:
+        return None
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    import prdt_safe_fs
+    return prdt_safe_fs
+
+
+def _moment_stage_write(sid, key):
+    sfs = _moment_safe_fs()
+    dfd = sfs.open_dir(_moment_home(), ("run", "moments", sid), create=False)
+    try:
+        sfs.write_atomic(dfd, MOMENT_STAGE_FILE, (key + "\n").encode("utf-8"), 0o600)
+    finally:
+        os.close(dfd)
+
+
+def _moment_open_count(root):
+    """Open tickets across every tickets home; None when any read fails."""
+    n = 0
+    try:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = [os.path.join(tickets_root, v) for v in sorted(os.listdir(tickets_root))
+                         if MOMENT_VERSION_RE.match(v) and os.path.isdir(os.path.join(tickets_root, v))]
+            except FileNotFoundError:
+                continue
+            for vd in vdirs:
+                for fn in os.listdir(vd):
+                    if not (fn.endswith(".md") and MOMENT_TICKET_RE.match(fn[:-3])):
+                        continue
+                    with open(os.path.join(vd, fn), errors="replace") as f:
+                        head = f.read(600)
+                    ms = re.search(r"^status:\s*(\S+)", head, re.M)
+                    if ms and ms.group(1) == "open":
+                        n += 1
+    except Exception:
+        return None
+    return n
+
+
+def _moment_stage_key():
+    """Stage key the `stage` moment compares against the session's last one:
+    the po-state stage, `|no-open` appended while no ticket is open."""
+    with open(state_path) as f:
+        st_ = json.load(f)
+    stg = st_.get("stage") if isinstance(st_, dict) else None
+    if stg not in MOMENT_STAGES:
+        return None
+    n = _moment_open_count(os.path.dirname(os.path.dirname(state_path)))
+    return stg + ("|no-open" if n == 0 else "")
+
+
+def _moment_tool_text(ev_):
+    """The tool's response as one bounded string."""
+    r = ev_.get("tool_response")
+    if not isinstance(r, str):
+        r = json.dumps(r, ensure_ascii=False) if r is not None else ""
+    return r[:MOMENT_RESP_MAX]
+
+
+def _moment_ticket_text(ev_, cmd, path):
+    """Text of the ticket a dispatch-moment tool call touched, '' when none found."""
+    root = os.path.dirname(os.path.dirname(state_path))
+    if path:
+        try:
+            with open(path, errors="replace") as f:
+                return f.read(MOMENT_READ_MAX)
+        except OSError:
+            ti = ev_.get("tool_input")
+            c = ti.get("content") or ti.get("new_string") if isinstance(ti, dict) else None
+            return c if isinstance(c, str) else ""
+    ids = []
+    for t in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\b", (cmd or "") + "\n" + _moment_tool_text(ev_)):
+        if t not in ids and MOMENT_TICKET_RE.match(t):
+            ids.append(t)
+    for tid in ids[:5]:
+        for _prod, tickets_root in tickets_homes(root):
+            try:
+                vdirs = sorted(v for v in os.listdir(tickets_root) if MOMENT_VERSION_RE.match(v))
+            except OSError:
+                continue
+            for v in vdirs:
+                p = os.path.join(tickets_root, v, tid + ".md")
+                if os.path.isfile(p):
+                    with open(p, errors="replace") as f:
+                        return f.read(MOMENT_READ_MAX)
+    return ""
+
+
+def _moment_is_handback(prompt):
+    """A worker's return as a prompt: `<agent-message from=…`, bare or behind the
+    cross-session relay line (MOMENT_RELAY_PREFIX)."""
+    if not isinstance(prompt, str):
+        return False
+    return MOMENT_RELAY_PREFIX.sub("", prompt, count=1).startswith("<agent-message from=")
+
+
+def _moment_candidates(evname):
+    """Moments this event may carry, in order. `return?` = the return moment,
+    due only when the session's return-queue holds a row (read later, under the
+    run's deadline, and only while `return` is not yet marked)."""
+    out = []
+    if evname == "UserPromptSubmit":
+        out.append("stage")
+        out.append("return" if _moment_is_handback(ev.get("prompt")) else "return?")
+        return out
+    tool = ev.get("tool_name")
+    if tool == "Agent":
+        out.append("return?")   # a foreground return reaches the PO only as this tool's result
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    cmd = ti.get("command") if tool == "Bash" and isinstance(ti.get("command"), str) else ""
+    path = ti.get("file_path") if tool in MOMENT_WRITE_TOOLS and isinstance(ti.get("file_path"), str) else ""
+    if cmd and MOMENT_REPLY_CMD.search(cmd):
+        out.append("reply")
+    if (path and path.endswith("/.prdt/po-state.json")) or (cmd and "po-state" in cmd):
+        out.append("stage")
+    if (cmd and MOMENT_DISPATCH_CMD.search(cmd)) or (path and MOMENT_TICKET_PATH.search(path)):
+        out.append("dispatch")
+        out.append("rule-text")
+    return out
+
+
+# T-1559 (T-1207 M9): override lines `- @<moment>: …` ride the moment frame, machine
+# block then project block, each rendered by its own hook (`--moment <m>`), which owns
+# the header and the `| ` gutter — nothing of the file reaches this context but their
+# output. A layer whose po file holds no line marked for this moment costs no
+# subprocess and adds 0 B; a hook that fails or overruns adds nothing.
+MOMENT_OV_MARK = r"^[ \t]*[-*][ \t]+@%s:(?:[ \t]|$)"
+MOMENT_OV_TIMEOUT_S = 5.0
+
+
+def _moment_overrides(name):
+    hd = os.environ.get("PRDT_HOOK_DIR") or ""
+    proj = os.path.dirname(os.path.dirname(state_path)) if state_path else ""
+    blocks = []
+    for script, f in (("prdt-overrides-inject.sh", os.path.join(_moment_home(), "overrides", "po.md")),
+                      ("prdt-project-overrides-inject.sh",
+                       os.path.join(proj, ".prdt", "overrides", "po.md") if proj else "")):
+        try:
+            if not f or not os.path.isfile(f):
+                continue
+            with open(f, "rb") as fh:
+                text = fh.read(MOMENT_READ_MAX * 4).decode("utf-8", "replace")
+            if not re.search(MOMENT_OV_MARK % re.escape(name), text, re.M):
+                continue
+            hook = os.path.join(hd, script)
+            if not os.path.isfile(hook):
+                continue
+            argv = ["bash", hook, "--moment", name, "--persona", "po"]
+            if script.startswith("prdt-project"):
+                argv += ["--cwd", proj]
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=MOMENT_OV_TIMEOUT_S)
+            if r.returncode == 0 and r.stdout.strip():
+                blocks.append(r.stdout.rstrip("\n"))
+        except Exception:
+            continue
+    return "\n".join(blocks)
+
+
+def moment_ctx(evname):
+    """The moment frames this event carries, joined, '' for none or on any failure."""
+    try:
+        mdir = os.path.join(_moment_disc(), "moments")
+        if not os.path.isdir(mdir) or not any(n.endswith(".md") and not n.startswith(".")
+                                              for n in os.listdir(mdir)):
+            return ""
+        sid = ev.get("session_id")
+        if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
+            return ""
+        if evname == "UserPromptSubmit" and ev.get("agent_type") not in (None, "", "prdt-po"):
+            return ""
+        deadline = time.monotonic() + MOMENT_BUDGET_S
+        out = []
+        ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+        cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
+        path = ti.get("file_path") if isinstance(ti.get("file_path"), str) else ""
+        for name in _moment_candidates(evname):
+            if _moment_left(deadline) <= 0.05:
+                break   # budget spent: the remaining moments are skipped
+            try:
+                key = None
+                queued = name.endswith("?")
+                name = name.rstrip("?")
+                if name == "stage":
+                    key = _moment_stage_key()
+                    if key is None or _moment_stage_read(sid) == key or _moment_safe_fs() is None:
+                        continue
+                elif os.path.lexists(os.path.join(_moment_dir(sid), name)):
+                    continue
+                if queued and not _moment_return_queued(sid, deadline):
+                    continue
+                if name == "rule-text":
+                    tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
+                    if not (re.search(r"^feature:\s*discipline\s*$", tt[:1500], re.M)
+                            or MOMENT_RULE_BODY.search(tt)):
+                        continue
+                body = _moment_file(name)
+                if body is None:
+                    continue
+                menu = _moment_menu_rows(name)
+                body = "\n\n".join(x for x in (body, menu) if x)
+                if not body:
+                    continue
+                # stage re-arrives on every key change, so its mark only records
+                # that it fired (exit 0 either way); the others claim it once
+                if _moment_mark(name, sid, deadline, claim=(name != "stage")) != "claimed":
+                    continue
+                if key is not None:
+                    _moment_stage_write(sid, key)
+                out.append("[prdt moment %s]\n%s" % (name, body))
+                ov = _moment_overrides(name)
+                if ov:
+                    out.append(ov)
+            except Exception:
+                continue
+        return "\n".join(out)
+    except Exception:
+        return ""
 
 
 # project root: walk the WHOLE ancestor chain from the event cwd and take the
@@ -1191,8 +1968,10 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = open `assignee: user` tickets that
-# are not decisions; every version directory, `backlog` and any non-version-shaped
+# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
+# the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
+# every version directory, `backlog` and any non-version-shaped
 # directory skipped. Ids match TICKET_RE (an off-shape file name is dropped, the
 # same shape check the po-state tokens get), sorted NUMERICALLY, at most 5 then
 # `+N`. Empty → `none`; a failed walk → `?` (so "nothing waiting" and "could not
@@ -1213,7 +1992,7 @@ def waiting_lists(root):
         _pl = _load_lanes()
     except Exception:
         _pl = None
-    dec, req = set(), set()
+    dec, cand, tid_status = set(), {}, {}
     dpaths = []
     for _prod, tickets_root in tickets_homes(root):   # T-1104: docs/tickets or every product's
         try:
@@ -1228,27 +2007,34 @@ def waiting_lists(root):
                 continue
             try:
                 with open(os.path.join(dpath, fn), errors="replace") as f:
-                    head = f.read(600)
+                    head = f.read(2000)
             except OSError:
                 continue
             ms = re.search(r"^status:\s*(\S+)", head, re.M)
+            tid_status.setdefault(tid, ms.group(1) if ms else "")
             if not ms or ms.group(1) != "open":
                 continue
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
                 dec.add(tid)
-            elif ma and ma.group(1) == "user":
-                req.add(tid)
-            elif _pl is not None and re.search(r"^type:\s*(design|impl|qa)\s*$", head, re.M):
-                # T-1491: a work ticket whose `## options` waits on the user — the statusline's
-                # rule (`prdt_lanes`); the module missing or throwing never costs the list.
-                try:
-                    if _pl.work_ticket_waits_on_options(re.search(r"^type:\s*(\S+)", head, re.M).group(1), os.path.join(dpath, fn)):
-                        req.add(tid)
-                except Exception:
-                    pass
+            elif _pl is not None and tid not in cand:
+                mw = re.search(r"^type:\s*(\S+)", head, re.M)
+                cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
+                             _pl.ticket_head_deps(head), os.path.join(dpath, fn))
     key = lambda t: (t.rpartition("-")[0], int(t.rpartition("-")[2]))   # T-1298: T-NNN, then T-<PREFIX>-<n>
+    if _pl is None:
+        return sorted(dec, key=key), None
+
+    def options_wait(ttype, p):
+        def wait():   # T-1491: a work ticket whose `## options` waits on the user; throwing → not counted
+            try:
+                return _pl.work_ticket_waits_on_options(ttype, p)
+            except Exception:
+                return False
+        return wait
+    req = [t for t, (ty, a, deps, p) in cand.items()
+           if _pl.waits_on_user_now(ty, a, deps, lambda d: tid_status.get(d) == "open", options_wait(ty, p))]
     return sorted(dec, key=key), sorted(req, key=key)
 
 
@@ -1290,7 +2076,129 @@ def rider_stages():
 
 
 _rider = rider_stages()
-lines = [f"[prdt state] stage={stage} · version={version} · current_task={task}"
+
+
+# ── T-1586: one cell per ADDED product ──────────────────────────────────────────
+# The top-level fields above are the first product only; a second product the PO is not
+# looking at used to be absent from this line (diagnosis multi-product-po-diagnosis §3.1,
+# A1+A2). One cell per config-declared added product: `<name>=<stage> <version>`, plus
+# `(다음 N · 대기 N)` in build, `(결정 N · 진행 N)` in define (counts from the schedule
+# rows — the same rows the lane check reads; 다음 = ready rows whose owner is a worker,
+# 대기 = rows waiting on the user, 결정 = open decision rows, 진행 = in-flight rows). A
+# single-product project (no `products` in config) adds 0 B. Counts are recomputed only
+# when `schedule_inputs_key` changes, the last result kept under $PRDT_HOME/run/state-line/
+# (lane-check's cache pattern, T-1427).
+_RESERVED_PRODUCT_NAMES = ("prd", "tickets", "artifacts", "wiki", "features", "archive", "po", "designer", "developer", "qa")
+
+
+def _product_names(root):
+    try:
+        with open(os.path.join(root, ".prdt", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    raw = cfg.get("products", cfg.get("lines"))
+    slug = cfg.get("slug")  # raw compare, as prdt_lanes.project_lines does
+    out = []
+    for e in (raw if isinstance(raw, list) else []):
+        n = e.get("name") if isinstance(e, dict) else None
+        if isinstance(n, str) and _PROD_NAME_RE.match(n) and n not in out and n != slug \
+                and n not in _RESERVED_PRODUCT_NAMES:
+            out.append(n)
+    return out
+
+
+def _count_pair(v):
+    """Cached count entry: None → None; two ints in 0..99999 → tuple; anything else → False (malformed)."""
+    if v is None:
+        return None
+    if isinstance(v, list) and len(v) == 2 and all(type(x) is int and 0 <= x <= 99999 for x in v):
+        return (v[0], v[1])
+    return False
+
+
+def _product_counts(root, names, st):
+    """{name: (a, b) | None} — build: (next, wait); define: (decisions, running); other stage None."""
+    pl = _load_lanes()
+    if pl is None:
+        return {}
+    key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    cache = os.path.join(home, "run", "state-line", hashlib.sha256(root.encode("utf-8", "replace")).hexdigest()[:16] + ".json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            c = json.load(f)
+        if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("counts"), dict):
+            got = {n: _count_pair(c["counts"][n]) for n in names if n in c["counts"]}
+            if all(v is not False for v in got.values()):
+                return got  # any malformed entry → treat as a cache miss and recompute
+    except (OSError, ValueError, TypeError):
+        pass
+    tickets = pl._schedule_tickets(root)
+    counts = {}
+    for n in names:
+        stg = pl.line_state(st, n)[0]
+        if stg not in ("build", "define"):
+            counts[n] = None
+            continue
+        try:
+            rows = pl.compute_schedule(root, tickets=tickets, line=n).get("rows") or []
+        except Exception:
+            counts[n] = None
+            continue
+        if stg == "build":
+            counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
+                         sum(1 for r in rows if r["state"] == "waiting-user"))
+        else:
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+                         sum(1 for r in rows if r["state"] == "in-flight"))
+    try:
+        sfs = _moment_safe_fs()
+        if sfs is not None:  # no safe helper installed → no cache, counts recompute next turn
+            dfd = sfs.open_dir(home, ("run", "state-line"), create=True)
+            try:
+                sfs.write_atomic(dfd, os.path.basename(cache), json.dumps({"key": key, "counts": counts}).encode("utf-8"), 0o600)
+            finally:
+                os.close(dfd)
+    except Exception:
+        pass
+    return counts
+
+
+def product_cells(root, st):
+    names = _product_names(root)
+    if not names:
+        return []
+    try:
+        counts = _product_counts(root, names, st)
+    except Exception:
+        counts = {}
+    pk = "products" if "products" in st or "lines" not in st else "lines"
+    ps = st.get(pk) if isinstance(st.get(pk), dict) else {}
+    cells = []
+    for n in names:
+        e = ps.get(n) if isinstance(ps.get(n), dict) else {}
+        stg = coerce(f"{n}.stage", e.get("stage"), lambda v: v in STAGES)
+        ver = coerce(f"{n}.version", e.get("version"), lambda v: VERSION_RE.match(v) is not None)
+        cell = f"{n}={stg} {ver}"
+        c = counts.get(n)
+        if c and stg == "build":
+            cell += f" (다음 {c[0]} · 대기 {c[1]})"
+        elif c and stg == "define":
+            cell += f" (결정 {c[0]} · 진행 {c[1]})"
+        cells.append(cell)
+    return cells
+
+
+try:
+    _cells = product_cells(os.path.dirname(os.path.dirname(state_path)), st)
+except Exception:
+    _cells = []
+lines = [f"[prdt state] stage={stage} · version={version}"
+         + "".join(f" · {c}" for c in _cells)
+         + f" · current_task={task}"
          f" · dec={fmt_waiting(_dec)} · req={fmt_waiting(_req)}"
          + (f" · rider.stages={_rider}" if _rider else "")]
 
@@ -1356,6 +2264,13 @@ if hook_dir and os.path.isfile(resolver):
 # T-1072: the reply hot line on every prompt, whatever the register binding or the
 # resolver's outcome — a turn with no tool call (~18%, T-1024) still gets it.
 lines.append(reply_hot_line())
+if ev.get("agent_type") in (None, "", "prdt-po"):
+    try:
+        _md_n = many_decisions_count(ev.get("prompt"))
+    except Exception:
+        _md_n = 0
+    if _md_n:
+        lines.append(MANY_DECISIONS_LINE % _md_n)
 
 # Next to the state line, because it is a statement ABOUT that line's absence on
 # the previous turn. Silent in the normal case: `guard_begin` returns None and
@@ -1495,6 +2410,10 @@ if os.path.exists(flags_path):
             "(per-prompt cap, or a queue entry whose shape did not match — `.prdt/` is "
             "project-local, so an off-shape entry is dropped rather than rendered)."
         )
+
+_moment_text = moment_ctx("UserPromptSubmit")
+if _moment_text:
+    lines.append(_moment_text)
 
 print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",

@@ -88,7 +88,9 @@ import path from 'path'
  * `process.on('exit')` is kept as the fast path for the normal case; the sweep
  * is what bounds the failure case.
  */
-const SANDBOX_ROOT = path.join(os.tmpdir(), 'productune-vitest-home')
+// T-1632: under the run's harness dir when packages/core armed one
+// (scripts/vitest-run-tmpdir.cjs) — harness-owned, not a test's leftover.
+const SANDBOX_ROOT = path.join(process.env.PRDT_VITEST_HARNESS_TMPDIR ?? os.tmpdir(), 'productune-vitest-home')
 const LEGACY_PREFIX = 'productune-vitest-home-' // flat $TMPDIR layout, pre-T-442 F-C
 const MAX_AGE_MS = 6 * 60 * 60 * 1000
 

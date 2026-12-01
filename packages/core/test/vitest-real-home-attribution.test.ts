@@ -18,6 +18,7 @@ import os from 'os'
 import path from 'path'
 import { spawn, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from './helpers/tmp-dir'
 
 const TESTS_DIR = path.resolve(__dirname, '../../gui/tests')
 const TRIPWIRE = path.join(TESTS_DIR, 'real-home-tripwire.cjs')
@@ -139,7 +140,7 @@ async function fixtureRun(inside: Writer[], during: () => void = () => {}) {
 }
 
 beforeEach(() => {
-  const tmp = (p: string) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)))
+  const tmp = (p: string) => fs.realpathSync(tmpDir(p))
   decoy = tmp('prdt-attrib-decoy-')
   sandbox = tmp('prdt-attrib-sandbox-')
   project = tmp('prdt-attrib-project-')
@@ -230,6 +231,24 @@ describe('real-home tripwire: reported external writes are a notice, everything 
     expect(v.ok).toBe(false)
     for (const n of ['direct.txt', 'shell.txt', 'worker.txt', 'relative.txt', 'envvar.txt', 'symlink.txt', 'python.txt'])
       expect(v.report).toContain(p(n))
+  })
+
+  test('T-1582: a test appending to the real ~/.gitconfig fails the run', async () => {
+    fs.writeFileSync(path.join(decoy, '.gitconfig'), '[user]\n\tname = decoy\n')
+    const v = await fixtureRun([
+      {
+        cmd: 'git',
+        args: ['config', '--file', path.join(decoy, '.gitconfig'), '--add', 'url./tmp/x.insteadOf', 'https://meta-backup.invalid/1-1-x'],
+      },
+    ])
+    expect(v.ok).toBe(false)
+    expect(v.report).toContain(path.join(decoy, '.gitconfig'))
+  })
+
+  test('T-1582: a run that leaves ~/.gitconfig alone passes', async () => {
+    fs.writeFileSync(path.join(decoy, '.gitconfig'), '[user]\n\tname = decoy\n')
+    const v = await fixtureRun([])
+    expect(v.ok).toBe(true)
   })
 
   test('a test child naming the home root in argv does not turn a reported external write into a failure', async () => {

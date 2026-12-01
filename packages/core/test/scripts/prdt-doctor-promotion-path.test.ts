@@ -29,6 +29,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -130,7 +131,7 @@ function git(args: string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}): { c
 
 /** Sandbox HOME + bare remote + a split project whose code root is a real clone. */
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-promote-'))
+  sandbox = tmpDir('prdt-promote-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   fs.writeFileSync(path.join(home, '.gitconfig'),
@@ -322,7 +323,8 @@ describe('discipline text — repo policy and the product default stay separate'
       "whether that merge lands locally or through a pull request is the REPOSITORY's policy")
     expect(gitAnnex).toContain('`prdt doctor` reads off the repo')
     // the hot bullet keeps the pointer that makes the annex reachable at promotion time
-    expect(contracts).toContain('promotion path · version boundary · patch rolls · remote default branch · isolation triggers: `contracts/git.md`')
+    // (T-1413: §Git rewrite starts the pointer a sentence, so the capital P)
+    expect(contracts).toContain('Promotion path · version boundary · patch rolls · remote default branch · isolation triggers: `contracts/git.md`')
     // the superseded claim is gone from the binding text
     expect(binding).not.toContain('a plain merge')
   })

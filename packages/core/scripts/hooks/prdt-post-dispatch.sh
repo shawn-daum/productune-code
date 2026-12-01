@@ -553,9 +553,12 @@ def ticket_by_slug(slug):
     return hit[2] if hit else None
 
 
+CTX_TICKET_RE = re.compile(r"\AT-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]{1,5}\Z")
+
+
 def ticket_from_ctx(ctx_obj):
-    """(dispatch_id, ticket_id) — `[ctx]` has no `ticket_id` (contracts
-    §Dispatch). T-773: the ticket whose md slug equals `[ctx].slug` first;
+    """(dispatch_id, ticket_id) — T-1599: `[ctx].ticket` first. T-773: the
+    ticket whose md slug equals `[ctx].slug` next;
     else the documented heuristic — a `T-NNN` token in dispatch_id, then goal,
     then slug; the digits are always re-assembled as `T-<digits>`, the shape
     the read side's TICKET_RE requires."""
@@ -563,6 +566,12 @@ def ticket_from_ctx(ctx_obj):
         return None, None
     did = ctx_obj.get("dispatch_id")
     dispatch_id = did if isinstance(did, str) and did.strip() else None
+    # T-1599: `[ctx].ticket` names the ticket — the dispatch gate denied an id
+    # with no ticket file before spawn, so it wins over the slug and every
+    # token heuristic (same order as `schedule_ticket_for_ctx` in prdt_cmd/schedule.py).
+    tk = ctx_obj.get("ticket")
+    if isinstance(tk, str) and (CTX_TICKET_RE.match(tk) or tk == "none"):
+        return dispatch_id, tk   # "none" = the PO's explicit ticketless ritual, kept visible
     try:
         by_slug = ticket_by_slug(ctx_obj.get("slug"))
     except Exception:
@@ -936,7 +945,12 @@ def marker_prune():
             t = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
         except Exception:
             continue  # unreadable/unparseable: not this hook's to judge — left alone
-        if t < cutoff:
+        # T-1659: a STOPPED marker (kept only for a resume) whose project root is gone
+        # has nothing left to resume into — a scratch project deleted right after its
+        # worker returned left such markers for the full retention window.
+        root_gone = (isinstance(data.get("stopped_at"), str) and isinstance(data.get("project_root"), str)
+                     and data["project_root"] != "" and not os.path.isdir(data["project_root"]))
+        if t < cutoff or root_gone:
             try:
                 os.unlink(fp)
             except Exception:

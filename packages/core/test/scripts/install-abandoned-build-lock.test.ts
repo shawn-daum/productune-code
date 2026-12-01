@@ -45,6 +45,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -61,7 +62,7 @@ function hasNpm(): boolean {
 let payloadTemplate: string | undefined
 function payloadSrc(): string {
   if (payloadTemplate === undefined) {
-    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-lock-payload-')))
+    const dir = fs.realpathSync(tmpDir('core-install-lock-payload-'))
     for (const entry of ['discipline', 'agents', 'scripts', 'doctrine.md']) {
       execFileSync('cp', ['-R', path.join(CORE_ROOT, entry), path.join(dir, entry)])
     }
@@ -82,7 +83,7 @@ function payloadSrc(): string {
 let sandboxRoots: string[] = []
 interface Sandbox { sb: string; root: string; home: string; prdtHome: string; claudeDir: string }
 function makeSandbox(): Sandbox {
-  const sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-lock-')))
+  const sb = fs.realpathSync(tmpDir('core-install-lock-'))
   sandboxRoots.push(sb)
   const root = path.join(sb, 'root')
   fs.cpSync(payloadSrc(), root, { recursive: true })
@@ -119,7 +120,7 @@ afterAll(() => {
 let fakeNpmDir: string | undefined
 function fakeNpmPathPrefix(): string {
   if (fakeNpmDir === undefined) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-lock-fakenpm-'))
+    const dir = tmpDir('core-install-lock-fakenpm-')
     const script = [
       '#!/usr/bin/env bash',
       'set -u',
@@ -152,7 +153,7 @@ function withFakeNpm(): string {
 let noSleepDir: string | undefined
 function withFakeNpmNoSleep(): string {
   if (noSleepDir === undefined) {
-    noSleepDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-lock-nosleep-'))
+    noSleepDir = tmpDir('core-install-lock-nosleep-')
     fs.writeFileSync(path.join(noSleepDir, 'sleep'), '#!/bin/sh\nexit 0\n')
     fs.chmodSync(path.join(noSleepDir, 'sleep'), 0o755)
   }

@@ -2,7 +2,7 @@
 | playbook | when | floor |
 |---|---|---|
 | build-entry | Build entry | opus/medium |
-| curate-wiki | stage boundary · inbox visibly piled up · doctor flags inbox backlog | opus/medium |
+| curate-wiki | stage boundary · inbox visibly piled up · doctor flags inbox backlog · mid-flight: the user names a rule + its scope · the same pattern a second time | opus/medium |
 | define-entry | Define entry — net-new version section, always · re-entry moving a version's recorded Why, target user or in/out line | opus/medium |
 | dispatch-failure | a dispatch fails at the execution layer · a quota kill · a `fable` floor or `escalate_to` · `[prdt plan-tier: unset]` | opus/medium |
 | patch-cycle | stage `idle`: a fix or split-off scope arrives · emergency `main` hotfix · stage `build`: a regression `main` carries | opus/medium |

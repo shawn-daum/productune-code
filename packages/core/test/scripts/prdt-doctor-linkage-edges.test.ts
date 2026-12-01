@@ -25,6 +25,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -89,7 +90,7 @@ function entry(bucket: string, p: string): any {
 
 describe('T-674 slice 2a — doctor edge value checks + artifacts set', () => {
   beforeEach(() => {
-    sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-edges-'))
+    sandbox = tmpDir('prdt-edges-')
     const home = path.join(sandbox, 'home')
     fs.mkdirSync(home, { recursive: true })
     env = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'),

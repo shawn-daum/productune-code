@@ -11,6 +11,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CLI = path.resolve(__dirname, '..', '..', '..', 'viewer', 'cli.mjs')
 const HAS_GENERATOR = fs.existsSync(path.resolve(__dirname, '..', '..', '..', 'viewer', 'node_modules', 'marked'))
@@ -21,7 +22,7 @@ afterEach(() => {
 })
 
 function fixture(prd: boolean, mdLink = false): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1220-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1220-'))
   dirs.push(root)
   const w = (rel: string, body: string) => {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })

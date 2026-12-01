@@ -11,18 +11,19 @@
  */
 
 import path from 'path'
-import { prdtSource } from '../helpers/copy-prdt'
+import { copyPrdtParts } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const T = 120_000
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 
 function put(root: string, rel: string, body: string) {
@@ -91,7 +92,8 @@ describe('po-state version → ticket path (reviewer repro)', () => {
 
   test('home line `../../../escaped-home`: tickets new errors, nothing written anywhere', () => {
     const { scratch, root, home } = project({ version: '../../../escaped-home' })
-    const r = cli(root, home, ['tickets', 'new', '--type', 'impl', '--slug', 'probe'])
+    // T-1587: a two-product project names the product (C1), so the home line is named here.
+    const r = cli(root, home, ['tickets', 'new', '--product', 'home', '--type', 'impl', '--slug', 'probe'])
     expect(r.code).not.toBe(0)
     expect(r.err).toContain('`version` \'../../../escaped-home\' is not a version id')
     // docs/tickets/../../../escaped-home resolves to scratch/escaped-home
@@ -101,10 +103,10 @@ describe('po-state version → ticket path (reviewer repro)', () => {
 
   test('a well-formed id still lands: v1.0.1 home, arc/v2 line, empty → backlog', () => {
     const { root, home } = project({ version: 'v1.0.1', lines: { arc: { stage: 'build', version: 'v2' } } })
-    expect(cli(root, home, ['tickets', 'new', '--type', 'impl', '--slug', 'a']).code).toBe(0)
+    expect(cli(root, home, ['tickets', 'new', '--product', 'home', '--type', 'impl', '--slug', 'a']).code).toBe(0)
     expect(cli(root, home, ['tickets', 'new', '--line', 'arc', '--type', 'impl', '--slug', 'b']).code).toBe(0)
-    expect(fs.existsSync(path.join(root, 'docs/tickets/v1.0.1/T-001.md'))).toBe(true)
-    // T-1298: home without --product keeps T-NNN; the named added product arc numbers on its own (RC).
+    // T-1587: a two-product project names the product (C1); each named product numbers on its own (T-1298).
+    expect(fs.existsSync(path.join(root, 'docs/tickets/v1.0.1/T-HM-001.md'))).toBe(true)
     expect(fs.existsSync(path.join(root, 'docs/tickets/arc/v2/T-RC-001.md'))).toBe(true)
     const p = py(`root = Path(sys.argv[2]); print(json.dumps([m.current_version_id(root), m.current_version_id(root, "arc")]))`,
       [root])
@@ -188,8 +190,12 @@ describe('installed_prdt_version reads a checkout root only from packages/core/s
     const src = fs.readFileSync(PRDT_CLI, 'utf8')
     put(repo, 'a/b/c/prdt', src)
     put(repo, 'packages/core/scripts/prdt', src)
-    put(repo, 'a/b/c/prdt_cli.py', prdtSource(PRDT_CLI))
-    put(repo, 'packages/core/scripts/prdt_cli.py', prdtSource(PRDT_CLI))
+    // the body itself + its per-command parts beside it (T-1585) — what install.sh puts in ~/.prdt/bin
+    const cliBody = fs.readFileSync(path.join(path.dirname(PRDT_CLI), 'prdt_cli.py'), 'utf8')
+    put(repo, 'a/b/c/prdt_cli.py', cliBody)
+    put(repo, 'packages/core/scripts/prdt_cli.py', cliBody)
+    copyPrdtParts(path.dirname(PRDT_CLI), path.join(repo, 'a/b/c'))
+    copyPrdtParts(path.dirname(PRDT_CLI), path.join(repo, 'packages/core/scripts'))
     const lanes = fs.readFileSync(path.join(path.dirname(PRDT_CLI), 'prdt_lanes.py'), 'utf8')
     put(repo, 'a/b/c/prdt_lanes.py', lanes)
     put(repo, 'packages/core/scripts/prdt_lanes.py', lanes)
@@ -205,8 +211,8 @@ describe('installed_prdt_version reads a checkout root only from packages/core/s
 describe('QA round 2: Unicode digits are not version digits', () => {
   test('tickets new refuses v١ / v１ (home) and v٢ (line); nothing written', () => {
     for (const [st, args, field] of [
-      [{ version: 'v١' }, [], '`version` \'v١\''],
-      [{ version: 'v１' }, [], '`version` \'v１\''],
+      [{ version: 'v١' }, ['--product', 'home'], '`version` \'v١\''],
+      [{ version: 'v１' }, ['--product', 'home'], '`version` \'v１\''],
       [{ version: 'v1.0', lines: { arc: { stage: 'build', version: 'v٢' } } }, ['--line', 'arc'], '`lines.arc.version` \'v٢\''],
     ] as const) {
       const { scratch, root, home } = project(st as Record<string, unknown>)

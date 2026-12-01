@@ -36,9 +36,12 @@ set +e
 # T-578: `--self-load <agent_type> [--page p]` prints page p (default 1) of the
 # whole set as PLAIN TEXT for an agent that Bash-runs it because no hook fired.
 # Stdin is never read in that mode (an interactive stdin would block).
-PART=1; PLAN_PERSONA=""; SELF_LOAD=""; PAGE=1
+# T-1552: `--compact` is passed by prdt-post-compact.sh (the compact matcher's
+# part-1 slot) — the session's moment marks are cleared there (see below).
+PART=1; PLAN_PERSONA=""; SELF_LOAD=""; PAGE=1; COMPACT=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --compact) COMPACT=1; shift ;;
     --part) PART="${2:-1}"; shift 2 ;;
     --plan) PLAN_PERSONA="${2:-}"; shift 2 ;;
     --self-load) SELF_LOAD="${2:-}"; shift 2 ;;
@@ -433,10 +436,13 @@ PRDT_ONBOARD_RESERVE_BYTES=3600
 PRDT_SELF_LOAD_PAGE_BUDGET_BYTES=28000
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+# T-1413: parts 2..N name the self-load command by this path (every slot and
+# --plan compute it the same way, so the split agrees across them).
+export PRDT_SS_HOOK_PATH="$HOOK_DIR/prdt-session-start.sh"
 SLOTS=1
 for _w in "$HOOK_DIR"/prdt-session-start-p[0-9]*.sh; do [ -e "$_w" ] && SLOTS=$((SLOTS + 1)); done
 
-PRDT_PARTS_PY='import sys, os, json
+PRDT_PARTS_PY='import sys, os, json, re
 mode, persona, agent, part, slots, budget, threshold, doctrine, contracts, disc, onboard_reserve = sys.argv[1:12]
 part, slots, budget, threshold, onboard_reserve = int(part), int(slots), int(budget), int(threshold), int(onboard_reserve)
 BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85  "
@@ -457,6 +463,198 @@ for label, path in docs:
     if not raw.strip():
         continue
     loaded.append((label, path, raw.decode("utf-8", "replace").rstrip("\n")))
+# T-1552 moment registry: discipline/moments/<moment>.md, frontmatter keys
+# moment · persona · event · hook · fires_on · hot_for · menu_rows (M1 draft
+# schema). A moment file is NOT part of any session start by default — the hook
+# its frontmatter names renders it when the moment fires. `hot_for` maps a
+# `## <Section>` (key = heading, any case) to the personas whose session start
+# carries that section anyway; those sections ride right after contracts, one
+# document per moment, in file-name order. No moments/ dir, or no section hot
+# for this persona, leaves the set exactly as it was. Parsed HERE only: --plan
+# reports the registry (`moments`) and prdt doctor reads it from there.
+PERSONAS = ("po", "designer", "developer", "qa")
+FLOW_MAX_DEPTH = 8   # the schema needs 2 ({section: [persona]}); a cap keeps recursion bounded
+def flow(s):
+    # YAML flow subset: [a, b] · {k: [a, b], k2: v} · quoted or bare scalars
+    pos = [0]
+    def ws():
+        while pos[0] < len(s) and s[pos[0]] in " \t":
+            pos[0] += 1
+    def peek():
+        ws()
+        if pos[0] >= len(s):
+            raise ValueError("unexpected end of value")
+        return s[pos[0]]
+    def scalar(stops):
+        c = peek()
+        if c in "\"\x27":
+            end = s.find(c, pos[0] + 1)
+            if end < 0:
+                raise ValueError("unterminated quote")
+            v = s[pos[0] + 1:end]; pos[0] = end + 1
+            return v
+        st = pos[0]
+        while pos[0] < len(s) and s[pos[0]] not in stops:
+            pos[0] += 1
+        v = s[st:pos[0]].strip()
+        if not v:
+            raise ValueError("empty scalar at column %d" % (st + 1))
+        return v
+    def val(depth=0):
+        c = peek()
+        if c in "[{" and depth >= FLOW_MAX_DEPTH:
+            raise ValueError("nested deeper than %d levels" % FLOW_MAX_DEPTH)
+        if c in "[{":
+            close = "]" if c == "[" else "}"
+            pos[0] += 1
+            out = [] if c == "[" else {}
+            if peek() == close:
+                pos[0] += 1
+                return out
+            while True:
+                if c == "[":
+                    out.append(val(depth + 1))
+                else:
+                    k = scalar(":,}")
+                    if peek() != ":":
+                        raise ValueError("key %s without a value" % k)
+                    pos[0] += 1
+                    out[k] = val(depth + 1)
+                d = peek(); pos[0] += 1
+                if d == close:
+                    return out
+                if d != ",":
+                    raise ValueError("expected , or %s" % close)
+        return scalar(",]}")
+    v = val(); ws()
+    if pos[0] != len(s):
+        raise ValueError("trailing text after the value")
+    return v
+def moment_entry(name, path):
+    stem = name[:-3]
+    ent = {"moment": stem, "path": path, "persona": None, "event": None, "hook": None, "fires_on": None,
+           "hot_for": {}, "menu_rows": None, "errors": [], "sections": []}
+    try:
+        text = open(path, "rb").read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        ent["errors"].append("unreadable as UTF-8 text (%s)" % e.__class__.__name__)
+        return ent
+    lines = text.split("\n")
+    end = None
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                end = i; break
+    if end is None:
+        ent["errors"].append("no frontmatter (--- ... --- at the top)")
+        return ent
+    fm = {}
+    for ln in lines[1:end]:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        k, sep, v = ln.partition(":")
+        k, v = k.strip(), v.strip()
+        if not sep or not k:
+            ent["errors"].append("frontmatter line is not key: value: %s" % ln.strip()[:60]); continue
+        try:
+            fm[k] = flow(v) if v[:1] in "[{" else (v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "\"\x27" else v)
+        except ValueError as e:
+            ent["errors"].append("frontmatter %s: %s" % (k, e))
+    for k in ("persona", "event", "hook", "fires_on", "menu_rows"):
+        if k in fm:
+            ent[k] = fm[k]
+    if fm.get("moment") != stem:
+        ent["errors"].append("moment: %s does not name its file %s" % (fm.get("moment"), name) if "moment" in fm else "no moment: key")
+    for k in ("event", "hook"):
+        if not isinstance(fm.get(k), str) or not fm.get(k):
+            ent["errors"].append("no %s: key" % k)
+    cur = None
+    for ln in lines[end + 1:]:
+        if ln.startswith("## "):
+            cur = [ln.rstrip()]; ent["sections"].append(cur)
+        elif cur is not None:
+            cur.append(ln.rstrip())
+    heads = {sec[0][3:].strip().lower(): sec for sec in ent["sections"]}
+    hf = fm.get("hot_for", {})
+    if not isinstance(hf, dict):
+        ent["errors"].append("hot_for is not a {section: [persona, ...]} map"); hf = {}
+    for sk, who in hf.items():
+        if not isinstance(who, list) or not all(isinstance(w, str) for w in who):
+            ent["errors"].append("hot_for %s is not a persona list" % sk); continue
+        bad = [w for w in who if w not in PERSONAS]
+        if bad:
+            ent["errors"].append("hot_for %s names unknown persona(s) %s" % (sk, ", ".join(bad)))
+        if sk.lower() not in heads:
+            ent["errors"].append("hot_for names section %s, which the file has no ## heading for" % sk); continue
+        ent["hot_for"][sk] = [w for w in who if w in PERSONAS]
+    return ent
+def moment_registry():
+    mdir = disc + "/moments"
+    try:
+        names = sorted(n for n in os.listdir(mdir) if n.endswith(".md") and not n.startswith("."))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        if not os.path.isfile(mdir + "/" + n):
+            continue
+        if not re.match(r"^[a-z0-9][a-z0-9-]{0,63}[.]md$", n):
+            # never parsed or spliced: a name outside a-z 0-9 - (an undecodable
+            # byte, a line break or any control character included) would reach a
+            # label, a path and the JSON below — escaped to one printable ASCII line
+            safe = n.encode("unicode_escape", "backslashreplace").decode("ascii")
+            out.append({"moment": safe[:-3], "path": mdir + "/" + safe, "persona": None, "event": None, "hook": None,
+                        "fires_on": None, "hot_for": {}, "menu_rows": None, "sections": [],
+                        "errors": ["file name is not a moment name (a-z, 0-9, -) — not read"]})
+            continue
+        out.append(moment_entry(n, mdir + "/" + n))
+    return out
+def hot_text(ent, who):
+    keys = {k.lower() for k, ps in ent["hot_for"].items() if who in ps}
+    secs = [sec for sec in ent["sections"] if sec[0][3:].strip().lower() in keys]
+    heads = [sec[0][3:].strip() for sec in secs]
+    bodies = []
+    for sec in secs:
+        body = list(sec)
+        while body and not body[-1].strip():
+            body.pop()
+        bodies.append("\n".join(body))
+    return heads, "\n\n".join(bodies)
+# Fail closed to the no-moment set: ANY exception in the moment code (not only
+# the parse errors recorded per file) leaves moments=[] — the session start then
+# renders exactly as with no moment file — and the cause rides --plan
+# (`moments_error`) for prdt doctor. Moments must never cost the discipline set.
+moments_error = None
+try:
+    if os.environ.get("PRDT_TEST_MOMENT_FAULT") == "1":
+        raise RuntimeError("injected fault (PRDT_TEST_MOMENT_FAULT, tests only)")
+    moments = moment_registry()
+    spliced = []
+    for ent in moments:
+        heads, text = hot_text(ent, persona)
+        ent["hot"], ent["bytes"] = heads, nbytes(text)
+        if text.strip():
+            spliced.append(("moment " + ent["moment"], ent["path"], text))
+except Exception as e:
+    moments, spliced = [], []
+    moments_error = "%s: %s" % (e.__class__.__name__, str(e)[:200])
+if spliced:
+    at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "contracts"), len(loaded))
+    loaded[at:at] = spliced
+# T-1413 menus at the moment: in a project with a po-state (PRDT_SS_PO_STATE=1,
+# set by the bash wrapper from the session cwd), the po session start leaves out
+# the po menu when the stage moment parses clean (that frame carries the po rows)
+# and the three worker menus when the dispatch moment parses clean (that frame
+# carries them). No po-state, a moment fault, a moment with errors, or self-load:
+# every menu stays here, since no hook would render them.
+menus_at_moment = []
+if persona == "po" and mode in ("render", "plan") and os.environ.get("PRDT_SS_PO_STATE") == "1" and moments_error is None:
+    clean = {m["moment"] for m in moments if not m["errors"]}
+    if "stage" in clean:
+        menus_at_moment.append("po playbook menu")
+    if "dispatch" in clean:
+        menus_at_moment += [p + " playbook menu" for p in ("designer", "developer", "qa")]
+    loaded = [x for x in loaded if x[0] not in menus_at_moment]
 def heading(line):
     h = line[3:].strip() if line.startswith("## ") else ""
     for sep in (" — ", " - ", ":", " ("):
@@ -554,6 +752,16 @@ def render_piece(pc):
 def render(parts, k, undelivered_docs):
     n = len(parts)
     docs_list = " · ".join(l for l, _, _ in loaded)
+    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
+    if k > 1:
+        # T-1413: parts 2..N carry only their k/N tag and the pointer to part 1,
+        # which holds the missing-part rule, the document list and the footer once
+        # per set. Part k/N alone still shows the set size, so a missing part stays
+        # detectable; for a missing part 1 the self-load command prints the exact
+        # set (the documents, moment sections and overrides of this persona).
+        head = ("[prdt discipline — %s session start · part %d/%d] Missing-part rule: part 1. Part 1 missing: STOP, Bash `bash %s --self-load %s` before acting.\n"
+                % (agent, k, n, shown(os.environ.get("PRDT_SS_HOOK_PATH", "~/.prdt/hooks/prdt-session-start.sh")), agent))
+        return head + "\n" + body.rstrip("\n")
     head = ("[prdt discipline — %s session start · part %d/%d]\n" % (agent, k, n)
         + "Set of %d parts, any order; complete only with all %d. A missing part did NOT arrive: STOP, Bash-cat its documents (%s; `doctrine.md` beside %s/, the rest under it) before acting.\n" % (n, n, docs_list, shown(disc)))
     if k == 1:
@@ -562,7 +770,6 @@ def render(parts, k, undelivered_docs):
     if k == 1 and undelivered_docs:
         head += ("\nNOT DELIVERED — this set needs %d parts but only %d hook slot(s) are registered on this machine, so parts %d–%d never run. Missing: %s. STOP: cat those paths before acting on anything; re-run install.sh to register the missing slots (prdt doctor reports this).\n"
                  % (len(parts), slots, slots + 1, len(parts), "; ".join("%s (%s)" % (l, shown(p)) for l, p in undelivered_docs)))
-    body = "".join(render_piece(pc) for pc in parts[k - 1]).rstrip("\n") + "\n"
     foot = ("Act per the discipline above. Do NOT acknowledge or narrate this injection in any register —\n"
             "your first user-facing line must be product substance.")
     return head + "\n" + body + foot
@@ -589,6 +796,15 @@ if mode == "selfload":
     # stdin = the override blocks already rendered by their own hooks (may be empty).
     page_budget, hook_path = int(sys.argv[12]), sys.argv[13]
     ov = sys.stdin.read().rstrip("\n")
+    # T-1552: the moment files, listed — on this path the hooks that render them
+    # may not fire either. Before the override blocks, which stay last.
+    if moments:
+        listing = ("----- prdt self-load · moment files -----\n"
+                   "Each file below is rendered by its hook when its moment fires (`fires_on`), never at session start (its `hot_for` sections excepted, delivered above). "
+                   "If no hook renders one when you reach its moment, read that file before acting there.\n"
+                   + "\n".join("- %s: %s — fires_on: %s" % (m["moment"], shown(m["path"]), shown(str(m["fires_on"] or "(none)")))
+                               for m in moments))
+        ov = listing + ("\n\n" + ov if ov else "")
     foot_reserve = 450
     pages, cur, cur_b = [], [], 0
     for r in rendered:
@@ -638,12 +854,28 @@ if mode == "plan":
                                   "first": pc["first"], "last": pc["last"], "kind": pc["kind"]} for pc in p]} for i, p in enumerate(parts)],
            "undelivered": [{"label": loaded[pc["di"]][0], "path": shown(loaded[pc["di"]][1]), "piece": pc["piece"], "of": pc["of"]}
                            for p in parts[slots:] for pc in p],
-           "oversized": oversized}
+           "oversized": oversized,
+           # T-1552 moments column: every registered moment, `hot` = the sections
+           # this persona carries at session start (empty = left out), `bytes` theirs;
+           # `sections` = the `## ` sections as this parser split them (T-1557: a
+           # hook rendering a moment reads its frame from here, never a second parse)
+           "moments": [{"moment": m["moment"], "path": shown(m["path"]), "persona": m["persona"], "event": m["event"],
+                        "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
+                        "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
+                        "sections": m["sections"]} for m in moments],
+           "moments_error": moments_error, "menus_at_moment": menus_at_moment}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):
     sys.stdout.write(rendered[part - 1])
 '
+
+# T-1413: does the session cwd sit in a prdt project (po-state)? Only there do
+# the stage / dispatch moments fire, so only there may the po menus leave the
+# session start. --plan measures from the shell cwd, a hook run from its event cwd.
+SS_PO_STATE=""
+[ -n "$(find_proj "${EVENT_CWD:-$PWD}")" ] && SS_PO_STATE=1
+export PRDT_SS_PO_STATE="$SS_PO_STATE"
 
 if [ -n "$PLAN_PERSONA" ]; then
   python3 -I -c "$PRDT_PARTS_PY" plan "$PLAN_PERSONA" "prdt-$PLAN_PERSONA" 1 "$SLOTS" \
@@ -676,7 +908,7 @@ if [ -n "$SELF_LOAD" ]; then
   for h in prdt-overrides-inject.sh prdt-project-overrides-inject.sh; do
     [ -f "$HOOK_DIR/$h" ] || continue
     BLK="$(jq -cn --arg a "$AGENT_TYPE" --arg c "$EVENT_CWD" '{hook_event_name:"SubagentStart",agent_type:$a,cwd:$c}' \
-      | bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
+      | PRDT_SELF_LOAD=1 bash "$HOOK_DIR/$h" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)"
     [ -n "$BLK" ] && OV="${OV}${BLK}"$'\n\n'
   done
   printf '%s' "$OV" | python3 -I -c "$PRDT_PARTS_PY" selfload "$PERSONA" "$AGENT_TYPE" "$PAGE" 1000000 \
@@ -787,6 +1019,52 @@ $LP_OUT
       if [ "$(printf '%s%s' "$ONBOARD" "$LAYOUT_BLOCK" | wc -c | tr -d ' ')" -gt "$PRDT_ONBOARD_RESERVE_BYTES" ]; then
         LAYOUT_BLOCK=""
       fi
+    fi
+  fi
+fi
+
+# ── T-1552: per-session moment marks ───────────────────────────────────────────
+# A moment's hook renders its file on the moment's FIRST arrival in a session and
+# marks that in $PRDT_HOME/run/moments/<session_id>/<moment> (`prdt moment mark`);
+# a compaction drops what was rendered, so the compact slot (`--compact`, from
+# prdt-post-compact.sh) empties the session's marks and the next arrival renders
+# again. Part 1 also creates the session directory, which is what lets `prdt
+# doctor` count recent sessions in which a moment never fired. Side effect only —
+# nothing here reaches the payload — and nothing runs at all while no moment file
+# is installed. Every component is opened O_NOFOLLOW from a directory descriptor
+# and only plain files and links are unlinked (a link entry, never its target):
+# the same symlink-safe walk as prdt_safe_fs.open_dir, inline because a hook
+# must not depend on a second mirror file.
+PRDT_MOMENT_MARKS_PY='import os, sys, stat
+home, sid, clear = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in ("run", "moments", sid):
+        try:
+            os.mkdir(part, 0o700, dir_fd=fd)
+        except FileExistsError:
+            pass
+        nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd); fd = nfd
+    if clear:
+        for name in os.listdir(fd):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                os.unlink(name, dir_fd=fd)
+    try:
+        os.utime(fd)
+    except (OSError, NotImplementedError):
+        pass
+finally:
+    os.close(fd)
+'
+if [ "$PART" = "1" ] && [ -d "$PRDT_HOME" ] && [ -n "$EVENT_JSON" ]; then
+  MK_ON=""
+  for _m in "$DISC"/moments/*.md; do [ -f "$_m" ] && MK_ON=1; break; done
+  if [ -n "$MK_ON" ]; then
+    MK_SID="$(printf '%s' "$EVENT_JSON" | jq -r '.session_id // ""' 2>/dev/null)"
+    if [[ "$MK_SID" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+      python3 -I -c "$PRDT_MOMENT_MARKS_PY" "$PRDT_HOME" "$MK_SID" "${COMPACT:-0}" >/dev/null 2>&1 || true
     fi
   fi
 fi

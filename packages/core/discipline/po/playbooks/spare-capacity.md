@@ -11,10 +11,12 @@ Default, never a judgment call; stages = `rider.stages` of `[prdt state]`, absen
 
 ## Fill
 - Every turn close and every return, dispatch in `prdt schedule` order: (1) `first pick` · (2) each gate lane's `next`/`ready` tickets, lane order · (3) 자투리's · (4) then one backlog pull (§Pull). Gate met (`build-entry` §Gate met) → (4) never runs.
+- Stage `build`, `prdt schedule` `레인 미배정` → that turn each into the record its route placed it in (`build-entry` §Intake fork; §Exception → 자투리); no route → ask the user.
 - Listed stage ≠ `build` (`define`): only `rider: true` rows fill — (1)–(3) rows without it wait.
 - Every dispatch goes out in the background; its return re-runs Fill. A `(po)` row is your own act, done now: a long run (merge · full suite · `prdt doctor`) → Bash `run_in_background`, fill, then wait — never a foreground merge.
 - Full test suite = one machine slot (`suites_max`, developer/qa only), held by a merge: designer rows and impl rows on related tests (`contracts/definition-of-done.md`) go out beside it; full suite only at merge.
 - Each fill: `change_meta.files` (from `touches` when recorded) overlaps no live dispatch's `files` — same path, or a `/`-dir holding it; overlap → skip to the next row; empty `files` → not filled.
+- A row you skip or `deps` behind an open track on a file both edit → same turn `prdt schedule hold <T-NNN>… --on <file> --behind <T-track>`. Its `tidy-first <file>: open` line → one refactor ticket (`type: impl` · `assignee: developer` · `deps: [<T-track>]` · acceptance: only the functions the held tickets edit leave `<file>`), added to each held ticket's `deps`; `no` · `unmeasured` → the deps stand.
 - Dispatch gate's first deny (cap · memory · load) → stop filling, not `dispatch-failure`; Bash `prdt dispatch wait` with `run_in_background`, one running at a time — its exit re-runs Fill, never a wait for a return.
 - One reply line names what went out, a reply on another topic included; no user confirm.
 
@@ -24,7 +26,7 @@ Default, never a judgment call; stages = `rider.stages` of `[prdt state]`, absen
 - Nothing else stops a lane: a side request · a question to the user on another lane · a running merge or suite · QA on another ticket.
 
 ## Pull — the 자투리 loop
-- A 자투리 ticket of the version (in no gate lane's `deps` closure) reaches `done`/`dropped`, gate not met → pull one backlog ticket that turn: `git mv` into the version dir, then fill.
+- A 자투리 ticket of the version (in no gate lane's `deps` closure) reaches `done`/`dropped`, gate not met → pull one backlog ticket that turn: `git mv` into the version dir + into the 자투리 record's `deps`, then fill.
 - Judged at pull, never from a filing label: candidates = open `prdt tickets --backlog --status open` rows meeting `contracts/tickets.md` §`rider:` conditions now; `rider: true` = filing hint, breaks ties only.
 - Shortlist ≤5 by row; read each body against current `dev` + open tickets: premise gone or duplicate → `dropped` naming the fixing commit or the duplicate ticket, never pulled.
 - Rank: (1) user-reported harm, more occurrences first · (2) a cost every run pays until fixed (test · hook · merge) · (3) `touches` overlap no live dispatch · tie → `rider: true`, then `created`.

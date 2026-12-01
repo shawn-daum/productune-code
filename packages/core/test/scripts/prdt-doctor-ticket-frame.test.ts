@@ -26,6 +26,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -49,12 +50,12 @@ function fakeUptimeBinDir(dir: string): string {
 }
 
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-ticketframe-'))
+  sandbox = tmpDir('prdt-ticketframe-')
   const home = path.join(sandbox, 'home')
   fs.mkdirSync(home, { recursive: true })
   const binDir = fakeUptimeBinDir(sandbox)
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: path.join(home, '.prdt'),
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),

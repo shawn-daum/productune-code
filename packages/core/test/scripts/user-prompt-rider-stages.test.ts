@@ -9,14 +9,15 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-user-prompt.sh')
 
 let home: string
 let proj: string
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1094-home-'))
-  proj = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1094-proj-'))
+  home = tmpDir('prdt-t1094-home-')
+  proj = tmpDir('prdt-t1094-proj-')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'),
     JSON.stringify({ schema_version: 1, stage: 'define', version: 'v1', current_task: null }))

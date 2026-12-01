@@ -16,6 +16,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 import { initMetaRepo, metaGitDir } from '../../src/git-workflow/meta-git'
 import { metaAutosaveTick } from '../../src/git-workflow/meta-autosave'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 let outside: string
@@ -28,7 +29,7 @@ function git(args: string[], cwd: string): string {
 }
 
 function makeProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-excl-'))
+  const root = tmpDir('core-meta-excl-')
   git(['init', '-q'], root)
   git(['config', 'user.email', 'code@test'], root)
   git(['config', 'user.name', 'code'], root)
@@ -55,7 +56,7 @@ function expectVictimUntouched(fp: string): void {
 
 beforeEach(async () => {
   projectDir = makeProject()
-  outside = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-victim-'))
+  outside = tmpDir('core-meta-victim-')
   await initMetaRepo(projectDir)
 })
 

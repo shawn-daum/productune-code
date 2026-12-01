@@ -25,6 +25,8 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -49,7 +51,13 @@ function runPrdt(args: string[]): { out: string; code: number } {
   }
 }
 
-const doctor = () => runPrdt(['doctor']).out
+/** The three checks this file is about (P1 · E4 · E4 coverage), each by its own function — not the whole
+ *  `prdt doctor` roster (T-1636). The two tests below that read the exit code and the tail line keep a whole run. */
+const doctor = () => doctorLines(prdtCall(projectRoot, [
+  'prd_form_warnings(root, st, tickets)',
+  'prd_item_edge_warnings(root, st, trows)',
+  'Advisory(prd_item_coverage_notes(root, st, trows))',
+], env)).join('\n')
 
 function poState(version: string): void {
   fs.writeFileSync(path.join(projectRoot, '.prdt', 'po-state.json'),
@@ -110,10 +118,10 @@ function versionsFile(id: string, body: string): void {
 
 describe('T-674 slice 2b — P1 (prd form) + E4 (prd_item edge)', () => {
   beforeEach(() => {
-    sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-prd-item-'))
+    sandbox = tmpDir('prdt-prd-item-')
     const home = path.join(sandbox, 'home')
     fs.mkdirSync(home, { recursive: true })
-    env = { ...process.env, HOME: home, PRDT_HOME: path.join(home, '.prdt'),
+    env = { ...process.env, PRDT_LANG: 'en', HOME: home, PRDT_HOME: path.join(home, '.prdt'),
              PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline') }
     projectRoot = path.join(sandbox, 'proj')
     fs.mkdirSync(path.join(projectRoot, '.prdt'), { recursive: true })

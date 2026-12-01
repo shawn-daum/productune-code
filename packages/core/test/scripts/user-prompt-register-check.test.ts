@@ -33,6 +33,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
@@ -48,7 +49,7 @@ const sandboxRoots: string[] = []
 
 /** Throwaway project + its own sandbox PRDT_HOME (never the real ~/.prdt). */
 function makeSandbox() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t651-'))
+  const root = tmpDir('prdt-t651-')
   sandboxRoots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
@@ -470,6 +471,9 @@ const BLANK_FIXTURES: Array<{ name: string, reply: string, lines: number[] | nul
   { name: 'a label paragraph glued under a `-` block — flagged (T-1070)', reply: '- 하나\n**다음:** 확인 부탁드려요', lines: [2] },
   { name: 'a bare A/B/C self-label list stacked — an ordinary list, not flagged (T-768, T-1070)', reply: '정리입니다.\n\nA 그대로 두기\nB 고치기\nC 미루기', lines: null },
   { name: 'a self-label block with sub-lines glued to the next — flagged (T-1070)', reply: 'A 그대로 두기\n   · 비용 없음\nB 고치기', lines: [3] },
+  { name: 'a **label:** paragraph right under a bold sub-heading — the section\'s first point, not flagged (T-1087)', reply: '**요약**\n**결론:** 고쳤어요.', lines: null },
+  { name: 'two label paragraphs glued under a bold sub-heading — the second still flagged (T-1087)', reply: '**요약**\n**결론:** 고쳤어요.\n**다음:** 확인 부탁드려요.', lines: [3] },
+  { name: 'a bare `**label:**` line glued to the next label — still flagged, a colon makes it a label (T-1087)', reply: '**결론:**\n**다음:** 확인 부탁드려요.', lines: [2] },
   { name: 'a `-` list right under a bold sub-heading — `-` behavior unchanged, not flagged', reply: '**소제목**\n- 하나\n   · 세부\n\n- 둘', lines: null },
   {
     name: 'table and code block between points — not flagged',

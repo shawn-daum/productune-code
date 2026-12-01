@@ -40,6 +40,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -160,7 +161,7 @@ function evilComponent(br: string): string {
 const BENIGN_COMPONENT = 'proj-benign-control'
 
 const tmpdir = (tag: string): string =>
-  fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `prdt-t517-${tag}-`)))
+  fs.realpathSync(tmpDir(`prdt-t517-${tag}-`))
 
 /** A project root named `component`, with the po-state marker (and options). */
 function makeProject(component: string, o: {

@@ -16,6 +16,11 @@ import os from 'os'
 import { execFileSync, spawnSync, spawn } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: hook-event / subprocess cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -82,7 +87,7 @@ const PERSONAS = ['po', 'designer', 'developer', 'qa'] as const
 type Persona = (typeof PERSONAS)[number]
 
 function realHome(): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-home-'))
+  const home = tmpDir('prdt-t578-home-')
   fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   // the sibling hooks self-load runs for the override layers
@@ -104,7 +109,7 @@ function realHome(): string {
   return home
 }
 
-function selfLoad(home: string, agent: string, page?: number, cwd = os.tmpdir(), stdin = ''): { out: string; err: string; status: number | null } {
+function selfLoad(home: string, agent: string, page?: number, cwd = SCRATCH_CWD, stdin = ''): { out: string; err: string; status: number | null } {
   const args = [path.join(home, 'hooks', 'prdt-session-start.sh'), '--self-load', agent]
   if (page !== undefined) args.push('--page', String(page))
   const r = spawnSync('bash', args, { input: stdin, encoding: 'utf8', cwd, env: { ...process.env, PRDT_HOME: home } })
@@ -117,7 +122,7 @@ function runPart(home: string, persona: Persona, part: number): string {
   // while `selfLoad` reads the temp home means the two never actually describe one
   // install — a mismatch this test could not have caught. Both now execute the SAME dir.
   const out = execFileSync('bash', [path.join(home, 'hooks', 'prdt-session-start.sh'), '--part', String(part)], {
-    input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: `prdt-${persona}`, cwd: os.tmpdir() }),
+    input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: `prdt-${persona}`, cwd: SCRATCH_CWD }),
     encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
   })
   return out.trim() ? (JSON.parse(out).hookSpecificOutput.additionalContext as string) : ''
@@ -176,7 +181,7 @@ describe.skipIf(!READY)('--self-load prints the hook set, paged for the Bash too
   test('both override layers ride the LAST page, rendered by their own hooks (gutter, layer header)', () => {
     const home = realHome()
     fs.writeFileSync(path.join(home, 'overrides', 'developer.md'), '# machine\n\n- machine rule α\n')
-    const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-proj-'))
+    const proj = tmpDir('prdt-t578-proj-')
     fs.mkdirSync(path.join(proj, '.prdt', 'overrides'), { recursive: true })
     fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{"schema_version":1,"stage":"build","version":"v1","current_task":null}\n')
     fs.writeFileSync(path.join(proj, '.prdt', 'overrides', 'developer.md'), '- project rule β\n')
@@ -207,14 +212,14 @@ describe.skipIf(!READY)('--self-load prints the hook set, paged for the Bash too
 
   test('stdin is not an input: an event on stdin naming another agent does not change the persona', () => {
     const home = realHome()
-    const r = selfLoad(home, 'prdt-designer', 1, os.tmpdir(), JSON.stringify({ agent_type: 'prdt-po', cwd: os.tmpdir() }))
+    const r = selfLoad(home, 'prdt-designer', 1, SCRATCH_CWD, JSON.stringify({ agent_type: 'prdt-po', cwd: SCRATCH_CWD }))
     expect(r.status).toBe(0)
     expect(r.out).toContain('[prdt discipline — prdt-designer session start · part 1/')
     expect(r.out).not.toContain('prdt-po session start')
   })
 
   test('mirror MISSING: the persona-specific rule is printed by the hook (worker vs PO), exit 0', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-empty-'))
+    const home = tmpDir('prdt-t578-empty-')
     fs.mkdirSync(path.join(home, 'hooks'))
     fs.copyFileSync(SESSION_HOOK, path.join(home, 'hooks', 'prdt-session-start.sh'))
     const w = selfLoad(home, 'prdt-qa')
@@ -245,7 +250,7 @@ describe.skipIf(!READY)('--self-load prints the hook set, paged for the Bash too
 
   test('self-load never consumes the PO one-shot migration flag', () => {
     const home = realHome()
-    const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-mig-'))
+    const proj = tmpDir('prdt-t578-mig-')
     fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
     fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{"schema_version":1,"stage":"build","version":"v1","current_task":null}\n')
     const flag = path.join(proj, '.prdt', 'migration-briefing-pending')
@@ -282,7 +287,7 @@ describe('stale (pre-T-578) mirror hook: the stub survives it (T-578 grill fix)'
   }
 
   test("the stub's exact command, run against a real pre-T-578 hook: closes stdin, does not hang, and produces the MISSING outcome (empty output, no discipline header)", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-stale-'))
+    const home = tmpDir('prdt-t578-stale-')
     const hookPath = writeFixtureHook(home)
     const cmd = stubSelfLoadCommand(hookPath)
     expect(cmd).toContain('</dev/null')   // the fix under test: the stub itself closes stdin
@@ -298,7 +303,7 @@ describe('stale (pre-T-578) mirror hook: the stub survives it (T-578 grill fix)'
   })
 
   test('the same command WITHOUT the stdin redirect blocks indefinitely against that hook — why the redirect is load-bearing', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t578-stale-hang-'))
+    const home = tmpDir('prdt-t578-stale-hang-')
     const hookPath = writeFixtureHook(home)
     const cmdWithRedirect = stubSelfLoadCommand(hookPath)
     const cmdNoRedirect = cmdWithRedirect.replace(/\s*<\/dev\/null\s*$/, '')

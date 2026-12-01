@@ -103,6 +103,9 @@ function scanRepo(): Record<string, number> {
   const prdt = path.join(PKGS, 'core', 'scripts', 'prdt')
   // T-1170: the CLI body lives in prdt_cli.py; its sites stay keyed under the `prdt` name (the launcher has none)
   add(scanPython(rel(prdt), read(path.join(PKGS, 'core', 'scripts', 'prdt_cli.py'))))
+  // T-1585: the body's per-command parts (prdt_cmd/*.py) run in the body's namespace — keyed under `prdt` too
+  const parts = path.join(PKGS, 'core', 'scripts', 'prdt_cmd')
+  for (const f of fs.readdirSync(parts).filter((n) => n.endsWith('.py')).sort()) add(scanPython(rel(prdt), read(path.join(parts, f))))
   const scripts = path.join(PKGS, 'core', 'scripts')
   // hooks and the status line carry embedded Python — counted per file
   const shell = [...walk(path.join(scripts, 'hooks'), (f) => f.endsWith('.sh')), path.join(scripts, 'statusline-prdt.sh')]
@@ -123,12 +126,22 @@ function scanRepo(): Record<string, number> {
 const ALLOW: Record<string, number> = {
   // docs / release text the CLI scaffolds or derives (not under .prdt/)
   'core/scripts/prdt::scaffold_releases': 1,
-  'core/scripts/prdt::cmd_menus': 1,
+  'core/scripts/prdt::write_menu': 1, // T-1650: menus _index.md swapped via atomic_write_text (temp + os.replace); target is the discipline menu under the install/repo tree, never project .prdt/
   'core/scripts/prdt::wiki_promote': 1,
   'core/scripts/prdt::cmd_tickets_new': 1,
   'core/scripts/prdt::cmd_tickets_fmt': 1,
   'core/scripts/prdt::schedule_report': 1,
   'core/scripts/prdt::write_artifact_manifest': 1,
+  // T-1517 prdt cases: scratch/work dirs of a replay (mkdtemp'd scratch home, arm copy, work dir) and the case ledger / per-arm output dirs under the cases runs dir; never project .prdt/ (the scratch home's own .prdt is a copy, and cases_build_arm refuses the real home)
+  'core/scripts/prdt::_cases_build_source': 1, // copies the arm source into a scratch build dir
+  'core/scripts/prdt::cases_build_arm': 1, // settings.json inside the scratch home
+  'core/scripts/prdt::cases_copy_tree': 1, // arm copy into the scratch home, follow_symlinks=False
+  'core/scripts/prdt::cases_scratch_home': 3, // scratch home settings.json + agent stubs + the arm's doctrine.md over the as-is user settings (qa12 F2)
+  'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
+  'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
+  'core/scripts/prdt::cases_replay': 6, // per-turn script, jsonl, err, reply, usage in the work/output dirs + the VM sample's claude shim (work dir, no secret; T-1679)
+  'core/scripts/prdt::cases_record': 1, // grade.json in the run's arm output dir
+  'core/scripts/prdt::_cases_write_last': 1, // the cases ledger doc (docs text), not .prdt state
   // home-directory state (~/.prdt, ~/.claude.json) and the git pre-push hook — outside any project's .prdt/
   'core/scripts/prdt::set_trust_accepted': 2,
   'core/scripts/prdt::ensure_prepush_hook': 1,
@@ -147,6 +160,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::_lume_resident_resources': 1,
   'core/scripts/prdt::write_canary_latch': 1,
   'core/scripts/prdt::_machine_env_store': 1, // T-1109: ~/.prdt/env/.env (machine scope, 0600) — outside any project's .prdt/
+  'core/scripts/prdt::_env_dev_write': 2, // T-1349: `KEY=@machine` (a reference, no value) into the code folder's .env.dev through the pinned folder fd (temp O_EXCL|O_NOFOLLOW + rename) — outside .prdt/
   'core/scripts/prdt::_env_write_all': 1, // T-1119: os.write of masked child output to our stdout/stderr fd — no file
   'core/scripts/prdt::_env_run_masked': 1, // T-1119: os.write of relayed terminal input to the child's pty master — no file
   // a log file opened as the child's stdout fd (Popen), not a text write
@@ -158,7 +172,7 @@ const ALLOW: Record<string, number> = {
   // T-1286: the test-read tracer, created O_EXCL ('x') in a fresh mkdtemp dir of its own — outside any project / state dir
   'core/scripts/prdt::_track_trace_env': 1,
   'core/scripts/prdt::main': 1,
-  'core/scripts/prdt::_prior_hook': 1, // T-1471: $PRDT_HOME/run/prior-tickets/<session>.json (tooling-owned home run/, never .prdt/) — ids already shown per ticket
+  'core/scripts/prdt::moment_mark': 2, // T-1556: O_CREAT|O_EXCL|O_NOFOLLOW from a dir_fd under $PRDT_HOME/run/moments/<sid>/ (tooling-owned home run/, never .prdt/) — the atomic first-arrival claim
   // hook / status-line shell: `>` `>>` redirects (temp files, stderr captures, per-session stamps) — not audited for .prdt targets; hooks write project state through prdt_safe_fs.py
   'core/scripts/hooks/prdt-audience-inject.sh': 2,
   'core/scripts/hooks/prdt-auto-open.sh': 1,
@@ -168,14 +182,15 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-inbox-inject.sh': 2, // T-1300: +1 = the per-session seen record under $PRDT_HOME/run/inbox-seen/ (home, never .prdt/), tmp + os.replace
   'core/scripts/hooks/prdt-lane-check.sh': 2, // T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace
   'core/scripts/hooks/prdt-message-display-autolink.sh': 2, // T-1143: embedded Python — the per-message fence stamp under $PRDT_HOME/run/message-display/ (home, never .prdt/): one `open(..., "w")` + the `os.unlink`-guarded save
-  'core/scripts/hooks/prdt-overrides-inject.sh': 1,
+  'core/scripts/hooks/prdt-overrides-inject.sh': 4, // T-1559: +3 = the mark program's two `open(..., "w")` + one redirect — all into a `mktemp -d` scratch dir (never .prdt/), removed on exit
+  'core/scripts/hooks/prdt-project-overrides-inject.sh': 3, // T-1559: same three, into a `mktemp -d` scratch dir (never .prdt/), removed on exit
   'core/scripts/hooks/prdt-post-dispatch.sh': 6, // T-1283: -2 = `<…>` in python docstring prose
   'core/scripts/hooks/prdt-question-check.sh': 2, // T-1389: +1 = the once-per-turn report record under $PRDT_HOME/run/question-check/turns/<sid>.json (home, never .prdt/), tmp + os.replace; T-1379: the judge log's one `open(..., "w")` under $PRDT_HOME/run/ (home, never .prdt/); the 4 other hits were Python `>` comparisons, rewritten as `<`
   'core/scripts/hooks/prdt-return-check.sh': 6, // T-1283: -2 = `<…>` in docstring prose;  T-1173: +1 = append_inbox's leaf-O_NOFOLLOW os.open fallback (docs/_shared/wiki/inbox.md, never .prdt/), taken only when prdt_safe_fs.py is not installed — same shape as the existing fallback above it
   'core/scripts/hooks/prdt-secret-guard.sh': 3, // T-1109: +1 = embedded Perl `length($n) > length($b)` in is_store_path — a comparison the SH_REDIR scan reads as a redirect, no write
   'core/scripts/hooks/prdt-session-start.sh': 4,
   'core/scripts/hooks/prdt-user-prompt.sh': 6, // T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
-  'core/scripts/hooks/prdt-worktree-guard.sh': 1,
+  'core/scripts/hooks/prdt-worktree-guard.sh': 4, // T-1634: +3 = the close watch's lock file and snapshot (tmp + os.replace) under $PRDT_HOME/run/close-watch/ (home, never .prdt/), and its revert of a ticket's `status:` line (docs/**/tickets/**, never .prdt/; a symlinked ticket is skipped)
   'core/scripts/statusline-prdt.sh': 2, // T-1283: -2 = `<…>` in python docstring prose (the T-1252 comment never counted once tails are skipped)
   'core/src/git-workflow/meta-backup.ts': 2,
   // TypeScript — core src / GUI electron / the generator's direct dev mode; targets not yet audited for .prdt/ (T-848 follow-up)
@@ -205,7 +220,7 @@ const ALLOW: Record<string, number> = {
   'gui/electron/ipc/settings.ts': 1,
   'gui/electron/mechanical-write.ts': 1,
   'gui/electron/po-session-config.ts': 1,
-  'gui/electron/prdt-bootstrap.ts': 11, // +1 T-1191: prdt_open_url.py / prdt-url-scheme.sh copied into $PRDT_HOME/bin (home, not a project)
+  'gui/electron/prdt-bootstrap.ts': 12, // +1 T-1191: prdt_open_url.py / prdt-url-scheme.sh copied into $PRDT_HOME/bin (home, not a project); +1 T-1585: prdt_cmd/*.py parts into $PRDT_HOME/bin/prdt_cmd
   'gui/electron/toolchain.ts': 4,
   'viewer/cli.mjs': 3,
 }

@@ -27,7 +27,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
-import { test, expect, beforeEach, afterEach, describe } from 'vitest'
+import { test, expect, beforeEach, afterEach, beforeAll, afterAll, describe } from 'vitest'
+import { cloneTree } from '../helpers/project-template'
 import { initMetaRepo, metaGitDir, commitMeta } from '../../src/git-workflow/meta-git'
 import {
   metaBackupTick,
@@ -46,6 +47,7 @@ import {
   type MetaBackupState,
 } from '../../src/git-workflow/meta-backup'
 import { networkAlias } from '../helpers/network-remote'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 let tmpDirs: string[] = []
@@ -57,7 +59,7 @@ function metaGitSync(args: string[]): string {
   return git(['--git-dir', metaGitDir(projectDir), '--work-tree', projectDir, ...args])
 }
 function makeBare(label: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), `core-meta-bk-${label}-`))
+  const d = tmpDir(`core-meta-bk-${label}-`)
   tmpDirs.push(d)
   git(['init', '--bare', '-q', d], d)
   return d
@@ -82,9 +84,13 @@ function bareRefs(bare: string): string[] {
   return out ? out.split('\n') : []
 }
 
-beforeEach(async () => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-proj-'))
-  tmpDirs.push(projectDir)
+// T-1584: code repo + meta repo (initMetaRepo, async) + first meta commit, built once per file
+// into `template` and cloned per test (cloneTree repoints the meta repo's absolute worktree path);
+// each test's remotes, state files and commits land in its own clone only.
+let template: string
+beforeAll(async () => {
+  template = tmpDir('core-meta-bk-tpl-')
+  projectDir = template
   // Code repo at the project root (legacy layout) with its own remote — the
   // thing the carve-out must never reach.
   git(['init', '-q', '-b', 'main'], projectDir)
@@ -99,6 +105,13 @@ beforeEach(async () => {
   const init = await initMetaRepo(projectDir)
   if (!init.initialized) throw new Error(`initMetaRepo failed: ${init.error}`)
   await metaCommit('first')
+})
+afterAll(() => { fs.rmSync(template, { recursive: true, force: true }) })
+
+beforeEach(() => {
+  projectDir = tmpDir('core-meta-bk-proj-')
+  tmpDirs.push(projectDir)
+  cloneTree(template, projectDir)
 })
 
 afterEach(() => {
@@ -243,7 +256,7 @@ function setBackupRemoteConfig(name: string): void {
 }
 /** The remote advanced independently (a second machine), then a local commit → diverged. */
 async function divergeFrom(backup: string, branch: string): Promise<string> {
-  const clone = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-clone-'))
+  const clone = tmpDir('core-meta-bk-clone-')
   tmpDirs.push(clone)
   git(['clone', '-q', backup, clone], clone)
   git(['config', 'user.email', 'b@test'], clone)
@@ -467,7 +480,7 @@ test('never force: a diverged backup remote rejects the push and keeps its own h
   const branch = metaGitSync(['symbolic-ref', '--short', 'HEAD'])
 
   // Advance the REMOTE independently (a second machine pushed), then commit locally.
-  const clone = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-clone-'))
+  const clone = tmpDir('core-meta-bk-clone-')
   tmpDirs.push(clone)
   git(['clone', '-q', backup, clone], clone)
   git(['config', 'user.email', 'b@test'], clone)
@@ -599,7 +612,7 @@ describe('T-686 — two prdt processes triggering the auto-backup at once', () =
 
     // A genuinely different actor (a second machine) advances the remote
     // independently — this is real divergence, not this machine's own race.
-    const clone = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-clone-'))
+    const clone = tmpDir('core-meta-bk-clone-')
     tmpDirs.push(clone)
     git(['clone', '-q', backup, clone], clone)
     git(['config', 'user.email', 'b@test'], clone)
@@ -621,7 +634,7 @@ describe('T-686 — two prdt processes triggering the auto-backup at once', () =
 
 test('T-848 S4: a link planted at the backup state file is refused — victim untouched, tick does not throw', async () => {
   metaGitSync(['remote', 'add', 'backup', networkAlias(path.join(os.tmpdir(), 'no-such-remote-s4-' + process.pid))])
-  const victimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bk-victim-'))
+  const victimDir = tmpDir('bk-victim-')
   try {
     const victim = path.join(victimDir, 'precious')
     fs.writeFileSync(victim, 'precious\n')
@@ -680,7 +693,7 @@ test('T-1278 — Python _legal_remote_name agrees with TS isLegalRemoteName on t
 // 5 s limit (or exits 128 'dubious ownership'); every other subcommand is
 // forwarded to the real git so the tick can still push.
 function stubGit(mode: 'sleep' | 'dubious'): { dir: string; log: string; realPath: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-bk-stub-'))
+  const dir = tmpDir('core-meta-bk-stub-')
   tmpDirs.push(dir)
   const log = path.join(dir, 'calls.log')
   const real = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim()

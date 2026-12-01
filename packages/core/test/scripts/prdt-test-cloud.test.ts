@@ -10,6 +10,11 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { scratchCwd } from '../helpers/scratch-cwd'
+import { tmpDir } from '../helpers/tmp-dir'
+
+// T-1632: python3 cwd — a small dir, never TMPDIR itself (T-1631).
+const SCRATCH_CWD = scratchCwd()
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const REPO_ROOT = path.resolve(CORE_ROOT, '..', '..')
@@ -18,15 +23,21 @@ const RUNNER = path.join(CORE_ROOT, 'scripts', 'prdt-cloud-test.sh')
 const CONDENSE = path.join(CORE_ROOT, 'scripts', 'prdt-cloud-condense.mjs')
 const SETUP = path.join(REPO_ROOT, '.claude', 'cloud-setup.sh')
 
+// T-1632: the runner keeps its `mktemp -d "$TMPDIR/prdt-cloud.XXXXXX"` work dir (a
+// cloud VM is thrown away after the run), so every spawn here gets a TMPDIR this
+// file removes.
+const RUNNER_TMPDIR = tmpDir('prdt-t1126-runner-tmp-')
+
 const GIT_ENV = {
   ...process.env,
+  TMPDIR: RUNNER_TMPDIR,
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid',
   GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
   GIT_CONFIG_NOSYSTEM: '1',
 }
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf-8' }).trim()
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), `prdt-t1126-${p}-`))
+const tmp = (p: string) => tmpDir(`prdt-t1126-${p}-`)
 
 function py(code: string, cwd: string, env: Record<string, string> = {}): any {
   const script = `
@@ -69,7 +80,7 @@ describe('pre-run check — workflow triggers (contracts/git.md carve-out (2))',
   beforeAll(() => {
     const cases = Object.fromEntries([...PASSING, ...FAILING].map(([n, y]) => [n, y]))
     v = py(`cases = json.loads(${JSON.stringify(JSON.stringify(cases))})
-print(json.dumps({k: m.cloud_workflow_violations(y, "w.yml") for k, y in cases.items()}))`, os.tmpdir())
+print(json.dumps({k: m.cloud_workflow_violations(y, "w.yml") for k, y in cases.items()}))`, SCRATCH_CWD)
   }, 180_000)
   test.each(PASSING.map(([n]) => [n]))('%s passes', (n) => {
     expect(v[n]).toEqual([])
@@ -272,7 +283,7 @@ describe('shards: near-equal expected time per cloud session', () => {
   m.cloud_shard_files(["a", "b", "c"], 2, {}, {"a": 10, "b": 900, "c": 20}),
   m.cloud_shard_files(["a", "b"], 5, {}),
   m.cloud_shard_files([], 3, {}),
-]))`, os.tmpdir())
+]))`, SCRATCH_CWD)
     // longest first: a=100 | b=60 → e (untimed: mean 55) onto b (115) → c onto a (150) → d onto b (125)
     expect(v[0]).toEqual([['a', 'c'], ['b', 'd', 'e']])
     expect(v[1]).toEqual([['b'], ['a', 'c']])

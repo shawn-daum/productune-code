@@ -5,6 +5,8 @@
 // spelling (macOS /var → /private/var).
 import fs from 'fs'
 import path from 'path'
+import os from 'os'
+import { tmpDir } from './tmp-dir'
 
 function spellings(p: string): string[] {
   const real = fs.realpathSync(p)
@@ -34,4 +36,32 @@ export function cloneTree(srcRoot: string, dstRoot: string): void {
   // pair spellings by role: [real, raw] ↔ [real, raw]; a single-spelling side repeats
   const to = from.map((_, i) => dstSp[Math.min(i, dstSp.length - 1)])
   rewrite(dstRoot, from, to)
+}
+
+/**
+ * T-1584: one sandbox template per test FILE (vitest runs each file in its own worker, so module
+ * scope is per file). `build(root)` runs once, on the first `clone()`, into a fresh temp dir —
+ * typically `prdt init` (~4 s, 15 git children) plus the PRDT_HOME / fixtures beside it. Every
+ * `clone()` then returns a NEW temp dir holding an independent copy, absolute paths repointed by
+ * `cloneTree`; a test's mutations never reach the template or the next test. A test whose subject
+ * is init or install itself keeps building its own fresh tree instead.
+ */
+export function fileTemplate(prefix: string, build: (root: string) => void): { clone(): string; dispose(): void } {
+  let tpl: string | null = null
+  return {
+    clone() {
+      if (tpl === null) {
+        const t = tmpDir(`${prefix}tpl-`)
+        try { build(t) } catch (e) { fs.rmSync(t, { recursive: true, force: true }); throw e }
+        tpl = t
+      }
+      const dst = tmpDir(prefix)
+      cloneTree(tpl, dst)
+      return dst
+    },
+    dispose() {
+      if (tpl !== null) fs.rmSync(tpl, { recursive: true, force: true })
+      tpl = null
+    },
+  }
 }

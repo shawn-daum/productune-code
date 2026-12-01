@@ -30,6 +30,7 @@ import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { prdtSource } from '../helpers/copy-prdt'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PKG = path.resolve(__dirname, '..', '..')
 const LIVE = path.join(PKG, 'scripts', 'prdt')
@@ -68,7 +69,7 @@ const ROWS: Row[] = [
 hook = W / "proj" / "hook"
 os.chmod(hook, 0o755)
 m.require_root = lambda: W / "proj"
-m.prepush_status = lambda root: {"state": "unverified", "path": hook, "executable": True,
+m.prepush_status = lambda root, *a, **k: {"state": "unverified", "path": hook, "executable": True,
                                  "hooks_path": None, "current": False, "mentions": False}
 m.cmd_attest(types.SimpleNamespace(reason="read the hook body", blocks_main="yes", hotfix_escape="yes"))`,
   },
@@ -77,7 +78,7 @@ m.cmd_attest(types.SimpleNamespace(reason="read the hook body", blocks_main="yes
     target: 'proj/hooks/pre-push',
     tmps: ['proj/hooks/pre-push.tmp'],
     call: `
-m.prepush_status = lambda root: {"state": "missing", "path": W / "proj" / "hooks" / "pre-push",
+m.prepush_status = lambda root, *a, **k: {"state": "missing", "path": W / "proj" / "hooks" / "pre-push",
                                  "hooks_path": None, "current": False, "mentions": False,
                                  "executable": False}
 r = m.ensure_prepush_hook(W / "proj")
@@ -161,7 +162,7 @@ function dedent(s: string): string {
 }
 
 let W: string
-beforeEach(() => { W = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t656-cli-'))) })
+beforeEach(() => { W = fs.realpathSync(tmpDir('prdt-t656-cli-')) })
 afterEach(() => { fs.rmSync(W, { recursive: true, force: true }) })
 
 function runRow(row: Row, cli: string): { victim: string } {

@@ -25,6 +25,8 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtDoctorSubset } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -65,16 +67,20 @@ let machineHome: string
 let projectDir: string
 
 /** Pads `path` (already existing, real content) to exactly `budget + delta` bytes. */
-function padTo(filePath: string, budget: number, delta: number, fill = 'x') {
+function padTo(filePath: string, budget: number, delta: number, fill = 'x', lineBytes = 0) {
   const data = fs.readFileSync(filePath, 'utf8')
   const cur = Buffer.byteLength(data, 'utf8')
   const target = budget + delta
   if (target < cur) throw new Error(`${filePath} is already ${cur} B, past target ${target} B — pick a bigger budget/delta`)
-  fs.writeFileSync(filePath, data + fill.repeat(target - cur))
+  let pad = fill.repeat(target - cur)
+  // lineBytes > 0: a newline every lineBytes bytes, same total (single-byte fill only)
+  if (lineBytes > 0) pad = pad.replace(new RegExp(`(.{${lineBytes - 1}}).`, 'g'), '$1\n')
+  fs.writeFileSync(filePath, data + pad)
 }
 
 type Run = { raw: string; violations: number; warnings: string[] }
 
+/** Whole `prdt doctor`: for the tests whose claim spans the roster (an exact `violations=` delta, the delivery summary line). */
 function doctor(): Run {
   const raw = execFileSync('python3', [PRDT_CLI, 'doctor'], {
     cwd: projectDir,
@@ -88,8 +94,19 @@ function doctor(): Run {
   return { raw, violations: Number(m[1]), warnings: raw.split('\n').filter((l) => l.startsWith('⚠ ')) }
 }
 
+/** The byte-cap check alone (T-1636): its own function's ⚠ lines and the verdict tail counted over just it. For the
+ *  tests whose claim is about THIS check (a cap fires / stays silent, `violations=` moves by at least one). */
+function capsOnly(): Run {
+  const out = prdtDoctorSubset(projectDir, [{ name: 'discipline byte caps', expr: 'discipline_byte_caps(droot)' }],
+    { PRDT_HOME: machineHome, PRDT_DISCIPLINE: disciplineDir })
+  const verdict = out.find((l) => l.includes('[verdict='))
+  const m = verdict?.match(/violations=(\d+)/)
+  if (!m) throw new Error(`no verdict line in doctor output:\n${out.join('\n')}`)
+  return { raw: out.join('\n'), violations: Number(m[1]), warnings: out.filter((l) => l.startsWith('⚠ ')) }
+}
+
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-byte-caps-'))
+  sandbox = tmpDir('prdt-byte-caps-')
   // Real discipline tree + real doctrine.md copied into the sandbox at the same
   // relative layout `discipline_root()` expects (droot.parent / doctrine.md);
   // one test's target file gets overwritten, everything else stays real so
@@ -114,7 +131,7 @@ afterEach(() => {
 
 describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not an advisory (T-701)', () => {
   test('the real tree, unmodified, passes — no byte-cap warning at all', () => {
-    const r = doctor()
+    const r = capsOnly()
     expect(r.warnings.filter((w) => w.includes("CAPS['"))).toEqual([])
   })
 
@@ -124,9 +141,9 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
       // persona_total past its own budget when that headroom is smaller than
       // contracts'. Assert the contracts line fires exactly once; do not pin the
       // total violation count (a persona_total overflow is correct, separate doctor output).
-      const base = doctor().violations
+      const base = capsOnly().violations
       padTo(path.join(disciplineDir, 'contracts.md'), CONTRACTS_BYTES, 1)
-      const r = doctor()
+      const r = capsOnly()
       const hits = r.warnings.filter((w) => w.includes(`contracts.md is ${(CONTRACTS_BYTES + 1).toLocaleString('en-US')} B`)
         && w.includes("CAPS['contracts_bytes']"))
       expect(hits).toHaveLength(1)
@@ -135,14 +152,14 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
 
     test(`silent at exactly ${CONTRACTS_BYTES} B (the budget itself)`, () => {
       padTo(path.join(disciplineDir, 'contracts.md'), CONTRACTS_BYTES, 0)
-      expect(doctor().warnings.some((w) => w.includes('contracts.md is') && w.includes("CAPS['contracts_bytes']"))).toBe(false)
+      expect(capsOnly().warnings.some((w) => w.includes('contracts.md is') && w.includes("CAPS['contracts_bytes']"))).toBe(false)
     })
   })
 
   describe('doctrine.md', () => {
     test(`fires at ${DOCTRINE_BYTES + 1} B`, () => {
       padTo(path.join(sandbox, 'doctrine.md'), DOCTRINE_BYTES, 1)
-      const r = doctor()
+      const r = capsOnly()
       expect(r.warnings.some((w) => w.includes(`doctrine.md is ${(DOCTRINE_BYTES + 1).toLocaleString('en-US')} B`)
         && w.includes("CAPS['doctrine_bytes']"))).toBe(true)
     })
@@ -151,7 +168,11 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
   describe('po/habit.md — its OWN budget, independent of worker_habit_bytes', () => {
     test(`fires at ${PO_HABIT_BYTES + 1} B`, () => {
       const base = doctor().violations
-      padTo(path.join(disciplineDir, 'po', 'habit.md'), PO_HABIT_BYTES, 1)
+      // T-1413: po/habit.md now sits ~10 KB under its budget; padding that gap as
+      // ONE line would also trip the delivery check (a line larger than a part is
+      // withheld) — a second, separate violation. Pad in short lines so only the
+      // byte cap under test moves.
+      padTo(path.join(disciplineDir, 'po', 'habit.md'), PO_HABIT_BYTES, 1, 'x', 100)
       const r = doctor()
       expect(r.warnings.some((w) => w.includes('po/habit.md is') && w.includes("CAPS['po_habit_bytes']"))).toBe(true)
       expect(r.violations).toBe(base + 1)
@@ -160,9 +181,9 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
 
   describe('worker_habit_bytes — shared by designer/developer/qa', () => {
     test(`developer/habit.md fires at ${WORKER_HABIT_BYTES + 1} B, against worker_habit_bytes not po_habit_bytes`, () => {
-      const base = doctor().violations
+      const base = capsOnly().violations
       padTo(path.join(disciplineDir, 'developer', 'habit.md'), WORKER_HABIT_BYTES, 1)
-      const r = doctor()
+      const r = capsOnly()
       expect(r.warnings.some((w) => w.includes('developer/habit.md is') && w.includes("CAPS['worker_habit_bytes']"))).toBe(true)
       expect(r.warnings.some((w) => w.includes('po/habit.md'))).toBe(false)
       // The growth needed to reach WORKER_HABIT_BYTES+1 (2,584 B → 6,001 B) is
@@ -174,15 +195,15 @@ describe.skipIf(!PYTHON3)('prdt doctor — discipline byte caps are a GATE, not 
 
     test('qa/habit.md silent at exactly the shared budget', () => {
       padTo(path.join(disciplineDir, 'qa', 'habit.md'), WORKER_HABIT_BYTES, 0)
-      expect(doctor().warnings.some((w) => w.includes('qa/habit.md is') && w.includes("CAPS['worker_habit_bytes']"))).toBe(false)
+      expect(capsOnly().warnings.some((w) => w.includes('qa/habit.md is') && w.includes("CAPS['worker_habit_bytes']"))).toBe(false)
     })
   })
 
   describe('playbook menus (_index.md) — menu_bytes', () => {
     test(`developer menu fires at ${MENU_BYTES + 1} B`, () => {
-      const base = doctor().violations
+      const base = capsOnly().violations
       padTo(path.join(disciplineDir, 'developer', 'playbooks', '_index.md'), MENU_BYTES, 1)
-      const r = doctor()
+      const r = capsOnly()
       expect(r.warnings.some((w) => w.includes('developer menu') && w.includes("CAPS['menu_bytes']"))).toBe(true)
       // Padding raw filler onto _index.md also invalidates its match against
       // the frontmatter-generated content (the pre-existing `discipline menus`

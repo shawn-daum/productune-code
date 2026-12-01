@@ -46,7 +46,16 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { spawnSync, execFileSync } from 'child_process'
-import { test, expect, describe } from 'vitest'
+import { test, expect, describe, vi } from 'vitest'
+import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
+
+
+
+// T-1518: the hook is run as a real bash process per assertion (the queue-bound test alone fires it 12 times, then renders the prompt hook). A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `cli` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('cli') })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const POST_DISPATCH = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-post-dispatch.sh')
@@ -62,7 +71,7 @@ const READY = hasBin('python3')
 
 /** A project dir carrying the `.prdt/po-state.json` marker every hook up-walks for. */
 function makeProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t490s3-'))
+  const root = tmpDir('prdt-t490s3-')
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(
     path.join(root, '.prdt', 'po-state.json'),
@@ -633,7 +642,7 @@ describe.skipIf(!READY)('the existing prdt-post-dispatch.sh responsibilities are
   })
 
   test('outside a prdt project: silent, and nothing is written anywhere', () => {
-    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t490s3-bare-'))
+    const bare = tmpDir('prdt-t490s3-bare-')
     const ev = {
       cwd: bare, agent_type: 'prdt-developer', agent_id: 'a1',
       hook_event_name: 'SubagentStop', last_assistant_message: 'prose, not an envelope',

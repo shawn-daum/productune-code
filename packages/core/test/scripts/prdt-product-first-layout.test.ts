@@ -14,6 +14,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -88,7 +89,7 @@ function toBe(rel: string): string {
 }
 
 beforeAll(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1104-'))
+  tmp = tmpDir('prdt-t1104-')
   home = path.join(tmp, 'home')
   fs.mkdirSync(home)
   legacy = path.join(tmp, 'legacy')

@@ -25,6 +25,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, beforeEach, afterEach, afterAll } from 'vitest'
 import { cloneTree } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -175,7 +176,7 @@ let templateRoot: string
 beforeAll(() => {
   doctorMemo.clear()
   if (!PYTHON3) return
-  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-readme-tpl-'))
+  templateRoot = tmpDir('prdt-doctor-readme-tpl-')
   projectDir = path.join(templateRoot, 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   runInit()
@@ -186,7 +187,7 @@ afterAll(() => {
 })
 
 beforeEach(() => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-readme-'))
+  const root = tmpDir('prdt-doctor-readme-')
   projectDir = path.join(root, 'proj')
   if (PYTHON3) cloneTree(path.join(templateRoot, 'proj'), projectDir)
   else fs.mkdirSync(projectDir, { recursive: true })

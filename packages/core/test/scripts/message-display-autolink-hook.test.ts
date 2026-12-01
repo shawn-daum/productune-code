@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-message-display-autolink.sh')
@@ -22,7 +23,7 @@ afterEach(() => {
 })
 
 function makeProject(ids: string[], opts: { prdt?: boolean; viewerFor?: string[] } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1143-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1143-'))
   roots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, 'docs', 'tickets', 'v1.14'), { recursive: true })
@@ -186,7 +187,7 @@ describe('fail open', () => {
 
 describe('shape parity with `prdt tickets --link`', () => {
   test('the hook prints the exact link the CLI prints for the same id', () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1143-cli-')))
+    const root = fs.realpathSync(tmpDir('prdt-t1143-cli-'))
     roots.push(root)
     const proj = path.join(root, 'proj')
     fs.mkdirSync(path.join(proj, 'docs', 'prd'), { recursive: true })

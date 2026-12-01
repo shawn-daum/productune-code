@@ -16,6 +16,7 @@ import crypto from 'crypto'
 import { spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from './helpers/subprocess-timeout'
+import { tmpDir } from './helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..')
 const CODE_ROOT = path.resolve(CORE_ROOT, '..', '..')
@@ -27,7 +28,7 @@ let home: string
 let envFile: string
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1417-home-'))
+  home = tmpDir('prdt-t1417-home-')
   fs.mkdirSync(path.join(home, '.prdt'))
   envFile = path.join(home, '.prdt', 'prdt.env')
   fs.writeFileSync(envFile, 'PRDT_REPO=/nonexistent/fake/packages/core\n', { mode: 0o600 })

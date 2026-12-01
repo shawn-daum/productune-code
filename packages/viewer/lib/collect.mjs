@@ -51,6 +51,7 @@ import { collectEnv, collectMachineEnv, detectVsCode, homeEnvDir, lineEnvDir } f
 import { parseFrontmatter } from './frontmatter.mjs'
 // T-1104: the product-first docs layout (JS port of the CLI seam) — where each row is read from.
 import { createDocsLayout } from './docs-layout.mjs'
+import { earlySlices } from './home-graph.mjs'
 // T-713: reuse render.mjs's own numeric version-equality rule (contracts
 // §Fixed-paths "`v1` ≡ `v1.0.0`") rather than a second string-equality copy —
 // a ticket bucket directory spelled differently from po-state's own version
@@ -162,45 +163,34 @@ function withTicketId(doc) {
 
 function ticketLite(doc) {
   const fm = doc.frontmatter
-  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created } }
+  // T-1583: `deps` rides too — the 요청사항 rule (`waitsOnUserNow`) hides a user ticket of ANY version whose deps are open.
+  return { rel: doc.rel, frontmatter: { id: fm.id, slug: fm.slug, title: fm.title, type: fm.type, status: fm.status, assignee: fm.assignee, feature: fm.feature, created: fm.created, deps: fm.deps } }
 }
 
 /**
+ * T-1561: the ticket files this viewer shows come from `prdt_lanes.ticket_listing` (the ONE enumeration: homes,
+ * `_shared`, the symlink rule) — this module lists no ticket directory. `listing` = that result (collect passes
+ * one for all lines); omitted = asked here. No python3 / module → `null` (see `collectTicketListing`).
  * @returns {{ included: Array, omitted: Array<{bucket:string, count:number, bytes:number, tickets:Array, bodies:Record<string,string>}> }}
  */
-export function collectTickets(repoRoot, currentVersion, { line = null, exclude = [], layout = createDocsLayout(repoRoot) } = {}) {
-  // T-961: an added release line's tickets sit under `docs/tickets/<line>/`;
-  // the home line's own read skips those line directories (`exclude`).
-  // T-1104: in the product layout the roots are the product's `tickets/` and
-  // the shared backlog (`docs/_shared/tickets/`, which holds only `backlog/`
-  // for the home line); the same bucket name in both merges (product first).
-  const roots = layout.layout === 'product'
-    ? [layout.dir('tickets'), ...(line ? [] : [path.join(repoRoot, 'docs', '_shared', 'tickets')])]
-    : [layout.dir('tickets')]
-  // T-746: a project with no ticket yet has no docs/tickets at all — zero
-  // tickets, never an ENOENT that leaves the viewer ungenerated.
-  /** @type {Map<string, string[]>} bucket → bucket dirs (product first) */
-  const bucketDirsByName = new Map()
-  for (const r of roots) {
-    // T-1108: a product layout holds an added product's tickets in `docs/<product>/tickets/` itself, no `<line>/` level.
-    const ticketsRoot = path.join(r, ...(line && layout.layout !== 'product' ? [line] : []))
-    if (!containedDir(repoRoot, ticketsRoot)) continue
-    for (const e of fs.readdirSync(ticketsRoot, { withFileTypes: true })) {
-      if (!(e.isDirectory() || e.isSymbolicLink()) || exclude.includes(e.name)) continue
-      if (!containedDir(repoRoot, path.join(ticketsRoot, e.name))) continue
-      if (!bucketDirsByName.has(e.name)) bucketDirsByName.set(e.name, [])
-      bucketDirsByName.get(e.name).push(path.join(ticketsRoot, e.name))
-    }
+export function collectTickets(repoRoot, currentVersion, { line = null, listing = undefined } = {}) {
+  if (listing === undefined) listing = collectTicketListing(repoRoot)
+  /** @type {Map<string, string[]>} bucket → ticket files, listing order */
+  const filesByBucket = new Map()
+  for (const x of listing || []) {
+    if ((x.line || null) !== (line || null)) continue
+    const abs = path.join(repoRoot, x.path)
+    // The viewer reads only what resolves under `docs/` (T-912); a file the listing names that does not is not shown.
+    if (!containedFile(repoRoot, abs)) continue
+    if (!filesByBucket.has(x.bucket)) filesByBucket.set(x.bucket, [])
+    filesByBucket.get(x.bucket).push(abs)
   }
-  const bucketNames = [...bucketDirsByName.keys()].sort()
+  const bucketNames = [...filesByBucket.keys()].sort()
 
   const included = []
   const omitted = []
   for (const bucket of bucketNames) {
-    const files = []
-    for (const bucketDir of bucketDirsByName.get(bucket)) {
-      for (const f of listContainedFiles(repoRoot, bucketDir, (n) => /^T-.+\.md$/.test(n))) files.push(path.join(bucketDir, f))
-    }
+    const files = filesByBucket.get(bucket)
     const isCurrent = sameVersion(bucket, currentVersion) || bucket === 'backlog'
     if (isCurrent) {
       for (const filePath of files) {
@@ -575,7 +565,7 @@ export function isContainedArtifactPath(repoRoot, bucket, relPath, artifactsRoot
 /**
  * @returns {{ entries: Array<{fields:object, inlined:boolean, body?:string}> }}
  */
-export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot)) {
+export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot), { line = null } = {}) {
   // T-1104: `docs/<product>/artifacts` in the product layout.
   const artifactsRel = layout.relDir('artifacts')
   const manifestPath = path.join(repoRoot, artifactsRel, 'manifest.json')
@@ -606,7 +596,9 @@ export function collectArtifacts(repoRoot, layout = createDocsLayout(repoRoot)) 
       if (isMd && !unreadable) body = fs.readFileSync(relFsPath, 'utf8')
     }
     entries.push({
-      fields,
+      // T-1576: an added product's own manifest (product layout) is keyed `<line>/<bucket>`, the same key a legacy release line's rows already carry in the home manifest.
+      fields: line ? { ...fields, bucket: `${line}/${bucket}` } : fields,
+      ...(line ? { ownManifest: true } : {}),
       diskRel: `${artifactsRel}/${bucket}/${fields.path}`,
       inlined: isMd && body !== undefined,
       bytes,
@@ -679,10 +671,13 @@ export function parseReleases(text) {
   return sections.map((s) => ({ version: s.version, title: s.title, date: s.date, body: s.lines.join('\n').trim() }))
 }
 
-export function collectReleases(repoRoot) {
+// T-1085: `codeDir` = the home product's code folder (config `code.dir`, `homeEnvDir`'s answer: relative, never
+// climbing out, '.' for a non-split project) — the file is `<codeDir>/docs/RELEASES.md`; default `code`.
+export function collectReleases(repoRoot, codeDir = 'code') {
   try {
     const realRoot = fs.realpathSync(repoRoot)
-    const abs = path.join(realRoot, RELEASES_REL)
+    const abs = path.join(realRoot, codeDir, 'docs/RELEASES.md')
+    if (path.relative(realRoot, abs).startsWith('..')) return []
     if (fs.realpathSync(abs) !== abs) return []
     if (!fs.statSync(abs).isFile()) return []
     return parseReleases(fs.readFileSync(abs, 'utf8'))
@@ -696,6 +691,64 @@ export function collectReleases(repoRoot) {
 // reads (installed_prdt_version). Never the project's `code/docs/RELEASES.md`, so a
 // project without a code/ folder shows it too. '' when unreadable.
 export const INSTALL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+
+/**
+ * T-1571: the lane-record fields `prdt_lanes.compute_lanes` adds to a bundle (T-1545) — carried only when
+ * present, so a version with no lane record keeps today's shape. `lane_record` is a ticket id or null.
+ */
+/**
+ * T-1571: the schedule facts the dependency screen reads, from the ONE computation (`prdt_lanes.compute_schedule`,
+ * the `prdt schedule --json` shape): `critical_path` (ids) · `cp_length` · each row's `id` and `waits_on`. Nothing is
+ * re-derived in JS. Any failure (or a dependency cycle) is `{critical_path: [], cp_length: 0, rows: []}`.
+ */
+export function collectSchedule(repoRoot, line = null, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  const none = { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return none
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[3])\nimport prdt_lanes as m\nprint(json.dumps(m.compute_schedule(sys.argv[1], line=sys.argv[2] or None), ensure_ascii=False))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, line || '', scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env })
+    if (r.status !== 0) return none
+    return scheduleForView(JSON.parse(r.stdout))
+  } catch {
+    return none
+  }
+}
+
+/** The schedule JSON → the fields the viewer keeps (pure; exported for the test). */
+export function scheduleFacts(s) {
+  if (!s || typeof s !== 'object') return { critical_path: [], cp_length: 0, unassigned: [], rows: [] }
+  const strs = (a) => (Array.isArray(a) ? a.map(String) : [])
+  return {
+    critical_path: strs(s.critical_path),
+    cp_length: Number(s.cp_length) || 0,
+    unassigned: strs(s.unassigned), // T-1608: open tickets in no lane (레인 미배정), the one computation's ids
+    rows: Array.isArray(s.rows) ? s.rows.map((r) => ({ id: String(r.id), waits_on: strs(r.waits_on) })) : [],
+  }
+}
+
+/** One `lanes_for` lane dict → the fields the viewer keeps (pure; exported for the test). `gate_ticket` is the lane's gate
+ *  ticket id as python linked it (T-1572: the dependency block's 「합격선 T-xxxx」) — carried only when python names one. */
+export function laneFacts(l) {
+  return { name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...(typeof l.gate_ticket === 'string' && l.gate_ticket ? { gate_ticket: l.gate_ticket } : {}), ...laneRecordFields(l) }
+}
+
+/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저」 slice records, mapped here once
+ *  (`earlySlices`); render.mjs draws `early` as stored and never maps it again (pure; exported for the test). */
+export function scheduleForView(s) {
+  return { ...scheduleFacts(s), early: earlySlices(s) }
+}
+
+export function laneRecordFields(l) {
+  const out = {}
+  if (Number.isInteger(l.lane_no)) out.lane_no = l.lane_no
+  if (Number.isInteger(l.lane_pos)) out.lane_pos = l.lane_pos
+  if (typeof l.lane_record === 'string' && l.lane_record) out.lane_record = l.lane_record
+  else if ('lane_record' in l && Number.isInteger(l.lane_no)) out.lane_record = null
+  if (typeof l.lane_name === 'string' && l.lane_name) out.lane_name = l.lane_name   // T-1608: 기본 · 레인N, computed once
+  if (typeof l.current === 'boolean') out.current = l.current
+  if (typeof l.finished === 'boolean') out.finished = l.finished
+  return out
+}
 
 /**
  * T-1180: the 합격선 lanes of one product — the ONE lane computation (`prdt_lanes.lanes_for`, the module
@@ -718,10 +771,42 @@ export function collectLanes(repoRoot, line = null, { version = '', scriptsDir =
     if (r.status !== 0) return []
     const lanes = JSON.parse(r.stdout)
     if (!Array.isArray(lanes)) return []
-    return lanes.map((l) => ({ name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [] }))
+    return lanes.map(laneFacts)
   } catch {
     return []
   }
+}
+
+/**
+ * T-1561: the ONE ticket-file list — `prdt_lanes.ticket_listing` (every file the enumeration found, each with `line`,
+ * `bucket` and `work`). This module walks no ticket directory; the statusline reads the same function. FALLBACK:
+ * without python3 or the module nothing can be asked → `null`: the viewer then shows NO tickets (a warning goes to
+ * stderr), never a second listing that could disagree with the schedule and the statusline.
+ * @returns {Array<{path:string, id:string, status:string|null, line:string|null, bucket:string, version:string, work:boolean}> | null}
+ */
+export function collectTicketListing(repoRoot, { scriptsDir = path.join(INSTALL_ROOT, 'packages/core/scripts') } = {}) {
+  const warn = () => { process.stderr.write('prdt viewer: python3 ticket enumeration unavailable — tickets not listed\n'); return null }
+  if (!fs.existsSync(path.join(scriptsDir, 'prdt_lanes.py'))) return warn()
+  const code = 'import sys,json\nsys.path.insert(0,sys.argv[2])\nimport prdt_lanes as m\nprint(json.dumps(m.ticket_listing(sys.argv[1])))'
+  try {
+    const r = spawnSync('python3', ['-I', '-c', code, repoRoot, scriptsDir], { encoding: 'utf8', timeout: 20000, cwd: repoRoot, env: process.env, maxBuffer: 64 * 1024 * 1024 })
+    if (r.status !== 0) return warn()
+    const rows = JSON.parse(r.stdout)
+    return Array.isArray(rows) ? rows.filter((x) => x && typeof x.path === 'string' && typeof x.bucket === 'string') : warn()
+  } catch {
+    return warn()
+  }
+}
+
+/**
+ * T-1518: the ticket FILES the schedule counts as work — the `work` entries of the one listing, as repo-relative
+ * paths. The viewer reads no `lane:` and no id for this; it counts a ticket only when its `rel` is listed. `null`
+ * (no python3) = nothing is listed at all (T-1561), so nothing is counted either.
+ * @returns {string[] | null}
+ */
+export function collectWorkPaths(repoRoot, { scriptsDir, listing } = {}) {
+  const rows = listing === undefined ? collectTicketListing(repoRoot, scriptsDir ? { scriptsDir } : {}) : listing
+  return rows ? rows.filter((x) => x.work).map((x) => x.path).sort() : null
 }
 
 /**
@@ -924,12 +1009,17 @@ export function collectDeployed(layout) {
 }
 
 /** Everything the generator needs, gathered once. */
+import { collectVersionMeta } from './version-archive.mjs'
+import { homeEnvDir as homeCodeDir, lineEnvDir as lineCodeDir } from './env-status.mjs'
+
 export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
   const poState = readPoState(repoRoot)
   const currentVersion = poState.version
   const lineNames = collectLineNames(repoRoot)
   const cfg = readConfig(repoRoot)
   const layout = createDocsLayout(repoRoot)
+  // T-1561: ONE ticket-file listing for the home and every line.
+  const ticketListing = collectTicketListing(repoRoot)
   // T-961: one entry per added release line; [] = single-line, every other
   // field exactly as before.
   const homeEnv = collectEnv(repoRoot, homeEnvDir(repoRoot, cfg))
@@ -942,13 +1032,16 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
       stage,
       version,
       prd,
-      tickets: collectTickets(repoRoot, version, { line: name, layout: lineLayout }),
+      tickets: collectTickets(repoRoot, version, { line: name, listing: ticketListing }),
       lanes: collectLanes(repoRoot, name),
+      schedule: collectSchedule(repoRoot, name),
       stageHistory: collectStageHistory(repoRoot, name),
       ...(stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, name, stage, prd) } : {}),
       deployed: collectDeployed(lineLayout),
       // T-958: key names + set/empty only (env-status.mjs).
       env: collectEnv(repoRoot, lineEnvDir(cfg, name)),
+      // T-1612: release notes + tag dates of this product's code folder (the 「지난 버전」 lines).
+      versionMeta: collectVersionMeta(repoRoot, lineCodeDir(cfg, name)),
     }
   })
   const homePrd = collectPrd(repoRoot, currentVersion, { lineNames, layout })
@@ -964,15 +1057,19 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     // T-1104: how this project's docs/ is laid out — render maps As-Is paths and links through it.
     docsLayout: layout,
     prd: homePrd,
-    tickets: collectTickets(repoRoot, currentVersion, { exclude: lineNames, layout }),
+    tickets: collectTickets(repoRoot, currentVersion, { listing: ticketListing }),
     lanes: collectLanes(repoRoot),
+    schedule: collectSchedule(repoRoot),
+    workPaths: collectWorkPaths(repoRoot, { listing: ticketListing }),
     stageHistory: collectStageHistory(repoRoot),
     ...(poState.stage === 'idle' ? { closedLanes: collectClosedLanes(repoRoot, null, poState.stage, homePrd) } : {}),
     wiki: collectWiki(repoRoot, layout),
     features: collectFeatures(repoRoot, layout),
     featureTaxonomy: collectFeatureTaxonomy(repoRoot),
-    artifacts: collectArtifacts(repoRoot, layout),
-    releases: collectReleases(repoRoot),
+    artifacts: collectAllArtifacts(repoRoot, layout, lineNames),
+    releases: collectReleases(repoRoot, homeCodeDir(repoRoot, cfg)),
+    // T-1612: the home product's release notes + tag dates (the 「지난 버전」 lines).
+    versionMeta: collectVersionMeta(repoRoot, homeCodeDir(repoRoot, cfg)),
     toolVersion: collectToolVersion(toolRoot),
     discipline: collectDiscipline(repoRoot, disciplineRoot === undefined ? undefined : { disciplineRoot }),
     // T-1050: the load diagram's facts (plan · annex when · menus · hook roster).
@@ -985,6 +1082,20 @@ export function collectAll(repoRoot, { disciplineRoot, toolRoot } = {}) {
     projectRoot: realRootOrNull(repoRoot),
     editors: { vscode: detectVsCode() },
   }
+}
+
+/** T-1576: the home product's artifacts, plus — in the product layout, where each product keeps its own `docs/<product>/artifacts` — every added product's, under `<line>/` bucket keys. */
+function collectAllArtifacts(repoRoot, layout, lineNames) {
+  const home = collectArtifacts(repoRoot, layout)
+  if (layout.layout !== 'product') return home
+  const entries = [...home.entries]
+  const files = new Set(home.files)
+  for (const name of lineNames) {
+    const own = collectArtifacts(repoRoot, createDocsLayout(repoRoot, name), { line: name })
+    entries.push(...own.entries)
+    for (const f of own.files) files.add(f)
+  }
+  return { entries, files: [...files].sort() }
 }
 
 function realRootOrNull(repoRoot) {

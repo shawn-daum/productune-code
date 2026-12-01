@@ -51,6 +51,119 @@ say() { printf '%s\n' "$*"; }
 # T-485: every abort goes through die() — non-zero exit + the NAME of what is wrong
 # on stderr. A failed run is distinguishable from a clean one by exit code alone.
 die() { printf 'prdt-install: %s\n' "$*" >&2; exit 1; }
+
+# T-1650: every file this script puts into an installed tree goes through
+# install_files / sync_tree — copy to a temp file in the SAME directory, set its
+# mode, rename over the target. OBSERVED (PO, 2026-11-25): a plain `cp src dst`
+# truncates and rewrites the live inode, and another session's statusline went
+# blank when it ran bin/statusline-prdt.sh mid-install (bash also reads a script
+# incrementally, so a run already in progress could read new bytes). A rename swaps
+# the directory entry in one step: a reader opens the old file or the new one,
+# never a partial one, and a run in progress keeps reading the old inode.
+# What the old `cp` did and this keeps (T-1650 grill, QA d-v117-t1650-qa1):
+#   - install_files: a target that is a symlink to a FILE (or a dangling one) is
+#     written through — the temp goes beside the resolved real file and is renamed
+#     over it, so the link stays and its target gets the new bytes. A symlink to a
+#     directory is replaced (unchanged). sync_tree never writes through: the old
+#     `rm -rf discipline; cp -R` replaced every link inside it with a real file.
+#   - mode = the source's permission bits masked by the current umask (what `cp`
+#     gives a new file), never a fixed 0644/0755.
+# A leftover `.<name>.prdt-new.<random>` temp from a killed run is swept from every
+# directory a call writes into, before that call writes. One python3 process per
+# call, not four forks per file: the per-file bash version measured 21-24 s against
+# 3 s for the old `cp` install.
+#   install_files <src> <dst> [<src> <dst> ...]
+#   sync_tree <src dir> <dst dir> — mirror without a moment where a file present in
+#     both is missing (the old `rm -rf dst; cp -R src dst` had one): dirs, then every
+#     file, then remove what the source no longer has (a leftover temp included).
+_atomic_install() {
+  python3 -I - "$@" <<'PYEOF' || die "atomic install ($1) failed — see the line above"
+import os, re, shutil, stat, sys, tempfile
+
+UMASK = os.umask(0)
+os.umask(UMASK)
+LEFTOVER = re.compile(r"^\..+\.prdt-new\.[A-Za-z0-9_]+$")
+swept = set()
+
+def sweep(d):
+    if d in swept:
+        return
+    swept.add(d)
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        if LEFTOVER.match(name) and (os.path.islink(p) or os.path.isfile(p)):
+            os.unlink(p)
+
+def real_target(dst, follow):
+    # a link to a file, or a dangling one, is written through; a link to a dir is replaced
+    if follow and os.path.islink(dst):
+        real = os.path.realpath(dst)
+        if not os.path.isdir(real) and os.path.isdir(os.path.dirname(real)):
+            return real
+    return dst
+
+def put(src, dst, follow):
+    dst = real_target(dst, follow)
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        sys.exit(f"prdt-install: cannot install {src}: {dst} is a directory")
+    d = os.path.dirname(dst) or "."
+    sweep(d)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".prdt-new.", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+        os.chmod(tmp, stat.S_IMODE(os.stat(src).st_mode) & 0o777 & ~UMASK)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def clear_nondir(p):
+    if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)):
+        os.unlink(p)
+
+mode, args = sys.argv[1], sys.argv[2:]
+if mode == "files":
+    for i in range(0, len(args), 2):
+        put(args[i], args[i + 1], True)
+elif mode == "sync":
+    src, dst = args
+    clear_nondir(dst)
+    os.makedirs(dst, exist_ok=True)
+    keep = set()
+    for d, dirs, files in os.walk(src):
+        rel = os.path.normpath(os.path.relpath(d, src))
+        keep.add(rel)
+        target = os.path.join(dst, rel)
+        clear_nondir(target)
+        os.makedirs(target, exist_ok=True)
+        for f in files:
+            r = os.path.normpath(os.path.join(rel, f))
+            keep.add(r)
+            t = os.path.join(dst, r)
+            if os.path.isdir(t) and not os.path.islink(t):
+                shutil.rmtree(t)
+            put(os.path.join(src, r), t, False)
+    for d, dirs, files in os.walk(dst, topdown=False):
+        rel = os.path.relpath(d, dst)
+        for name in files + dirs:
+            r = os.path.normpath(os.path.join(rel, name))
+            if r in keep:
+                continue
+            p = os.path.join(dst, r)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+else:
+    sys.exit(f"prdt-install: unknown atomic install mode {mode}")
+PYEOF
+}
+install_files() { _atomic_install files "$@"; }
+sync_tree() { _atomic_install sync "$1" "$2"; }
 # Physical path resolution — symlinks, `..`, `//`, a trailing `/`, a relative path,
 # and components that do not exist yet (a fresh $PRDT_HOME never does). Same physical
 # resolution `cd -P … && pwd -P` does in find_proj, minus the must-already-exist
@@ -231,17 +344,18 @@ if [ -f "$PRDT_HOME/audience-mode" ]; then
   fi
   rm -f "$PRDT_HOME/audience-mode"
 fi
-rm -rf "$PRDT_HOME/discipline"
-cp -R "$ROOT/discipline" "$PRDT_HOME/discipline"
-cp "$ROOT/doctrine.md" "$PRDT_HOME/doctrine.md"
+sync_tree "$ROOT/discipline" "$PRDT_HOME/discipline"
+install_files "$ROOT/doctrine.md" "$PRDT_HOME/doctrine.md"
 # hook set = the manifest roster (T-485: was a hand-written list that could drift
 # from what §4 registers). Existence in the source tree was preflighted above.
+HOOK_PAIRS=()
 while IFS= read -r b; do
   [ -n "$b" ] || continue
-  cp "$ROOT/scripts/hooks/$b" "$PRDT_HOME/hooks/$b"
+  HOOK_PAIRS+=("$ROOT/scripts/hooks/$b" "$PRDT_HOME/hooks/$b")
 done <<EOF
 $HOOK_BASENAMES
 EOF
+[ "${#HOOK_PAIRS[@]}" -eq 0 ] || install_files "${HOOK_PAIRS[@]}"
 # T-1156: a hook retired from the roster leaves its old mirror copy behind; its
 # settings.json registration is swept in §4 by the same manifest `retired` list.
 while IFS= read -r b; do
@@ -250,19 +364,24 @@ while IFS= read -r b; do
 done <<EOF
 $(jq -r '(.retired // [])[]' "$MANIFEST")
 EOF
-cp "$ROOT/scripts/prdt" "$PRDT_HOME/bin/prdt"
-cp "$ROOT/scripts/prdt-messages.json" "$PRDT_HOME/bin/prdt-messages.json"
-# T-1147: the lane computation `prdt` and the statusline both import; always beside bin/prdt.
-cp "$ROOT/scripts/prdt_lanes.py" "$PRDT_HOME/bin/prdt_lanes.py"
-# T-1170: bin/prdt is a launcher; the CLI body it loads (bytecode-cached) always sits beside it.
-cp "$ROOT/scripts/prdt_cli.py" "$PRDT_HOME/bin/prdt_cli.py"
-cp "$ROOT/scripts/statusline-prdt.sh" "$PRDT_HOME/bin/statusline-prdt.sh"
+# T-1147: prdt_lanes.py, the lane computation `prdt` and the statusline both import; always beside bin/prdt.
+# T-1170: bin/prdt is a launcher; the CLI body it loads (prdt_cli.py, bytecode-cached) always sits beside it.
+# T-1585: the per-command parts the CLI body executes (prdt_cmd/*.py) sit in bin/prdt_cmd/ beside it.
+mkdir -p "$PRDT_HOME/bin/prdt_cmd"
+BIN_PAIRS=()
+for f in prdt prdt-messages.json prdt_lanes.py prdt_cli.py statusline-prdt.sh; do
+  BIN_PAIRS+=("$ROOT/scripts/$f" "$PRDT_HOME/bin/$f")
+done
+for f in "$ROOT/scripts/prdt_cmd/"*.py; do
+  BIN_PAIRS+=("$f" "$PRDT_HOME/bin/prdt_cmd/$(basename "$f")")
+done
+install_files "${BIN_PAIRS[@]}"
 # T-906: the shared symlink-safe walk/writers the statusline, prdt-auto-open.sh's
 # regen worker and the post-dispatch / return-check appends import; always
 # beside statusline-prdt.sh (hooks find it at ../bin). A source tree without it
 # (a synthetic test root) just skips — every importer degrades without it.
 if [ -f "$ROOT/scripts/prdt_safe_fs.py" ]; then
-  cp "$ROOT/scripts/prdt_safe_fs.py" "$PRDT_HOME/bin/prdt_safe_fs.py"
+  install_files "$ROOT/scripts/prdt_safe_fs.py" "$PRDT_HOME/bin/prdt_safe_fs.py"
 fi
 chmod +x "$PRDT_HOME/hooks/"*.sh "$PRDT_HOME/bin/prdt" "$PRDT_HOME/bin/statusline-prdt.sh"
 
@@ -286,8 +405,8 @@ say "   mirrored (discipline + doctrine + hooks + bin, menus regenerated)"
 #     the install goes on (the card still has 경로 복사). The script registers
 #     with LaunchServices only when PRDT_HOME is the login user's own ~/.prdt.
 if [ -f "$ROOT/scripts/prdt_open_url.py" ] && [ -f "$ROOT/scripts/prdt-url-scheme.sh" ]; then
-  cp "$ROOT/scripts/prdt_open_url.py" "$PRDT_HOME/bin/prdt_open_url.py"
-  cp "$ROOT/scripts/prdt-url-scheme.sh" "$PRDT_HOME/bin/prdt-url-scheme.sh"
+  install_files "$ROOT/scripts/prdt_open_url.py" "$PRDT_HOME/bin/prdt_open_url.py" \
+    "$ROOT/scripts/prdt-url-scheme.sh" "$PRDT_HOME/bin/prdt-url-scheme.sh"
   chmod +x "$PRDT_HOME/bin/prdt_open_url.py" "$PRDT_HOME/bin/prdt-url-scheme.sh"
   PRDT_HOME="$PRDT_HOME" bash "$PRDT_HOME/bin/prdt-url-scheme.sh" install 2>&1 | sed 's/^/1a) /' \
     || say "1a) url scheme NOT installed — 「텍스트 편집기로 열기」 will not open; 경로 복사 still works"
@@ -577,7 +696,11 @@ fi
 # 3. agents (copy — additive; pdt-*/pdtl-* untouched)
 say "3) Installing agents → $CLAUDE_DIR/agents"
 mkdir -p "$CLAUDE_DIR/agents"
-cp "$ROOT"/agents/prdt-*.md "$CLAUDE_DIR/agents/"
+AGENT_PAIRS=()
+for f in "$ROOT"/agents/prdt-*.md; do
+  AGENT_PAIRS+=("$f" "$CLAUDE_DIR/agents/$(basename "$f")")
+done
+install_files "${AGENT_PAIRS[@]}"
 
 # 4. hooks merge into ~/.claude/settings.json (idempotent: prdt entries replaced, others preserved)
 #    Also sweeps out the deleted legacy pdt-* hook set (T-316 C3a): a machine that

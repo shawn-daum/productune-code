@@ -18,6 +18,7 @@ import os from 'os'
 import { test, expect, beforeEach, afterEach } from 'vitest'
 // @ts-expect-error — plain .mjs SoT with .d.mts companion resolved at build; vitest imports it directly
 import { initProject, latestSchemaV } from '../../scripts/lib/init-project.mjs'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 
@@ -26,10 +27,10 @@ let savedHome: string | undefined
 let ownHome: string | undefined
 
 beforeEach(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'init-merge-'))
+  projectDir = tmpDir('init-merge-')
   // initProject touches ~/.claude.json (trust accept) + ~/.productune — sandbox HOME
   savedHome = process.env.HOME
-  ownHome = fs.mkdtempSync(path.join(os.tmpdir(), 'init-merge-home-'))
+  ownHome = tmpDir('init-merge-home-')
   process.env.HOME = ownHome
 })
 

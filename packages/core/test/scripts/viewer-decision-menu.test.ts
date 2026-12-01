@@ -8,13 +8,14 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const VIEWER_CLI = path.join(CORE_ROOT, '..', 'viewer', 'cli.mjs')
 const RUN = fs.existsSync(path.join(CORE_ROOT, '..', 'viewer', 'node_modules', 'marked'))
 
 function project(opts: { tickets: [string, string, string][]; pages: string[] }): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1138-')))
+  const root = fs.realpathSync(tmpDir('prdt-t1138-'))
   fs.mkdirSync(path.join(root, '.prdt'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0', current_task: null }))
   fs.mkdirSync(path.join(root, 'docs', 'tickets', 'v1.0'), { recursive: true })

@@ -20,6 +20,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const INSTALL_SH = path.join(CORE_ROOT, 'scripts', 'install.sh')
@@ -61,11 +62,19 @@ test('the roster is 32 hooks today — a canary on the number the user reads', (
   // T-1143: +1, prdt-message-display-autolink.sh (MessageDisplay, matcher-less, its own entry).
   // T-1272: +1, prdt-lane-check.sh (Stop, matcher-less, PO only).
   // T-1471: +1, prdt-prior-tickets.sh (PostToolUse, matcher Write|Edit|MultiEdit, its own entry, PO only).
+  // T-1556: no new basename — prdt-prior-tickets.sh gets a SECOND registration (PostToolUse, matcher Bash).
   expect(rosterSize()).toBe(32)
 })
 
+test('prdt-prior-tickets.sh is registered for Write|Edit|MultiEdit and, T-1556, for Bash — one basename', () => {
+  const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+  const regs = (m.registrations as any[]).filter((r) => r.event === 'PostToolUse' && r.hooks.includes('prdt-prior-tickets.sh'))
+  expect(regs.map((r) => r.matcher)).toEqual(['Write|Edit|MultiEdit', 'Bash'])
+  expect((m.basenames as string[]).filter((b) => b === 'prdt-prior-tickets.sh').length).toBe(1)
+})
+
 test.skipIf(!hasJq())('a real install prints the manifest count', () => {
-  const sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-install-count-')))
+  const sb = fs.realpathSync(tmpDir('core-install-count-'))
   const home = path.join(sb, 'home')
   const prdtHome = path.join(sb, 'prdt')
   const claudeDir = path.join(sb, 'claude')
@@ -87,4 +96,9 @@ test.skipIf(!hasJq())('a real install prints the manifest count', () => {
     expect(fs.existsSync(path.join(prdtHome, 'hooks', b)), `${b} not mirrored`).toBe(true)
     expect(commands.some((c) => c.includes(b)), `${b} not registered`).toBe(true)
   }
+  // T-1556: the derived settings.json carries prdt-prior-tickets.sh under BOTH PostToolUse matchers
+  const priorMatchers = (settings.hooks.PostToolUse as any[])
+    .filter((e) => (e.hooks ?? []).some((h: any) => String(h.command).includes('prdt-prior-tickets.sh')))
+    .map((e) => e.matcher)
+  expect(priorMatchers).toEqual(['Write|Edit|MultiEdit', 'Bash'])
 })

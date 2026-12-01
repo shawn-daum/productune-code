@@ -1,7 +1,7 @@
 ---
 name: curate-wiki
 persona: po
-when: "stage boundary · inbox visibly piled up · doctor flags inbox backlog"
+when: "stage boundary · inbox visibly piled up · doctor flags inbox backlog · mid-flight: the user names a rule + its scope · the same pattern a second time"
 model_floor: opus
 effort: medium
 ---
@@ -9,9 +9,14 @@ effort: medium
 
 Stage boundary = mainly Retro entry. Return-hook appends to `docs/_shared/wiki/inbox.md` are raw and cheap. Curation is where they become knowledge. **Default action = update an existing page, not create a new one** — ingest is mostly refreshing the 10–15 pages you already have.
 
+## Mid-flight writes
+- `memory_notes[]` reach the inbox by the return hook, never by hand; stage boundary (mostly Retro) = this playbook: every line → one of four quadrants (wiki × override, project × machine). Override line moments, only: #1 · #2 · Retro on the user's confirm.
+- **#1 — the user says so.** They name a rule AND its scope → designer `inject-edit` drafts it from their words + the why; put it to them as text, write it to that quadrant on their yes, their words to `docs/_shared/wiki/log.md`. Scope ambiguous → one-line read-back first. Inferred or assumed instruction → no write.
+- **#2 — you propose, they confirm.** Trigger = the SAME pattern a second time in returns/inbox/`prdt feedback` — one occurrence is an inbox line, not a rule. Put quadrant + persona + the `inject-edit`-drafted line as a text question, write only on an explicit yes, then log the confirming turn. Register class (voice · form · structure · address) → `inject-edit` on its canonical text, never an override line.
+
 ## Route each inbox line — four quadrants: wiki × override, project × machine
 You answer these yourself; none of them needs the user, and "unclear" is not one of the answers.
-A line carrying a user's complaint about a persona's conduct with no row in `prdt feedback list <persona>` → `prdt feedback record` it against the ticket quoting those words (none → quote them in the ticket of the work they were said about), then route it on. Its pattern at ≥2 occurrences in register class → habit #2's canonical `inject-edit`, never an override.
+A line carrying a user's complaint about a persona's conduct with no row in `prdt feedback list <persona>` → `prdt feedback record` it against the ticket quoting those words (none → quote them in the ticket of the work they were said about), then route it on. Its pattern at ≥2 occurrences in register class → §Mid-flight writes #2's canonical `inject-edit`, never an override.
 1. **Knowledge, or work?** A line stating work still to be done rather than something that stays true is a **ticket, not a page** — open it (or drop it as already done) and delete the line. A durable lesson sitting inside it still routes on below: one entry exiting twice is normal.
 2. **Row — does it hold off this machine?** Carry the project to another machine and the line is still true / still needed → **project** (`docs/_shared/wiki/` — true of one product only: `docs/<product>/wiki/` · `.prdt/overrides/<persona>.md`). Tied to THIS machine's hardware, installed tools, VM, or live user session → **machine** (`~/.prdt/wiki/` · `~/.prdt/overrides/<persona>.md`). A line welding a general claim to a locally measured value is under-specified, not undecidable — split it and route each half.
 3. **Column — constraint, or description?** "Violating" it is meaningless → **wiki**. A constraint earns an **override** line only with BOTH: ① violation cost is accident-grade (irreversible · real-environment pollution · security · data loss) ② nothing cues you to look the wiki up at the moment of violation (non-recall). Either one short → wiki `learning--`/`fact--`; that is the common outcome, not a consolation prize.

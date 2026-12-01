@@ -18,9 +18,10 @@ import {
   isPhysicallySplit,
   CODE_DIR_DEFAULT,
 } from '../../src/state/project-kind'
+import { tmpDir } from '../helpers/tmp-dir'
 
 function makeProject(subdirs: string[]): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-project-kind-'))
+  const root = tmpDir('core-project-kind-')
   for (const s of subdirs) fs.mkdirSync(path.join(root, s), { recursive: true })
   return root
 }

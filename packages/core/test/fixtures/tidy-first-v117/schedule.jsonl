@@ -1,0 +1,53 @@
+{"kind": "dispatch", "ts": "2026-11-16T00:44:00Z", "ticket": "T-1518", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T00:51:00Z", "ticket": "T-1519", "file": "packages/viewer/lib/render.mjs", "behind": "T-1518"}
+{"kind": "hold", "ts": "2026-11-16T01:55:00Z", "ticket": "T-1552", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1518"}
+{"kind": "hold", "ts": "2026-11-16T01:55:00Z", "ticket": "T-1552", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1543"}
+{"kind": "hold", "ts": "2026-11-16T01:55:00Z", "ticket": "T-1552", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1562"}
+{"kind": "hold", "ts": "2026-11-16T02:03:00Z", "ticket": "T-1543", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1518"}
+{"kind": "hold", "ts": "2026-11-16T03:06:00Z", "ticket": "T-1562", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1518"}
+{"kind": "hold", "ts": "2026-11-16T03:06:00Z", "ticket": "T-1562", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1543"}
+{"kind": "merge", "ts": "2026-11-16T13:50:00Z", "ticket": "T-1518", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["cmd_doctor", "from prdt_lanes import (", "jatturi_record_warnings"], "packages/viewer/lib/render.mjs": ["lineViews", "pageIdentityOf", "homeEnvGroup", "homeProgressBody", "idleLastVersionHtml"]}}
+{"kind": "dispatch", "ts": "2026-11-16T13:51:00Z", "ticket": "T-1519", "persona": "developer", "version": "v1.17"}
+{"kind": "dispatch", "ts": "2026-11-16T13:51:00Z", "ticket": "T-1543", "persona": "developer", "version": "v1.17"}
+{"kind": "merge", "ts": "2026-11-16T14:15:00Z", "ticket": "T-1519", "base": "dev", "funcs": {"packages/viewer/lib/render.mjs": ["pageIdentityOf", "groupedStore", "sidebarIdentityHtml"]}}
+{"kind": "merge", "ts": "2026-11-16T14:51:00Z", "ticket": "T-1543", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["CREATE TABLE IF NOT EXISTS ticket_also (", "bundle_record_warnings", "carried_entry_warnings", "cmd_doctor", "jatturi_record_warnings", "reindex_tickets", "wiki_version_edge_warnings"]}}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1544", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1547", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1544", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1547", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1544", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1562"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1547", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1562"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1544", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "hold", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1547", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "dispatch", "ts": "2026-11-16T14:54:00Z", "ticket": "T-1562", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T15:09:00Z", "ticket": "T-1545", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T15:09:00Z", "ticket": "T-1545", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1562"}
+{"kind": "merge", "ts": "2026-11-16T15:42:00Z", "ticket": "T-1562", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["_releases_sections", "_target_git", "cmd_tickets_check_place", "cmd_tickets_fmt", "main", "place_decision_check", "place_target_check", "wiki_version_edge_warnings"]}}
+{"kind": "dispatch", "ts": "2026-11-16T15:43:00Z", "ticket": "T-1552", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1566", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1566", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1566", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1565"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1566", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1568", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1568", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T16:03:00Z", "ticket": "T-1568", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "hold", "ts": "2026-11-16T17:09:00Z", "ticket": "T-1563", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "merge", "ts": "2026-11-16T17:25:00Z", "ticket": "T-1552", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["cmd_doctor", "cmd_moment", "discipline_delivery_summary", "main", "moment_hook_warnings", "moment_registry"]}}
+{"kind": "dispatch", "ts": "2026-11-16T17:39:00Z", "ticket": "T-1545", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T19:12:00Z", "ticket": "T-1563", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T19:12:00Z", "ticket": "T-1563", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "merge", "ts": "2026-11-16T19:15:00Z", "ticket": "T-1545", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["_owner_runs", "_render_lane", "_render_lanes_schedule", "_stage_signal_one", "from prdt_lanes import ("]}}
+{"kind": "dispatch", "ts": "2026-11-16T19:17:00Z", "ticket": "T-1577", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T20:13:00Z", "ticket": "T-1565", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1552"}
+{"kind": "hold", "ts": "2026-11-16T20:42:00Z", "ticket": "T-1559", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "merge", "ts": "2026-11-16T21:05:00Z", "ticket": "T-1577", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["_track_run", "_track_run_retrying", "_track_run_tee", "_track_timeout_only_files", "cmd_track_merge"]}}
+{"kind": "dispatch", "ts": "2026-11-16T21:27:00Z", "ticket": "T-1563", "persona": "developer", "version": "v1.17"}
+{"kind": "dispatch", "ts": "2026-11-16T22:06:00Z", "ticket": "T-1559", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-16T22:16:00Z", "ticket": "T-1565", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1545"}
+{"kind": "hold", "ts": "2026-11-16T22:16:00Z", "ticket": "T-1565", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "dispatch", "ts": "2026-11-17T00:31:00Z", "ticket": "T-1565", "persona": "developer", "version": "v1.17"}
+{"kind": "hold", "ts": "2026-11-17T01:11:00Z", "ticket": "T-1567", "file": "packages/core/scripts/prdt_cli.py", "behind": "T-1577"}
+{"kind": "dispatch", "ts": "2026-11-17T02:35:00Z", "ticket": "T-1567", "persona": "developer", "version": "v1.17"}
+{"kind": "merge", "ts": "2026-11-17T08:36:00Z", "ticket": "T-1559", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["cmd_doctor", "moment_fire_notes", "override_mark_warnings"]}}
+{"kind": "merge", "ts": "2026-11-17T09:01:00Z", "ticket": "T-1565", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["_deploy_defaults", "_deploy_shipped", "_deploy_split", "_target_tag_on_remote", "cmd_deploy", "cmd_tickets_fmt", "main", "place_target_check"]}}
+{"kind": "merge", "ts": "2026-11-17T10:33:00Z", "ticket": "T-1563", "base": "dev", "funcs": {"packages/core/scripts/prdt_cli.py": ["_ship_entered", "_ship_gh_repo", "_ship_git", "_ship_remote_heads", "_ship_tag", "_ship_unknown", "_target_tag_on_remote", "cmd_deploy", "cmd_deploy_ship", "main", "place_target_check"]}}

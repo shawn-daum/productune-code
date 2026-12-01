@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOKS = path.join(CORE_ROOT, 'scripts', 'hooks')
@@ -23,7 +24,7 @@ const roots: string[] = []
 afterEach(() => { while (roots.length) fs.rmSync(roots.pop() as string, { recursive: true, force: true }) })
 
 function project(tickets: Record<string, string>) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1298r-')))
+  const base = fs.realpathSync(tmpDir('prdt-t1298r-'))
   roots.push(base)
   const proj = path.join(base, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })

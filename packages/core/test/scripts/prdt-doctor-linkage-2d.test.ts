@@ -22,6 +22,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -38,7 +39,7 @@ let binDir: string
  *  "resident machine resources" check shells out to the REAL `uptime` —
  *  stubbing it keeps every run in this file deterministic. */
 function fakeUptimeBinDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-linkage-2d-bin-'))
+  const dir = tmpDir('prdt-linkage-2d-bin-')
   fs.writeFileSync(path.join(dir, 'uptime'),
     '#!/bin/sh\necho "12:00  up 1 day, 2 users, load averages: 1.00 1.00 1.00"\n')
   fs.chmodSync(path.join(dir, 'uptime'), 0o755)
@@ -109,7 +110,7 @@ function ticket(id: string, version: string, extra: Record<string, string> = {},
 }
 
 beforeEach(() => {
-  projectDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-2d-')), 'proj')
+  projectDir = path.join(tmpDir('prdt-doctor-2d-'), 'proj')
   fs.mkdirSync(projectDir, { recursive: true })
   binDir = fakeUptimeBinDir()
 })

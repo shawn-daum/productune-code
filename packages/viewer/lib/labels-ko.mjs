@@ -51,6 +51,7 @@ const ENV = {
   copied: '경로를 복사했어요',
   sampleKeys: (n) => `견본 · ${n}개 키`,
   sampleNote: '견본 파일은 설정 여부를 세지 않아요.',
+  prodFile: '운영 파일 · 열지 않음',
   homeNone: '코드 폴더에 env 파일이 없어요.',
   machineScope: '기기 범위',
   machineNoKey: '키 없음',
@@ -98,28 +99,37 @@ const HOME = {
   },
   stageDone: (done, total) => `티켓 완료 ${done}/${total}`,
   scope: '스코프',
-  laneDefault: '기본 레인', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  // T-1567 (deploy design I6 §4.2): the 「먼저」 slice line
+  early: { head: '먼저 배포', pending: '배포 전', shipped: (at) => (at ? `배포 ${at}` : '배포됨'), measuring: (t) => `${t} 완료 기준 측정 시작`, depsLabel: (done, total) => `선행 티켓 ${done}/${total} 완료`, done: '완료', open: '열림' },
+  laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
+  scopeSubLanes: (l, b) => `이번 버전 레인 ${l} · 묶음 ${b}`,
+  laneNo: (n) => `레인${n}`,
+  laneEnd: '끝 ✓',
+  unassigned: (n) => `레인 미배정 ${n}`, // T-1608: same words as the statusline `lane.unassigned`
+  unassignedHint: '레인 기록이나 자투리 기록에 넣어야 해요',
+  jatturi: '자투리',
+  jatturiNote: '합격선을 막지 않는 티켓',
   scopeSub: (n) => `이번 버전 PRD ${n}항목`,
   waitDec: '결정사항',
   waitDecEmpty: '기다리는 결정이 없어요.',
   waitReq: '요청사항',
   waitReqEmpty: '지금 할 일이 없어요.',
   dependency: 'dependency',
-  beforeBuild: 'Build 진입 전',
-  notConnected: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 Build 진입 때 생겨요. 지금은 「크리티컬 패스」만 보여요.',
-  notConnectedBuilt: '메인 패스가 아직 이어지지 않았어요. 합격선 티켓과 설계 → 구현 → QA → 배포 deps 가 아직 없어요. 지금은 「크리티컬 패스」만 보여요.',
-  // The screen set draws no state for "no open ticket at all"; this line is a
-  // developer-written gap, reported in T-881 unresolved for the designer.
+  // T-1572: the dependency block draws lanes and bundles (option A of the v1.17 screen set); a version with no open ticket keeps this line.
   dependencyEmpty: '열린 티켓이 없어요.',
-  chipMain: '메인 패스',
-  chipCritical: '크리티컬 패스',
-  chipGate: '합격선',
-  chipRider: '라이더',
-  chipTurn: '사용자를 기다림',
-  legendMainCritical: '메인 패스 · 크리티컬 패스',
-  legendRider: '메인 패스 밖에서 남는 자리에 맡기는 티켓',
-  legendDone: '끝난 티켓',
-  nodeOpen: (id) => `${id} 상세 열기`,
+  depSub: (lanes, bundles) => (lanes > 0 ? `레인 ${lanes} · 묶음 ${bundles} · 순서와 기다림` : `묶음 ${bundles} · 순서와 기다림`),
+  depLane: (n) => `레인${n}`,
+  depAria: '레인 · 묶음 순서와 기다림',
+  depLegCp: '크리티컬 패스',
+  depLegOrder: '한 레인 안의 묶음 순서',
+  depLegWait: '다른 레인의 티켓을 기다림',
+  depOwner: (name, jatturi) => (jatturi ? `${name}의` : `${name} 의`),
+  depWaitMid: (name, jatturi) => (jatturi ? `은 ${name}의` : `은 ${name} 의`),
+  depWaitEnd: '을 기다려요.',
+  depMore: (n) => `외 ${n}건`,
+  depGate: '합격선',
+  depCpLine: '크리티컬 패스',
+  depOpen: (id) => `${id} 상세 열기`,
 }
 
 // T-795: the progress matrix's per-item row labels no longer live here as a
@@ -364,7 +374,7 @@ const IDLE = {
   prdSideLabel: '진행 중인 섹션 없음',
   // T-1256: the last closed version's progress as at close, shown while the product is idle.
   lastHead: (version) => `완료한 버전 ${version} · 완료 시점 진행 상황`,
-  lastLane: (name) => `레인 ${name}`,
+  lastLane: (name) => name, // T-1608: the lane name already says 레인 (기본 · 레인N · 자투리)
   lastGatePass: '합격선 통과',
   lastGateOpen: '합격선 미통과',
   // T-1376 A: the sentence under the last-version block (homeDetail stays for a product with no closed version).
@@ -389,6 +399,7 @@ const PRD_READING = {
   noQuestions: '남은 질문이 없어요.',
   noTickets: '기다리는 결정 티켓이 없어요.',
   reviewQuestions: (n) => `화면 컨펌 때 볼 것 ${n}건`,
+  answeredQuestions: (n) => `답이 난 것 ${n}건`,
   cardsHeading: (n) => `항목 ${n}개`,
   lineCount: (n) => `${n}줄`,
   // T-928 (approved mockup docs/artifacts/v1.13/define-screen-set.html #screen-prd): the head's
@@ -413,6 +424,7 @@ const PRD_READING = {
   questionsSection: /^Open Questions(\s|$)/,
   whatSection: /^What(\s|$)/,
   reviewGroup: /승인|컨펌/,
+  answeredGroup: /답이 난|답이난|결정된/,
 }
 
 // ---------- interaction script strings (embedded into the browser-side JS
@@ -451,6 +463,7 @@ const IDENTITY = {
   ticketBar: (done, total) => `티켓 완료 ${done}/${total}`,
   stage: { define: '기획', build: '개발', ship: '배포', retro: '회고', idle: '유휴' },
   // hover tooltips, worded as the approved mock (T-1165)
+  projectTitle: (project) => `${project} = .prdt/config.json slug`,
   idTitle: (project, version, stage) => `${project} = .prdt/config.json slug · ${version} = po-state.version · ${stage} = po-state.stage`,
   idIdleTitle: (project) => `${project} = .prdt/config.json slug · 쉬는 중 = po-state.stage 가 idle 이거나 버전이 없을 때`,
   cardTopTitle: (stageName, stage, done, total) => `${stageName} = po-state.stage(${stage})의 상태줄 표기 · ${done}/${total} = 이 버전 티켓 중 현재 단계에 속하는 티켓의 done / 전체 (상태줄 「단계: ${stageName} ${done}/${total}」, stageOfTicketType 규칙)`,
@@ -504,8 +517,20 @@ const LINKS = {
   menuSuffix: ' 메뉴',
 }
 
+const ARCHIVE = {
+  title: '지난 버전',
+  hint: '버전 · 요약 · 배포일',
+  noSection: 'PRD 섹션 없음',
+  noSummary: '요약 기록 없음',
+  noDate: '배포일 기록 없음',
+  done: '완료',
+  unit: '건',
+  fromReleases: 'RELEASES.md 날짜',
+  fromTag: (v) => `git tag ${v} 만든 날`,
+}
+
 export default {
   STORE_LABEL, COMMON, noGroupLabel, ENV, PAGE, HOME, DETAIL_FIELD_LABELS, TICKET, WIKI, FEATURE,
   GLOSSARY, RELEASE, DISCIPLINE, DISCIPLINE_LOAD, readFieldValue, ARTIFACT, PRD, IDLE, PRD_READING, FRAME, FILE_HREF_NOTE,
-  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS,
+  HASH_NOTICE, IDENTITY, THEME_TOGGLE, OPTION_CARD, LINKS, ARCHIVE,
 }

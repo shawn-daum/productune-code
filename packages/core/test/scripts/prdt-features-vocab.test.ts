@@ -33,6 +33,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -50,13 +51,13 @@ let env: NodeJS.ProcessEnv
 interface Ticket { id: string; version: string; feature: string; status?: 'open' | 'done' | 'dropped'; quoted?: boolean }
 
 function makeFixture(): void {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-featvocab-'))
+  sandbox = tmpDir('prdt-featvocab-')
   const home = path.join(sandbox, 'home')
   const prdtHome = path.join(home, '.prdt')
   machineWiki = path.join(prdtHome, 'wiki')
   fs.mkdirSync(home, { recursive: true })
   env = {
-    ...process.env,
+    ...process.env, PRDT_LANG: 'en',
     HOME: home,
     PRDT_HOME: prdtHome,
     PRDT_DISCIPLINE: path.join(CORE_ROOT, 'discipline'),

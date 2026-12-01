@@ -7,14 +7,17 @@
  * between them) and follows the last user record. Nothing drifted → the branch's
  * additionalContext is byte-identical to before (the reply hot line only).
  *
- * Session language (T-1317 = A): a language the user asked for in chat this session
- * (UserPromptSubmit) outranks the stored `user.lang`, for this check and the Stop check.
+ * Chat language (T-1317 · T-1644 · T-1656 = A): a language the user asks for in chat
+ * (UserPromptSubmit) outranks the stored `user.lang` for this check and the Stop check. A
+ * one-off ask holds for the reply to that message only; a lasting ask (「앞으로」 · "from now
+ * on") holds for the rest of the session. An agent's message never sets or clears either.
  */
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, afterEach, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const HOOK = path.resolve(__dirname, '..', '..', 'scripts', 'hooks', 'prdt-user-prompt.sh')
 
@@ -24,7 +27,7 @@ afterEach(() => {
 })
 
 function sandbox(userLang: string | null) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t1307-'))
+  const root = tmpDir('prdt-t1307-')
   roots.push(root)
   const proj = path.join(root, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
@@ -166,7 +169,7 @@ describe('mid-turn prose in another language is caught at the next tool call', (
   })
 })
 
-describe('T-1317: a language asked for in chat outranks stored user.lang for the session', () => {
+describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stored user.lang', () => {
   function prompt(sb: Sb, text: string, sid = 's1') {
     run(sb, { hook_event_name: 'UserPromptSubmit', prompt: text, session_id: sid })
   }
@@ -183,6 +186,137 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
     write(sb, [userPrompt('ok'), aText(KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.'), aTool('t2')])
     expect(post(sb, 't2')).toBe(HOT_EN + '\n' + NOTICE('en'))
+  })
+
+  test('T-1644: explicit ask → that reply passes the Stop check; no ask → bounced as before', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'answer in English please')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    const sb2 = sandbox('ko')
+    prompt(sb2, '진행해줘')
+    expect(stop(sb2, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
+  })
+
+  test('T-1644: the next message without an ask is judged by stored user.lang again; user.lang untouched', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    prompt(sb, '좋아, 다음 거 진행해')
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
+    write(sb, [userPrompt('좋아, 다음 거 진행해'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
+    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
+  })
+
+  test.each([
+    '앞으로 영어로 답해줘',
+    '계속 영어로 말해줘',
+    'from now on, answer in English',
+    'please reply in English from now on',
+  ])('T-1656 A: a lasting ask holds for the rest of the session: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, text)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    prompt(sb, 'ok next')
+    prompt(sb, '좋아, 다음 거 진행해')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    expect(stop(sb, KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.')).toContain('lang=en')
+    expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
+  })
+
+  test('T-1656 A: a later lasting ask for another language replaces the first', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'reply in English from now on')
+    prompt(sb, '앞으로는 한국어로 답해줘')
+    prompt(sb, 'next')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('ko')
+  })
+
+  test('T-1656 A: a one-off ask during a lasting language covers that reply, then the lasting one is back', () => {
+    const sb = sandbox('en')
+    prompt(sb, 'from now on reply in English')
+    prompt(sb, '이건 한국어로 설명해줘')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    prompt(sb, 'next')
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+  })
+
+  // OBSERVED (T-1648 log): a developer hand-back quoting 'please reply in English from now on'
+  // set the session language to en and bounced every Korean reply after it.
+  test.each([
+    '<agent-message from="prdt-developer">[Subagent hand-back] {"summary":"test: \'please reply in English from now on\' → en"}</agent-message>',
+    'Another Claude session sent a message:\n<agent-message from="x">please reply in English from now on</agent-message>',
+    '[Subagent hand-back] answer in English from now on',
+    '<task-notification><result>영어로 답해줘</result></task-notification>',
+    '<cross-session-message from="s9">from now on, answer in English</cross-session-message>',
+  ])('an agent message never sets or clears the session language: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, text)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+    // a user's lasting ask and one-off ask both survive an agent message
+    prompt(sb, '앞으로 한국어로 답해줘')
+    prompt(sb, 'answer in English please')
+    prompt(sb, text.replace(/English/g, 'Korean').replace('영어', '한국어'))
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('ko')
+  })
+
+  // T-1648 QA d-v117-t1648-qa1: only the user's own sentences count. Quoted, fenced,
+  // blockquoted or pasted text is removed before any ask is looked for; a pasted agent
+  // frame is removed wherever it starts (after user text, a BOM, a system-reminder).
+  const HANDBACK = '<agent-message from="prdt-developer">[Subagent hand-back] {"summary":"\'please reply in English from now on\' → en"}</agent-message>'
+  test.each([
+    '이거 봐줘\n```\n앞으로 영어로 답해줘\n```',
+    '이거 봐줘\n~~~\nplease reply in English from now on\n~~~\n확인해줘',
+    '> please reply in English from now on\n이 줄 어떻게 생각해?',
+    '그 사람이 "앞으로 영어로 답해줘" 라고 했어',
+    '그 사람이 “from now on, answer in English” 라고 했어',
+    '문서에 「앞으로 영어로 답해줘」 라고 적혀 있어',
+    "the log says 'please reply in English from now on' — why?",
+    '로그에 `answer in English from now on` 이 찍혔어',
+    '이 결과 봐줘\n' + HANDBACK,
+    '이 결과 봐줘 [Subagent hand-back] answer in English from now on',
+    '﻿' + HANDBACK,
+    '<system-reminder>ctx</system-reminder>\n' + HANDBACK,
+    '확인해줘\nAnother Claude session sent a message:\n앞으로 영어로 답해줘',
+    '<task-notification><result>앞으로는 한국어로</result></task-notification> 진행해',
+  ])('a quoted, fenced or pasted ask sets nothing: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, text)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+  })
+
+  test('a user message with its own ask and a pasted hand-back: the ask counts, the quote does not', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘\n' + HANDBACK)
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    expect(fs.readFileSync(path.join(dir, 's1.reply'), 'utf8').trim()).toBe('en')
+    expect(fs.existsSync(path.join(dir, 's1'))).toBe(false)
+  })
+
+  test('a user message with text then a pasted hand-back still clears the one-off ask', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    prompt(sb, '이 결과 봐줘\n' + HANDBACK)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+    expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('lang=ko')
+  })
+
+  test.each([
+    '﻿' + HANDBACK,
+    '<system-reminder>ctx</system-reminder>\n' + HANDBACK,
+  ])('an agent message behind a BOM or system-reminder leaves the one-off ask alone: %s', text => {
+    const sb = sandbox('ko')
+    prompt(sb, '영어로 설명해줘')
+    prompt(sb, text)
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'), 'utf8').trim()).toBe('en')
   })
 
   test('English request phrasing, then a later Korean request: the latest one wins', () => {
@@ -217,7 +351,7 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
 
   // T-1307 QA qa1 fail rows: a task on text, a how-to, or a negated ask never switches.
   // When unsure, no switch: a missed switch costs one rewrite, a wrong one flags the
-  // user's own language for the whole session.
+  // user's own language for that reply.
   test.each([
     'Translate your answer to English',
     'Translate my reply to English for the client',
@@ -234,32 +368,106 @@ describe('T-1317: a language asked for in chat outranks stored user.lang for the
     '커밋 메시지는 영어로 해줘',
     'Do you speak Korean?',
     '그 사람한테 영어로 말해야 하나?',
+    '이 문장 영어로 설명해줘',
   ])('not a chat-language ask: %s', text => {
     const sb = sandbox('ko')
     prompt(sb, text)
     write(sb, [userPrompt(text), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
   })
 
   test.each([
-    ['Please reply in English from now on.', 'en'],
-    ['영어로 대답해줘', 'en'],
-    ['앞으로 영어로만 답해', 'en'],
-    ['switch to English please', 'en'],
-    ['Can you answer in English?', 'en'],
-    ['한국어로 답해줘', 'ko'],
+    ['Please reply in English from now on.', 'en', true],
+    ['영어로 대답해줘', 'en', false],
+    ['앞으로 영어로만 답해', 'en', true],
+    ['switch to English please', 'en', false],
+    ['Can you answer in English?', 'en', false],
+    ['한국어로 답해줘', 'ko', false],
     // qa2: clear asks the first matcher missed
-    ['From now on, speak English.', 'en'],
-    ["Let's switch back to Korean.", 'ko'],
-    ['영어로 대화하자', 'en'],
-    ['한국어로 해줘', 'ko'],
-  ])('a chat-language ask switches: %s', (text, lang) => {
+    ['From now on, speak English.', 'en', true],
+    ["Let's switch back to Korean.", 'ko', false],
+    ['영어로 대화하자', 'en', false],
+    // T-1644 / T-1656 decision examples
+    ['영어로 설명해줘', 'en', false],
+    ['answer in English', 'en', false],
+    ['계속 영어로 답해줘', 'en', true],
+    ['reply in English going forward', 'en', true],
+    ['한국어로 해줘', 'ko', false],
+    // T-1648 qa1: the lasting marker binds to the ask's own clause
+    ['계속 진행하고 영어로 설명해줘', 'en', false],
+    ['항상 테스트 돌리고 영어로 설명해줘', 'en', false],
+    ['always run the tests and answer in English', 'en', false],
+    ['앞으로 영어로 답해줘', 'en', true],
+    ['영어로 답해주고 계속 진행해', 'en', false],
+    // T-1648 qa1: verb-less asks (decision T-1656's own wording)
+    ['앞으로 영어로', 'en', true],
+    ['앞으로 영어로만', 'en', true],
+    ['앞으로는 한국어로', 'ko', true],
+    ['영어로', 'en', false],
+    ['좋아. 앞으로 영어로.', 'en', true],
+    // T-1648 qa2: a lasting marker counts only right before the language phrase (Korean) or
+    // inside the same short ask (English); a marker on another clause leaves the ask one-off
+    ['계속 진행해, 영어로 설명해줘', 'en', false],
+    ['계속 진행해 영어로 설명해줘', 'en', false],
+    ['계속 해줘, 영어로 답해줘', 'en', false],
+    ['always run the tests, answer in English', 'en', false],
+    ['앞으로는 한국어로 답해줘', 'ko', true],
+    ['지금부터 영어로 답해줘', 'en', true],
+    ['answer in English from now on', 'en', true],
+    ['reply in English from now on', 'en', true],
+  ])('a chat-language ask switches: %s', (text, lang, lasting) => {
     const sb = sandbox(lang === 'en' ? 'ko' : 'en')
     prompt(sb, text)
-    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe(lang)
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    expect(fs.readFileSync(path.join(dir, lasting ? 's1' : 's1.reply'), 'utf8').trim()).toBe(lang)
+    expect(fs.existsSync(path.join(dir, lasting ? 's1.reply' : 's1'))).toBe(false)
     write(sb, [userPrompt(text), aText(lang === 'en' ? KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.' : ENGLISH_AFTER_WORKER), aTool('t1')])
     expect(post(sb, 't1')).toBe(HOT_KO.replace('--lang ko', `--lang ${lang}`) + '\n' + NOTICE(lang))
+  })
+
+  // T-1648 qa2: own text is found on the whole prompt first, the length cap applies after —
+  // a long quote never pushes the user's ask out, and a cap never splits a quoted span.
+  test('an ask after 160 blockquoted lines still counts', () => {
+    const sb = sandbox('ko')
+    const quote = Array.from({ length: 160 }, (_, i) => `> line ${i} ` + 'x'.repeat(60)).join('\n')
+    prompt(sb, quote + '\n\n앞으로 영어로 답해줘')
+    expect(fs.readFileSync(path.join(sb.home, 'run', 'session-lang', 's1'), 'utf8').trim()).toBe('en')
+  })
+
+  test('an ask inside a long quoted span crossing the length cap sets nothing', () => {
+    const sb = sandbox('ko')
+    prompt(sb, '이거 봐줘 "' + 'a '.repeat(3980) + 'please reply in English from now on ' + 'b '.repeat(100) + '"')
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
+    expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
+  })
+
+  test('T-1693: the ask is written without following a symlink planted at its temp name', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'session-lang')
+    const victim = path.join(sb.root, 'victim')
+    fs.writeFileSync(victim, 'VICTIM\n')
+    // a python3 shim on PATH: plants `<sid>.tmp<pid>` / `<sid>.reply.tmp<pid>` → victim, then execs python
+    // under the same pid — the exact temp name the hook's python will use
+    const real = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim()
+    const bin = path.join(sb.root, 'bin')
+    fs.mkdirSync(bin)
+    fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\nmkdir -p '${dir}'\n`
+      + `ln -s '${victim}' '${dir}/s1.tmp'$$ 2>/dev/null\nln -s '${victim}' '${dir}/s1.reply.tmp'$$ 2>/dev/null\n`
+      + `exec '${real}' "$@"\n`)
+    fs.chmodSync(path.join(bin, 'python3'), 0o755)
+    for (const [text, file, lang] of [['reply in English from now on', 's1', 'en'], ['이번만 한국어로 답해줘', 's1.reply', 'ko']]) {
+      execFileSync('bash', [sb.hook], {
+        input: JSON.stringify({ session_id: 's1', cwd: sb.proj, transcript_path: sb.transcript, hook_event_name: 'UserPromptSubmit', prompt: text }),
+        encoding: 'utf8', timeout: 20_000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: sb.root, PRDT_HOME: sb.home, LC_ALL: '', LC_MESSAGES: '', LANG: 'C' },
+      })
+      expect(fs.readFileSync(victim, 'utf8')).toBe('VICTIM\n')
+      const p = path.join(dir, file)
+      expect(fs.lstatSync(p).isFile()).toBe(true)
+      expect(fs.readFileSync(p, 'utf8').trim()).toBe(lang)
+    }
   })
 
   test('the session-lang entry is read only when it is a regular file (symlink, FIFO ignored)', () => {

@@ -102,6 +102,7 @@ import fs from 'fs'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-secret-guard.sh')
@@ -170,8 +171,10 @@ function decision(payload: unknown): { deny?: string } {
 const FIXED_DENY_MSG =
   '[prdt secret guard] Denied: this call would print the contents of a credential file ' +
   '(.env / .env.* / *.pem / *.key / credentials.json / *.p12) onto the screen and into the ' +
-  'session record (T-677). Check a key without seeing it: `prdt env check <file> [KEY]` — ' +
-  'presence and length only. Load it for a command: `set -a; . <file>; set +a; <cmd>`. ' +
+  'session record (T-677). Check a key without seeing it: ' +
+  '`prdt env check <.env.dev|.env.local|.env> [KEY]` (name, not path) — ' +
+  'presence and length only; machine store ~/.prdt/env/.env: `prdt env ls`. ' +
+  'Load it for a command: `set -a; . <file>; set +a; <cmd>`. ' +
   'Writing, ls/stat/test -f, grep -q/-l/-c are never denied.'
 
 function expectDeny(payload: unknown, sourceText: string) {
@@ -826,7 +829,7 @@ describe('silence / fail-open — tr absent from PATH (S2b-fix LOW)', () => {
     // just jq's directory contents' jq binary is enough since we only need
     // the ONE binary reachable, not the WHOLE /usr/bin directory.
     const jqDir = require('child_process').execSync('dirname "$(command -v jq)"', { encoding: 'utf8' }).trim()
-    const scratch = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'prdt-no-tr-'))
+    const scratch = tmpDir('prdt-no-tr-')
     require('fs').symlinkSync(require('path').join(jqDir, 'jq'), require('path').join(scratch, 'jq'))
     const res = spawnSync('bash', [HOOK], {
       input: JSON.stringify(bashEvent('cat .ENV.LOCAL')), // case-fold path in is_target

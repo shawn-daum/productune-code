@@ -37,8 +37,10 @@ import { prdtSource } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { prdtCall, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -114,7 +116,8 @@ function mkSocketAt(p: string) {
   execFileSync('python3', ['-c', script, p])
 }
 
-function doctor(): string[] {
+/** Whole `prdt doctor` — kept for the roster wiring (the three hook checks are registered and reach the output). */
+function wholeDoctor(): string[] {
   const out = execFileSync('python3', [PRDT_CLI, 'doctor'], {
     cwd: projectDir,
     env: { ...process.env, PRDT_HOME: machineHome, PRDT_DISCIPLINE: disciplineDir, CLAUDE_DIR: claudeDir },
@@ -129,8 +132,19 @@ function doctor(): string[] {
   return out.split('\n').filter((l) => l.includes('hooks:') && !l.includes('hooks: mirror '))
 }
 
-beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hooks-')))
+/** The three hook checks `prdt doctor` runs (roster · duplicates · command targets), each by its own
+ *  function in roster order, not the whole roster (T-1636). */
+function doctor(): string[] {
+  const out = doctorLines(prdtCall(projectDir,
+    ['hook_registration_warnings()', 'hook_roster_duplicate_warnings()', 'hook_dangling_command_warnings()'],
+    { PRDT_HOME: machineHome, PRDT_DISCIPLINE: disciplineDir, CLAUDE_DIR: claudeDir })).join('\n')
+  return out.split('\n').filter((l) => l.includes('hooks:'))
+}
+
+// T-1584: discipline copy + machine home + init'd project, built once per file and
+// cloned per test; each test's mirror/registration/run-dir edits land in its own clone only.
+const tpl = fileTemplate('prdt-doctor-hooks-', (r) => {
+  sandbox = fs.realpathSync(r)
   disciplineDir = path.join(sandbox, 'discipline')
   fs.cpSync(REPO_DISCIPLINE, disciplineDir, { recursive: true })
   machineHome = path.join(sandbox, 'prdt-home')
@@ -144,6 +158,15 @@ beforeEach(() => {
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
 })
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = fs.realpathSync(tpl.clone())
+  disciplineDir = path.join(sandbox, 'discipline')
+  machineHome = path.join(sandbox, 'prdt-home')
+  claudeDir = path.join(sandbox, 'claude')
+  projectDir = path.join(sandbox, 'proj')
+})
 
 afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
@@ -152,7 +175,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — hook roster', () => {
     mirror('prdt-session-start.sh', GOVERNOR)
     register({ SessionStart: ['prdt-session-start.sh'], PreToolUse: [GOVERNOR], PostToolBatch: [GOVERNOR] })
     fired('PreToolUse', 'PostToolBatch')
-    expect(doctor()).toEqual([])
+    expect(wholeDoctor()).toEqual([])
   })
 
   test('no install mirror on this machine → not doctor’s business', () => {
@@ -162,7 +185,7 @@ describe.skipIf(!PYTHON3)('prdt doctor — hook roster', () => {
   test('a mirrored hook registered nowhere is reported', () => {
     mirror('prdt-session-start.sh', 'prdt-auto-open.sh')
     register({ SessionStart: ['prdt-session-start.sh'] })
-    const out = doctor().join('\n')
+    const out = wholeDoctor().join('\n')
     expect(out).toContain('prdt-auto-open.sh')
     expect(out).toContain('install.sh')
   })

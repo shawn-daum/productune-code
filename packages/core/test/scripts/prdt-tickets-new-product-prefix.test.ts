@@ -13,12 +13,13 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 function put(root: string, rel: string, body: string) {
   const p = path.join(root, rel)
@@ -57,13 +58,14 @@ const mk = (slug: string, product?: string) =>
   ['tickets', 'new', '--type', 'impl', '--slug', slug, ...(product ? ['--product', product] : [])]
 
 describe('tickets new --product numbers per product (T-1298)', () => {
-  test('each product gets its own T-<PREFIX>-<n>; plain T-NNN keeps the global counter', () => {
+  test('each product gets its own T-<PREFIX>-<n>; no product named is refused (T-1587 C1)', () => {
     const { root, home } = project()
-    for (const [slug, prod] of [['a1', 'ntf-archive'], ['a2', 'ntf-archive'], ['p1', 'ntf-pm'], ['g1', undefined]] as const) {
+    for (const [slug, prod] of [['a1', 'ntf-archive'], ['a2', 'ntf-archive'], ['p1', 'ntf-pm']] as const) {
       const r = cli(root, home, mk(slug, prod))
       expect(r.code, r.err).toBe(0)
     }
-    expect(ids(root)).toEqual(['T-001', 'T-PM-001', 'T-RCH-001', 'T-RCH-002'])
+    expect(cli(root, home, mk('g1')).code).not.toBe(0)
+    expect(ids(root)).toEqual(['T-PM-001', 'T-RCH-001', 'T-RCH-002'])
     expect(prefixes(root)).toEqual({ 'ntf-archive': 'RCH', 'ntf-pm': 'PM' })
   }, T)
 
@@ -135,7 +137,12 @@ describe('tickets new --product numbers per product (T-1298)', () => {
 
   test('tickets fmt --check passes old T-NNN and new T-<PREFIX>-<n> together', () => {
     const { root, home } = project()
-    for (const [slug, prod] of [['g1', undefined], ['a1', 'ntf-archive'], ['p1', 'ntf-pm']] as const) {
+    // T-1587: an old T-NNN comes from before the second product was declared (C1 refuses it after).
+    const cfg = fs.readFileSync(path.join(root, '.prdt/config.json'), 'utf8')
+    put(root, '.prdt/config.json', JSON.stringify({ slug: 'ntf-pm', surfaces: {} }) + '\n')
+    expect(cli(root, home, mk('g1')).code).toBe(0)
+    put(root, '.prdt/config.json', cfg)
+    for (const [slug, prod] of [['a1', 'ntf-archive'], ['p1', 'ntf-pm']] as const) {
       expect(cli(root, home, mk(slug, prod)).code).toBe(0)
     }
     const r = cli(root, home, ['tickets', 'fmt', 'T-001', 'T-RCH-001', 'T-PM-001', '--check'])

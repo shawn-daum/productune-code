@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -29,7 +30,7 @@ function ticket(root: string, dir: string, id: string, o: { type?: string; featu
 }
 
 function project(): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-item-cov-')))
+  const root = fs.realpathSync(tmpDir('prdt-item-cov-'))
   put(root, '.prdt/config.json', JSON.stringify({ slug: 'shop', surfaces: {},
     lines: [{ name: 'android', code: { dir: '../android' } }] }))
   put(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', version: 'v1.0',
@@ -59,12 +60,13 @@ function run(root: string, args: string[]) {
 describe('tickets new hint (T-992)', () => {
   test('home line: hints item keys, still creates the ticket', () => {
     const root = project()
-    const r = run(root, ['tickets', 'new', '--type', 'impl', '--slug', 'fresh'])
+    // T-1587: a two-product project names the product (C1); the home product numbers on its own (shop → SHP).
+    const r = run(root, ['tickets', 'new', '--type', 'impl', '--slug', 'fresh', '--line', 'shop'])
     expect(r.status).toBe(0)
     expect(r.stderr).toContain('v1.0#web')
     expect(r.stderr).toContain('v1.0#api')
     expect(r.stderr.trim().split('\n')).toHaveLength(1)
-    expect(fs.existsSync(path.join(root, 'docs/tickets/v1.0/T-007.md'))).toBe(true)
+    expect(fs.existsSync(path.join(root, 'docs/tickets/v1.0/T-SHP-001.md'))).toBe(true)
   })
   test('added line: keys carry the <line>/ prefix', () => {
     const root = project()
@@ -76,10 +78,10 @@ describe('tickets new hint (T-992)', () => {
   })
   test('no hint with --prd-item, for decision tickets, or in backlog', () => {
     const root = project()
-    expect(run(root, ['tickets', 'new', '--type', 'impl', '--slug', 'a', '--prd-item', 'v1.0#web']).stderr).not.toContain('hint')
-    expect(run(root, ['tickets', 'new', '--type', 'decision', '--slug', 'b']).stderr).not.toContain('hint')
+    expect(run(root, ['tickets', 'new', '--type', 'impl', '--line', 'shop', '--slug', 'a', '--prd-item', 'v1.0#web']).stderr).not.toContain('hint')
+    expect(run(root, ['tickets', 'new', '--type', 'decision', '--line', 'shop', '--slug', 'b']).stderr).not.toContain('hint')
     put(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', current_task: null }))
-    expect(run(root, ['tickets', 'new', '--type', 'impl', '--slug', 'c']).stderr).not.toContain('hint')
+    expect(run(root, ['tickets', 'new', '--type', 'impl', '--line', 'shop', '--slug', 'c']).stderr).not.toContain('hint')
   })
 })
 

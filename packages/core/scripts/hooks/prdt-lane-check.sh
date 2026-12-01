@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prdt — idle gate lane check (T-1272).
+# prdt — idle lane check (T-1272; the 자투리 lane too, T-1607; per product, T-1590).
 # Registered on PostToolUse and Stop, both matcher-less. Acts for the PO only
 # (`agent_type` == `prdt-po`); every other event — a worker, a plain session —
 # exits silently.
@@ -21,8 +21,10 @@
 #
 # WHAT IT DOES. It reads the lanes `prdt schedule` computes (`prdt_lanes.
 # compute_schedule`, imported — never re-derived) for every product in stage
-# `build`, and blocks the stop ONCE when a GATE lane (a 합격선 row, never the
-# 자투리 lane) is IDLE:
+# `build`, and blocks the stop ONCE when a GATE lane (a 합격선 row) or the 자투리
+# lane (T-1607 — never 레인 미배정 tickets) is IDLE; T-1590: in a project of two or more
+# products, a product's 기본 lane too (no 합격선 row — `prdt_lanes.lane_check_name`, named
+# `<product> <version> 기본`; a single-product project's 기본 lane never counts):
 #   - linked, not finished, nothing in flight (`working` empty), a `ready` row
 #     owned by a worker (designer · developer · qa — T-1381: a `po` row has no
 #     worker to dispatch);
@@ -37,18 +39,29 @@
 #   - no `prdt dispatch wait` running FOR THIS PROJECT: each wait writes its own
 #     marker `<PRDT_HOME>/run/lane-waits/<project key>/<pid>.json`; a live pid
 #     whose command line is still `prdt dispatch wait` counts, another
-#     project's wait never does;
+#     project's wait never does; a live pid whose command line cannot be read
+#     (`ps` past its budget under load) counts too (T-1373);
 #   - T-1427: a `ready` row whose work already left the worker does not count —
 #     a `prdt track merge` of it is running (the merge lock's pid, its args), or
 #     its latest dispatch marker is a finished `qa` dispatch whose envelope
-#     passed every `results[]` row (`prdt_lanes.settled_tickets`).
-# The reason names the idle lanes and their `ready` ids.
+#     passed every `results[]` row (`prdt_lanes.settled_tickets`);
+#   - T-1373: no lane ticket has an open track or a running merge — a
+#     `tracks/<T-NNN>` worktree (`prdt_lanes.open_track_tickets`: worked, under
+#     QA, waiting for its merge) or the merge lock's ticket counts as WORKING,
+#     the same as a live dispatch, so the whole lane is not idle; a live merge
+#     lock pid whose arguments cannot be read silences every lane.
+# The reason names the idle lanes and their `ready` ids. T-1607: a `ready` row
+# the PO skipped for a file overlap — an unended `prdt schedule hold` whose
+# `behind` ticket still runs (`prdt_lanes.overlap_held`) — is named with that
+# overlap, never as a row to dispatch; when every named row is such a row the
+# hook stays silent, and the Stop reply need name only the lanes with another row.
 #
 # COST (T-1427). The schedule is recomputed only when its inputs changed: the
 # idle lanes are kept in $PRDT_HOME/run/lane-check/schedule/<project key>.json
 # under `prdt_lanes.schedule_inputs_key` (ticket and PRD file stats, po-state,
 # config, the live dispatch set), so a newly idle lane still shows on the first
-# call after it went idle. Pause, wait and settled rows are read fresh each call.
+# call after it went idle. Pause, wait, open tracks and settled rows are read
+# fresh each call.
 #
 # ONE BLOCK, NEVER TWO. `stop_hook_active` (true on the Stop that follows a
 # block) makes this hook exit silently — the harness's own loop guard, the same
@@ -78,15 +91,19 @@ exit 0
 # body out of bash's parser, so `bash -n` still reads this file end to end.
 : <<'PYEOF'
 # ---- python ----
-import hashlib, json, os, re, signal, subprocess, sys, unicodedata
+import hashlib, json, os, re, signal, sys, time, unicodedata
 
-# WORDING: designer inject-edit (T-1272; shortened T-1390, T-1425 = A).
-# %s = the idle lanes with their ready ids ("L1: T-1270, T-1271 · L3: T-1268").
+# WORDING: designer inject-edit (T-1272; shortened T-1390, T-1425 = A; T-1607: "idle lane", the 자투리 lane too).
+# %s = the idle lanes with their ready ids ("레인1: T-1270, T-1271 · 자투리: T-1268 (file overlap with T-1250)").
 LANE_CHECK_REASON = (
-    "[prdt lane check] idle gate lane: %s. Dispatch its next row now, in the background (`spare-capacity` "
+    "[prdt lane check] idle lane: %s. Dispatch its next row now, in the background (`spare-capacity` "
     "§Fill); then one reply line names what went out, a row skipped for file overlap, or a lane the user stopped."
 )
+# T-1607: a ready row held for a file overlap: (row id, the running ticket it is held behind).
+OVERLAP_NOTE = "%s (file overlap with %s)"
 LIST_CAP = 5
+# T-1607: the cached idle lanes' shape — a cache written by an older hook is recomputed (T-1590: 기본 lanes too).
+CACHE_VER = 3
 RUN_BUDGET_S = 5
 WAIT_RE = re.compile(r"(?:^|[\s/])prdt\s+dispatch(?:\s+--?[\w-]+(?:[= ]\S+)?)*\s+wait(?:\s|$)")
 
@@ -154,8 +171,9 @@ def paused_lanes(root):
     return names or None
 
 
-def wait_running(root):
-    """A live `prdt dispatch wait` of THIS project: its own marker, pid alive, command line still the wait."""
+def wait_running(pl, root):
+    """A live `prdt dispatch wait` of THIS project: its own marker, pid alive, command line still the wait
+    (`prdt_lanes.process_args` — the machine's process table, or the tests' PRDT_TEST_PROC_TABLE)."""
     d = os.path.join(prdt_home(), "run", "lane-waits", run_key(root))
     try:
         files = [f for f in os.listdir(d) if f.endswith(".json")]
@@ -170,13 +188,12 @@ def wait_running(root):
                 continue
             if os.path.realpath(m.get("project_root") or "") != os.path.realpath(root):
                 continue
-            os.kill(pid, 0)
-            out = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=2).stdout
-        except PermissionError:
-            continue
         except Exception:
             continue
-        if WAIT_RE.search(out):
+        out = pl.process_args(pid)
+        if out == pl.PROC_UNREADABLE:  # alive, command line unreadable (ps past its budget) → live (T-1373)
+            return True
+        if out is not None and WAIT_RE.search(out):
             return True
     return False
 
@@ -189,16 +206,17 @@ def idle_lanes(pl, root):
     """T-1427: the schedule is recomputed only when its inputs changed
     (`prdt_lanes.schedule_inputs_key` — ticket and PRD file stats, po-state,
     config, the live dispatch set); otherwise the last result for the same key
-    is reused. Rows whose work already left the worker (`settled_tickets`: a
-    track merge running, a QA that passed) are then dropped, read fresh every call."""
+    is reused. Then, read fresh every call: a lane holding a ticket with an open
+    track or a running merge is working, not idle (T-1373); rows whose work
+    already left the worker (`settled_tickets`: a QA that passed) are dropped."""
     key = pl.schedule_inputs_key(root, pl._schedule_in_flight(root))
     p = schedule_cache_path(root)
     lanes = None
     try:
         with open(p, encoding="utf-8") as f:
             c = json.load(f)
-        if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("idle"), list):
-            lanes = [(n, list(ids)) for n, ids in c["idle"]]
+        if isinstance(c, dict) and c.get("key") == key and c.get("v") == CACHE_VER and isinstance(c.get("idle"), list):
+            lanes = [(n, list(ids), dict(members)) for n, ids, members in c["idle"]]
     except (OSError, ValueError, TypeError):
         lanes = None
     if lanes is None:
@@ -207,13 +225,24 @@ def idle_lanes(pl, root):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             tmp = "%s.tmp%d" % (p, os.getpid())
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"key": key, "idle": lanes}, f, ensure_ascii=False)
+                json.dump({"key": key, "v": CACHE_VER, "idle": lanes}, f, ensure_ascii=False)
             os.replace(tmp, p)
         except OSError:
             pass
-    settled = pl.settled_tickets(root, {t for _n, ids in lanes for t in ids})
+    if not lanes:
+        return []  # T-1445 B2: no idle candidate — no track / merge / settled read can add one
+    status = {t: v for _n, _ids, ms in lanes for t, v in ms.items()}
+    working = pl.open_track_tickets(root, set(status), status)
+    merging = pl._merging_ticket(root)
+    if merging == pl.MERGING_UNKNOWN:
+        return []  # a merge is running, its ticket unreadable: no lane is known idle (T-1373)
+    if merging:
+        working.add(merging)
+    settled = pl.settled_tickets(root, {t for _n, ids, _ms in lanes for t in ids})
     out = []
-    for n, ids in lanes:
+    for n, ids, ms in lanes:
+        if working.intersection(ms):
+            continue
         ready = [t for t in ids if t not in settled]
         if ready:
             out.append((n, ready))
@@ -222,15 +251,20 @@ def idle_lanes(pl, root):
 
 def compute_idle_lanes(pl, root):
     st = pl.read_json(os.path.join(root, ".prdt", "po-state.json")) or {}
+    tickets = pl._schedule_tickets(root)
     out = []
-    for line in pl.gate_lines(root):
+    lines = pl.gate_lines(root)
+    for line in lines:
         if pl.line_state(st, line)[0] != "build":
             continue
-        s = pl.compute_schedule(root, line=line)
+        s = pl.compute_schedule(root, tickets=tickets, line=line)
         order = [r["id"] for r in s.get("rows") or []]
         state = {r["id"]: r["state"] for r in s.get("rows") or []}
         for ln in s.get("lanes") or []:
-            if ln.get("besteffort") or not ln.get("linked") or ln.get("finished"):
+            # T-1607: the 자투리 lane counts like a gate lane. T-1590: the 기본 lane (a product with no
+            # 합격선 row) counts in a project of two or more products, as `<product> <version> 기본`.
+            name = pl.lane_check_name(s, ln, len(lines) > 1)
+            if not name or not ln.get("linked") or ln.get("finished"):
                 continue
             if ln.get("working"):
                 continue
@@ -244,7 +278,8 @@ def compute_idle_lanes(pl, root):
             head = next((t for t in order if t in members), None)
             if head is not None and state.get(head) == "waiting-user":
                 continue
-            out.append((ln["name"], ready))
+            # members with their status: open_track_tickets counts only open ones (T-1373)
+            out.append((name, ready, {t: tickets[t][0]["status"] for t in members if t in tickets}))
     return out
 
 
@@ -311,6 +346,21 @@ def reported_this_turn(ev, turn):
     return [k for k in sent if isinstance(k, str)] if isinstance(sent, list) else []
 
 
+def prune_turn_files(d, keep_s=30 * 86400):
+    """T-1445 B3: drop per-session turn records not touched for 30 days (the inbox-seen rule). Never raises."""
+    try:
+        now = time.time()
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            try:
+                if os.path.isfile(fp) and keep_s < now - os.stat(fp).st_mtime:
+                    os.unlink(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def mark_reported(ev, turn, sent):
     p = turn_state_path(ev)
     try:
@@ -319,6 +369,7 @@ def mark_reported(ev, turn, sent):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"turn": turn, "sent": sent}, f)
         os.replace(tmp, p)
+        prune_turn_files(os.path.dirname(p))
     except OSError:
         pass
 
@@ -355,9 +406,16 @@ def main():
         return
     if stop:
         idle = [(n, ids) for n, ids in idle if n not in stop]
-    if not idle or wait_running(root):
+    if not idle or wait_running(pl, root):
         return
-    parts = ["%s: %s" % (safe_label(n), cap(ids)) for n, ids in idle]
+    # T-1607: rows held for a file overlap are named as such; they alone never make the hook speak
+    held = pl.overlap_held(root, {t for _n, ids in idle for t in ids})
+    act = [(n, [t for t in ids if t not in held]) for n, ids in idle]
+    act = [(n, ids) for n, ids in act if ids]
+    if not act:
+        return
+    parts = ["%s: %s" % (safe_label(n), cap([OVERLAP_NOTE % (t, held[t]) if t in held else t for t in ids]))
+             for n, ids in idle]
     lanes = " · ".join(parts[:LIST_CAP]) + (" · +%d more" % (len(parts) - LIST_CAP) if LIST_CAP < len(parts) else "")
     reason = LANE_CHECK_REASON % lanes
     turn = turn_key(ev)
@@ -374,7 +432,7 @@ def main():
         return
     # Stop, the last resort: after a PostToolUse report this turn, a reply that
     # names every idle lane (the reason's one-reply-line way out) is not blocked.
-    if turn is not None and reported_this_turn(ev, turn) and names_every_lane(ev.get("last_assistant_message"), idle):
+    if turn is not None and reported_this_turn(ev, turn) and names_every_lane(ev.get("last_assistant_message"), act):
         return
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 

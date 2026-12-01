@@ -20,6 +20,7 @@ import os from 'os'
 import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -35,7 +36,7 @@ let machineHome: string
 let projectDir: string
 
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dispatch-ls-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-dispatch-ls-'))
   machineHome = path.join(sandbox, 'home')
   fs.mkdirSync(machineHome, { recursive: true })
   projectDir = path.join(sandbox, 'proj')
@@ -115,7 +116,7 @@ const MEMP_OK = 'The system has 2147483648 (524288 pages with a page size of 409
  *  dispatches axis (forced to always-deny via `inflight_max: -1`, or left to
  *  go `unmeasured` on a corrupt marker) drives the gate's reported text. */
 function shimBin(): string {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dispatch-ls-bin-'))
+  const bin = tmpDir('prdt-dispatch-ls-bin-')
   const write = (name: string, body: string) => {
     const f = path.join(bin, name)
     fs.writeFileSync(f, `#!/bin/sh\n${body}\n`)
@@ -164,7 +165,7 @@ function eventJson(sessionId: string): string {
 
 /** Runs the gate's caps report against the SAME `$PRDT_HOME`. Returns the gate's
  *  in-flight number, or `null` when the gate calls the axis `unmeasured`. */
-function gateInFlight(sessionId = 'sess-gate'): number | null {
+function gateInFlight(sessionId = 'sess-gate', skippedMarkers: string[] = []): number | null {
   const bin = shimBin()
   // T-893: the deny line no longer carries measurements — read the gate's caps report
   // (same measurement code, every axis printed, no event to judge).
@@ -172,7 +173,14 @@ function gateInFlight(sessionId = 'sess-gate'): number | null {
     input: '', encoding: 'utf8',
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PRDT_HOME: machineHome, PRDT_GATE_CAPS_REPORT: '1' },
   })
-  expect(res.stderr).toBe('')
+  // T-1613: the gate names each skipped marker FILE on stderr (one line per file); a clean
+  // fixture (no skipped markers) keeps stderr empty.
+  const errLines = res.stderr.split('\n').filter((l) => l !== '')
+  expect(errLines).toHaveLength(skippedMarkers.length)
+  skippedMarkers.forEach((name, i) => {
+    expect(errLines[i]).toMatch(/^\[prdt dispatch gate\] dispatch marker skipped \([^)]+\): /)
+    expect(errLines[i]).toContain(name)
+  })
   const text: string = res.stdout
   if (/in-flight dispatches: unmeasured/.test(text)) return null
   const m = text.match(/in-flight dispatches: (\d+) \/ cap/)
@@ -234,7 +242,7 @@ describe.skipIf(!PYTHON3)('prdt dispatch ls (T-695 owed test)', () => {
     expect(text).toContain('unreadable marker: half-written.json')
     expect(text).toContain('in flight (what the dispatch gate counts, machine-wide): unmeasured')
 
-    expect(gateInFlight()).toBeNull() // the gate: MARK_BAD → $inflight = null → "unmeasured"
+    expect(gateInFlight('sess-gate', ['half-written.json'])).toBeNull() // the gate: skips the file (named on stderr), MARK_SKIP → $inflight = null → "unmeasured"
   })
 
   test('a stale marker (since past the 4 h window, never stopped) is shown but not counted, on both sides', () => {
@@ -243,5 +251,43 @@ describe.skipIf(!PYTHON3)('prdt dispatch ls (T-695 owed test)', () => {
     expect(r.markers[0].state).toContain('stale')
     expect(r.in_flight).toBe(0)
     expect(gateInFlight()).toBe(0)
+  })
+})
+
+// ── T-1599: `prdt dispatch ctx <T-NNN>` — the filled `[ctx]` line ────────────
+describe.skipIf(!PYTHON3)('T-1599: prdt dispatch ctx prints the [ctx] line from the ticket file', () => {
+  function ctxRun(args: string[]) {
+    return spawnSync(PYTHON3 as string, [PRDT_CLI, 'dispatch', 'ctx', ...args], {
+      cwd: projectDir, env: { ...process.env, PRDT_HOME: machineHome, HOME: sandbox }, encoding: 'utf-8', timeout: subprocessTimeout('cli'),
+    })
+  }
+  function seed() {
+    const d = path.join(projectDir, 'docs', 'tickets', 'v1.10')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, 'T-1581.md'), ['---', 'id: T-1581', 'slug: deploy-run-and-product-tag', 'type: impl',
+      'stage: build', 'status: open', 'assignee: developer', 'created: 2026-11-18', '---', '', '## problem', '', '- x', '',
+      '## acceptance', '', '- First line.', '- Second line.', '', '## log', '', '- y', ''].join('\n'))
+    fs.writeFileSync(path.join(projectDir, '.prdt', 'schedule.jsonl'),
+      JSON.stringify({ kind: 'dispatch', dispatch_id: 'd-v110-t1581-dev1' }) + '\n')
+    fs.writeFileSync(path.join(machineHome, 'user-lang'), 'ko\n')
+  }
+  test('slug and prd_path from the ticket, a fresh dispatch_id, user_lang, acceptance bullets — a line the gate accepts as-is', () => {
+    seed()
+    const r = ctxRun(['T-1581'])
+    expect(r.status).toBe(0)
+    expect(r.stdout.startsWith('[ctx] {')).toBe(true)
+    const c = JSON.parse(r.stdout.trim().slice('[ctx] '.length))
+    expect(c).toMatchObject({ ticket: 'T-1581', slug: 'deploy-run-and-product-tag', prd_path: 'docs/prd/PRD.md#v1.10',
+      dispatch_id: 'd-v110-t1581-dev2', user_lang: 'ko', acceptance: ['First line.', 'Second line.'] })
+    expect(c.change_meta.stage).toBe('build')
+    expect(ctxRun(['T-1581', '--persona', 'qa']).stdout).toContain('"dispatch_id":"d-v110-t1581-qa1"')
+  })
+  test('an id with no ticket file exits 1 and prints no [ctx] line', () => {
+    seed()
+    const r = ctxRun(['T-9999'])
+    expect(r.status).toBe(1)
+    expect(r.stdout).toBe('')
+    expect(r.stderr).toContain('no ticket file T-9999.md')
+    expect(ctxRun(['nonsense']).status).toBe(1)
   })
 })

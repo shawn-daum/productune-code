@@ -16,7 +16,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
+import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -111,8 +112,10 @@ function familyLine(out: string): string {
   return line!
 }
 
-beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-delivery-'))
+// T-1584: discipline copy + doctrine + machine home + init'd project, built once per file and
+// cloned per test; each test's discipline/home edits land in its own clone only.
+const tpl = fileTemplate('prdt-delivery-', (r) => {
+  sandbox = r
   disciplineDir = path.join(sandbox, 'discipline')
   fs.cpSync(REPO_DISCIPLINE, disciplineDir, { recursive: true })
   fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(sandbox, 'doctrine.md'))
@@ -125,6 +128,14 @@ beforeEach(() => {
     env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+afterAll(() => tpl.dispose())
+
+beforeEach(() => {
+  sandbox = tpl.clone()
+  disciplineDir = path.join(sandbox, 'discipline')
+  machineHome = path.join(sandbox, 'prdt-home')
+  projectDir = path.join(sandbox, 'proj')
 })
 
 afterEach(() => {
@@ -210,7 +221,14 @@ describe.skipIf(!READY)('doctor prints what the hook commands emit (T-580)', () 
       for (const [i, n] of sizes.entries()) expect(n, `${persona} part ${i + 1}`).toBeLessThanOrEqual(8000)
       // and the documents figure is exactly the set the parts carry: doctrine,
       // contracts, the persona's habit, its menu(s) — each without its trailing newlines
-      const menus = persona === 'po' ? PERSONAS : [persona]
+      // T-1413: in a project with a po-state (this sandbox) the po session start
+      // leaves each menu to its moment frame when that moment parses clean — count
+      // only the menus the slots actually emitted, and require that the po set is
+      // all-or-per-moment (the worker trio moves together).
+      const emittedMenus = PERSONAS.filter((m) => emitted.some((e) => e.includes(`----- BEGIN ${m} playbook menu`)))
+      const menus = persona === 'po' ? emittedMenus : [persona]
+      if (persona !== 'po') expect(emittedMenus).toEqual([persona])
+      else expect(['designer', 'developer', 'qa'].filter((m) => emittedMenus.includes(m as Persona)).length % 3).toBe(0)
       const docs = [
         path.join(sandbox, 'doctrine.md'),
         path.join(disciplineDir, 'contracts.md'),
@@ -218,7 +236,24 @@ describe.skipIf(!READY)('doctor prints what the hook commands emit (T-580)', () 
         ...menus.map((m) => path.join(disciplineDir, m, 'playbooks', '_index.md')),
       ]
       const docBytes = docs.reduce((a, f) => a + Buffer.byteLength(fs.readFileSync(f, 'utf8').replace(/\n+$/, ''), 'utf8'), 0)
-      expect(c.docs, `${persona}: documents carried`).toBe(docBytes)
+      // …plus the moment sections hot for this persona (T-1552 hot_for splice), read
+      // back from what the slots EMITTED: each `moment <name>` document is its
+      // pieces' bodies rejoined line by line, and every one of its lines is a line
+      // of that moment file — so the figure is the output's, not the plan's.
+      const momentDocs = new Map<string, string[]>()
+      for (const ctx of emitted) {
+        for (const m of ctx.matchAll(/^----- BEGIN moment ([a-z0-9-]+)(?: · piece \d+\/\d+)? -----\n([\s\S]*?)\n----- END moment \1(?: · piece \d+\/\d+)? -----$/gm)) {
+          momentDocs.set(m[1], [...(momentDocs.get(m[1]) ?? []), m[2]])
+        }
+      }
+      let momentBytes = 0
+      for (const [name, bodies] of momentDocs) {
+        const text = bodies.join('\n')
+        const fileLines = new Set(fs.readFileSync(path.join(disciplineDir, 'moments', `${name}.md`), 'utf8').split('\n'))
+        for (const l of text.split('\n')) expect(fileLines.has(l), `${persona}: moment ${name} line from its file: ${l}`).toBe(true)
+        momentBytes += Buffer.byteLength(text, 'utf8')
+      }
+      expect(c.docs, `${persona}: documents carried`).toBe(docBytes + momentBytes)
     }
     // one doctor run + every registered slot × four personas (48 real hook launches):
     // measured 212 s at load average 12, so this test carries its own budget

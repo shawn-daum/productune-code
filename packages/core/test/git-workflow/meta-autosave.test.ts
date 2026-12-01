@@ -22,6 +22,7 @@ import {
 } from '../../src/git-workflow/meta-autosave'
 import { initMetaRepo, metaGitDir, scanMetaHistory } from '../../src/git-workflow/meta-git'
 import { naturalizeCommit } from '../../src/history/naturalize'
+import { tmpDir } from '../helpers/tmp-dir'
 
 let projectDir: string
 let fakeHome: string
@@ -41,7 +42,7 @@ function writeTicket(id: string, status: string, version = 'v1.2'): string {
 
 /** A prdt project = a code git repo + .prdt state dir + a ticket. */
 function makeProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-as-'))
+  const root = tmpDir('core-meta-as-')
   git(['init', '-q'], root)
   git(['config', 'user.email', 'code@test'], root)
   git(['config', 'user.name', 'code'], root)
@@ -55,7 +56,7 @@ function makeProject(): string {
 
 beforeEach(() => {
   // Hermetic snapshot store — autosave snapshots live under $HOME/.productune.
-  fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'core-meta-home-'))
+  fakeHome = tmpDir('core-meta-home-')
   process.env.HOME = fakeHome
   projectDir = makeProject()
 })

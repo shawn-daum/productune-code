@@ -9,18 +9,20 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeAll, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 
 let projectDir: string
 
-function runPrdt(args: string[]): string {
+function runPrdt(args: string[], lang?: string): string {
   return execFileSync('python3', [PRDT_CLI, ...args], {
     cwd: projectDir,
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: subprocessTimeout('cli'),
+    env: lang ? { ...process.env, PRDT_LANG: lang } : process.env, // T-1521: 'en' where a test asserts English lines
   })
 }
 
@@ -42,7 +44,7 @@ function ticket(id: string, type: string, created: string, extra: { outcome?: st
 }
 
 beforeAll(() => {
-  projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dec-find-'))
+  projectDir = tmpDir('prdt-dec-find-')
   fs.mkdirSync(`${projectDir}/docs/prd`, { recursive: true })
   runPrdt(['init', '--json', '--slug', 'proj', '--yes'])
   // keyed decision (design D6 headings), module set
@@ -96,14 +98,14 @@ describe('prdt decisions find', () => {
   })
 
   test('the register address is a user marker; another address is not (T-1291)', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-dec-home-'))
+    const home = tmpDir('prdt-dec-home-')
     const T = 'docs/tickets/v1.0/T-19.md'
     write(T, ['---', 'id: T-19', 'slug: fixture-t-19', 'type: decision', 'status: done', 'assignee: user', 'created: 2026-10-20', '---', '',
       '## problem', '', '- Frobnicator', '', '## acceptance', '', '- x', '', '## outcome', '', '- 션님 (원문): *"x"*', ''].join('\n'))
     const t19 = (address: string) => {
       fs.writeFileSync(path.join(home, 'register'), `address=${address}\n`)
       return execFileSync('python3', [PRDT_CLI, 'decisions', 'find', 'Frobnicator'], {
-        cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'), env: { ...process.env, PRDT_HOME: home },
+        cwd: projectDir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'), env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'en' },
       }).split('\n').find((l) => l.startsWith('T-19')) ?? ''
     }
     try {
@@ -166,12 +168,12 @@ describe('prdt decisions find', () => {
   })
 
   test('no hit prints one clear line', () => {
-    expect(runPrdt(['decisions', 'find', 'zzzqqq']).trim()).toBe('no recorded decision')
+    expect(runPrdt(['decisions', 'find', 'zzzqqq'], 'en').trim()).toBe('no recorded decision')
   })
 
   test('--module lists the kinds; --module KIND gives the principle and the items that followed', () => {
-    expect(runPrdt(['decisions', 'find', '--module']).trim()).toBe('module: discipline wording · 2 items')
-    const out = runPrdt(['decisions', 'find', '--module', 'discipline wording']).trim().split('\n')
+    expect(runPrdt(['decisions', 'find', '--module'], 'en').trim()).toBe('module: discipline wording · 2 items')
+    const out = runPrdt(['decisions', 'find', '--module', 'discipline wording'], 'en').trim().split('\n')
     expect(out[0]).toBe('module: discipline wording · principle: 한 곳에만 적는다 · set by T-10 · 2026-10-01')
     expect(out[1]).toBe('  followed: T-11 · 2026-10-05 · done · what: 배포 기록 줄')
   })
@@ -179,7 +181,7 @@ describe('prdt decisions find', () => {
   test('term-dictionary entries are silent without schema 2, matched once a schema 2 file exists', () => {
     write('.prdt/wordlist/ko.json', JSON.stringify([{ word: 'land', replace: 'merge' }]))
     expect(runPrdt(['decisions', 'find', 'Frobnicator'])).not.toContain('term:')
-    expect(runPrdt(['decisions', 'find', 'zzzqqq']).trim()).toBe('no recorded decision')
+    expect(runPrdt(['decisions', 'find', 'zzzqqq'], 'en').trim()).toBe('no recorded decision')
     write('.prdt/wordlist/ko.json', JSON.stringify({ schema: 2, entries: [{ concept: 'land (git)', say: ['merge'] }] }))
     expect(runPrdt(['decisions', 'find', 'land']).split('\n')).toContain('term: land (git) → merge')
     fs.rmSync(path.join(projectDir, '.prdt', 'wordlist'), { recursive: true, force: true })

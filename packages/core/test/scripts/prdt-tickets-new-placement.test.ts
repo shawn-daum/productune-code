@@ -8,12 +8,13 @@ import fs from 'fs'
 import os from 'os'
 import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const PRDT_CLI = path.resolve(__dirname, '..', '..', 'scripts', 'prdt')
 const T = 120_000
 
 function tmp(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)))
+  return fs.realpathSync(tmpDir(prefix))
 }
 function put(root: string, rel: string, body: string) {
   const p = path.join(root, rel)
@@ -27,9 +28,11 @@ function cli(root: string, home: string, args: string[]) {
   })
   return { out: r.stdout, err: r.stderr, code: r.status }
 }
-function project() {
+// T-1587: a two-product project refuses an unnamed product (C1), so the home-only
+// placement cases run on a single-product fixture (`withArc` false).
+function project(withArc = true) {
   const root = path.join(tmp('prdt-t1084-'), 'proj')
-  put(root, '.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, lines: [{ name: 'arc' }] }, null, 2) + '\n')
+  put(root, '.prdt/config.json', JSON.stringify({ slug: 'home', surfaces: {}, ...(withArc ? { lines: [{ name: 'arc' }] } : {}) }, null, 2) + '\n')
   put(root, '.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'build', current_task: null, version: 'v1.0' }) + '\n')
   put(root, 'docs/prd/PRD.md', '# PRD\n\n## v1.0 — home\n\n#### web — web\n\n- w\n')
   return { root, home: tmp('prdt-t1084-home-') }
@@ -38,7 +41,7 @@ const base = ['tickets', 'new', '--type', 'impl', '--slug', 'probe']
 
 describe('tickets new placement (T-1084)', () => {
   test('--version vX.Y lands in that (new) version folder, not the open one', () => {
-    const { root, home } = project()
+    const { root, home } = project(false)
     const r = cli(root, home, [...base, '--version', 'v1.5'])
     expect(r.code).toBe(0)
     expect(fs.existsSync(path.join(root, 'docs/tickets/v1.5/T-001.md'))).toBe(true)
@@ -46,7 +49,7 @@ describe('tickets new placement (T-1084)', () => {
   }, T)
 
   test('--backlog lands in docs/tickets/backlog/', () => {
-    const { root, home } = project()
+    const { root, home } = project(false)
     expect(cli(root, home, [...base, '--backlog']).code).toBe(0)
     expect(fs.existsSync(path.join(root, 'docs/tickets/backlog/T-001.md'))).toBe(true)
     expect(fs.existsSync(path.join(root, 'docs/tickets/v1.0'))).toBe(false)
@@ -73,7 +76,7 @@ describe('tickets new placement (T-1084)', () => {
   }, T)
 
   test('--dry-run writes nothing, prints path + frontmatter, and the next real run gets the same id', () => {
-    const { root, home } = project()
+    const { root, home } = project(false)
     const d = cli(root, home, [...base, '--version', 'v1.5', '--dry-run'])
     expect(d.code).toBe(0)
     expect(d.out).toContain('docs/tickets/v1.5/T-001.md')

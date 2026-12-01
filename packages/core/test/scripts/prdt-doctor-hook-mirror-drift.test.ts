@@ -35,9 +35,17 @@ import { copyPrdtCli } from '../helpers/copy-prdt'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { freshInstall, hasJq } from '../helpers/install-fixture'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { cloneTree } from '../helpers/project-template'
+import { tmpDir } from '../helpers/tmp-dir'
+import { prdtCall, doctorLines as printed } from '../helpers/prdt-call'
+
+// T-1518: slow for a real reason: freshInstall() runs the real install.sh (~7 s alone), then init + doctor ×2 + the printed repair, all in one test; beforeAll builds a git history. A fixed 15 s-class per-test budget (vitest's scaled testTimeout) is shorter than the
+// test's own subprocess chain under load 9-20; this file's tests take the shared load-scaled `doctor` budget
+// (scripts/vitest-timeouts.cjs, T-649) as their per-test cap — still hang detection, not permission to be slow.
+vi.setConfig({ testTimeout: subprocessTimeout('doctor'), hookTimeout: subprocessTimeout('doctor') })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const REAL_PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -73,12 +81,9 @@ function mirrorHook(basename: string, content: string) {
 /** Runs the COPIED cli (never the real one) so `Path(__file__)` inside it
  *  resolves to the throwaway checkout, not the real repo. */
 function doctor(env: Record<string, string> = {}): string[] {
-  const out = execFileSync('python3', [cliCopy, 'doctor'], {
-    cwd: projectDir,
-    env: { ...process.env, PRDT_HOME: machineHome, ...env },
-    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-  })
-  return out.split('\n').filter((l) => l.includes('hooks: mirror'))
+  // T-1636: the one check this file is about, by its own function — not the whole roster
+  return printed(prdtCall(projectDir, 'hook_mirror_drift_warnings()', { PRDT_HOME: machineHome, ...env }, cliCopy))
+    .filter((l) => l.includes('hooks: mirror'))
 }
 
 /** The empty shell every fixture starts from, under an arbitrary root: a
@@ -124,24 +129,9 @@ function buildRepoHistory(root: string) {
   })
 }
 
-/** `prdt init` bakes the project's ABSOLUTE path into `.prdt/meta.git/config`
- *  (core.worktree, core.hooksPath) — the only absolute path anywhere in what
- *  init writes, checked file-by-file when this hoist landed. A copy of the
- *  template therefore still points at the template, at a directory afterAll
- *  deletes. Fixture hygiene, stated plainly: a tripwire run with this call
- *  commented out left all 15 tests green, so NO assertion here depends on it —
- *  `doctor`'s `hooks: mirror` lines never reach the meta repo. It stays because
- *  the alternative is handing the next scenario in this file a worktree pointer
- *  into a deleted temp dir; it is not evidence of anything. */
-function retargetMetaGit(root: string) {
-  const cfg = path.join(root, 'proj', '.prdt', 'meta.git', 'config')
-  fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf-8')
-    .split(fs.realpathSync(template)).join(fs.realpathSync(root)))
-}
-
 beforeAll(() => {
   if (!PYTHON3 || !GIT) return
-  template = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hook-drift-seed-')))
+  template = fs.realpathSync(tmpDir('prdt-doctor-hook-drift-seed-'))
   scaffold(template)
   buildRepoHistory(template)
 })
@@ -151,7 +141,7 @@ afterAll(() => {
 })
 
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-hook-drift-')))
+  sandbox = fs.realpathSync(tmpDir('prdt-doctor-hook-drift-'))
   repoRoot = path.join(sandbox, 'repo')
   hooksRepoDir = path.join(repoRoot, 'packages', 'core', 'scripts', 'hooks')
   cliCopy = path.join(repoRoot, 'packages', 'core', 'scripts', 'prdt')
@@ -162,10 +152,11 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }) })
 
 /** This test's own private copy of the once-built fixture above — same bytes
- *  every scenario used to rebuild, minus the rebuild. */
+ *  every scenario used to rebuild, minus the rebuild. T-1584: the shared
+ *  cloneTree repoints every absolute template path (init bakes the project
+ *  path into `.prdt/meta.git/config`), replacing the hand-rolled retarget. */
 function seedRepoHistory() {
-  fs.cpSync(template, sandbox, { recursive: true })
-  retargetMetaGit(sandbox)
+  cloneTree(template, sandbox)
 }
 
 describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — hook mirror↔repo drift (T-532)', () => {
@@ -271,18 +262,13 @@ describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — hook mirror↔repo drift (T-5
   })
 
   test('no source tree nearby (repo hooks dir absent) → silent', () => {
-    // no seedRepoHistory(): hooksRepoDir stays empty, but more importantly
     // simulate "no repo nearby" by removing the repo checkout's hooks dir
-    // and git history entirely, then run `prdt init` off the copied CLI.
-    // scaffold() explicitly, because this is the one scenario that wants the
-    // bare shell rather than a copy of the seeded fixture (T-557).
-    scaffold(sandbox)
+    // and git history entirely. T-1584: the init'd project comes from the
+    // seeded copy (init is setup here, not the subject); what this scenario
+    // varies — no hooks dir, no history — is removed from that copy.
+    seedRepoHistory()
     fs.rmSync(hooksRepoDir, { recursive: true, force: true })
-    execFileSync('python3', [cliCopy, 'init', '--json', '--slug', 'proj', '--yes'], {
-      cwd: projectDir,
-      env: { ...process.env, PRDT_HOME: machineHome },
-      encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-    })
+    fs.rmSync(path.join(repoRoot, '.git'), { recursive: true, force: true })
     mirrorHook('prdt-hook-a.sh', '#!/usr/bin/env bash\necho anything\n')
     // Reachability: the branch this test means to exercise is `_hooks_repo_path()`
     // returning None because the directory genuinely doesn't exist, reached only
@@ -431,9 +417,8 @@ describe.skipIf(!PYTHON3 || !hasJq())('prdt doctor — hook mirror AHEAD orphan 
     execFileSync('python3', [REAL_PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
       cwd: projDir, env: sb.env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
     })
-    const doctorLines = () => execFileSync('python3', [REAL_PRDT_CLI, 'doctor'], {
-      cwd: projDir, env: sb.env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-    }).split('\n').filter((l) => l.includes('hooks: mirror'))
+    const doctorLines = () => printed(prdtCall(projDir, 'hook_mirror_drift_warnings()', sb.env))
+      .filter((l) => l.includes('hooks: mirror'))
 
     const before = doctorLines()
     expect(before.length).toBe(1)
@@ -473,12 +458,9 @@ describe.skipIf(!PYTHON3 || !hasJq())('prdt doctor — hook mirror AHEAD orphan 
  * between them is only worth something if a test reads both.
  */
 function disciplineDoctor(env: Record<string, string> = {}): string[] {
-  const out = execFileSync('python3', [cliCopy, 'doctor'], {
-    cwd: projectDir,
-    env: { ...process.env, PRDT_HOME: machineHome, PRDT_DISCIPLINE: '', ...env },
-    encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
-  })
-  return out.split('\n').filter((l) => l.includes('discipline: mirror'))
+  return printed(prdtCall(projectDir, 'discipline_mirror_drift_warnings(droot)',
+    { PRDT_HOME: machineHome, PRDT_DISCIPLINE: '', ...env }, cliCopy))
+    .filter((l) => l.includes('discipline: mirror'))
 }
 
 /** An identical discipline tree on both sides — repo checkout and mirror. */
@@ -580,7 +562,7 @@ describe.skipIf(!PYTHON3 || !GIT)('prdt doctor — installed copy finds the repo
   let otherProjectDir: string
 
   beforeEach(() => {
-    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t576-')))
+    root = fs.realpathSync(tmpDir('prdt-t576-'))
     repo = path.join(root, 'source-repo')
     const scriptsDir = path.join(repo, 'packages', 'core', 'scripts')
     fs.mkdirSync(path.join(scriptsDir, 'hooks'), { recursive: true })

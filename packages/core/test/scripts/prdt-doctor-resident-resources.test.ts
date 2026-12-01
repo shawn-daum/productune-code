@@ -18,6 +18,7 @@ import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -37,7 +38,7 @@ let binDir: string
  *  symlink to the real binary, so nothing outside this check's own tools is
  *  disturbed. Built fresh per test from the real PATH. */
 function isolatedBinDir(hide: string[]): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-isobin-'))
+  const dir = tmpDir('prdt-isobin-')
   const seen = new Set<string>()
   for (const p of (process.env.PATH || '').split(':')) {
     let entries: string[] = []
@@ -125,7 +126,7 @@ function runDoctor(env: Record<string, string> = {}, pathOverride?: string): { o
 }
 
 beforeEach(() => {
-  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-doctor-resident-'))
+  sandbox = tmpDir('prdt-doctor-resident-')
   machineHome = path.join(sandbox, 'home')
   fs.mkdirSync(path.join(machineHome, 'hooks'), { recursive: true })
   projectDir = path.join(sandbox, 'proj')
@@ -135,7 +136,7 @@ beforeEach(() => {
     env: { ...process.env, PRDT_HOME: machineHome },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
-  binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-fakebin-'))
+  binDir = tmpDir('prdt-fakebin-')
   writeFakeBin('lume', FAKE_LUME)
   writeFakeBin('docker', FAKE_DOCKER)
   writeFakeBin('uptime', FAKE_UPTIME)

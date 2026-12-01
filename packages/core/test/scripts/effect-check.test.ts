@@ -19,11 +19,13 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { copyPrdtCli } from '../helpers/copy-prdt'
+import { copyPrdtCli, prdtSource } from '../helpers/copy-prdt'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const CLI = path.join(CORE, 'scripts', 'prdt')
+const CLI_PY = path.join(CORE, 'scripts', 'prdt_cli.py')
 const GUARD = path.join(CORE, 'scripts', 'hooks', 'prdt-worktree-guard.sh')
 const PRIOR_SRC = path.join(CORE, 'scripts', 'hooks', 'prdt-prior-tickets.sh')
 const PY = spawnSync('python3', ['--version']).status === 0
@@ -68,7 +70,7 @@ function ticket(id: string, o: Tk = {}): string {
 }
 
 beforeAll(() => {
-  sb = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'effect-1440-')))
+  sb = fs.realpathSync(tmpDir('effect-1440-'))
   root = path.join(sb, 'proj'); code = path.join(root, 'code'); home = path.join(sb, 'home'); prdtHome = path.join(home, '.prdt')
   for (const d of [code, path.join(root, 'docs', 'tickets', 'v1.0'), path.join(prdtHome, 'bin'), path.join(prdtHome, 'hooks')])
     fs.mkdirSync(d, { recursive: true })
@@ -98,6 +100,18 @@ beforeAll(() => {
   const base27 = '# moved\nX = "[prdt old tag] a"\nY = "[prdt new tag] b"\n'
   commit('T-1570', 'docs: comment only (T-1570)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return 1\n' })
   commit('T-1571', 'feat: printed string (T-1571)', { [CLI_PY]: base27 + '# the [prdt note] line is printed elsewhere\ndef f():\n    \"\"\"Prints [prdt docstring] text.\"\"\"\n    return "[prdt printed] z"\n' })
+  // T-1585: a part in prdt_cmd/ is CLI source too — a string added there is hook text; one moved from the
+  // body into a part (the split) is not
+  const PART = (n: string) => `packages/core/scripts/prdt_cmd/${n}.py`
+  commit('T-1590', 'feat: part tag (T-1590)', { [PART('x')]: 'Z = "[prdt part] p"\n' })
+  commit('T-1591', 'chore: move into a part (T-1591)', { [CLI_PY]: base27, [PART('y')]: 'def f():\n    return "[prdt printed] z"\n' })
+  // an unchanged rename — of a part, or of the body itself into a part and back — moves text, adds none
+  const mv = (key: string, subject: string, from: string, to: string) => {
+    git(['mv', from, to]); git(['commit', '-q', '-m', subject]); hash[key] = git(['log', '-1', '--format=%h'])
+  }
+  mv('T-1592', 'chore: rename a part (T-1592)', PART('y'), PART('w'))
+  mv('T-1593', 'chore: body into a part (T-1593)', CLI_PY, PART('body'))
+  mv('T-1594', 'chore: body back (T-1594)', PART('body'), CLI_PY)
 
   // the meta repo: an override committed under T-30's close autosave
   git(['init', '-q', '--bare', path.join(root, '.prdt', 'meta.git')], root)
@@ -147,7 +161,7 @@ function contextOf(out: string): string {
 /** The close as the PO writes it: the whole file with `status: done`. */
 const close = (id: string, o: Tk = {}, who: Who = 'main', env: Record<string, string> = {}) => {
   if (!fs.existsSync(tpath(id))) ticket(id, { ...o, status: 'open' })
-  return guard('Write', { file_path: tpath(id), content: text(id, { ...o, status: 'done', closed: '2026-11-12' }) }, who, env)
+  return guard('Write', { file_path: tpath(id), content: text(id, { ...o, status: 'done', closed: o.closed ?? '2026-11-12' }) }, who, env)
 }
 const E2_TAIL = 'and `evidence` has no `- replay: <case from problem> · before k/n · after k/n` (n≥3, live, no stub) or ' +
   '`- effect not shown: <reason> · user 「<reply>」` line. Next: copy the worker\'s replay line into `evidence`, else dispatch ' +
@@ -183,14 +197,18 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
     expect(denyOf(close('T-20'))).toBe(`[prdt effect check] close of T-20 refused: it edits discipline (${hash['T-20']}) ${E2_TAIL}`)
     expect(denyOf(close('T-29'))).toContain(`it edits agent stub (${hash['T-29']})`)
     expect(denyOf(close('T-27'))).toContain(`it edits hook text (${hash['T-27']})`)
-    // both ids in the trailing `(…)` group are each its own work
-    expect(denyOf(close('T-21'))).toContain(`it edits hook (${hash['T-21']})`)
-    expect(denyOf(close('T-22'))).toContain(`it edits hook (${hash['T-21']})`)
+    // both ids in the trailing `(…)` group are each its own work; a new hook file printing `[prdt …]` is hook text (T-1670)
+    expect(denyOf(close('T-21'))).toContain(`it edits hook text (prdt-x.sh: [prdt x] y) (${hash['T-21']})`)
+    expect(denyOf(close('T-22'))).toContain(`it edits hook text (prdt-x.sh: [prdt x] y) (${hash['T-21']})`)
   }, T)
 
   test('T-1525: comment or docstring lines naming `[prdt ` are not scope; an added printed string is', () => {
     expect(close('T-1570')).toBe('')
     expect(denyOf(close('T-1571'))).toContain(`it edits hook text (${hash['T-1571']})`)
+    // T-1585: prdt_cmd/*.py parts are judged with the body
+    expect(denyOf(close('T-1590'))).toContain(`it edits hook text (${hash['T-1590']})`)
+    expect(close('T-1591')).toBe('')
+    for (const id of ['T-1592', 'T-1593', 'T-1594']) expect(close(id), id).toBe('')
   }, T)
 
   test('E4 · E5 · E6 are denied with their draft text and next act', () => {
@@ -390,7 +408,7 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
     commit('T-71', 'fix: hook python (T-71)', { 'packages/core/scripts/hooks/prdt-z.py': 'x = 1\n' })
     commit('T-72', 'fix: deep hook data (T-72)', { 'packages/core/scripts/hooks/lib/deep/data.json': '{}\n' })
     commit('T-001a', 'feat: lettered id (T-001a)', { 'packages/core/discipline/contracts/b.md': '# b\n' })
-    expect(denyOf(close('T-70'))).toContain(`it edits hook (${hash['T-70']})`)
+    expect(denyOf(close('T-70'))).toContain(`it edits hook text (helper.sh: [prdt h] y) (${hash['T-70']})`)
     expect(denyOf(close('T-71'))).toContain(`it edits hook (${hash['T-71']})`)
     expect(denyOf(close('T-72'))).toContain(`it edits hook (${hash['T-72']})`)
     expect(close('T-001')).toBe('')
@@ -430,6 +448,240 @@ describe.skipIf(!PY)('T-1440 close refusal — prdt-worktree-guard.sh', () => {
   }, T * 2)
 })
 
+// ── T-1670: a hook edit is hook text only when it moves text the model reads ──────
+
+describe.skipIf(!PY)('T-1670 hook text vs hook behavior', () => {
+  const H = (n: string) => `packages/core/scripts/hooks/${n}`
+  const BEH = `- behavior: ${PROBLEM} · before 3 of 3 denied · after 0 of 3 denied (d-qa-1)`
+  const BEH_TAIL = '`evidence` has no `- behavior: <case from problem> · before <observed> · after <observed> ' +
+    '(<QA dispatch id | live measure>)` line (or a replay / not-shown line). Next: copy the QA or live before/after ' +
+    'observation into a `- behavior:` line, else dispatch QA to observe both arms on the real hook; then close again.'
+  const SIX = 'echo "the marker file is skipped alone today"\n'
+  const FIVE = 'echo "the marker file skipped today"\n'
+  // shaped like 1fa0078e (T-1613): header comments, a stderr-only `[prdt …]` printf, jq logic — no `exit 2`
+  const GATE_BEFORE = [
+    '#!/usr/bin/env bash', '# ⑥ one marker file per dispatch; the checkout rule reads them all.', 'MARK_BAD=""',
+    'for f in "$PRDT_ROOT"/run/dispatches/*.json; do', '  [ -e "$f" ] || continue',
+    '  [ -r "$f" ] || { MARK_BAD=1; continue; }', '  MARK_FILES+=("$f")', 'done',
+    "MPROG=\"$(cat <<'JQ'", '.files | map(.value | try fromjson catch "BAD") as $m', 'JQ', ')"', 'printf \'{"ok":true}\'', '']
+  const GATE_AFTER = [
+    '#!/usr/bin/env bash', '# ⑥ one marker file per dispatch; the checkout rule reads them all.',
+    '#   T-1613 — one bad file in run/dispatches/ never switches the checkout rule off: a file that is',
+    '#         unreadable or not a JSON object is skipped alone and named on stderr.', 'MARK_BAD=""', 'MARK_SKIP=""',
+    'for f in "$PRDT_ROOT"/run/dispatches/*.json; do', '  [ -e "$f" ] || continue',
+    '  [ -r "$f" ] || { MARK_SKIP=1; printf \'[prdt dispatch gate] dispatch marker skipped (unreadable): %s\\n\' "$f" >&2; continue; }',
+    '  MARK_FILES+=("$f")', 'done',
+    "MPROG=\"$(cat <<'JQ'", '.files | map({p: .key, v: (.value | try fromjson catch "BAD")}) as $m',
+    '| ($m | map(select(.v | type != "object") | [.p, "not a JSON object"])) as $bad', 'JQ', ')"',
+    'printf \'{"ok":true}\'', '']
+
+  // exception fixtures: each AFTER changes only expansions · keys · stderr-only text, so it is behavior
+  const X1_BEFORE = ['MARK_BAD=""', "MPROG=\"$(cat <<'JQ'", '.files | map(.value | try fromjson catch "BAD") as $m', '| {n: ($m | length)}', 'JQ', ')"',
+    '[ -r "$f" ] || { MARK_BAD=1; continue; }', ''].join('\n')
+  const X1_AFTER = ['MARK_BAD=""', 'MARK_SKIP=""', "MPROG=\"$(cat <<'JQ'", '.files | map({p: .key, v: (.value | try fromjson catch "BAD")}) as $m',
+    '| {n: ($m | length), "skipped": ($m | map(.p))}', 'JQ', ')"',
+    '[ -r "$f" ] || { MARK_SKIP=1; printf \'[prdt gate] marker skipped (unreadable): %s\\n\' "$f" >&2; continue; }', ''].join('\n')
+  const X2_BEFORE = 'f() { local in="$1"; }\n'
+  const X2_AFTER = ['f() {', '  local in="$1" out="" c hex', '  out="$out${in%%\\\\*}"', '  case "$c" in', "    n) out=\"$out\"$'\\n' ;;",
+    "    '\"'|'\\\\'|'/') out=\"$out$c\" ;;", '  esac', "  printf -v b '\\\\%03o' \"$cp\"", '  UNESC="$out$in"', '}', ''].join('\n')
+  const X3_BEFORE = "python3 - <<'PY'\nimport os\nprint(os.getcwd())\nPY\n"
+  const X3_AFTER = "python3 - <<'PY'\nimport os\nroot_gone = (isinstance(data.get(\"stopped_at\"), str) and data[\"project_root\"] != \"\" and not os.path.isdir(data[\"project_root\"]))\nrow = {\"stopped\": 1}\nprint(os.getcwd())\nPY\n"
+  const X4_BEFORE = 'import os\nprint(os.getcwd())\n'
+  const X4_AFTER = 'import os\ngone = data.get("stopped_at") and data["project_root"] and f"{a}{b}"\nrow = {"stopped_at": 1}\nprint(os.getcwd())\n'
+  const X6_BEFORE = "jq -n '{reason: \"old text\"}'\n"
+  const X6_AFTER = "jq -n '{reason: \"bad file\"}'\n"
+
+  beforeAll(() => {
+    commit('hb', 'chore: hook bases', {
+      [H('prdt-b.sh')]: 'x=1\nif [ "$x" = 1 ]; then echo ok; fi\n',
+      [H('prdt-c.sh')]: 'printf \'{"hookSpecificOutput":{"permissionDecisionReason":"old reason"}}\'\n',
+      [H('prdt-e.sh')]: 'echo hi\n',
+      [H('prdt-f.sh')]: 'echo hi\nexit 2\n',
+      [H('prdt-g.sh')]: SIX, [H('prdt-h.sh')]: FIVE,
+      [H('prdt-d.py')]: 'def f():\n    """Return the old value for the caller to read twice."""\n    # an old comment about the value here today\n    return 1\n\n\nclass K:\n    """\n    Old long doc line with many words in it.\n    """\n',
+      [H('prdt-r.sh')]: 'echo "[prdt z] q"\necho done\n',
+      [H('prdt-m1.sh')]: 'echo "[prdt m] moved text"\n', [H('prdt-m2.sh')]: 'echo two\n',
+      [H('prdt-dispatch-gate.sh')]: GATE_BEFORE.join('\n'), [H('prdt-gate2.sh')]: GATE_BEFORE.join('\n'),
+    })
+    commit('T-1701', 'fix: hook logic only (T-1701)', { [H('prdt-b.sh')]: 'x=2\nif [ "$x" = 2 ]; then echo ok; fi\n' })
+    commit('T-1702', 'fix: deny reason (T-1702)', { [H('prdt-c.sh')]: 'printf \'{"hookSpecificOutput":{"permissionDecisionReason":"new reason"}}\'\n' })
+    commit('T-1703', 'fix: stderr log (T-1703)', { [H('prdt-e.sh')]: 'echo hi\nprintf \'[prdt x] skipped: %s\\n\' "$f" >&2\n' })
+    commit('T-1704', 'fix: exit-2 stderr (T-1704)', { [H('prdt-f.sh')]: 'echo hi\nprintf \'[prdt x] skipped: %s\\n\' "$f" >&2\nexit 2\n' })
+    commit('T-1705', 'fix: six words (T-1705)', { [H('prdt-g.sh')]: 'echo "the marker file is skipped alone now"\n' })
+    commit('T-1706', 'fix: five words (T-1706)', { [H('prdt-h.sh')]: 'echo "the marker file skipped now"\n' })
+    commit('T-1707', 'fix: doc and comment (T-1707)', { [H('prdt-d.py')]: 'def f():\n    """Return the new value for the caller to read once."""\n    # a new comment about the value here tomorrow\n    return 1\n\n\nclass K:\n    """\n    New long doc line with many words in it.\n    """\n' })
+    commit('T-1708', 'fix: drop a line (T-1708)', { [H('prdt-r.sh')]: 'echo done\n' })
+    commit('T-1709', 'fix: move text (T-1709)', { [H('prdt-m1.sh')]: 'x=1\n', [H('prdt-m2.sh')]: 'echo two\necho "[prdt m] moved text"\n' })
+    commit('T-1710', 'fix: one bad dispatch marker (T-1710)', { [H('prdt-dispatch-gate.sh')]: GATE_AFTER.join('\n') })
+    commit('T-1712', 'fix: one unreadable dispatch marker (T-1712)', { [H('prdt-gate2.sh')]: GATE_AFTER.slice(0, 11).concat(GATE_BEFORE.slice(8)).join('\n') })
+    // T-1670 dev3: the three non-sentence exceptions (user "B")
+    commit('hx', 'chore: exception hook bases', {
+      [H('prdt-x1.sh')]: X1_BEFORE, [H('prdt-x2.sh')]: X2_BEFORE, [H('prdt-x3.sh')]: X3_BEFORE, [H('prdt-x4.py')]: X4_BEFORE,
+      [H('prdt-x5.sh')]: 'echo "failed: $1"\n', [H('prdt-x6.sh')]: X6_BEFORE, [H('prdt-x7.sh')]: 'echo "$1"\n',
+      [H('prdt-x8.sh')]: 'x="$a"\njq -n --arg k "$x" \'{ok: true}\'\n',
+    })
+    commit('T-1713', 'fix: marker skip logic (T-1713)', { [H('prdt-x1.sh')]: X1_AFTER })
+    commit('T-1714', 'fix: unescape helper (T-1714)', { [H('prdt-x2.sh')]: X2_AFTER })
+    commit('T-1715', 'fix: python dict key (T-1715)', { [H('prdt-x3.sh')]: X3_AFTER })
+    commit('T-1716', 'fix: python file dict key (T-1716)', { [H('prdt-x4.py')]: X4_AFTER })
+    commit('T-1717', 'fix: variable-mixed sentence (T-1717)', { [H('prdt-x5.sh')]: 'echo "gave up: $1"\n' })
+    commit('T-1718', 'fix: jq sentence (T-1718)', { [H('prdt-x6.sh')]: X6_AFTER })
+    commit('T-1719', 'fix: expansion only (T-1719)', { [H('prdt-x7.sh')]: 'echo "${2}"\n' })
+    commit('T-1720', 'fix: jq arg value sentence (T-1720)', { [H('prdt-x8.sh')]: 'x="$a"\njq -n --arg k \'now a sentence\' \'{ok: true}\'\n' })
+    commit('hq', 'chore: qa hook bases', Object.fromEntries(QA_CASES.map(([id, , before]) => [H(`prdt-qa-${id}.sh`), before])))
+    for (const [id, , , after] of QA_CASES)
+      commit(`T-17${id.charCodeAt(0) - 87}${id[1]}`, `fix: qa ${id} (T-17${id.charCodeAt(0) - 87}${id[1]})`, { [H(`prdt-qa-${id}.sh`)]: after })
+  }, T)
+
+  test('a logic-only hook commit: [hook], a behavior line closes it, no line → the behavior refusal', () => {
+    expect(denyOf(close('T-1701'))).toBe(`[prdt effect check] close of T-1701 refused: it edits hook (${hash['T-1701']}), behavior only, and ${BEH_TAIL}`)
+    expect(close('T-1701', { evidence: BEH })).toBe('')
+    // a replay or not-shown line still closes it
+    expect(close('T-1701', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
+    expect(close('T-1701', { evidence: '- effect not shown: no harness · user 「ok」' })).toBe('')
+    // the worker gets the blocked tail
+    expect(denyOf(close('T-1701', {}, 'prdt-developer'))).toMatch(/behavior only, and .* line \(or a replay \/ not-shown line\)\. Next: return `blocked` naming this close\.$/)
+  }, T)
+
+  test('a changed permissionDecisionReason literal is hook text: a behavior line does not close it, a replay does', () => {
+    const d = denyOf(close('T-1702', { evidence: BEH }))
+    const unit = '{"hookSpecificOutput":{"permissionDecisionReason":"new reas…'
+    expect(d).toBe(`[prdt effect check] close of T-1702 refused: it edits hook text (prdt-c.sh: ${unit}) (${hash['T-1702']}) ` +
+      E2_TAIL.replace(' line. Next:', ' line (a `behavior` line covers a behavior-only hook edit, not this). Next:'))
+    expect([...unit].length).toBe(60)
+    expect(denyOf(close('T-1702'))).toBe(`[prdt effect check] close of T-1702 refused: it edits hook text (prdt-c.sh: ${unit}) (${hash['T-1702']}) ${E2_TAIL}`)
+    expect(close('T-1702', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
+  }, T)
+
+  test('`[prdt …]` printed to stderr: behavior without `exit 2`, hook text with it', () => {
+    expect(denyOf(close('T-1703'))).toContain(`it edits hook (${hash['T-1703']}), behavior only`)
+    expect(denyOf(close('T-1704'))).toContain('it edits hook text (prdt-f.sh: [prdt x] skipped: %s\\n)')
+  }, T)
+
+  test('a quoted literal of any length is text: six words and five words alike (QA d-v117-t1670-qa1)', () => {
+    expect(denyOf(close('T-1705'))).toContain('it edits hook text (prdt-g.sh: the marker file is skipped alone now)')
+    expect(denyOf(close('T-1706', { evidence: BEH }))).toContain('it edits hook text (prdt-h.sh: the marker file skipped now)')
+  }, T)
+
+  test('comment and docstring edits are behavior; a removed model-text line is text', () => {
+    expect(close('T-1707', { evidence: BEH })).toBe('')
+    expect(denyOf(close('T-1708', { evidence: BEH }))).toContain('it edits hook text (prdt-r.sh: [prdt z] q)')
+  }, T)
+
+  test('text moved between two hook files of one commit moves nothing: behavior', () => {
+    expect(close('T-1709', { evidence: BEH })).toBe('')
+    expect(denyOf(close('T-1709'))).toContain('behavior only')
+  }, T)
+
+  test('a behavior line whose case is not in problem: E3, which never refuses', () => {
+    expect(close('T-1701', { evidence: '- behavior: 다른 사례 · before 3 denied · after 0 denied (live measure)' })).toBe('')
+    ticket('T-1701', { status: 'done', closed: '2026-11-12', evidence: '- behavior: 다른 사례 · before 3 denied · after 0 denied (live measure)' })
+    expect(cli(['tickets', 'fmt', 'T-1701', '--check']).out).toContain('T-1701: effect check — replay case `다른 사례` is not a string from problem')
+    ticket('T-1701', { status: 'done', closed: '2026-11-12', evidence: BEH })
+    expect(cli(['tickets', 'fmt', 'T-1701', '--check']).out).toBe('T-1701: ok\n')
+  }, T)
+
+  test('a commit shaped like 1fa0078e: a jq program that gains a sentence literal is text; the same commit minus it is behavior', () => {
+    // a jq program is read as its string literals: the new "not a JSON object" sentence counts (the rule leans to text)
+    expect(denyOf(close('T-1710', { evidence: BEH }))).toMatch(/it edits hook text \(prdt-dispatch-gate\.sh: [^)]+\)/)
+    // comments, an empty assignment, a stderr-only `[prdt …]` printf (no `exit 2`) and shell logic: behavior
+    expect(denyOf(close('T-1712'))).toContain(`it edits hook (${hash['T-1712']}), behavior only`)
+    expect(close('T-1712', { evidence: BEH })).toBe('')
+  }, T)
+
+  // user "B" (T-1670 dev3): exactly three non-sentence exceptions — expansion-only literals · dictionary / JSON keys · stderr-only text
+  test.each([
+    ['T-1713', 'jq program logic · an object key · a stderr-only printf (shaped like T-1613)'],
+    ['T-1714', 'expansion-only literals · escape / format literals with no word (shaped like T-1353)'],
+    ['T-1715', 'python heredoc: `.get("k")` · `d["k"]` · a dict key (shaped like T-1659)'],
+    ['T-1716', 'python file: dict key · subscript · f"{a}{b}"'],
+    ['T-1719', 'an expansion-only literal changes'],
+  ])('%s: %s → behavior, a behavior line closes it', (tid) => {
+    expect(denyOf(close(tid))).toContain(`it edits hook (${hash[tid]}), behavior only`)
+    expect(close(tid, { evidence: BEH })).toBe('')
+  }, T)
+
+  test('a sentence stays text: variable-mixed · a jq object value · a jq --arg value', () => {
+    expect(denyOf(close('T-1717', { evidence: BEH }))).toContain('it edits hook text (prdt-x5.sh: gave up: $1)')
+    expect(denyOf(close('T-1718', { evidence: BEH }))).toContain('it edits hook text (prdt-x6.sh: bad file)')
+    expect(denyOf(close('T-1720', { evidence: BEH }))).toContain('it edits hook text (prdt-x8.sh: now a sentence)')
+  }, T)
+
+  // QA d-v117-t1670-qa1's shapes that read as behavior on 071cd207 — each must read as hook text
+  const QA_CASES: [string, string, string, string][] = [
+    ['a2', 'a short deny reason', 'jq -n \'{hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:"path blocked"}}\'\n',
+      'jq -n \'{hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:"path refused"}}\'\n'],
+    ['a3', 'a short additionalContext', 'printf \'{"additionalContext":"%s"}\' "check first"\n', 'printf \'{"additionalContext":"%s"}\' "check twice"\n'],
+    ['b1', 'a REASON= variable passed on', 'REASON="blocked by gate"\njq -n --arg r "$REASON" \'{permissionDecisionReason:$r}\'\n',
+      'REASON="refused by gate"\njq -n --arg r "$REASON" \'{permissionDecisionReason:$r}\'\n'],
+    ['b2', 'a MSG= variable printed', 'MSG="skip"\necho "$MSG"\n', 'MSG="stop"\necho "$MSG"\n'],
+    ['c2', 'a message built across lines', 'MSG="first part,\n then the second"\necho "$MSG"\n',
+      'MSG="first part,\n then the third"\necho "$MSG"\n'],
+    ['d1', 'a heredoc into additionalContext', 'CTX="$(cat <<EOF\nread the ticket\nEOF\n)"\njq -n --arg c "$CTX" \'{additionalContext:$c}\'\n',
+      'CTX="$(cat <<EOF\nread the PRD\nEOF\n)"\njq -n --arg c "$CTX" \'{additionalContext:$c}\'\n'],
+    ['d2', 'a heredoc to stdout', "cat <<'EOF'\n[x] old rule\nEOF\n", "cat <<'EOF'\n[x] new rule\nEOF\n"],
+    ['e1', 'a short printf to SessionStart stdout', "printf 'mode: fast\\n'\n", "printf 'mode: slow\\n'\n"],
+    ['f1', 'a Korean string', 'echo "티켓을 먼저 읽기"\n', 'echo "PRD를 먼저 읽기"\n'],
+    ['g1', 'stderr with `exit "$rc"`', 'echo "gate refused" >&2\nexit "$rc"\n', 'echo "gate denied" >&2\nexit "$rc"\n'],
+    ['g2', 'stderr with `exit $rc`', 'rc=2\necho "bad input" >&2\nexit $rc\n', 'rc=2\necho "wrong input" >&2\nexit $rc\n'],
+  ]
+  test.each(QA_CASES)('QA %s (%s) is hook text', (id, _what, _before, after) => {
+    const tid = `T-17${id.charCodeAt(0) - 87}${id[1]}`   // a2 → T-17102 … g2 → T-17162
+    expect(denyOf(close(tid, { evidence: BEH }))).toContain(`it edits hook text (prdt-qa-${id}.sh: `)
+    void after
+  }, T)
+
+  // QA d-v117-t1670-qa2: shapes that must read as hook text, and the non-sentence literals that stay behavior —
+  // the detector's own function (`_hook_text_units`), one python call for the table
+  const unitsOf = (cases: [string, string][]): string[][] =>
+    JSON.parse(execFileSync('python3', ['-c', 'import sys,json\nfrom importlib.machinery import SourceFileLoader\n' +
+      `m=SourceFileLoader("c",${JSON.stringify(CLI_PY)}).load_module()\n` +
+      'print(json.dumps([m._hook_text_units(s,p) for s,p in json.load(sys.stdin)]))'],
+    { input: JSON.stringify(cases), encoding: 'utf-8', timeout: T }))
+  const TEXT_SHAPES: [string, string, string][] = [
+    ['jq array literal', 'jq -n \'["read this first"]|join(" ")\'\n', 'a.sh'],
+    ['printf data piped into jq', "printf 'check the file' | jq -Rs .\n", 'a.sh'],
+    ['jq here-string data', "jq -R . <<< 'check the file'\n", 'a.sh'],
+    ['"$(echo words)"', 'msg="$(echo check files)"\n', 'a.sh'],
+    ['ctx=$(echo words)', 'ctx=$(echo check files)\n', 'a.sh'],
+    ['backtick echo', 'x=`echo check files`\n', 'a.sh'],
+    ["$'\\x..' escape sentence", "printf %s $'\\x72\\x65\\x61\\x64 first'\n", 'a.sh'],
+    ['printf -v with words', 'printf -v out read first\n', 'a.sh'],
+    ['2>&1 on the call', 'warn() { echo "read this" >&2; }\nwarn 2>&1\n', 'a.sh'],
+    ['exec 2>&1', 'exec 2>&1\necho "read this" >&2\n', 'a.sh'],
+    ['set -e then a command after the >&2 line', 'set -e\necho "read this" >&2\nfalse\n', 'a.sh'],
+    ['sys.stderr = sys.stdout', "import sys\nsys.stderr=sys.stdout\nprint('read this', file=sys.stderr)\n", 'a.py'],
+    ['python key that is a sentence', "d={'read this first':1}\n", 'a.py'],
+    ['jq key that is a sentence', 'jq -n \'{"read this first": 1}\'\n', 'a.sh'],
+  ]
+  test.each(TEXT_SHAPES)('qa2: %s is hook text', (_n, src, file) => {
+    expect(unitsOf([[src, file]])[0].length).toBeGreaterThan(0)
+  }, T)
+  test('qa2: non-sentence literals stay behavior (keys · has("k") · stderr only · >/dev/null 2>&1 · .["k"])', () => {
+    const cases: [string, string][] = [
+      ["jq -n '.[\"k\"] | .a[\"b\"]'\n", 'a.sh'], ['jq -n \'has("k")\'\n', 'a.sh'], ['jq -n \'{"k": $x}\'\n', 'a.sh'],
+      ["d={'path':1}\nd['x']\n", 'a.py'], ['echo "msg here" >&2\n', 'a.sh'], ['echo "msg here" >&2\nfoo >/dev/null 2>&1\n', 'a.sh'],
+    ]
+    expect(unitsOf(cases)).toEqual(cases.map(() => []))
+  }, T)
+
+  test('uncommitted work: HEAD vs the work tree by the same rule (E1 notice)', () => {
+    const f = ticket('T-1711', { status: 'done', closed: '2026-11-12' })
+    put(H('prdt-b.sh'), 'x=3\nif [ "$x" = 3 ]; then echo ok; fi\n')
+    try {
+      expect(JSON.parse(prior(f, closeEdit, 'sess-u1')).hookSpecificOutput.additionalContext).toContain('uncommitted hook changes')
+      put(H('prdt-b.sh'), 'x=3\necho "[prdt b] new line"\n')
+      expect(JSON.parse(prior(f, closeEdit, 'sess-u2')).hookSpecificOutput.additionalContext).toContain('uncommitted hook text changes')
+    } finally {
+      git(['checkout', '--', H('prdt-b.sh')])
+    }
+  }, T)
+
+  afterAll(() => {
+    for (let n = 1701; n <= 1720; n++) fs.rmSync(tpath(`T-${n}`), { force: true })
+  })
+})
+
 // ── fmt --check and doctor: one reader ─────────────────────────────────────────
 
 describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
@@ -437,7 +689,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
     ticket('T-20', { status: 'done', closed: '2026-11-12' })
     ticket('T-21', { status: 'done', closed: '2026-11-13', evidence: `- replay: 다른 사례 · before 3/3 · after 0/3` })
     ticket('T-22', { status: 'done', closed: '2026-11-10' })           // closed before the landing date
-    ticket('T-25', { status: 'open' })
+    ticket('T-25', { status: 'open', problem: `${PROBLEM}\n\n### 단계\n\n- a` })  // `### 단계` keeps the K3-c advisory quiet
     ticket('T-28', { status: 'done', closed: '2026-11-12' })           // out of scope
     ticket('T-29', { status: 'done', created: '2026-11-12' })          // no `closed:` → created on/after landing → checked
     ticket('T-27', { status: 'done', created: '2026-11-06' })          // no `closed:`, created before landing → skipped
@@ -474,7 +726,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T)
 
   test('row 3: the close gate, fmt --check and doctor judge the same tickets by the one landing date', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const D = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)![1]
     const shift = (n: number) => new Date(Date.parse(`${D}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
     // five in-scope ids, each a way to sit on one side of the date
@@ -507,7 +759,7 @@ describe.skipIf(!PY)('T-1440 tickets fmt --check · doctor', () => {
   }, T * 2)
 
   test('contracts/tickets.md names the landing date the CLI uses', () => {
-    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cli.py'), 'utf8')
+    const src = prdtSource(path.join(CORE, 'scripts', 'prdt'))  // T-1585: body + prdt_cmd/ parts
     const date = /^EFFECT_CHECK_LANDING_DATE = "(\d{4}-\d{2}-\d{2})"/m.exec(src)?.[1]
     expect(date).toBeTruthy()
     expect(fs.readFileSync(path.join(CORE, 'discipline', 'contracts', 'tickets.md'), 'utf8'))
@@ -542,12 +794,27 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
     put('packages/core/scripts/hooks/prdt-new.sh', 'echo "[prdt new] z"\n')
     try {
       expect(JSON.parse(prior(f, closeEdit, 'sess-5')).hookSpecificOutput.additionalContext).toBe(
-        '[prdt effect check] T-40 closed while the code repo has uncommitted discipline · hook changes and no commit names T-40: ' +
+        '[prdt effect check] T-40 closed while the code repo has uncommitted discipline · hook text changes and no commit names T-40: ' +
         'if they are its work, reopen, commit with (T-40), close again.')
       expect(prior(f, closeEdit, 'sess-5')).toBe('')
     } finally {
       git(['checkout', '--', 'packages/core/discipline/contracts.md'])
       fs.rmSync(path.join(code, 'packages/core/scripts/hooks/prdt-new.sh'))
+    }
+  }, T)
+
+  test('E1 (T-1585): an uncommitted new part with a printed `[prdt …]` string is hook text; a part file without one is not', () => {
+    const f = ticket('T-41', { status: 'done', closed: '2026-11-12' })
+    const part = 'packages/core/scripts/prdt_cmd/z.py'
+    put(part, 'def g():\n    return 1\n')
+    try {
+      expect(prior(f, closeEdit, 'sess-p1')).toBe('')
+      put(part, 'def g():\n    return "[prdt zz] q"\n')
+      expect(JSON.parse(prior(f, closeEdit, 'sess-p2')).hookSpecificOutput.additionalContext).toBe(
+        '[prdt effect check] T-41 closed while the code repo has uncommitted hook text changes and no commit names T-41: ' +
+        'if they are its work, reopen, commit with (T-41), close again.')
+    } finally {
+      fs.rmSync(path.join(code, part))
     }
   }, T)
 
@@ -558,5 +825,353 @@ describe.skipIf(!PY)('T-1440 notices after the close — prdt-prior-tickets.sh',
     const [first, second] = ctx.split('\n')
     expect(first).toMatch(/^\[prdt fix history\] prior tickets on /)
     expect(second).toBe('[prdt effect check] T-22: replay case `다른 사례` is not a string from problem; copy it from there.')
+  }, T)
+})
+
+// ── T-1634: the close watch — a Bash write of a ticket gets the Edit path's close checks ─────────────────────
+
+/** The PostToolUse event of a Bash call that already ran, through the same hook file. */
+interface PostOpt { cwd?: string; env?: Record<string, string> }
+function post(command: string, who: Who = 'main', stdout = '', o: PostOpt = {}): string {
+  const at = o.cwd ?? root
+  const ev: Record<string, unknown> = { session_id: 's', transcript_path: path.join(sb, 's.jsonl'), cwd: at,
+    hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' }, tool_use_id: 't' }
+  if (who === 'main') ev.agent_type = 'prdt-po'
+  else { ev.agent_type = who; ev.agent_id = 'agent-x' }
+  const e: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_BIN: CLI, PRDT_EFFECT_TODAY: '2026-11-20', ...o.env }
+  delete e.PRDT_HOME
+  delete e.CLAUDE_PROJECT_DIR
+  const r = spawnSync('bash', [GUARD], { cwd: at, input: JSON.stringify(ev), encoding: 'utf8', env: e, timeout: subprocessTimeout('cli') * 2 })
+  expect(r.status).toBe(0)
+  return r.stdout
+}
+/** Run a real shell command in the project root (the Bash call itself), then its PostToolUse event. */
+function bashThenPost(command: string, who: Who = 'main', stdout = '', o: PostOpt = {}): string {
+  execFileSync('bash', ['-c', command], { cwd: o.cwd ?? root, env: GIT_ENV(), timeout: subprocessTimeout('quick') })
+  return post(command, who, stdout, o)
+}
+function blockOf(out: string): string {
+  expect(out, 'expected a block').not.toBe('')
+  const j = JSON.parse(out)
+  expect(j.decision).toBe('block')
+  return j.reason as string
+}
+const statusOf = (id: string) => /^status: (.*)$/m.exec(fs.readFileSync(tpath(id), 'utf8'))?.[1]
+const rel = (id: string) => path.join('docs', 'tickets', 'v1.0', `${id}.md`)
+const E2_T20 = () => `[prdt effect check] close of T-20 refused: it edits discipline (${hash['T-20']}) ${E2_TAIL}`
+const reverted = (id: string, old = 'open') =>
+  ` The hook put \`status: ${old}\` back in ${rel(id)}.`
+const OUTCOME_DENY = (id: string) =>
+  `[prdt close check] close of ${id} refused: \`outcome\` is empty. Next: write what the work changed into \`outcome\`; then close again.`
+
+describe.skipIf(!PY)('T-1634 close watch — prdt-worktree-guard.sh on PostToolUse · Bash', () => {
+  /** Open tickets on disk, and the watch's snapshot taken of them (the settle call judges nothing). */
+  function setup(...ids: Array<[string, Tk?]>): void {
+    for (const [id, o] of ids) ticket(id, { ...(o ?? {}), status: 'open' })
+    expect(post('true')).toBe('')
+  }
+
+  test('sed -i · python · heredoc closes are refused with the Edit path text and put back to open', () => {
+    setup(['T-20'])
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`)))
+      .toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+    // the Edit path gives the same refusal for the same close
+    expect(denyOf(guard('Edit', { file_path: tpath('T-20'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' }))).toBe(E2_T20())
+
+    const py = `python3 -c "import re;p='${rel('T-20')}';t=open(p).read();open(p,'w').write(t.replace('status: open','status: \\"done\\"'))"`
+    expect(blockOf(bashThenPost(py))).toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+
+    const done = text('T-20', { status: 'done' })
+    expect(blockOf(bashThenPost(`cat > ${rel('T-20')} <<'X'\n${done}X`))).toBe(E2_T20() + reverted('T-20'))
+    expect(statusOf('T-20')).toBe('open')
+  }, T)
+
+  test('mv / cp over the ticket are judged the same; a worker gets the worker wording', () => {
+    setup(['T-20'])
+    const tmp = path.join(sb, 'T-20.done.md')
+    fs.writeFileSync(tmp, text('T-20', { status: 'done' }))
+    expect(blockOf(bashThenPost(`mv ${tmp} ${rel('T-20')}`))).toBe(E2_T20() + reverted('T-20'))
+    fs.writeFileSync(tmp, text('T-20', { status: 'done' }))
+    expect(blockOf(bashThenPost(`cp -p ${tmp} ${rel('T-20')}`, 'prdt-developer')))
+      .toContain('close of T-20 refused: it edits discipline')
+    expect(statusOf('T-20')).toBe('open')
+  }, T)
+
+  test('a Bash close that passes the checks stays done; a non-close Bash edit is untouched', () => {
+    setup(['T-20', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` }], ['T-81'])
+    expect(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`)).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+    const before = fs.readFileSync(tpath('T-81'), 'utf8')
+    expect(bashThenPost(`printf -- '- y\\n' >> ${rel('T-81')}`)).toBe('')
+    expect(fs.readFileSync(tpath('T-81'), 'utf8')).toBe(before + '- y\n')
+    // an edit of a ticket already done is not a close (T-20 stays done, its body changes)
+    expect(bashThenPost(`printf -- '- z\\n' >> ${rel('T-20')}`)).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+  }, T)
+
+  test('outcome present: an empty outcome refuses the close on the Bash path and the Edit path alike', () => {
+    setup(['T-82', { extra: '' }])   // no commit names T-82: out of effect scope, only the outcome check applies
+    expect(denyOf(guard('Edit', { file_path: tpath('T-82'), ...closeEdit }))).toBe(OUTCOME_DENY('T-82'))
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-82')} && rm ${rel('T-82')}.bak`)))
+      .toBe(OUTCOME_DENY('T-82') + reverted('T-82'))
+    expect(statusOf('T-82')).toBe('open')
+    // a decision's bare outcome scaffold is not an outcome
+    ticket('T-82', { status: 'open', type: 'decision', extra: '### why\n\n### how\n' })
+    expect(denyOf(guard('Edit', { file_path: tpath('T-82'), ...closeEdit }))).toBe(OUTCOME_DENY('T-82'))
+    // both checks fail → both refusals, outcome first
+    ticket('T-20', { status: 'open', extra: '' })
+    expect(denyOf(guard('Edit', { file_path: tpath('T-20'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' })))
+      .toBe(`${OUTCOME_DENY('T-20')} ${E2_T20()}`)
+  }, T)
+
+  test('a move of a done ticket keeps its status (judged by id), and a large Bash output still reaches the watch', () => {
+    fs.mkdirSync(path.join(root, 'docs', 'tickets', 'v1.1'), { recursive: true })
+    ticket('T-83', { status: 'done', closed: '2026-11-12' })
+    expect(post('true')).toBe('')
+    // the same call empties its outcome and moves it: a done ticket already known by id is no close
+    expect(bashThenPost(`sed -i.bak 's/^끝$//' ${rel('T-83')} && rm ${rel('T-83')}.bak && mv ${rel('T-83')} docs/tickets/v1.1/T-83.md`)).toBe('')
+    expect(fs.readFileSync(path.join(root, 'docs', 'tickets', 'v1.1', 'T-83.md'), 'utf8')).toContain('status: done')
+    fs.rmSync(path.join(root, 'docs', 'tickets', 'v1.1'), { recursive: true })
+
+    setup(['T-20'])
+    const big = 'x'.repeat(2_000_000)
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`, 'main', big)))
+      .toBe(E2_T20() + reverted('T-20'))
+  }, T)
+
+  test('no ticket changed since the snapshot → no python, no output; first run is a baseline only', () => {
+    setup(['T-20'])
+    expect(post('ls')).toBe('')
+    const snapDir = path.join(prdtHome, 'run', 'close-watch')
+    const snaps = fs.readdirSync(snapDir).filter((f) => f.endsWith('.json'))
+    expect(snaps).toEqual([`${root.split('/').join('%')}.json`])
+    // a fresh machine: the first Bash call builds the baseline and judges nothing
+    fs.rmSync(snapDir, { recursive: true })
+    execFileSync('bash', ['-c', `sed -i.bak 's/^status: open$/status: done/' ${rel('T-20')} && rm ${rel('T-20')}.bak`], { cwd: root })
+    expect(post('sed …')).toBe('')
+    expect(statusOf('T-20')).toBe('done')
+    expect(fs.existsSync(path.join(snapDir, snaps[0]))).toBe(true)
+  }, T)
+
+  // ── a ticket that becomes done through a git operation is never judged (QA d-v117-t1634-qa1 repros) ──
+  const META = `git --git-dir .prdt/meta.git --work-tree .`
+  const metaClean = (...ids: string[]) => expect(metaGit(['status', '--porcelain', '--', ...ids.map(rel)])).toBe('')
+
+  test('meta `git merge --ff-only` bringing in a done ticket with an empty outcome leaves it untouched', () => {
+    ticket('T-51', { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-51')])
+    metaGit(['commit', '-q', '-m', 'side: T-51'])
+    metaGit(['branch', '-f', 'side'])
+    metaGit(['reset', '-q', '--hard', 'HEAD~1'])
+    expect(fs.existsSync(tpath('T-51'))).toBe(false)
+    expect(post('true')).toBe('')
+    expect(bashThenPost(`${META} merge -q --ff-only side`)).toBe('')
+    expect(statusOf('T-51')).toBe('done')
+    metaClean('T-51')
+  }, T)
+
+  test('meta `git reset --hard` and `git checkout -- <ticket>` undoing a reopen leave the done ticket untouched', () => {
+    for (const id of ['T-43', 'T-44']) ticket(id, { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-43'), rel('T-44')])
+    metaGit(['commit', '-q', '-m', 'T-43 T-44 done'])
+    // a reopen of each on disk, seen by the watch
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-43')} ${rel('T-44')} && rm ${rel('T-43')}.bak ${rel('T-44')}.bak`)).toBe('')
+    expect(statusOf('T-43')).toBe('open')
+    expect(bashThenPost(`${META} checkout -- ${rel('T-43')}`)).toBe('')
+    expect(statusOf('T-43')).toBe('done')
+    expect(bashThenPost(`${META} reset -q --hard`)).toBe('')
+    expect(statusOf('T-44')).toBe('done')
+    metaClean('T-43', 'T-44')
+    // the same close made by hand (not equal to HEAD / index) is still judged
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-44')} && rm ${rel('T-44')}.bak`)).toBe('')
+    expect(blockOf(bashThenPost(`sed -i.bak -e 's/^status: open$/status: done/' -e 's/^- x$/- y/' ${rel('T-44')} && rm ${rel('T-44')}.bak`)))
+      .toBe(OUTCOME_DENY('T-44') + reverted('T-44'))
+    expect(statusOf('T-44')).toBe('open')
+    expect(bashThenPost(`${META} checkout -- ${rel('T-44')}`)).toBe('')
+  }, T)
+
+  test('legacy layout (docs/ in the code repo): `git merge feat` closing a ticket leaves it untouched', () => {
+    const lroot = path.join(sb, 'legacy')
+    const lt = (id: string) => path.join(lroot, 'docs', 'tickets', 'v1.0', `${id}.md`)
+    put('.prdt/po-state.json', '{}\n', lroot)
+    put('.prdt/config.json', '{"slug":"l"}\n', lroot)
+    put('.gitignore', '.prdt/\n', lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-60.md'), text('T-60', { status: 'open', extra: '' }), lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-61.md'), text('T-61', { status: 'open', extra: '' }), lroot)
+    git(['init', '-q', '-b', 'dev'], lroot)
+    git(['add', '.gitignore', 'docs'], lroot)
+    git(['commit', '-q', '-m', 'base'], lroot)
+    git(['checkout', '-q', '-b', 'feat'], lroot)
+    put(path.join('docs', 'tickets', 'v1.0', 'T-60.md'), text('T-60', { status: 'done', closed: '2026-11-12', extra: '' }), lroot)
+    git(['commit', '-q', '-am', 'close T-60'], lroot)
+    git(['checkout', '-q', 'dev'], lroot)
+    put('other.txt', 'o\n', lroot)
+    git(['add', 'other.txt'], lroot)
+    git(['commit', '-q', '-m', 'other'], lroot)
+    const o = { cwd: lroot }
+    expect(post('true', 'main', '', o)).toBe('')
+    expect(bashThenPost('git merge -q --no-edit feat', 'main', '', o)).toBe('')
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(lt('T-60'), 'utf8'))?.[1]).toBe('done')
+    expect(git(['status', '--porcelain'], lroot)).toBe('')
+    // a hand close in the same project is still judged
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' docs/tickets/v1.0/T-61.md && rm docs/tickets/v1.0/T-61.md.bak`, 'main', '', o)))
+      .toContain(OUTCOME_DENY('T-61'))
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(lt('T-61'), 'utf8'))?.[1]).toBe('open')
+  }, T)
+
+  test('the revert re-reads the file: a line appended during the gate call survives; a `closed:` line the call added goes', () => {
+    setup(['T-84', { extra: '' }])
+    const before = fs.readFileSync(tpath('T-84'), 'utf8')
+    const wrap = path.join(sb, 'wrapbin', 'prdt')
+    fs.mkdirSync(path.dirname(wrap), { recursive: true })
+    fs.writeFileSync(wrap, `#!/bin/bash\nprintf -- '- other session\\n' >> '${tpath('T-84')}'\nexec '${CLI}' "$@"\n`)
+    fs.chmodSync(wrap, 0o755)
+    const close = `sed -i.bak 's/^status: open$/status: done\\nclosed: 2026-11-20/' ${rel('T-84')} && rm ${rel('T-84')}.bak`
+    expect(blockOf(bashThenPost(close, 'main', '', { env: { PRDT_BIN: wrap } })))
+      .toBe(OUTCOME_DENY('T-84') + reverted('T-84'))
+    expect(fs.readFileSync(tpath('T-84'), 'utf8')).toBe(before + '- other session\n')
+  }, T)
+
+  // ── QA d-v117-t1634-qa2: the git exemption needs a git command; symlinked docs/ and version dirs are watched ──
+  test('a hand reopen then re-close back to the committed bytes is judged; a git command restoring the same bytes is not', () => {
+    ticket('T-87', { status: 'done', closed: '2026-11-12', extra: '' })
+    metaGit(['add', rel('T-87')])
+    metaGit(['commit', '-q', '-m', 'T-87 done'])
+    expect(post('true')).toBe('')
+    expect(bashThenPost(`sed -i.bak 's/^status: done$/status: open/' ${rel('T-87')} && rm ${rel('T-87')}.bak`)).toBe('')
+    expect(statusOf('T-87')).toBe('open')
+    // the re-close leaves the file byte-equal to HEAD, but no git ran: judged, refused, put back
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-87')} && rm ${rel('T-87')}.bak`)))
+      .toBe(OUTCOME_DENY('T-87') + reverted('T-87'))
+    expect(statusOf('T-87')).toBe('open')
+    // the same bytes written back by git: untouched, tree clean
+    expect(bashThenPost(`${META} restore -- ${rel('T-87')}`)).toBe('')
+    expect(statusOf('T-87')).toBe('done')
+    metaClean('T-87')
+  }, T)
+
+  test('a symlinked version dir and a symlinked docs/ are watched; a symlink loop does not hang the scan', () => {
+    const ext = path.join(sb, 'ext-v12')
+    fs.mkdirSync(ext, { recursive: true })
+    fs.writeFileSync(path.join(ext, 'T-88.md'), text('T-88', { status: 'open', extra: '' }))
+    fs.symlinkSync('..', path.join(ext, 'loop'))
+    const link = path.join(root, 'docs', 'tickets', 'v1.2')
+    fs.symlinkSync(ext, link)
+    try {
+      expect(post('true')).toBe('')
+      const r88 = path.join('docs', 'tickets', 'v1.2', 'T-88.md')
+      const out = blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${r88} && rm ${r88}.bak`))
+      expect(out).toBe(OUTCOME_DENY('T-88') +
+        ` The hook put \`status: open\` back in ${r88}.`)
+      expect(/^status: (.*)$/m.exec(fs.readFileSync(path.join(ext, 'T-88.md'), 'utf8'))?.[1]).toBe('open')
+    } finally {
+      fs.unlinkSync(link)
+    }
+
+    // a project whose whole docs/ is a symlink
+    const sroot = path.join(sb, 'symdocs')
+    const sdocs = path.join(sb, 'symdocs-real')
+    put('.prdt/po-state.json', '{}\n', sroot)
+    put('.prdt/config.json', '{"slug":"s"}\n', sroot)
+    put(path.join('tickets', 'v1.0', 'T-89.md'), text('T-89', { status: 'open', extra: '' }), sdocs)
+    fs.symlinkSync(sdocs, path.join(sroot, 'docs'))
+    const o = { cwd: sroot }
+    expect(post('true', 'main', '', o)).toBe('')
+    expect(post('ls', 'main', '', o)).toBe('')
+    const r89 = path.join('docs', 'tickets', 'v1.0', 'T-89.md')
+    expect(blockOf(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${r89} && rm ${r89}.bak`, 'main', '', o)))
+      .toContain(OUTCOME_DENY('T-89'))
+    expect(/^status: (.*)$/m.exec(fs.readFileSync(path.join(sdocs, 'tickets', 'v1.0', 'T-89.md'), 'utf8'))?.[1]).toBe('open')
+  }, T)
+
+  test('no prdt CLI: the snapshot is still written, a Bash close goes unjudged with one notice per session', () => {
+    const noCli = { env: { PRDT_BIN: path.join(sb, 'no-such-prdt') } }
+    const snapDir = path.join(prdtHome, 'run', 'close-watch')
+    fs.rmSync(snapDir, { recursive: true, force: true })
+    for (const id of ['T-85', 'T-86']) ticket(id, { status: 'open', extra: '' })
+    expect(post('true', 'main', '', noCli)).toBe('')
+    expect(fs.readdirSync(snapDir).filter((f) => f.endsWith('.json'))).toHaveLength(1)
+    expect(post('ls', 'main', '', noCli)).toBe('')
+    const out = bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-85')} && rm ${rel('T-85')}.bak`, 'main', '', noCli)
+    expect(JSON.parse(out).hookSpecificOutput.additionalContext).toBe(
+      '[prdt effect check] close of T-85 not checked (no prdt CLI was found); it goes through. Check it after: `prdt tickets fmt T-85 --check`.')
+    expect(statusOf('T-85')).toBe('done')
+    expect(bashThenPost(`sed -i.bak 's/^status: open$/status: done/' ${rel('T-86')} && rm ${rel('T-86')}.bak`, 'main', '', noCli)).toBe('')
+    expect(statusOf('T-86')).toBe('done')
+  }, T)
+})
+
+// ── T-1517: the case-ledger impact line ──────────────────────────────────────
+// A ticket whose commits change model-read text and whose ledger has impact cases for those commits (the same
+// `cases_plan` `prdt cases plan` runs) needs `- impact: <ids> · flipped n/m` (as `prdt cases record` prints it) or a
+// quoted `- effect not shown` line; no ledger hit → no line (contracts/definition-of-done.md, f8460b92).
+describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
+  const LED = () => path.join(root, 'docs', 'cases', 'ledger.md')
+  const IMPACT_DAY = '2026-12-01'
+  const REPLAY = `- replay: ${PROBLEM} · before 3/3 · after 0/3`
+  beforeAll(() => {
+    commit('T-1700', 'docs: habit wording (T-1700)', { 'packages/core/discipline/po/habit.md': '# po habit\n- a new line\n' })
+    put('docs/cases/ledger.md', ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |',
+      '|---|---|---|---|---|---|---|',
+      '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |',
+      '| C-011 | `scripts/hooks/q.sh` 「other」 | `Stop` | r | rule · abcd1234 · human | session |  |', ''].join('\n'), root)
+  }, T)
+  afterAll(() => { fs.rmSync(LED(), { force: true }) })
+
+  test('E7: the ledger has an impact case for the commits and evidence has no impact line → refused, naming only that case', () => {
+    const d = denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: REPLAY }))
+    expect(d).toContain('its commits reach case-ledger impact case(s) C-010 and `evidence` has no `- impact: <case ids> · flipped n/m` line naming them')
+    expect(d).not.toContain('C-011')                                  // Stop does not meet session-start:po
+    expect(d).toContain('Next: copy the worker\'s `- impact:` line into `evidence`, else dispatch the impact run')
+  }, T)
+
+  test('the line as `prdt cases record` prints it passes; a flip needs the user\'s reply; a quoted not-shown line stands in', () => {
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 0/1` })).toBe('')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1` })))
+      .toContain('impact line flipped 1/1 and has no `· user 「<reply>」`')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 2/1` }))).toContain('impact line counts 2 flipped of 1 run while 1 impact case(s) exist')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 · user 「그대로 채택」` })).toBe('')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: '- effect not shown: 사례 실행 예산 없음 · user 「나중에 돌려요」' })).toBe('')
+    // fmt --check reads the same finding
+    ticket('T-1700', { status: 'done', closed: IMPACT_DAY, evidence: REPLAY })
+    expect(cli(['tickets', 'fmt', 'T-1700', '--check']).out).toContain('effect check — its commits reach case-ledger impact case(s) C-010')
+    fs.rmSync(tpath('T-1700'), { force: true })
+  }, T)
+
+  test('qa8: a ticket closed before 2026-12-01 is not bound by E7/E8, in the gate and in fmt --check', () => {
+    expect(close('T-1700', { closed: '2026-11-30', evidence: REPLAY })).toBe('')
+    ticket('T-1700', { status: 'done', closed: '2026-11-30', evidence: REPLAY })
+    expect(cli(['tickets', 'fmt', 'T-1700', '--check']).out).not.toContain('impact case')
+    fs.rmSync(tpath('T-1700'), { force: true })
+  }, T)
+
+  test('qa8: `flipped 0/0`, a non-user quote and an id range do not satisfy E7/E8', () => {
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 0/0` })))
+      .toContain('impact line counts 0 flipped of 0 run while 1 impact case(s) exist')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 (재실행 「대기」)` })))
+      .toContain('impact line flipped 1/1 and has no `· user 「<reply>」`')
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 1/1 · user 「채택」` })).toBe('')
+    // C-009 ~ C-011 names C-010; C-001 ~ C-003 does not (and is no two-id read of C-001 + C-003)
+    expect(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-009 ~ C-011 · flipped 0/1` })).toBe('')
+    expect(denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-001 ~ C-003 · flipped 0/1` })))
+      .toContain('impact case(s) C-010')
+  }, T)
+
+  test('qa8: n > m names its own next act, not the flip act', () => {
+    const d = denyOf(close('T-1700', { closed: IMPACT_DAY, evidence: `${REPLAY}\n- impact: C-010 · flipped 2/1` }))
+    expect(d).toContain('Next: copy the line `prdt cases record` printed into `evidence`')
+    expect(d).not.toContain('re-run each flipped case')
+  }, T)
+
+  test('qa8: an impact-side git error shows a notice, not silence', () => {
+    const src = fs.readFileSync(path.join(CORE, 'scripts', 'prdt_cmd', 'effect_check.py'), 'utf8')
+    expect(src).toContain('"impact_errors": ierr')
+    expect(src).toMatch(/shown = res\["errors"\] if not res\["classes"\] else res\["impact_errors"\]/)
+  })
+
+  test('no ledger hit → no impact line required (a part file arrives at no moment)', () => {
+    expect(close('T-1590', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
   }, T)
 })
