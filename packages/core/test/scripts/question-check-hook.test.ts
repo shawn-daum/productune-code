@@ -32,7 +32,7 @@
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { execFileSync, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
 import { scratchCwd } from '../helpers/scratch-cwd'
 import { tmpDir } from '../helpers/tmp-dir'
@@ -128,8 +128,153 @@ function writeTranscript(root: string, reply: string): string {
   return p
 }
 
-function runHook(event: Record<string, unknown>, env: NodeJS.ProcessEnv = ON): string {
+/** The real hook as Claude Code runs it: `bash prdt-question-check.sh`, event on stdin. */
+function runHookReal(event: Record<string, unknown>, env: NodeJS.ProcessEnv = ON): string {
   return execFileSync('bash', [HOOK], { input: JSON.stringify(event), encoding: 'utf8', timeout: 20_000, env })
+}
+
+// T-1677: the hook's python body run in-process — one resident `python3 -I` that has compiled
+// the body once (cut from the .sh by the very `sed` range the hook's last line uses) and forks
+// per event, so a case pays a fork instead of bash + python start + module imports + compile.
+// Each forked child gets the event's env (PRDT_SAFE_DIR as the .sh computes it), cwd, stdin and
+// argv `-c`, runs the body as `__main__`, and hands back its stdout and exit code.
+const QC_WORKER_PY = String.raw`
+import io, json, os, sys, time, traceback
+import collections, hashlib, re, shutil, signal, stat, subprocess, tempfile, unicodedata  # the body's imports, warmed
+from datetime import datetime
+body, req_path, resp_path = sys.argv[1:4]
+with open(body, encoding="utf-8") as f:
+    code = compile(f.read(), "<string>", "exec")
+rq = open(req_path, "rb", buffering=0)
+rs = open(resp_path, "wb", buffering=0)
+def readn(n):
+    b = b""
+    while len(b) < n:
+        c = rq.read(n - len(b))
+        if not c:
+            return None
+        b += c
+    return b
+while True:
+    h = readn(8)
+    if h is None:
+        break
+    req = json.loads(readn(int(h)).decode("utf-8"))
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        rc, out = 1, io.StringIO()
+        try:
+            os.environ.clear()
+            os.environ.update(req["env"])
+            time.tzset()
+            os.chdir(req["cwd"])
+            sys.argv = ["-c"]
+            sys.stdin = io.StringIO(req["stdin"])
+            sys.stdout = out
+            try:
+                exec(code, {"__name__": "__main__", "__builtins__": __builtins__})
+                rc = 0
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except BaseException:
+            traceback.print_exc()
+        data = json.dumps({"rc": rc, "out": out.getvalue()}).encode("utf-8")
+        while data:
+            data = data[os.write(w, data):]
+        os._exit(0)
+    os.close(w)
+    chunks = []
+    while True:
+        c = os.read(r, 65536)
+        if not c:
+            break
+        chunks.append(c)
+    os.close(r)
+    os.waitpid(pid, 0)
+    data = b"".join(chunks) or json.dumps({"rc": 1, "out": ""}).encode("utf-8")
+    rs.write(b"%08d" % len(data) + data)
+`
+type QcWorker = { dir: string; req: number; resp: number; proc: ReturnType<typeof spawn> }
+let qcWorker: QcWorker | null = null
+const nap = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+/** PRDT_SAFE_DIR as the .sh sets it: `<hooks>/../bin`, else `<hooks>/..`, the one holding prdt_safe_fs.py. */
+const SAFE_DIR = [path.join(path.dirname(HOOK), '..', 'bin'), path.join(path.dirname(HOOK), '..')]
+  .map(d => (fs.existsSync(path.join(d, 'prdt_safe_fs.py')) ? fs.realpathSync(d) : ''))
+  .find(Boolean) ?? ''
+
+function startQcWorker(): QcWorker {
+  const dir = tmpDir('qc-worker-')
+  // the hook's own extraction: sed -n '/^# ---- python ----$/,$p' "$0" | sed '$d'
+  const body = execFileSync('bash', ['-c', `sed -n '/^# ---- python ----$/,$p' "$1" | sed '$d'`, '_', HOOK], { encoding: 'utf8' })
+  fs.writeFileSync(path.join(dir, 'body.py'), body)
+  fs.writeFileSync(path.join(dir, 'worker.py'), QC_WORKER_PY)
+  const [reqP, respP] = [path.join(dir, 'req'), path.join(dir, 'resp')]
+  expect(spawnSync('mkfifo', [reqP, respP]).status).toBe(0)
+  const proc = spawn('python3', ['-I', path.join(dir, 'worker.py'), path.join(dir, 'body.py'), reqP, respP],
+    { cwd: SCRATCH_CWD, env: ON, stdio: ['ignore', 'ignore', 'inherit'] })
+  // the writer end opens once the worker holds the reader end (ENXIO until then), never blocking on a dead worker
+  const deadline = Date.now() + 30_000
+  let req = -1
+  while (req < 0) {
+    try {
+      req = fs.openSync(reqP, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENXIO' || proc.exitCode !== null || Date.now() > deadline) throw e
+      nap(5)
+    }
+  }
+  return { dir, req, resp: fs.openSync(respP, 'r'), proc }
+}
+afterAll(() => {
+  if (!qcWorker) return
+  fs.closeSync(qcWorker.req)
+  fs.closeSync(qcWorker.resp)
+  qcWorker.proc.kill()
+  fs.rmSync(qcWorker.dir, { recursive: true, force: true })
+})
+
+function runHookInProcess(event: Record<string, unknown>, env: NodeJS.ProcessEnv): string {
+  const w = (qcWorker ??= startQcWorker())
+  const msg = Buffer.from(JSON.stringify({ stdin: JSON.stringify(event), env: { ...env, PRDT_SAFE_DIR: SAFE_DIR }, cwd: process.cwd() }))
+  const buf = Buffer.concat([Buffer.from(String(msg.length).padStart(8, '0')), msg])
+  for (let off = 0; off < buf.length;) {
+    try {
+      off += fs.writeSync(w.req, buf, off)
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EAGAIN') throw e
+      nap(1)
+    }
+  }
+  const readN = (n: number) => {
+    const b = Buffer.alloc(n)
+    for (let got = 0; got < n;) {
+      const k = fs.readSync(w.resp, b, got, n - got, null)
+      if (k === 0) throw new Error('question-check worker exited')
+      got += k
+    }
+    return b
+  }
+  const res = JSON.parse(readN(Number(readN(8).toString())).toString('utf8')) as { rc: number; out: string }
+  if (res.rc !== 0) throw new Error(`question-check body exited ${res.rc}`)
+  return res.out
+}
+
+/**
+ * The hook's python body in-process whenever the .sh provably hands this exact event to python
+ * unchanged: the `"prdt-po"` / AskUserQuestion marker is present, PRDT_QUESTION_CHECK is not `off`,
+ * the event is not a plain PostToolUse (the T-1598 bash-only pre-filter decides those), and PATH is
+ * the suite's own (same `python3`). Every other event — and every case pinning the .sh itself — runs
+ * the real hook (`runHookReal`).
+ */
+function runHook(event: Record<string, unknown>, env: NodeJS.ProcessEnv = ON): string {
+  const json = JSON.stringify(event)
+  const passes = (json.includes('"prdt-po"') || json.includes('"tool_name":"AskUserQuestion"'))
+    && (env.PRDT_QUESTION_CHECK ?? 'on') !== 'off'
+    && (event.hook_event_name !== 'PostToolUse' || json.includes('wordlist'))
+    && env.PATH === ON.PATH
+  return passes ? runHookInProcess(event, env) : runHookReal(event, env)
 }
 
 function stop(store: Store, reply: string, extra: Record<string, unknown> = {}, opts: { prdt?: boolean } = {}, env: NodeJS.ProcessEnv = ON) {
@@ -263,6 +408,59 @@ describe('compliant — asks backed by an open decision ticket, and reports', ()
     expect(covered.startsWith("[prdt sent reply] body to confirm is not under T-301's `### 본문`")).toBe(true)
     expect(blockedLines(stop({ 'T-301': DEC('done') }, cited('T-301'), {}, {}, J([])).out)).toEqual([SHAPED_ASK_LINE])
     expect(blockedLines(stop({ 'T-301': IMPL() }, cited('T-301'), {}, {}, J([])).out)).toEqual([SHAPED_ASK_LINE])
+  })
+})
+
+describe('T-1677 — the in-process body answers exactly what the real hook answers (end to end, per event)', () => {
+  // Each side gets its own project and PRDT_HOME (the judge-answer cache and the answers state
+  // live there), so neither run sees what the other wrote.
+  const PRDT = path.join(CORE_ROOT, 'scripts', 'prdt')
+  const both = (mk: (home: string) => { event: Record<string, unknown>; env: NodeJS.ProcessEnv }) => {
+    const sides = [runHookReal, runHookInProcess].map((run) => {
+      const home = tmpDir('qc-parity-')
+      roots.push(home)
+      const { event, env } = mk(home)
+      return run(event, env)
+    })
+    expect(sides[1]).toBe(sides[0])
+    return sides[0]
+  }
+  const stopEv = (reply: string, fill: (proj: string) => void = () => {}) => (home: string) => {
+    const { root, proj } = makeProject({})
+    fill(proj)
+    return {
+      event: { session_id: 's', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false, cwd: proj,
+        transcript_path: writeTranscript(root, reply), last_assistant_message: reply },
+      env: J([], { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT }),
+    }
+  }
+
+  test('Stop: a shaped ask blocks, a report stays silent', () => {
+    expect(blockedLines(both(stopEv(SHAPED)))).toEqual([SHAPED_ASK_LINE])
+    expect(both(stopEv('작업을 마쳤어요. 시험 20 개 통과.'))).toBe('')
+  })
+
+  test('PostToolUse (Bash, wordlist draft): the judge and `prdt decisions find` subprocesses run the same on both sides', () => {
+    const out = both((home) => {
+      const { root, proj } = makeProject({})
+      CLOSED(proj)
+      const draft = fx('reask-r1').trimEnd()
+      return {
+        event: { session_id: 's1', prompt_id: 'p1', hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash',
+          tool_input: { command: `prdt wordlist check --lang ko - <<'EOF'\n${draft}\nEOF` }, tool_response: { stdout: '' },
+          tool_use_id: 'tu', cwd: proj, transcript_path: writeTranscript(root, 'x') },
+        env: RA([[5, 'T-001']], J([5], { ...ON, PRDT_HOME: home, PRDT_BIN: PRDT })),
+      }
+    })
+    expect(JSON.parse(out).hookSpecificOutput.additionalContext.startsWith('[prdt re-ask check]')).toBe(true)
+  })
+
+  test('PreToolUse (AskUserQuestion): denied inside a project', () => {
+    const out = both(() => ({
+      event: { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', cwd: makeProject({}).proj, tool_input: {}, agent_type: 'prdt-qa' },
+      env: ON,
+    }))
+    expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe('deny')
   })
 })
 
