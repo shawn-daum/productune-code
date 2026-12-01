@@ -138,6 +138,28 @@ describe.skipIf(!PY)('T-1424 K2 — an artifact shown beside a decision ticket m
     expect(qcStop('T-94: docs/p/artifacts/v1.17/m.html').logged).toEqual([expect.stringMatching(/k2=notify T-94:m\.html$/)])
     expect(qcStop('T-94: docs/p/artifacts/v1.17/old-m.html').logged).toEqual([])
   })
+
+  const OPT = '\n## options\n\n| a | recommend |\n'
+  test('T-1681 case 1: a path-form record in the cited ticket (log included) is a record; every path form counts, a bare name in the log still does not', () => {
+    putTicket('T-618', simple('T-618', 'decision', OPT, '- 2026-11-26 PO: artifacts/v0.9/similarity-viz.html (124쌍)'))
+    const abs = '[열기](file:///Users/x/dev/ntf-products/community-lunch-bot/docs/community-lunch-bot/artifacts/v0.9/similarity-viz.html)'
+    expect(qcStop(`T-618 비슷함 시안: ${abs}`).logged).toEqual([])
+    expect(qcStop('T-618 비슷함 시안: docs/community-lunch-bot/artifacts/v0.9/similarity-viz.html').logged).toEqual([])
+    expect(qcStop('T-618 비슷함 시안: artifacts/v0.9/similarity-viz.html').logged).toEqual([])
+    // a different version dir of the same name is another file
+    expect(qcStop('T-618 비슷함 시안: docs/c/artifacts/v0.8/similarity-viz.html').logged).toEqual([expect.stringMatching(/k2=notify T-618:similarity-viz\.html$/)])
+  })
+
+  test('T-1681 case 2: the artifact recorded in another ticket of the version (not cited) pairs there and stays silent; unrecorded still notifies the cited one', () => {
+    for (const id of ['T-600', 'T-354']) putTicket(id, simple(id, 'impl'))
+    putTicket('T-628', simple('T-628', 'decision', OPT))
+    putTicket('T-629', simple('T-629', 'design', '\n→ 결과: docs/community-lunch-bot/artifacts/v0.9/screen-set.html\n3. v0.8 (`artifacts/v0.8/old-set.html`)\n'))
+    const reply = (f: string) => `T-600 · T-354 · 이전 결정은 닫혔어요.\n\nT-628 화면 세트: [열기](file:///Users/x/docs/community-lunch-bot/artifacts/${f})`
+    expect(qcStop(reply('v0.9/screen-set.html')).logged).toEqual([])
+    // recorded for another version dir only → not a record of this file
+    expect(qcStop(reply('v0.8/screen-set.html')).logged).toEqual([expect.stringMatching(/k2=notify T-628:screen-set\.html$/)])
+    expect(qcStop(reply('v0.9/unrecorded-set.html')).logged).toEqual([expect.stringMatching(/k2=notify T-628:unrecorded-set\.html$/)])
+  })
 })
 
 // ── K1 ──────────────────────────────────────────────────────────────────────
