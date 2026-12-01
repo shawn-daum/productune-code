@@ -406,6 +406,74 @@ def reply_hot_line():
     return REPLY_HOT_LINE.replace("--lang <user_lang> ", "")
 
 
+# T-1672 (T-1684 B): a request that lists >= MANY_DECISIONS_MIN things to decide gets the
+# first-reply shape ONE line, only on that prompt (0 B otherwise). PO only; never an agent's
+# message; needs a decide/ask verb AND >= 4 listed candidates (commas · `·` · bullet or
+# numbered lines). Wording = designer artifacts/v1.17/t1672-many-decisions-line.md.
+MANY_DECISIONS_MIN = 4  # = prdt-question-check.sh BATCH_ASK_MIN
+MANY_DECISIONS_LINE = (
+    "[prdt many decisions] this request lists %d items to decide. Each reply on them: ask only "
+    "the one screen-changing decision; wording-only ones \u2192 one table (item \u00b7 recommended "
+    "wording); the rest go in the decision ticket, unasked."
+)
+MANY_DECISIONS_VERB_RE = re.compile(r"정해|정하|결정|골라|고르|물어|\b(?:decide|choose|pick|ask)", re.I)
+_MD_BULLET_RE = re.compile(r"^[ \t]*(?:[-*\u2022]|\d+[.)])[ \t]+\S", re.M)
+_MD_SENT_END_RE = re.compile(r"(?<=[.!?\u3002])(?:\s|\Z)")
+MANY_DECISIONS_ITEM_MAX = 40
+MANY_DECISIONS_BULLET_MAX = 70
+MANY_DECISIONS_ITEM_MIN = 3  # \"2\" · \"3..\" in \"묶음1,2,3..\" is not an item
+# a pasted document (markdown heading or table rule line) is not a request listing candidates
+MANY_DECISIONS_DOC_RE = re.compile(r"^(?:#{1,6}[ \t]|[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*\|)", re.M)
+# a resumed session's auto summary is the harness's text, not the user's request
+MANY_DECISIONS_SUMMARY_RE = re.compile(r"(?:<artifact-content-authored-by-others/>\s*)?(?:The summarized conversation|This session is being continued)")
+
+
+def _md_split_top(text):
+    """Split on commas · `·` · `、` outside brackets."""
+    out, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "([{\uff08\u300c":
+            depth += 1
+        elif ch in ")]}\uff09\u300d":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in ",\u00b7\u3001\uff0c":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return [x.strip() for x in out if x.strip()]
+
+
+def many_decisions_count(prompt):
+    """Listed candidates of the user's own text, 0 unless a decide/ask verb is present."""
+    if not isinstance(prompt, str):
+        return 0
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    if not rest or AGENT_PROMPT_RE.match(rest) or MANY_DECISIONS_SUMMARY_RE.match(rest):
+        return 0
+    # like user_own_text, but a quoted span / inline code inside an item stays one placeholder
+    # instead of a line break, so it does not cut the item list in two
+    text = rest[:CHAT_LANG_SCAN_CAP]
+    for i, rx in enumerate(_NOT_OWN_TEXT_RES):
+        text = rx.sub(" _ " if i >= len(_NOT_OWN_TEXT_RES) - 3 else "\n", text)
+    if not MANY_DECISIONS_VERB_RE.search(text) or MANY_DECISIONS_DOC_RE.search(text):
+        return 0
+    best = 0
+    bullets = [ln for ln in text.split("\n") if _MD_BULLET_RE.match(ln)]
+    if all(len(b.strip()) <= MANY_DECISIONS_BULLET_MAX for b in bullets):  # long bullets = a pasted document
+        best = len(bullets)
+    for line in text.split("\n"):
+        for sent in _MD_SENT_END_RE.split(line):
+            m = re.search(r"[:\uff1a]", sent)
+            seg = sent[m.end():] if m else sent
+            items = _md_split_top(seg)
+            if len(items) >= MANY_DECISIONS_MIN and all(
+                    MANY_DECISIONS_ITEM_MIN <= len(i) <= MANY_DECISIONS_ITEM_MAX for i in items):
+                best = max(best, len(items))
+    return best if best >= MANY_DECISIONS_MIN else 0
+
+
 # T-1116: the final-reply language check (Stop, PO only). Wording settled under
 # the discipline-wording module (T-1245). %s = the stored language code.
 LANG_CHECK_NOTICE = (
@@ -2183,6 +2251,13 @@ if hook_dir and os.path.isfile(resolver):
 # T-1072: the reply hot line on every prompt, whatever the register binding or the
 # resolver's outcome — a turn with no tool call (~18%, T-1024) still gets it.
 lines.append(reply_hot_line())
+if ev.get("agent_type") in (None, "", "prdt-po"):
+    try:
+        _md_n = many_decisions_count(ev.get("prompt"))
+    except Exception:
+        _md_n = 0
+    if _md_n:
+        lines.append(MANY_DECISIONS_LINE % _md_n)
 
 # Next to the state line, because it is a statement ABOUT that line's absence on
 # the previous turn. Silent in the normal case: `guard_begin` returns None and
