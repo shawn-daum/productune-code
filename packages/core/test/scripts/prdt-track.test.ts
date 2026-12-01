@@ -147,12 +147,14 @@ const wt = (t = 'T-1') => path.join(proj, 'tracks', t)
 // track record dir is keyed by the sha256 of the code repo's git dir path, so a clone renames it
 // to its own key. `track open` stays fresh where it is the subject (describe 'prdt track open').
 let sandbox: string | null = null
+const sandboxes: string[] = []   // every clone of the running test (a nested describe's beforeEach clones a second one)
 const templates: Array<{ dispose(): void }> = []
 function projectTemplate(name: string, extra: (root: string) => void = () => {}): () => void {
   const t = fileTemplate(`prdt-t775-${name}-`, (r) => { const root = fs.realpathSync(r); makeProject(true, root); extra(root) })
   templates.push(t)
   return () => {
     sandbox = fs.realpathSync(t.clone())
+    sandboxes.push(sandbox)
     proj = path.join(sandbox, 'proj'); home = path.join(sandbox, 'home'); userHome = path.join(sandbox, 'user')
     code = path.join(proj, 'code')
     const records = path.join(home, 'run', 'tracks')
@@ -164,7 +166,7 @@ function projectTemplate(name: string, extra: (root: string) => void = () => {})
     }
   }
 }
-afterEach(() => { if (sandbox) fs.rmSync(sandbox, { recursive: true, force: true }); sandbox = null })
+afterEach(() => { for (const d of sandboxes.splice(0)) fs.rmSync(d, { recursive: true, force: true }); sandbox = null })
 afterAll(() => { for (const t of templates) t.dispose() })
 
 describe('prdt track open', () => {
@@ -1312,38 +1314,50 @@ describe('T-1286: land selects tests by the files they were seen to read', () =>
     expect(e.c).toContain('features')
   })
 
-  test('an unreadable map falls back to the import / name / list selection and still lands', () => {
-    commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
-    open('T-1')
-    commit(wt('T-1'), 'notes.md', 'x\n', 'docs: notes (T-1)')
-    expect(cli('track', 'land', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run').status).toBe(0)
-    const [m] = mapFile()
-    fs.writeFileSync(m, '{ torn')
-    open('T-2')
-    commit(wt('T-2'), 'pkg/config/settings-extra.json', '{"ok": true}\n', 'feat: settings (T-2)')
-    const r = cli('track', 'land', 'T-2')
-    expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('test-read map: unreadable')
-    expect(r.out).not.toContain('pkg: test/probe.test.ts')
-    expect(r.out).toContain('dev fast-forwarded')
-  })
+  // T-1677: the first land of each map-fallback test below is identical (a probe on dev, a notes-only
+  // track landed with the whole-suite `--test`, which records the map) — built ONCE as a template and
+  // cloned; each test then breaks the recorded map and lands T-2 over it.
+  describe('a recorded map that cannot be read', () => {
+    const recorded = projectTemplate('readmap-recorded', () => {
+      fs.writeFileSync(path.join(proj, '.prdt', 'config.json'), JSON.stringify({ slug: 'x', code: { dir: 'code' }, track: { setup: 'true' } }))
+      commit(code, 'pkg/vitest.config.ts', 'export default {}\n', 'chore: pkg')
+      commit(code, 'pkg/config/a.json', '{"a": 1}\n', 'feat: config a')
+      commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
+      open('T-1')
+      commit(wt('T-1'), 'notes.md', 'x\n', 'docs: notes (T-1)')
+      const first = cli('track', 'land', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run')
+      expect(first.status, first.err).toBe(0)
+      expect(mapFile()).toHaveLength(1)
+    })
+    beforeEach(() => recorded())
 
-  test.each([
-    ['null list', { f: null }],
-    ['number list', { d: 5 }],
-  ])('a map entry with a %s falls back and still lands, exit 0', (_n, entry) => {
-    commit(code, 'pkg/test/probe.test.ts', PROBE, 'test: config probe')
-    open('T-1')
-    commit(wt('T-1'), 'notes.md', 'x\n', 'docs: notes (T-1)')
-    expect(cli('track', 'land', 'T-1', '--test', 'cd pkg && node_modules/.bin/vitest run').status).toBe(0)
-    const [m] = mapFile()
-    fs.writeFileSync(m, JSON.stringify({ schema: 1, tests: { 'pkg/test/probe.test.ts': entry } }))
-    open('T-2')
-    commit(wt('T-2'), 'pkg/config/settings-extra.json', '{"ok": true}\n', 'feat: settings (T-2)')
-    const r = cli('track', 'land', 'T-2')
-    expect(r.status, r.err).toBe(0)
-    expect(r.out).toContain('test-read map: unreadable')
-    expect(r.out).toContain('dev fast-forwarded')
+    const landOverMap = () => {
+      open('T-2')
+      commit(wt('T-2'), 'pkg/config/settings-extra.json', '{"ok": true}\n', 'feat: settings (T-2)')
+      return cli('track', 'land', 'T-2')
+    }
+
+    test('an unreadable map falls back to the import / name / list selection and still lands', () => {
+      const [m] = mapFile()
+      fs.writeFileSync(m, '{ torn')
+      const r = landOverMap()
+      expect(r.status, r.err).toBe(0)
+      expect(r.out).toContain('test-read map: unreadable')
+      expect(r.out).not.toContain('pkg: test/probe.test.ts')
+      expect(r.out).toContain('dev fast-forwarded')
+    })
+
+    test.each([
+      ['null list', { f: null }],
+      ['number list', { d: 5 }],
+    ])('a map entry with a %s falls back and still lands, exit 0', (_n, entry) => {
+      const [m] = mapFile()
+      fs.writeFileSync(m, JSON.stringify({ schema: 1, tests: { 'pkg/test/probe.test.ts': entry } }))
+      const r = landOverMap()
+      expect(r.status, r.err).toBe(0)
+      expect(r.out).toContain('test-read map: unreadable')
+      expect(r.out).toContain('dev fast-forwarded')
+    })
   })
 })
 
