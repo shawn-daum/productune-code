@@ -5,45 +5,41 @@ hook: prdt-tool-notes.sh
 fires_on: "per section `if` (hook handler field) + `when` check in the hook; deny = PreToolUse permissionDecision deny, note = additionalContext; silent on no match"
 ---
 Each section: `if` = the handler's permission-rule filter · `when` = the hook's own check (the `if` is best-effort) · the `>` line = the text delivered, nothing else.
+`when` words: command position = a word the shell runs as a command — first word after `;` `&&` `||` `|` `&` `(` `$(` newline `then` `do` `else` or a `case` arm's `)`, past leading `NAME=v` and `sudo` · `env` · `xargs` · `nohup` · `exec` · `command` · `time`; never inside quotes, a heredoc body, or after a closing `)`. A premise must reproduce inside the Bash tool's own shell (zsh, `NO_EQUALS` set), never bare `zsh -c`.
 
 ## sed-bsd
 - if: `Bash(sed *)` · PreToolUse · deny
-- when: Darwin and `sed --version` fails (BSD sed); a `-i` flag with no `''` argument after it · `--in-place` · `\b` · one-line `a`/`i`/`c` text · non-ASCII or newline in the script
-> BSD sed: `-i` takes a suffix argument — `sed -i '' 's/a/b/' f`; no `\b`, no one-line `a`/`i`/`c` text. Multi-line or non-ASCII edits → Edit tool or python3. A failed sed in an `&&` chain still lets later steps run: check each edited file before commit.
+- when: Darwin, `sed --version` fails (BSD sed), `sed` at command position, and one of: `-i` (alone or ending a flag group) not followed by a separate `''` argument · `--in-place` · `\b` not after an escaping `\` · an `a`/`i`/`c` command at the script's command position (script start, after `;` · newline · `{`, or after an address `N` · `$` · `/re/` · `N,M`) not followed by `\` + newline. Never inside `s///` · `y///` · an address regex; non-ASCII text and multi-line `a\` text are fine.
+> BSD sed: `-i` takes a separate suffix argument — `sed -i '' 's/a/b/' f` (`sed -i -E` leaves an `f-E` backup); `\b` matches nothing and exits 0; `a`/`i`/`c` text goes on the next line (`1a\` newline `text`). A silent failure passes an `&&` chain: check each edited file before commit.
 
 ## pgrep-self
 - if: `Bash(pgrep *)` · PreToolUse · deny
-- when: `pgrep -f <pat>` and `<pat>` has no `[` class
-> `pgrep -f <pat>` in the Bash tool matches the tool's own shell, whose command line holds `<pat>`: a wait loop never ends, a check always says running. Wait on a PID (`kill -0 $PID`), a background task id (TaskStop), or `pgrep -f '[w]orker'`.
+- when: `pgrep -f <pat>` (`-f` alone or in a flag group) at command position, `<pat>` has no `[` class, and at hook time a live process outside the hook's own ancestry has a command line holding both `pgrep` and `<pat>` (another wait loop or check on the same pattern)
+> `pgrep -f <pat>` matches every other live shell whose command line holds `<pat>` — here a running wait loop or check on the same pattern: a wait loop never ends, a check always says running. Wait on a PID (`kill -0 $PID`), a background task id (TaskStop), or `pgrep -f '[w]orker'`.
 
 ## timeout-missing
 - if: `Bash(timeout *)` · PreToolUse · deny
-- when: `command -v timeout` fails
+- when: `timeout` at command position, and `command -v timeout` fails
 > No `timeout` on this machine: the call fails, a backgrounded one does nothing. Bound a run with `perl -e 'alarm N; exec @ARGV' cmd`, or run_in_background + an until loop.
 
 ## log-builtin
 - if: `Bash(log *)` · PreToolUse · deny
-- when: Darwin and a bare `log` word starts a command
+- when: Darwin and `log` at command position
 > zsh builtin `log` hides `/usr/bin/log`: `log show` fails, and under `2>/dev/null` its empty output reads as "no events". Call `/usr/bin/log`; before taking empty output as the answer, run one unfiltered control.
 
 ## find-root
 - if: `Bash(find *)` · PreToolUse · deny
-- when: `find /` or `find / …` (filesystem root)
-> `find /` outlasts the 120 s tool timeout and leaves a background job. Take the location from project docs; search a bounded root.
-
-## zsh-equals
-- if: `Bash(*)` · PreToolUse · deny
-- when: shell is zsh; an unquoted word starting with `=` (`echo ===` · `[ a == b ]`)
-> zsh expands an unquoted word starting with `=` as `=cmd` (`echo ===` → `== not found`). Quote it, or use `[[ … ]]` / `=` inside `[ ]`.
+- when: `find` at command position, its start path (after `-H` `-L` `-P` `-E` `-X` `-d` `-s` `-x`) is exactly `/`, and no `-maxdepth` follows
+> `find /` with no `-maxdepth` outlasts the 120 s tool timeout and leaves a background job. Take the location from project docs, or bound it: a narrower root or `-maxdepth N`.
 
 ## zsh-path-var
 - if: `Bash(*)` · PreToolUse · deny
-- when: shell is zsh; `path` or `GID` assigned (`for path in` · `local path=` · `path=` · `GID=`)
+- when: shell is zsh; `path` or `GID` assigned at assignment position — `path=` · `GID=` as a command's first word (alone or before a command), `local` · `typeset` · `declare` · `export` · `readonly` + `path`/`GID`, `for path in` · `for GID in`. An argument word (`gh api -f path=x` · `curl -d path=x` · `echo path=x`) never qualifies.
 > zsh `path` is the array tied to `PATH`, `GID` a special variable: assigning either breaks the rest of the command silently (`command not found`). Rename the variable.
 
 ## zsh-word-split
 - if: `Bash(*)` · PreToolUse · deny
-- when: shell is zsh; `for <v> in $VAR` · `run $VAR` · `env $VAR` with `$VAR` unquoted, not `${=VAR}`, and not assigned an array (`VAR=(`) in the same command
+- when: shell is zsh; unquoted `$VAR` / `${VAR}` (never `${=VAR}`) as the list of `for <v> in $VAR` (alone, then `;` · newline · `do`), or as the word right after a standalone `run` · `env` word (not `--dry-run`, not any `-…run`); and the same command assigns `VAR` a multi-word value — `VAR=$(…)` · `` VAR=`…` `` · a quoted value holding a space or newline — and never an array (`VAR=(`). `$VAR` assigned one word (`X=build; npm run $X`) or not assigned in the command (`docker run $IMG`) never qualifies.
 > zsh never splits an unquoted `$VAR` into words: a list in `$F` arrives as one argument (`vitest run $F` → "No test files found", `for f in $F` runs once). Use an array, `${=F}`, xargs, or `bash -c`.
 
 ## glob-nomatch
