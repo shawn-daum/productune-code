@@ -12,6 +12,7 @@
 
 CASES_COLS = ("id", "guards", "moment", "request", "grading", "runner", "last")
 CASES_LEDGER_NAME = "ledger.md"
+CASES_CANDIDATE_RE = re.compile(r"^(?P<id>\S+) · 후보$")   # T-1711: a drafted case waits as `C-004 · 후보` until accepted
 CASES_GUARD_RE = re.compile(r"`(?P<path>[^`]+)`\s*「(?P<quote>[^」]{1,60})」")
 CASES_LAST_RE = re.compile(r"^before (?P<kb>\d+)/(?P<nb>\d+) · after (?P<ka>\d+)/(?P<na>\d+) · (?P<date>\d{4}-\d{2}-\d{2}) · (?P<commit>\S+)$")
 # Run counts per the design (option B): changed-line case 3 per arm · impact case 1 on the new text (the old text's
@@ -83,6 +84,8 @@ def cases_parse_ledger(text):
             break
         cells = _cases_split_row(ln)
         cid = cells[0] if cells else ""
+        cand = CASES_CANDIDATE_RE.match(cid)
+        cid = cand.group("id") if cand else cid
         if len(cells) != len(CASES_COLS):
             raise CasesError("cases.error.row_cells", line=i, id=cid or "(empty)", got=len(cells), want=len(CASES_COLS))
         if not cid:
@@ -93,7 +96,7 @@ def cases_parse_ledger(text):
         long_q = next((q for q in re.findall(r"「([^」]*)」", cells[1]) if len(q) > 60), None)
         if long_q is not None:
             raise CasesError("cases.error.row_long_quote", line=i, id=cid, n=len(long_q))
-        rows.append(dict(zip(CASES_COLS, cells)))
+        rows.append({**dict(zip(CASES_COLS, cells)), "id": cid, **({"candidate": True} if cand else {})})
         end = i
     orphan = next(((j, l) for j, l in enumerate(lines[end:], end + 1) if l.strip()), None) if start is not None else None
     if orphan and orphan[1].lstrip().startswith("|"):
@@ -249,6 +252,7 @@ def cases_plan(rows, changes, read_new, hook_moments):
     hook roster, plus the moments of every case guarding that file) → once on the new text, the old text's verdict
     taken from `last` (none → once on the old text too). stale: a guard on a changed file whose quote is not in the
     new text (`read_new(path)` → text, None = file gone)."""
+    rows = [r for r in rows if not r.get("candidate")]        # T-1711: a candidate does not run until accepted
     changed, arrive, stale, ambiguous = [], set(), [], []
     for path, lines in changes.items():
         arrive |= cases_path_moments(path, hook_moments)
@@ -437,6 +441,8 @@ def cases_find(root, cid):
         rows = cases_parse_ledger(led.read_text(encoding="utf-8"))
         for r in rows:
             if r["id"] == cid:
+                if r.get("candidate"):
+                    raise CasesError("cases.error.candidate", id=cid)
                 return led, rows, r
     raise CasesError("cases.error.unknown_id", id=cid)
 
@@ -1600,6 +1606,98 @@ def _cases_write_last(ledger, lasts):
     Path(ledger).write_text(new, encoding="utf-8")
 
 
+# ── candidates (T-1711): a case drafted from a recorded complaint, inert until the PO accepts it ──
+
+CASES_DRAFT_REQUEST_MAX = 300
+
+
+def _cases_cell(text):
+    return re.sub(r"\s+", " ", text or "").strip().replace("|", "\\|")
+
+
+def _cases_table_span(lines):
+    """(header index, last row index) of the ledger table, None when there is none."""
+    start = next((i for i, ln in enumerate(lines)
+                  if ln.lstrip().startswith("|") and _cases_split_row(ln)[:1] == ["id"]), None)
+    if start is None:
+        return None
+    end = start + 1
+    while end + 1 < len(lines) and lines[end + 1].lstrip().startswith("|"):
+        end += 1
+    return start, end
+
+
+def cases_candidate_add(root, persona, pattern, quote, turn, rid, project, ticket):
+    """Draft a candidate row + `C-NNN/{request.txt,grading.md}` in this project's first ledger. Returns the draft
+    ({id, request, grading, guards}), or None when there is no ledger or no faulted-turn text (the caller records the
+    complaint as before). The id is the ledger's next number; nothing existing is touched but the appended row."""
+    request = re.sub(r"\s+", " ", turn or "").strip()[:CASES_DRAFT_REQUEST_MAX]
+    ledgers = cases_ledger_paths(root)
+    if not request or not ledgers:
+        return None
+    led = ledgers[0]
+    text = led.read_text(encoding="utf-8")
+    rows = cases_parse_ledger(text)
+    nums = [int(m.group(1)) for m in (re.fullmatch(r"C-(\d+)", r["id"]) for r in rows) if m]
+    nums += [int(m.group(1)) for m in (re.fullmatch(r"C-(\d+)", d.name) for d in led.parent.iterdir()) if m]
+    cid = "C-%03d" % (max(nums or [0]) + 1)
+    rule = f"「{quote}」 지적이 이 요청의 답에 다시 나오지 않으면 맞음"
+    grading_md = (f"# grading — {cid} (candidate drafted from feedback {rid}, fixed before any run)\n\n"
+                  f"Right: {rule}\n"
+                  f"Source: {persona}/{pattern} · {project} · {ticket} — the user's words 「{quote}」\n"
+                  "Judgement = human reading of raw text.\n")
+    case_dir = led.parent / cid
+    case_dir.mkdir(parents=True)
+    (case_dir / "request.txt").write_text(request + "\n", encoding="utf-8")
+    (case_dir / "grading.md").write_text(grading_md, encoding="utf-8")
+    sha8 = hashlib.sha256(grading_md.encode("utf-8")).hexdigest()[:8]
+    guards = f"후보 · {persona}/{pattern}"
+    cells = [f"{cid} · 후보", guards, "", request, f"{rule} · {sha8} · human", "session", "—"]
+    row = "| " + " | ".join(_cases_cell(c) for c in cells) + " |"
+    lines = text.split("\n")
+    span = _cases_table_span(lines)
+    if span is None:
+        raise CasesError("cases.error.no_table", path=str(led))
+    lines.insert(span[1] + 1, row)
+    new = "\n".join(lines)
+    got = [r for r in cases_parse_ledger(new) if r["id"] == cid]
+    if len(got) != 1 or not got[0].get("candidate"):
+        raise CasesError("cases.error.last_rewrite", path=str(led))
+    led.write_text(new, encoding="utf-8")
+    return {"id": cid, "request": request, "grading": rule, "guards": guards, "ledger": led}
+
+
+def cases_candidate_accept(root, cid, guards, moment):
+    """The PO's acceptance: the `· 후보` mark leaves the id, `guards` and `moment` are filled in; the row is then an
+    ordinary case for `prdt cases plan/run`. Needs at least one parseable guard and one moment."""
+    for led in cases_ledger_paths(root):
+        text = led.read_text(encoding="utf-8")
+        row = next((r for r in cases_parse_ledger(text) if r["id"] == cid), None)
+        if row is None:
+            continue
+        if not row.get("candidate"):
+            raise CasesError("cases.error.not_candidate", id=cid)
+        if not cases_parse_guards(guards):
+            raise CasesError("cases.error.accept_guards", id=cid)
+        if not cases_parse_moments(moment):
+            raise CasesError("cases.error.accept_moment", id=cid)
+        lines = text.split("\n")
+        for i, ln in enumerate(lines):
+            cells = _cases_split_row(ln) if ln.lstrip().startswith("|") else []
+            if len(cells) == len(CASES_COLS) and CASES_CANDIDATE_RE.match(cells[0]) and \
+                    CASES_CANDIDATE_RE.match(cells[0]).group("id") == cid:
+                cells[0], cells[1], cells[2] = cid, guards, moment
+                lines[i] = "| " + " | ".join(_cases_cell(c) for c in cells) + " |"
+                break
+        new = "\n".join(lines)
+        after = next(r for r in cases_parse_ledger(new) if r["id"] == cid)
+        if after.get("candidate") or after["guards"] != _cases_cell(guards):
+            raise CasesError("cases.error.last_rewrite", path=str(led))
+        led.write_text(new, encoding="utf-8")
+        return led
+    raise CasesError("cases.error.unknown_id", id=cid)
+
+
 # ── command ──
 
 def _cases_views(root, args, mt):
@@ -1797,6 +1895,12 @@ def _cases_cmd_record(args, root, mt, say):
     return 0
 
 
+def _cases_cmd_accept(args, root, mt, say):
+    cases_candidate_accept(root, args.ids[0], args.guards or "", args.moment or "")
+    say("cases.accept.done", id=args.ids[0])
+    return 0
+
+
 def cmd_cases(args):
     """`prdt cases plan|run|record` (T-1517). plan: exit 1 on a stale guard. Refusals exit 2."""
     mt = load_messages()
@@ -1806,9 +1910,12 @@ def cmd_cases(args):
     if args.action in ("plan", "run") and len(targets) > 1:
         print(msg(mt, "cases.error.one_rev", got=" ".join(targets)), file=sys.stderr)
         sys.exit(2)
-    args.rev = targets[0] if args.action != "record" and targets else getattr(args, "rev", None)
-    args.ids = targets if args.action == "record" else []
-    fn = {"plan": _cases_cmd_plan, "run": _cases_cmd_run, "record": _cases_cmd_record}[args.action]
+    args.rev = targets[0] if args.action in ("plan", "run") and targets else getattr(args, "rev", None)
+    args.ids = targets if args.action in ("record", "accept") else []
+    if args.action == "accept" and len(targets) != 1:
+        print(msg(mt, "cases.error.accept_one", got=" ".join(targets) or "(none)"), file=sys.stderr)
+        sys.exit(2)
+    fn = {"plan": _cases_cmd_plan, "run": _cases_cmd_run, "record": _cases_cmd_record, "accept": _cases_cmd_accept}[args.action]
     try:
         rc = fn(args, root, mt, say)
     except CasesError as e:
