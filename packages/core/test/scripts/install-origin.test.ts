@@ -138,7 +138,7 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const { dir, sha } = repoAt()
     const r = doctorCall(home(`commit=${sha}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), dir)
     expect(r.warnings).toEqual([])
-    expect(r.line).toBe(`doctor: install — 설치본은 커밋 ${sha.slice(0, 8)} (v1.17) 에서 왔고 저장소와 같아요`)
+    expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} (v1.17) 에서 왔고 저장소와 같아요`)
   })
 
   test('clean but the repo moved on: info line naming both, still no warning', () => {
@@ -153,7 +153,7 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const { dir, sha } = repoAt()
     const r = doctorCall(home(`commit=${sha}\ndirty=true\nchanged_files=3\n`), dir)
     expect(r.line).toBeNull()
-    expect(r.warnings).toEqual([`doctor: install — 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${sha.slice(0, 8)} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
+    expect(r.warnings).toEqual([`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${sha.slice(0, 8)} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
   })
 
   test('commit=none is a counted warning; a missing record is an advisory line (printed, 0 violations) — never silent', () => {
