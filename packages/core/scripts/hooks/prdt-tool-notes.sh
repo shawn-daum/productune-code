@@ -3,7 +3,10 @@
 # Registered (hook-manifest.json) three times, matcher `Bash`, each with a handler
 # `if` (permission-rule filter, best-effort per the official hooks docs):
 #   PreToolUse          if Bash(*)      → deny with the rule line when a command
-#                                         is about to hit a shell footgun
+#                                         is about to hit a shell footgun;
+#                                         additionalContext where it may or may
+#                                         not, by runtime data (zsh-word-split
+#                                         over a `$(…)` line list)
 #   PostToolUse         if Bash(npx *)  → additionalContext (npx-tsc)
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
@@ -32,17 +35,25 @@ case "$payload" in
 esac
 
 if [ "$ev" = pre ]; then
-  # The command's JSON-escaped text: from `"command":"` to the next `","` (an
-  # over-long cut only adds text, so it can only send more calls to python3).
+  # The command's JSON-escaped text: from `"command":"` to the last `","description":`
+  # (an over-long cut only adds text, so it can only send more calls to python3).
+  # Cost: bash 3.2 pattern operators that scan from the left (`${c%%…}`,
+  # `${c//…}`, a `case` glob with a bracket class) grow superlinearly — a 78 KB
+  # heredoc write took minutes. Only shortest-suffix cuts and `[[ =~ ]]` (linear)
+  # touch the text; past 1 KB one `sed` does the escape rewrite.
   case "$payload" in
     *'"command":"'*)  c="${payload#*\"command\":\"}" ;;
     *'"command": "'*) c="${payload#*\"command\": \"}" ;;
     *) exit 0 ;;
   esac
-  c="${c%%\",\"*}"
+  c="${c%\",\"description\":*}"
   # An escaped newline separates commands; a tab is whitespace.
-  c="${c//\\n/;}"
-  c="${c//\\t/ }"
+  if [ "${#c}" -le 1024 ]; then
+    c="${c//\\n/;}"
+    c="${c//\\t/ }"
+  else
+    c="$(printf '%s' "$c" | LC_ALL=C sed -e 's/\\n/;/g' -e 's/\\t/ /g' 2>/dev/null)" || exit 0
+  fi
   sh_name="${CLAUDE_CODE_SHELL:-$SHELL}"; sh_name="${sh_name##*/}"
   # Regexes run on JSON-escaped text: `\\` is one backslash, `\"` one quote.
   re_sed_i='(^|[^[:alnum:]_.-])sed[[:space:]]([^&]*[[:space:]])?(-[A-Za-z]*i([[:space:]]|$)|--in-place)'
@@ -51,34 +62,16 @@ if [ "$ev" = pre ]; then
   re_find='(^|[^[:alnum:]_.-])find[[:space:]]+(-[HLPEXdsx][[:space:]]+)*/([[:space:]]|$|[;&|)])'
   re_pgrep='pgrep[[:space:]]([^;&|]*[[:space:]])?-[A-Za-z]*f'
   hit=
-  case "$c" in
-    *timeout[[:space:]]*) hit=1 ;;
-    *pgrep*) [[ $c =~ $re_pgrep ]] && hit=1 ;;
-  esac
-  if [ -z "$hit" ]; then
-    case "$c" in
-      *log*) [[ $c =~ $re_log ]] && hit=1 ;;
-    esac
-  fi
-  if [ -z "$hit" ]; then
-    case "$c" in
-      *find*) [[ $c =~ $re_find ]] && hit=1 ;;
-    esac
-  fi
-  if [ -z "$hit" ]; then
-    case "$c" in
-      *sed*) { [[ $c =~ $re_sed_i ]] || [[ $c =~ $re_sed_x ]]; } && hit=1 ;;
-    esac
-  fi
-  if [ -z "$hit" ] && [ "$sh_name" = zsh ]; then
-    case "$c" in
-      *path=*|*'path in'*|*GID=*|*'GID in'*) hit=1 ;;
-      *[[:space:]]path|*[[:space:]]path[[:space:]\;]*|*[[:space:]]GID|*[[:space:]]GID[[:space:]\;]*) hit=1 ;;
-      *'$'*)
-        re_ws_use='(^|[[:space:]])(in|run|env)[[:space:]]+\$'
-        re_ws_set='=(\$\(|`|\\"|'"'"')'
-        [[ $c =~ $re_ws_use ]] && [[ $c =~ $re_ws_set ]] && hit=1 ;;
-    esac
+  if [[ $c =~ timeout[[:space:]] ]] || [[ $c =~ $re_pgrep ]] || [[ $c =~ $re_log ]] \
+    || [[ $c =~ $re_find ]] || [[ $c =~ $re_sed_i ]] || [[ $c =~ $re_sed_x ]]; then
+    hit=1
+  elif [ "$sh_name" = zsh ]; then
+    re_ws_path='(path|GID)(=| in)|[[:space:]](path|GID)([[:space:];]|$)'
+    re_ws_use='(^|[[:space:]])(in|run|env)[[:space:]]+\$'
+    re_ws_set='=(\$\(|`|\\"|'"'"')'
+    if [[ $c =~ $re_ws_path ]] || { [[ $c =~ $re_ws_use ]] && [[ $c =~ $re_ws_set ]]; }; then
+      hit=1
+    fi
   fi
   [ -n "$hit" ] || exit 0
 fi
@@ -107,11 +100,18 @@ def main():
     event = ev.get("hook_event_name", "")
     if event == "PreToolUse":
         cmd = (ev.get("tool_input") or {}).get("command") or ""
-        hits = [h for h in judge_pre(cmd) if h in texts]
+        denies, notes = judge_pre(cmd)
+        hits = [h for h in denies if h in texts]
         if hits:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": "[prdt tool-note] " + "\n".join(texts[h] for h in hits)}}))
+            return
+        hits = [h for h in notes if h in texts]
+        if hits:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": "[prdt tool-note] " + "\n".join(texts[h] for h in hits)}}))
         return
     if event not in ("PostToolUse", "PostToolUseFailure"):
         return
@@ -427,28 +427,172 @@ def path_var(toks):
             return True
     return False
 
-def multiword_assigned(body, var):
-    v = re.escape(var)
-    pat = r"(^|[\s;&|(])" + v + r"\+?=(\$\(|\x60|\"[^\"]*\s[^\"]*\"|'[^']*\s[^']*')"
-    arr = r"(^|[\s;&|(])" + v + r"\+?=\("
-    return re.search(pat, body) is not None and re.search(arr, body) is None
+# zsh-word-split: what the assigned value holds decides deny or note. Deny only
+# where the value is several words whatever the runtime data; a `$(…)` line list
+# (one item, none, or a filter that still matches) gets a note.
+
+def _close_dq(s, i):
+    """s[i] is just past an opening double quote; index past the closing one."""
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+        elif ch == '"':
+            return i + 1
+        elif s.startswith("$(", i):
+            i = _close_paren(s, i + 2)
+        elif ch == "\x60":
+            e = s.find("\x60", i + 1)
+            i = n if e < 0 else e + 1
+        else:
+            i += 1
+    return n
+
+def _close_paren(s, i):
+    """s[i] is just past `$(`; index past its matching `)`."""
+    depth, n = 1, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'":
+            e = s.find("'", i + 1)
+            i = n if e < 0 else e + 1
+            continue
+        if ch == '"':
+            i = _close_dq(s, i + 1)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+def assigned_word(s, i):
+    """The shell word that starts at s[i] (the text right after `VAR=`)."""
+    j, n = i, len(s)
+    while j < n and s[j] not in " \t\n;&|<>)":
+        ch = s[j]
+        if ch == "\\":
+            j += 2
+        elif ch == "'":
+            e = s.find("'", j + 1)
+            j = n if e < 0 else e + 1
+        elif ch == '"':
+            j = _close_dq(s, j + 1)
+        elif s.startswith("$(", j):
+            j = _close_paren(s, j + 2)
+        elif ch == "\x60":
+            e = s.find("\x60", j + 1)
+            j = n if e < 0 else e + 1
+        else:
+            j += 1
+    return s[i:j]
+
+def literal_of(w):
+    """(text, subs): the word with quotes and every expansion removed, and the
+    bodies of its `$(…)` / backtick substitutions."""
+    out, subs, i, n, dq = [], [], 0, len(w), False
+    while i < n:
+        ch = w[i]
+        if ch == '"':
+            dq = not dq
+            i += 1
+        elif ch == "'" and not dq:
+            e = w.find("'", i + 1)
+            e = n if e < 0 else e
+            out.append(w[i + 1:e])
+            i = e + 1
+        elif ch == "\\":
+            out.append(w[i + 1:i + 2])
+            i += 2
+        elif w.startswith("$(", i):
+            e = _close_paren(w, i + 2)
+            subs.append(w[i + 2:e - 1])
+            i = e
+        elif ch == "\x60":
+            e = w.find("\x60", i + 1)
+            e = n if e < 0 else e
+            subs.append(w[i + 1:e])
+            i = e + 1
+        elif w.startswith("${", i):
+            e = w.find("}", i)
+            i = n if e < 0 else e + 1
+        elif ch == "$" and i + 1 < n and (w[i + 1].isalpha() or w[i + 1] == "_"):
+            i += 1
+            while i < n and (w[i].isalnum() or w[i] == "_"):
+                i += 1
+        elif ch == "$" and i + 1 < n and w[i + 1] in "0123456789?#@*!$-":
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), subs
+
+# `tr '\n' ' '` leaves a trailing space: even one file is no file to a runner.
+TR_JOIN = re.compile(r"\btr\s+(?:-\w+\s+)*(['\"]?)\\n\1\s+(['\"])\s\2")
+
+def value_kind(word):
+    """array · literal (two or more words whatever the runtime data: a quoted
+    literal list, "A=$x B=$y") · joined ($(…) through tr '\\n' ' ') · lines (any
+    other $(…)) · data (quoted expansions with a space) · None (one word)."""
+    if word.startswith("("):
+        return "array"
+    text, subs = literal_of(word)
+    if len(text.split()) >= 2:
+        return "literal"
+    if subs:
+        return "joined" if any(TR_JOIN.search(x) for x in subs) else "lines"
+    if any(ch.isspace() for ch in word):
+        return "data"
+    return None
+
+# Per use: which value kinds always fail there.
+WS_DENY = {"for": {"literal"}, "run": {"literal", "joined"}, "env": {"literal"}}
 
 def word_split(toks, body):
+    """(deny, note) for zsh-word-split."""
+    deny = note = False
+    stack = []  # one entry per open (, True when it opens a $(…)
     for i, t in enumerate(toks):
-        var = None
+        if t == "(" or (is_op(t) and "(" in t):
+            stack.append(i > 0 and toks[i - 1].endswith("$"))
+            continue
+        if t == ")" or (is_op(t) and ")" in t):
+            if stack:
+                stack.pop()
+            continue
+        var = use = None
         if t == "for" and i + 3 < len(toks) and toks[i + 2] == "in":
             m = re.fullmatch(r"\$\{?(\w+)\}?", toks[i + 3])
             nxt = toks[i + 4] if i + 4 < len(toks) else ";"
             if m and (is_op(nxt) or nxt == "do"):
-                var = m.group(1)
+                var, use = m.group(1), "for"
         elif t in ("run", "env") and i + 1 < len(toks):
             m = re.fullmatch(r"\$\{?(\w+)\}?", toks[i + 1])
             if m:
-                var = m.group(1)
-        if var and multiword_assigned(body, var):
-            if re.search(r"(^|[^\"'\w])\$\{?" + re.escape(var) + r"\b\}?(?![\"'])", body):
-                return True
-    return False
+                var, use = m.group(1), t
+        if not var:
+            continue
+        if not re.search(r"(^|[^\"'\w])\$\{?" + re.escape(var) + r"\b\}?(?![\"'])", body):
+            continue
+        kinds = {value_kind(assigned_word(body, m.end()))
+                 for m in re.finditer(r"(^|[\s;&|(])" + re.escape(var) + r"\+?=", body)}
+        kinds.discard(None)
+        if not kinds or "array" in kinds:
+            continue
+        # A loop inside an unquoted $(…): its output is split again, so the
+        # result rests on what the loop prints.
+        if kinds & WS_DENY[use] and not (use == "for" and any(stack)):
+            deny = True
+        else:
+            note = True
+    return deny, note
 
 def judge_pre(cmd):
     out = []
@@ -467,13 +611,17 @@ def judge_pre(cmd):
         out.append("log-builtin")
     if find_root(toks):
         out.append("find-root")
+    notes = []
     shell = os.path.basename(os.environ.get("CLAUDE_CODE_SHELL") or os.environ.get("SHELL", ""))
     if shell == "zsh":
         if path_var(toks):
             out.append("zsh-path-var")
-        if word_split(toks, body):
+        deny, note = word_split(toks, body)
+        if deny:
             out.append("zsh-word-split")
-    return out
+        elif note:
+            notes.append("zsh-word-split")
+    return out, notes
 
 try:
     main()

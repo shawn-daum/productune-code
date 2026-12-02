@@ -81,6 +81,15 @@ function expectDeny(command: string, rules: string[], o?: Run): void {
     .toBe('[prdt tool-note] ' + rules.map(noteText).join('\n'))
 }
 
+function expectNote(command: string, rules: string[], o?: Run): void {
+  const { status, out } = pre(command, o)
+  expect(status).toBe(0)
+  expect(out?.hookSpecificOutput, `expected a note for: ${command}`).toEqual({
+    hookEventName: 'PreToolUse',
+    additionalContext: '[prdt tool-note] ' + rules.map(noteText).join('\n'),
+  })
+}
+
 function expectSilent(command: string, o?: Run): void {
   const { status, raw } = pre(command, o)
   expect(status).toBe(0)
@@ -231,12 +240,36 @@ describe('zsh-path-var (§8.2, shell zsh)', () => {
 })
 
 describe('zsh-word-split (§8.2, shell zsh)', () => {
+  // Deny: shapes that are several words whatever the runtime data (QA round 2).
+  test.each([
+    ['F="a b"; for f in $F; do :; done'],
+    ['F="a.test.ts b.test.ts"; vitest run $F'],
+    ["F='a.test.ts b.test.ts'; pnpm vitest run $F"],
+    ['local F="x y"; vitest run ${F}'],
+    ['E="A=$x B=$y"; env $E node x.js'],
+    // `tr '\n' ' '` leaves a trailing space: one file is still "No test files found".
+    ["F=$(git diff --name-only | tr '\\n' ' '); npx vitest run $F"],
+    ['F=$(ls test | grep hook | tr "\\n" " "); vitest run $F 2>&1 | tail'],
+    ['F=`ls | tr \'\\n\' \' \'`; vitest run $F'],
+  ])('deny: %s', (cmd) => expectDeny(cmd, ['zsh-word-split']))
+  // Note, never deny: a `$(…)` line list holds one item, none, or a filter that
+  // still matches — QA round 2 false denies (corpus i=19980, 69401, 87595,
+  // 57711, 39361, 696, 22075, 20002) in reduced form.
   test.each([
     ['files=$(ls t); for f in $files; do echo $f; done'],
     ['F=$(git diff --name-only); pnpm vitest run $F'],
-    ['F="a b"; for f in $F; do :; done'],
-    ['F="a.test.ts b.test.ts"; vitest run $F'],
-  ])('deny: %s', (cmd) => expectDeny(cmd, ['zsh-word-split']))
+    ['H=$(find . -path ./node_modules -prune -o -name x.sh -print | head -3); echo "$H"; for h in $H; do grep -n a $h; done'],
+    ['G=$(find . -maxdepth 4 -type d -name gitops 2>/dev/null | head -3); for g in $G; do grep -rn x $g; done'],
+    ["f=$(find . -path ./tracks -prune -o -name 'T-486.md' -print | head -3); for x in $f; do tail -15 \"$x\"; done"],
+    ['f=$(ls docs/tickets/ 2>/dev/null | grep -E "^T-60[0-9]"); for x in $f; do cat docs/tickets/$x; done'],
+    ['alive=""; for p in $(cat pids); do kill -0 $p && alive="$alive $p"; done; for p in $alive; do kill -TERM $p; done'],
+    ["F=$(ls a b 2>/dev/null | sed 's/$/.test.ts/'); npx vitest run $(for f in $F; do echo test/scripts/$f; done)"],
+    ['F="a b c"; npx vitest run $(for f in $F; do echo test/scripts/$f.test.ts; done) 2>&1 | tail -30'],
+    ["F=$(ls | tr '\\n' ' '); for f in $F; do :; done"],
+    ['F=`ls`; vitest run $F'],
+  ])('note: %s', (cmd) => expectNote(cmd, ['zsh-word-split']))
+  test('a deny rule in the same command wins over the note', () =>
+    expectDeny('F=$(ls); for f in $F; do :; done; find / -name x', ['find-root']))
   test.each([
     ['pnpm build --dry-run $PKG'],
     ['X=build; npm run $X'],
@@ -317,6 +350,24 @@ describe('cost and fail-open', () => {
   test('bash shell: zsh-only trigger words never start python3', () => {
     fs.rmSync(stubs.marker, { force: true })
     expectSilent('F="a b"; for f in $F; do path=1; done', { pathPrefix: stubs.spyPy, shell: '/bin/bash' })
+    expect(fs.existsSync(stubs.marker)).toBe(false)
+  })
+  // QA round 2: `${c//\\n/;}` in bash 3.2 grew superlinearly (12.6 KB 4.7 s,
+  // 78 KB > 600 s). 3.7% of real calls exceed 4 KB, mostly heredoc file writes.
+  const heredoc = (kb: number) =>
+    "cat > f.py <<'EOF'\n" + 'x = "a\\tb"  # filler line, no trigger word\n'.repeat(Math.ceil((kb * 1024) / 40)) + 'EOF\n'
+  test('a 78 KB command finishes in well under a second, silent', () => {
+    const cmd = heredoc(78) + 'python3 f.py'
+    const t = Date.now()
+    expectSilent(cmd)
+    expect(Date.now() - t).toBeLessThan(1500)
+  })
+  test('past 1 KB a deny after an escaped newline still fires', () => {
+    expectDeny(heredoc(6) + 'find / -name x', ['find-root'])
+  })
+  test('past 1 KB with no trigger word, python3 never starts', () => {
+    fs.rmSync(stubs.marker, { force: true })
+    expectSilent(heredoc(6) + 'ls -la', { pathPrefix: stubs.spyPy })
     expect(fs.existsSync(stubs.marker)).toBe(false)
   })
   test('no bash.md under PRDT_HOME: silent', () => {
