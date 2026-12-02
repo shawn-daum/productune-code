@@ -91,6 +91,7 @@ from prdt_lanes import (
     _version_id_canon,
     compute_lanes,
     compute_schedule,
+    FIRST_TRY_PATHS,
     early_lane_cell,
     early_slice_lines,
     current_product,

@@ -357,6 +357,81 @@ def _ship_entered(root, version_id):
     return False, docs_rel(root, log)
 
 
+# ── T-1720 (T-1700 supersedes T-1511 X1): no public release in the middle of a version ──
+# Mid-version = the decision's line has an open version at stage define or build. Then a release passes only
+# as a patch-cycle hotfix — a fix built on main (in-build regression · emergency cherry-pick) that carries no
+# work of the open round. Refused, with the three private alternatives (screen set T-1719 screen 3, option A):
+# the open version itself before ship entry; a patch folder holding a record that ships open-version work early
+# (the X1 `type: ops` slice record); a target carrying dev commits main lacks (dev is the round's residence —
+# the v1.17 → v1.16.4 release of T-1440 · T-1508 was this shape). Version end (stage ship · its N/A-skip line)
+# and post-close patches (stage idle · retro) are untouched.
+MIDVERSION_ALTERNATIVES = ("install", "local", "staging")   # option A's order; a numbered pick (B) reuses it
+
+
+def midversion_refusal(table, open_label, fact):
+    """Option A: refusal · reason · the three alternatives, numbered · whom to tell · the fact behind it."""
+    lines = [msg(table, "deploy.midversion.refused", version=open_label), msg(table, "deploy.midversion.why"),
+             msg(table, "deploy.midversion.pick")]
+    lines += [f"  {i}. {msg(table, 'deploy.midversion.alt.' + k)}" for i, k in enumerate(MIDVERSION_ALTERNATIVES, 1)]
+    lines += [msg(table, "deploy.midversion.next"), fact]
+    return "\n".join(lines)
+
+
+def _ship_open_round(root, version_id):
+    """(stage, open version id or None) of the line `version_id` belongs to; the id only while that line is
+    mid-version (stage define or build)."""
+    prods = project_products(root)
+    pref, _bare = split_line_id(version_id)
+    line = pref if (pref and prods and pref != prods[0]) else None
+    stage, vid, _ = line_state(read_json(root / ".prdt" / "po-state.json"), line)
+    return stage, (vid if stage in ("define", "build") and vid else None)
+
+
+def _ship_same_version(a, b):
+    (la, va), (lb, vb) = split_line_id(a), split_line_id(b)
+    ca = _version_id_canon(va)
+    return la == lb and ca is not None and ca == _version_id_canon(vb)
+
+
+def _ship_early_record(path, open_vid):
+    """Id of a `type: ops` ticket in the decision's own folder that ships open-version work early — a dep whose
+    file sits in the open version's folder, or `prd_item: <open version>#…` (the T-1511 X1 record) — or None."""
+    folder = path.parent
+    open_dir = folder.parent / split_line_id(open_vid)[1]
+    for p in sorted(folder.glob("T-*.md")):
+        try:
+            fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue
+        if fm.get("type") != "ops":
+            continue
+        rid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
+        deps, _shape = index_list(fm.get("deps"))
+        if any(isinstance(d, str) and TICKET_ID_RE.fullmatch(d) and (open_dir / f"{d}.md").is_file() for d in deps):
+            return rid
+        pi = fm.get("prd_item")
+        m = PRD_ITEM_RE.match(pi.strip()) if isinstance(pi, str) else None
+        if m and _ship_same_version(m.group(1), open_vid):
+            return rid
+    return None
+
+
+def _ship_dev_commits(croot, oid, main_oid, dev_oids):
+    """How many commits `oid` carries from dev that main lacks: per dev tip, the commits reachable from
+    merge-base(oid, dev) and not from main. 0 when the target shares nothing with dev beyond main."""
+    most = 0
+    for d in dev_oids:
+        mb = _ship_git(croot, ["merge-base", oid, d])
+        base = mb.stdout.strip() if mb.returncode == 0 else ""
+        if not base:
+            continue
+        r = _ship_git(croot, ["rev-list", "--count", base, *([f"^{main_oid}"] if main_oid else [])])
+        n = r.stdout.strip() if r.returncode == 0 else ""
+        if n.isdigit():
+            most = max(most, int(n))
+    return most
+
+
 def _ship_remote_heads(croot, act, names, after=None, remote="origin"):
     """{name: oid} of `refs/heads/<name>` on origin (absent ones left out), read by `ls-remote` and fetched so
     each oid is a local commit object. Dies when origin cannot be read or moved while being read — "nothing
@@ -689,14 +764,36 @@ def cmd_deploy_ship(args):
                        f"{remote}/main {mo[:8]}, tree {tree[:8]}) — nothing sent\n"
                        f"Next: live-verify, then `{rec}`")
     entered, log = _ship_entered(root, version)
+    _stage, open_vid = _ship_open_round(root, version)
+    patch_mid = bool(open_vid) and not _ship_same_version(version, open_vid)
+    if open_vid:
+        table = load_messages()
+
+        def refuse(key, **kw):
+            sys.exit(midversion_refusal(table, open_vid, msg(table, f"deploy.midversion.fact.{key}", tid=tid, **kw)))
+        if not entered and not patch_mid:
+            refuse("open", version=version, stage=_stage)
+        early = _ship_early_record(_path, open_vid) if patch_mid else None
+        if early:
+            refuse("record", version=version, open=open_vid, ops=early)
     if not entered:
         _ship_die(act, f"{version} has not entered ship: po-state stage is not `ship` at {version}, and {log} has "
                        f"no `{version} readiness N/A-skip` line — nothing sent")
     if not tree:
         _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
     repo = _ship_origin(croot, act, act == "merge", remote)
-    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" else ["main", "dev"], remote=remote)
+    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" and not patch_mid else ["main", "dev"],
+                               remote=remote)
     mo = heads.get("main")
+    if patch_mid:
+        # T-1720: a patch built on main (hotfix) shares no commit with dev beyond main; a dev promotion does
+        devs = [heads["dev"]] if heads.get("dev") else []
+        ld = _ship_git(croot, ["rev-parse", "-q", "--verify", "refs/heads/dev^{commit}"])
+        if ld.returncode == 0 and ld.stdout.strip() and ld.stdout.strip() not in devs:
+            devs.append(ld.stdout.strip())
+        n = _ship_dev_commits(croot, oid, mo, devs)
+        if n:
+            refuse("dev", target=oid[:8], remote=remote, n=n)
     resume = bool(mo) and _target_tree(croot, mo) == tree
     # The tag step puts <tag> on the commit main ends at, and accepts an existing local <tag> only there. Check
     # that same key here, before anything is sent, so a stray local tag never stops a run after main moved

@@ -432,7 +432,17 @@
     "cases.error.install": "prdt cases run: {arm} 갈래 홈 설치가 실패했어요 ({err}). 실행한 세션이 없어요. 그 판의 install.sh 를 고치거나 --{arm} <홈> 으로 만들어 둔 홈을 주세요",
     "cases.error.patch": "prdt cases run: {patch} 를 적용하지 못했어요 ({err}). 실행한 세션이 없어요. to-be 판을 기준으로 패치를 다시 만드세요",
     "cases.error.no_rev": "prdt cases: revision {rev} 가 {repo} 에 없어요. --reduced-rev 나 범위 끝에 있는 revision 이름을 확인하세요",
-    "cases.error.patch_on_home": "prdt cases: --reduced-patch 는 to-be 소스에 패치를 얹는데 --to-be 는 만들어 둔 홈이에요. 홈에는 패치를 얹을 수 없으니 --reduced-rev 나 --reduced <홈> 을 주세요"
+    "cases.error.patch_on_home": "prdt cases: --reduced-patch 는 to-be 소스에 패치를 얹는데 --to-be 는 만들어 둔 홈이에요. 홈에는 패치를 얹을 수 없으니 --reduced-rev 나 --reduced <홈> 을 주세요",
+    "deploy.midversion.refused": "거절: 지금은 {version} 개발 중이라 공개 배포를 할 수 없어요.",
+    "deploy.midversion.why": "공개 배포는 버전 끝에 한 번이에요 (긴급 hotfix 만 예외). 지금 보내면 외부 사용자의 서비스가 바뀌어요.",
+    "deploy.midversion.pick": "먼저 써 보려면 셋 중 하나로 하세요:",
+    "deploy.midversion.alt.install": "이 기기 설치  커밋한 것만 이 기기에 설치해요. 설치본이 어느 커밋인지 기록돼요.",
+    "deploy.midversion.alt.local": "dev 로컬 테스트  dev 의 코드를 이 기기에서 돌려 봐요. 공개 서비스는 그대로예요.",
+    "deploy.midversion.alt.staging": "staging에 올리기  공개하지 않는 staging 에 올려 써 봐요.",
+    "deploy.midversion.next": "어느 쪽으로 할지 PO 에게 말해 주세요.",
+    "deploy.midversion.fact.open": "근거: {tid} 는 {version} 의 배포 결정인데 {version} 의 단계 기록이 {stage} 예요. 보낸 것은 없어요.",
+    "deploy.midversion.fact.record": "근거: {tid} 의 폴더 {version} 에 {open} 작업을 먼저 내는 기록 {ops} 이 있어요. 보낸 것은 없어요.",
+    "deploy.midversion.fact.dev": "근거: {tid} 의 대상 {target} 에 {remote}/main 에 없는 dev 커밋 {n} 개가 실려 있어요. 보낸 것은 없어요."
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -867,6 +877,16 @@
     "cases.error.install": "prdt cases run: installing the {arm} arm's home failed ({err}); no session ran; fix that revision's install.sh, or give a built home with --{arm} <home>",
     "cases.error.patch": "prdt cases run: cannot apply {patch} ({err}); no session ran; make the patch again against the to-be source",
     "cases.error.no_rev": "prdt cases: revision {rev} is not in {repo}; check the name given to --reduced-rev or the end of the range",
-    "cases.error.patch_on_home": "prdt cases: --reduced-patch applies onto the to-be source, but --to-be is a built home; give --reduced-rev or --reduced <home> instead"
+    "cases.error.patch_on_home": "prdt cases: --reduced-patch applies onto the to-be source, but --to-be is a built home; give --reduced-rev or --reduced <home> instead",
+    "deploy.midversion.refused": "Refused: {version} is still in development, so a public deploy is not allowed now.",
+    "deploy.midversion.why": "A public deploy happens once, at the end of a version (an emergency hotfix is the only exception). Sending now would change the service outside users get.",
+    "deploy.midversion.pick": "To try it first, use one of these three:",
+    "deploy.midversion.alt.install": "Install on this machine  installs only what is committed, on this machine. The install records which commit it came from.",
+    "deploy.midversion.alt.local": "Local test from dev  runs dev's code on this machine. The public service stays as it is.",
+    "deploy.midversion.alt.staging": "Push to staging  puts it on a staging that is not public, and try it there.",
+    "deploy.midversion.next": "Tell the PO which one to take.",
+    "deploy.midversion.fact.open": "Why: {tid} deploys {version}, and the stage record of {version} is {stage}. Nothing was sent.",
+    "deploy.midversion.fact.record": "Why: the folder {version} of {tid} holds {ops}, a record that ships {open} work early. Nothing was sent.",
+    "deploy.midversion.fact.dev": "Why: the target {target} of {tid} carries {n} dev commit(s) that are not on {remote}/main. Nothing was sent."
   }
 }
