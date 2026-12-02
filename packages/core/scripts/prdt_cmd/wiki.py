@@ -652,6 +652,31 @@ def _feedback_row_line(r):
     return f"  {r['project']} · {r['ticket']} · {r['recorded']} · \"{r['quote']}\""
 
 
+def _feedback_turn_text(turn, tbody):
+    """The faulted turn's request (T-1711): `--turn` when given, else the first line under the ticket's
+    `## Request` heading. Empty = no draft."""
+    if turn and turn.strip():
+        return turn
+    m = re.search(r"^#{1,6}[ \t]*request[ \t]*$\n+(?P<line>(?!#)\S[^\n]*)", tbody or "", re.IGNORECASE | re.MULTILINE)
+    return m.group("line") if m else ""
+
+
+def _feedback_case_draft(root, args, tbody, persona, pattern, quote, rid, project, ticket):
+    """Lines to print after a recorded occurrence: the case draft written as a ledger candidate. Never raises and
+    never blocks the record — no faulted-turn text or no ledger → no lines; any failure → one note line."""
+    try:
+        turn = _feedback_turn_text(getattr(args, "turn", None), tbody)
+        d = cases_candidate_add(root, persona, pattern, quote, turn, rid, project, ticket)
+        if d is None:
+            return []
+        mt = load_messages()
+        return [msg(mt, "feedback.draft.head", id=d["id"]), msg(mt, "feedback.draft.request", text=d["request"]),
+                msg(mt, "feedback.draft.grading", text=d["grading"]), msg(mt, "feedback.draft.guards", text=d["guards"]),
+                msg(mt, "feedback.draft.note")]
+    except Exception as e:                       # the complaint is already written; a draft must not undo or fail it
+        return [msg(load_messages(), "feedback.draft.failed", why=getattr(e, "key", e.__class__.__name__))]
+
+
 def cmd_feedback(args):
     """`prdt feedback record <persona> <pattern> --ticket T-NNN --quote '<verbatim>' [--new-pattern]`
     · `prdt feedback list [<persona>]` — see the T-534 block above."""
@@ -737,11 +762,14 @@ def cmd_feedback(args):
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(p, FEEDBACK_HEADER + "".join(_feedback_render(r) + "\n" for r in rows))
     rs = pats.get((persona, pattern), []) + [row]
+    draft = _feedback_case_draft(root, args, tbody, persona, pattern, quote, rid, me, tid)
     if len(rs) < FEEDBACK_TRIGGER_AT:
         print(f"recorded {rid}: {persona}/{pattern} · {me} · {tid} — 1 occurrence; the trigger fires "
               f"at {FEEDBACK_TRIGGER_AT}, no proposal (one occurrence is an inbox line, not a rule)")
+        print("\n".join(draft)) if draft else None
         return
     print(f"recorded {rid}: {persona}/{pattern} · {me} · {tid}")
+    print("\n".join(draft)) if draft else None
     print(f"recurrence trigger — {persona}/{pattern}: {_feedback_tally(rs)}")
     for r in rs:
         print(_feedback_row_line(r))

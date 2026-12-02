@@ -44,8 +44,8 @@ const MACHINE: Record<string, string[]> = {
   settings: ['  binding    {}', '  governs    {}', '  warning    {}', 'none'],
   // the `[viewer](file://…)` link prdt-auto-open.sh parses; `prdt viewer: ` prefix over a message built elsewhere
   viewer: ['[viewer](file://{})', 'prdt viewer: {}'],
-  // `prdt --version` output (`prdt v1.17`); `prdt: ` prefix over a StateLinkError's own text
-  prdt_cli: ['prdt {}', 'prdt: {}'],
+  // `prdt: ` prefix over a StateLinkError's own text
+  prdt_cli: ['prdt: {}'],
   // `prdt tickets new`: the `[T-NNN](file://…)` link prdt-auto-open.sh and the prior-tickets hook parse;
   // `prdt tickets fmt --check`: `<id>: ok`, the pass line beside the finding lines the worktree guard relays
   tickets: ['[{}](file://{})', '{}: ok'],

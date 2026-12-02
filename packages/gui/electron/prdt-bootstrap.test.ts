@@ -356,6 +356,8 @@ test('T-431: runBootstrap leaves the same machine state as install.sh (mirror/ag
         HOME: homeA,
         PRDT_HOME: path.join(homeA, '.prdt'),
         CLAUDE_DIR: path.join(homeA, '.claude'),
+        // the checkout under test may be dirty; the refusal is install.sh's, the record is what is compared
+        PRDT_INSTALL_ALLOW_UNCOMMITTED: '1',
       },
       timeout: INSTALL_SH_SUBPROCESS_TIMEOUT_MS,
       stdio: 'ignore',
@@ -377,6 +379,15 @@ test('T-431: runBootstrap leaves the same machine state as install.sh (mirror/ag
     const setA = listRec(path.join(homeA, '.prdt'))
     const setB = listRec(path.join(homeB, '.prdt')).filter((f) => f !== 'gui-bootstrap.json')
     expect(setB).toEqual(setA)
+
+    // install-origin (T-608): same keys and same values except installed_at
+    const originKV = (home: string) =>
+      Object.fromEntries(
+        fs.readFileSync(path.join(home, '.prdt', 'install-origin'), 'utf-8')
+          .split('\n').filter(Boolean).map((l) => l.split('=') as [string, string])
+          .map(([k, v]) => [k, k === 'installed_at' ? '<ts>' : v]),
+      )
+    expect(originKV(homeB)).toEqual(originKV(homeA))
 
     // agents roster
     expect(fs.readdirSync(path.join(homeB, '.claude', 'agents')).sort())
@@ -402,6 +413,21 @@ test('T-431: runBootstrap leaves the same machine state as install.sh (mirror/ag
           .map(([k, v]) => [k, k === 'created_at' ? '<ts>' : v]),
       )
     expect(envKV(homeB)).toEqual(envKV(homeA))
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+}, INSTALL_SH_TEST_TIMEOUT_MS)
+
+test('T-608: payload outside git → install-origin is commit=none (install.sh state for a tree outside git)', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-origin-none-'))
+  try {
+    const payload = path.join(fixture, 'payload')
+    fs.cpSync(PAYLOAD, payload, { recursive: true, filter: (s) => !s.includes('node_modules') && !s.endsWith('.git') })
+    const home = path.join(fixture, 'h')
+    fs.mkdirSync(home)
+    expect(runBootstrap({ payloadRoot: payload, homeDir: home, appVersion: APP_V, checkPython: () => true }).ok).toBe(true)
+    const t = fs.readFileSync(path.join(home, '.prdt', 'install-origin'), 'utf-8')
+    expect(t).toMatch(/^commit=none\ninstalled_at=\d{4}-\d\d-\d\dT[\d:]+Z\n$/)
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true })
   }

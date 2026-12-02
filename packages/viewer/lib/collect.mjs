@@ -732,7 +732,7 @@ export function laneFacts(l) {
   return { name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...(typeof l.gate_ticket === 'string' && l.gate_ticket ? { gate_ticket: l.gate_ticket } : {}), ...laneRecordFields(l) }
 }
 
-/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저」 slice records, mapped here once
+/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저 써 보기」 records, mapped here once
  *  (`earlySlices`); render.mjs draws `early` as stored and never maps it again (pure; exported for the test). */
 export function scheduleForView(s) {
   return { ...scheduleFacts(s), early: earlySlices(s) }

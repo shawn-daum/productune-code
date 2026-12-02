@@ -91,6 +91,7 @@ from prdt_lanes import (
     _version_id_canon,
     compute_lanes,
     compute_schedule,
+    FIRST_TRY_PATHS,
     early_lane_cell,
     early_slice_lines,
     current_product,
@@ -2685,6 +2686,9 @@ def main():
     p.add_argument("rest", nargs="*")
     p.add_argument("--ticket", help="record: the ticket in THIS project whose body holds the user's words")
     p.add_argument("--quote", help="record: the user's words, verbatim as that ticket holds them")
+    p.add_argument("--turn", default=None,
+                   help="record: the faulted turn's request sentence, for the case draft (default: the first line "
+                        "under the ticket's ## Request; none → no draft)")
     p.add_argument("--new-pattern", action="store_true",
                    help="record: this persona's complaint is a different behaviour from its existing patterns")
     p.set_defaults(fn=cmd_feedback)
@@ -3028,6 +3032,10 @@ def main():
     p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
+    p.add_argument("--hotfix", action="store_true",
+                   help="merge/push (T-1720): declare a patch-cycle emergency hotfix — while the line is mid-version "
+                        "a target copying dev work (cherry-pick · squash · rebase) passes only with it; the output "
+                        "and wiki/log.md record it")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "
@@ -3094,9 +3102,11 @@ def main():
                                      "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
                                      "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
                                      "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
-                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines · "
+                                     "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
+                                     "waits as `ID · 후보` and runs nowhere until accepted; this clears the mark")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
-    p.add_argument("action", choices=("plan", "run", "record"))
+    p.add_argument("action", choices=("plan", "run", "record", "accept"))
     p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
     p.add_argument("--repo", default=None, metavar="DIR")
@@ -3127,6 +3137,8 @@ def main():
     p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
     p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")
     p.add_argument("--commit", default=None, metavar="SHA")
+    p.add_argument("--guards", default=None, metavar="TEXT", help="accept: the guards cell (`path` 「quote」 …)")
+    p.add_argument("--moment", default=None, metavar="TEXT", help="accept: the moment cell (a · b)")
     p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "
@@ -3164,9 +3176,11 @@ def main():
     args = ap.parse_args()
     if args.show_version and not args.cmd:
         v = installed_prdt_version()
-        if not v:
+        # T-921: the build line comes from install-origin; a recorded release tag may stand in
+        # for a missing RELEASES.md version — nothing else does (T-941 fail-loud)
+        if not install_build_version(v):
             sys.exit(msg(load_messages(), "cli.error.version-unknown"))
-        print(f"prdt {v}")
+        print(install_build_line(v))
         return
     # T-773: `schedule record` is the dispatch gate's (a per-turn hook's) call —
     # contracts §Git names no per-turn hook as a meta-backup trigger, and a hook
