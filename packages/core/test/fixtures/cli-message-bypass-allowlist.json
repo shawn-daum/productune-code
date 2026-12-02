@@ -583,7 +583,7 @@
       "  to   : machine wiki  {}  ({})  [new page]",
       " Adopting applied nothing — record it in docs/wiki/inbox.md or a ticket.",
       " The trace refuses the same line being sent again.",
-      "(no candidate — no page in either wiki shares wording with these files/flags/slug)",
+      "(no candidate — no chunk in either wiki shares wording with these files/flags/slug)",
       "(no hits)",
       "(no open recommendation addressed to {})",
       "(no recorded persona feedback)",
@@ -655,7 +655,7 @@
       "{} was already {} on {} — nothing changed",
       "{} {} (from {}): {}",
       "{} · from {} · {} · {}",
-      "{} — {}{}\n    matched: ",
+      "{} — {} · {}{}\n    {}\n    matched: ",
       "{}'s PO sees it on its next prompt (an open session) or at its next session start; it decides adoption there."
     ]
   }

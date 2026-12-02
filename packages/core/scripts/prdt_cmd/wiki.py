@@ -54,19 +54,27 @@ def cmd_wiki(args):
         # taking either verbatim keeps this a copy, never a re-typing.
         cm = payload.get("change_meta") if isinstance(payload.get("change_meta"), dict) else payload
         cands = wiki_refs(scan_wiki(root) + scan_machine_wiki(), cm, payload.get("slug"))
+        # T-1703 output: per chunk its address · title · size, the absolute path a
+        # worker hands straight to Read (one chunk, never the whole page), and why.
         for _score, pg, ev in cands:
-            scope = ("  [machine wiki — this machine, any project on it]"
+            scope = ("   [machine wiki — this machine, any project on it]"
                      if pg["name"].startswith(MACHINE) else "")
-            print(f"{pg['name']} — {pg['title']}{scope}\n    matched: "
+            print(f"{pg['name']} — {pg['title']} · {_refs_kb(pg.get('bytes') or 0)}{scope}\n"
+                  f"    {Path(root, pg['path'])}\n    matched: "
                   + " · ".join(t for t, _ in ev[:5]))   # the reason, at a glance
         if not cands:
-            print("(no candidate — no page in either wiki shares wording with these files/flags/slug)")
+            print("(no candidate — no chunk in either wiki shares wording with these files/flags/slug)")
         print(REFS_NOTE)
     elif args.action == "lint":
         warns = wiki_lint(root)
         for w in warns:
             print(f"⚠ {w}")
         print("wiki lint: clean" if not warns else f"wiki lint: {len(warns)} warning(s)")
+
+
+def _refs_kb(n):
+    """Chunk size as `prdt wiki refs` prints it: KB, one decimal (`0.7 KB`)."""
+    return f"{n / 1024:.1f} KB"
 
 
 # ── wiki promote (T-477) ──────────────────────────────────────────────────────

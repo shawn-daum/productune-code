@@ -20,9 +20,9 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
-import { test, expect, describe, beforeEach, afterEach } from 'vitest'
+import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
-import { tmpDir } from '../helpers/tmp-dir'
+import { fileTemplate } from '../helpers/project-template'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -59,22 +59,29 @@ function writePage(dir: string, name: string, title: string, body: string) {
 const projectPage = (n: string, t: string, b: string) => writePage(path.join(proj, 'docs', 'wiki'), n, t, b)
 const machinePage = (n: string, t: string, b: string) => writePage(path.join(machineHome, 'wiki'), n, t, b)
 
-beforeEach(() => {
-  sandbox = tmpDir('prdt-wiki-refs-')
-  machineHome = path.join(sandbox, 'prdt-home')
-  fs.mkdirSync(path.join(machineHome, 'wiki'), { recursive: true })
-  proj = path.join(sandbox, 'proj')
-  fs.mkdirSync(proj, { recursive: true })
-  fs.mkdirSync(path.join(proj, "docs", "prd"), { recursive: true }) // T-1104: legacy fixture (As-Is docs before init)
+// T-1584: `prdt init` runs once per file; each test clones the sandbox (proj + PRDT_HOME).
+const template = fileTemplate('prdt-wiki-refs-', (root) => {
+  const home = path.join(root, 'prdt-home')
+  const p = path.join(root, 'proj')
+  fs.mkdirSync(path.join(home, 'wiki'), { recursive: true })
+  fs.mkdirSync(path.join(p, 'docs', 'prd'), { recursive: true }) // T-1104: legacy fixture (As-Is docs before init)
   execFileSync('python3', [PRDT_CLI, 'init', '--json', '--slug', 'proj', '--yes'], {
-    cwd: proj, env: { ...process.env, PRDT_HOME: machineHome },
+    cwd: p, env: { ...process.env, PRDT_HOME: home },
     encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli'),
   })
+})
+
+beforeEach(() => {
+  sandbox = template.clone()
+  machineHome = path.join(sandbox, 'prdt-home')
+  proj = path.join(sandbox, 'proj')
 })
 
 afterEach(() => {
   fs.rmSync(sandbox, { recursive: true, force: true })
 })
+
+afterAll(() => template.dispose())
 
 describe.skipIf(!PYTHON3)('prdt wiki refs (T-448)', () => {
   /** The T-442 dispatch, verbatim from the transcript — it shipped `wiki_refs: []`. */
@@ -153,5 +160,80 @@ describe.skipIf(!PYTHON3)('prdt wiki refs (T-448)', () => {
     const viaChangeMeta = refs(T442.change_meta)
     expect(viaCtx).toContain('machine:fact--qa-cua-vm')
     expect(viaChangeMeta).toEqual(viaCtx)
+  })
+})
+
+/** Calls `refs_terms` in-process (SourceFileLoader) — the term derivation is logic, not CLI wiring. */
+function refsTerms(changeMeta: unknown): Record<string, number> {
+  const script = `
+import importlib.machinery, importlib.util, json, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", ${JSON.stringify(PRDT_CLI)})
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+print(json.dumps(m.refs_terms(json.loads(sys.argv[1]), None)))
+`
+  return JSON.parse(execFileSync('python3', ['-c', script, JSON.stringify(changeMeta)], {
+    cwd: proj, env: { ...process.env, PRDT_HOME: machineHome }, encoding: 'utf-8',
+    timeout: subprocessTimeout('cli'),
+  }))
+}
+
+describe.skipIf(!PYTHON3)('prdt wiki refs — chunks (T-1723 / T-1703)', () => {
+  const chunk = (store: string, page: string, name: string, title: string, body: string, status = 'live') => {
+    const dir = path.join(store, page)
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, `${name}.md`)
+    fs.writeFileSync(file, `---\ntitle: ${title}\nstatus: ${status}\n---\n${body}\n`)
+    return file
+  }
+
+  test('a chunk directory is matched chunk by chunk; the path line opens that one chunk alone', () => {
+    const wiki = path.join(proj, 'docs', 'wiki')
+    const hit = chunk(wiki, 'fact--claude-hooks', 'persist-truncation',
+      'additionalContext is truncated per hook command', 'overrides inject: each hook command output is cut separately.')
+    chunk(wiki, 'fact--claude-hooks', 'matcher-order', 'matchers run in order', 'PreToolUse matchers fire top to bottom.')
+    for (const n of ['fact--a', 'fact--b', 'fact--c', 'fact--d']) projectPage(n, n, 'unrelated text')
+
+    const out = runPrdt(['wiki', 'refs', JSON.stringify({
+      slug: 'overrides-inject', change_meta: { files: ['scripts/hooks/prdt-overrides-inject.sh'] } })])
+    const lines = out.split('\n')
+    // ① address — title · size  ② absolute path  ③ matched
+    expect(lines[0]).toMatch(/^fact--claude-hooks\/persist-truncation — additionalContext is truncated per hook command · \d+\.\d KB$/)
+    const p = lines[1].trim()
+    expect(path.isAbsolute(p)).toBe(true)
+    expect(fs.realpathSync(p)).toBe(fs.realpathSync(hit))
+    expect(fs.readFileSync(p, 'utf8')).not.toMatch(/matchers run in order/)   // one chunk, not the page
+    expect(lines[2]).toMatch(/^ {4}matched: .*inject/)
+    expect(out).not.toMatch(/matcher-order/)
+  })
+
+  test('a machine chunk carries the machine marker and its own path', () => {
+    const f = chunk(path.join(machineHome, 'wiki'), 'fact--this-machine-shell-env', 'bash-version',
+      'bash here is /bin/bash 3.2.57', 'hook scripts run under bash 3.2 on this machine.')
+    for (const n of ['fact--a', 'fact--b', 'fact--c', 'fact--d']) projectPage(n, n, 'unrelated text')
+    const out = runPrdt(['wiki', 'refs', JSON.stringify({ slug: 'bash-hook', change_meta: { files: ['scripts/hooks/x.sh'] } })])
+    expect(out).toMatch(/^machine:fact--this-machine-shell-env\/bash-version — bash here is \/bin\/bash 3\.2\.57 · \d+\.\d KB {3}\[machine wiki — this machine, any project on it\]$/m)
+    expect(fs.realpathSync(out.split('\n')[1].trim())).toBe(fs.realpathSync(f))
+  })
+
+  test('a superseded chunk is never a candidate', () => {
+    const wiki = path.join(proj, 'docs', 'wiki')
+    chunk(wiki, 'decision--gate', 'old-rule', 'gate used to deny on stage', 'dispatch gate stage deny', 'superseded')
+    chunk(wiki, 'decision--gate', 'new-rule', 'gate denies without dispatch id', 'dispatch gate denies a missing dispatch id')
+    for (const n of ['fact--a', 'fact--b', 'fact--c', 'fact--d']) projectPage(n, n, 'unrelated text')
+    const got = refs({ slug: 'dispatch-gate-stage', change_meta: { files: ['scripts/hooks/prdt-dispatch-gate.sh'] } })
+    expect(got).toContain('decision--gate/new-rule')
+    expect(got).not.toContain('decision--gate/old-rule')
+  })
+
+  test('a wiki store directory in files yields no match term (T-1703: docs/_shared/wiki hit a runbook)', () => {
+    for (const store of ['docs/_shared/wiki', 'docs/_shared/wiki/', 'docs/productune/wiki', 'docs/wiki', '~/.prdt/wiki'])
+      expect(Object.keys(refsTerms({ files: [store] }))).toEqual([])
+    // a page inside a store still yields its own terms — citing that page is relevant
+    const t = refsTerms({ files: ['docs/_shared/wiki/fact--claude-hooks.md', 'packages/core/scripts/prdt_cmd/wiki.py'] })
+    expect(t).toHaveProperty(['fact--claude-hooks.md'])
+    expect(t).toHaveProperty(['prdt_cmd/wiki.py'])
+    expect(t).not.toHaveProperty(['docs/_shared/wiki'])
   })
 })

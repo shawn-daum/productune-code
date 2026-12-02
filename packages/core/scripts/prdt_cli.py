@@ -105,6 +105,7 @@ from prdt_lanes import (
     norm_assignee,
     parse_frontmatter,
     parse_frontmatter_text,
+    read_ticket_text,
     prdt_home,
     product_dir_name,
     product_docs_dir,
@@ -980,13 +981,37 @@ def _read_text_nofollow(p):
         return fh.read()
 
 
+def _wiki_store_files(wdir, no_links):
+    """(name, path, type-from-name or None) for every page file of ONE store, in
+    name order. T-1703: a page with one case is `<page>.md`; a page with several
+    is a directory `<page>/` holding one `<chunk>.md` per case, named
+    `<page>/<chunk>` and typed by the directory's `<type>--` head. One level
+    only — a directory inside a chunk directory is not read (`prdt wiki lint`
+    reports it). `no_links`: a directory that is a link is skipped like a page
+    file that is one (T-1079)."""
+    out = [(p.stem, p, None) for p in wdir.glob("*.md")]
+    for d in wdir.iterdir():
+        if d.name.startswith(".") or d.name.endswith(".md"):
+            continue
+        try:
+            st = os.lstat(d)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and (no_links or not d.is_dir()):
+            continue
+        out += [(f"{d.name}/{p.stem}", p, d.name.split("--")[0]) for p in d.glob("*.md")]
+    return sorted(out, key=lambda x: x[0])
+
+
 def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_below=None):
-    """Page rows for ONE wiki store. Both stores share the page convention
-    (`<type>--<slug>.md` + frontmatter); only the directory, the name prefix and
-    how a path is reported differ. `no_links_below` (T-1079, the project store —
-    a cloned repository may plant links): every directory from that anchor down
-    to `wdir` must be a plain directory, and a page that is a link is skipped,
-    never read."""
+    """Page rows for ONE wiki store — one row per chunk (T-1703): a one-case
+    page file is its own chunk, a chunk directory gives one row per file. Both
+    stores share the page convention (`<type>--<slug>.md` + frontmatter); only
+    the directory, the name prefix and how a path is reported differ.
+    `no_links_below` (T-1079, the project store — a cloned repository may plant
+    links): every directory from that anchor down to `wdir` must be a plain
+    directory, and a page or chunk directory that is a link is skipped, never
+    read."""
     if no_links_below is not None:
         fd, _problem = state_open_dir(no_links_below, wdir.relative_to(no_links_below).parts, create=False)
         if fd is None:
@@ -995,27 +1020,33 @@ def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_be
     if not wdir.is_dir():
         return []
     pages = []
-    for p in sorted(wdir.glob("*.md")):
-        if p.name in ("index.md", "inbox.md", "log.md") or p.stem.lower() in reserved:
+    for name, p, dir_type in _wiki_store_files(wdir, no_links_below is not None):
+        if dir_type is None and (p.name in ("index.md", "inbox.md", "log.md") or p.stem.lower() in reserved):
+            continue
+        if dir_type is not None and name.split("/")[0].lower() in reserved:
             continue
         if no_links_below is not None:
             text = _read_text_nofollow(p)
             if text is None:
                 continue
-            fm, body = parse_frontmatter_text(text)
         else:
-            fm, body = parse_frontmatter(p)
+            try:   # parse_frontmatter's read, kept: an unreadable page still lists (empty)
+                text = read_ticket_text(p)
+            except OSError:
+                text = ""
+        fm, body = parse_frontmatter_text(text)
         links = set(fm.get("links") or []) | set(WIKILINK.findall(body))
         # Same index-write contract as scan_tickets (T-550): this store feeds the
         # OTHER write into index.db, on the same rebuild_index the doctor run opens
         # with, and `title: [a, b]` used to kill the run identically.
         problems = []
         f = _index_fields(fm, WIKI_INDEX_FIELDS, problems)
-        pages.append({"name": prefix + p.stem, "title": f["title"] or p.stem,
-                      "type": f["type"] or p.stem.split("--")[0],
+        pages.append({"name": prefix + name, "title": f["title"] or p.stem,
+                      "type": dir_type or f["type"] or p.stem.split("--")[0],
                       "status": f["status"] or "live",
                       "version": f["version"], "ticket": f["ticket"], "links": sorted(links),
                       "path": str(p.relative_to(relative_to)) if relative_to else str(p),
+                      "bytes": len(text.encode("utf-8")),
                       "body": body, "problems": problems})
     return pages
 
