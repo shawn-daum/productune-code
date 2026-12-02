@@ -731,10 +731,11 @@ def hook_mirror_drift_warnings():
 # ── T-608: which commit the installed copy came from ─────────────────────────
 
 def _install_origin_read():
-    """`$PRDT_HOME/install-origin` (install.sh §7) as a dict, or None when absent."""
+    """`$PRDT_HOME/install-origin` (install.sh §7) as a dict, or None when absent or not
+    UTF-8 text (an unreadable record is no record — T-921 QA G2)."""
     try:
         text = (prdt_home() / "install-origin").read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     rec = {}
     for line in text.splitlines():
@@ -748,7 +749,7 @@ def _install_origin_judge():
     """(state, line-args) — state in unrecorded · none · dirty · behind · clean. One reading
     shared by the roster check (warnings) and the clean line, so the two cannot disagree."""
     rec = _install_origin_read()
-    if rec is None or "commit" not in rec:
+    if rec is None or not rec.get("commit"):  # `commit=` empty is no record (T-921 QA G3)
         cmd = _statusline_install_cmd()
         return "unrecorded", {"cmd": f": `{cmd}`" if cmd else ""}
     commit = rec["commit"]
@@ -794,17 +795,30 @@ def install_origin_line():
     return msg(load_messages(), "doctor.line", line=msg(load_messages(), f"doctor.install.{state}", **a))
 
 
+def install_build_version(version):
+    """T-921: the version `prdt --version` may print — the RELEASES.md one, else the release
+    tag install-origin recorded beside a commit. None = version unknown: no RELEASES.md and
+    no recorded tag (unrecorded record, commit without tag) — T-941's fail-loud exit."""
+    if version:
+        return version
+    state, _ = _install_origin_judge()
+    if state == "unrecorded":
+        return None
+    return (_install_origin_read() or {}).get("tag") or None
+
+
 def install_build_line(version):
     """T-921: the `prdt --version` line — the release version plus the build recorded in
     `$PRDT_HOME/install-origin` (tag · commit · dirty · none), read by the same judge doctor uses.
-    `version` may be None (no RELEASES.md reachable): the recorded tag stands in, else `?`."""
+    `version` may be None (no RELEASES.md reachable): the recorded tag stands in, else `?`
+    (main() exits version-unknown before that — see install_build_version)."""
     rec = _install_origin_read() or {}
     state, a = _install_origin_judge()
     if state == "behind":
         state = "clean"
-    tag = rec.get("tag") or ""
+    tag = (rec.get("tag") or "") if state != "unrecorded" else ""
     if state == "clean" and not tag:
         state = "untagged"
-    v = version or tag or "?"
+    v = install_build_version(version) or "?"
     return msg(load_messages(), f"cli.version.{state}", version=v, tag=tag, commit=a.get("commit", ""),
                n=a.get("n", ""))

@@ -55,6 +55,16 @@ describe('install_build_line', () => {
   test('version unknown falls back to the recorded tag', () => {
     expect(build(home(`commit=${C}\ntag=v1.16\ndirty=false\n`), null)).toContain('prdt v1.16 ·')
   })
+  test('an empty commit value reads as unrecorded, never a blank commit (QA G3)', () => {
+    expect(build(home('commit=\ntag=\n'), 'v1.17')).toBe('prdt v1.17 · installed build has no origin record')
+  })
+  test('a non-UTF-8 record reads as unrecorded (QA G2)', () => {
+    const h = home(null)
+    fs.writeFileSync(path.join(h, 'install-origin'), Buffer.from([0xff, 0xfe, 0x63, 0x0a]))
+    expect(build(h, 'v1.17')).toBe('prdt v1.17 · installed build has no origin record')
+    expect(py(`print(json.dumps(m._install_origin_judge()[0]))`, h)).toBe('unrecorded')
+    expect(py(`w = m.install_origin_warnings(); print(json.dumps([type(w).__name__, len(w.lines)]))`, h)).toEqual(['Advisory', 1])
+  })
   test('--version wiring prints the build line', () => {
     const h = home(`commit=${C}\ntag=v9.9\ndirty=false\n`)
     const r = spawnSync('python3', [PRDT_CLI, '--version'], {

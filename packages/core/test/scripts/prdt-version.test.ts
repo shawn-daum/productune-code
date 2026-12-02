@@ -76,4 +76,34 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
     expect(r.status).not.toBe(0)
     expect(r.stdout.trim()).toBe('')
   })
+
+  // T-921 QA G1: no RELEASES.md reachable — only a recorded release tag stands in for the
+  // version; every other install-origin state keeps the T-941 fail-loud exit.
+  const C = '0b7ee6f1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  const cases: [string, string | Buffer, boolean][] = [
+    ['empty file', '', false],
+    ['no commit key', 'tag=v1.16\n', false],
+    ['empty commit value', 'commit=\ntag=v1.16\n', false],
+    ['non-UTF-8 bytes', Buffer.from([0xff, 0xfe, 0x63, 0x6f, 0x0a]), false],
+    ['commit, no tag', `commit=${C}\ntag=\ndirty=false\n`, false],
+    ['commit=none, no tag', 'commit=none\n', false],
+    ['commit and tag', `commit=${C}\ntag=v1.16\ndirty=false\n`, true],
+  ]
+  test.each(cases)('no RELEASES.md + install-origin %s', (name, record, ok) => {
+    const home = path.join(sandbox, `rec-${name.replace(/\W+/g, '-')}`)
+    fs.mkdirSync(path.join(home, 'bin'), { recursive: true })
+    const copy = path.join(home, 'bin', 'prdt')
+    copyPrdtCli(PRDT_CLI, copy)
+    fs.writeFileSync(path.join(home, 'install-origin'), record)
+    const r = run(copy, { PRDT_HOME: home, PRDT_LANG: 'en' })
+    expect(r.stderr).not.toContain('Traceback')
+    if (ok) {
+      expect(r.status).toBe(0)
+      expect(r.stdout.trim()).toBe('prdt v1.16 · installed build commit 0b7ee6f1 · tag v1.16')
+    } else {
+      expect(r.status).toBe(1)
+      expect(r.stdout.trim()).toBe('')
+      expect(r.stderr).toContain('version unknown')
+    }
+  })
 })

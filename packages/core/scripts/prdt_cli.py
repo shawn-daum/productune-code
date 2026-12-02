@@ -3169,8 +3169,9 @@ def main():
     args = ap.parse_args()
     if args.show_version and not args.cmd:
         v = installed_prdt_version()
-        # T-921: the build line comes from install-origin; no version AND no record = unknown
-        if not v and _install_origin_read() is None:
+        # T-921: the build line comes from install-origin; a recorded release tag may stand in
+        # for a missing RELEASES.md version — nothing else does (T-941 fail-loud)
+        if not install_build_version(v):
             sys.exit(msg(load_messages(), "cli.error.version-unknown"))
         print(install_build_line(v))
         return
