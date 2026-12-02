@@ -86,7 +86,7 @@ test('T-414: GUI hook roster equals install.sh registered roster in full shape (
     // 1) Run the REAL install.sh — mirrors discipline + hooks into prdtHome and
     //    registers hooks into claudeDir/settings.json via the manifest-driven jq.
     execFileSync('bash', [INSTALL_SH, '--no-statusline'], {
-      env: { ...process.env, HOME: home, PRDT_HOME: prdtHome, CLAUDE_DIR: claudeDir },
+      env: { ...process.env, HOME: home, PRDT_HOME: prdtHome, CLAUDE_DIR: claudeDir, PRDT_INSTALL_ALLOW_UNCOMMITTED: '1' },
       timeout: INSTALL_SH_SUBPROCESS_TIMEOUT_MS,
     })
     const settingsPath = path.join(claudeDir, 'settings.json')
