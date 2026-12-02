@@ -132,7 +132,7 @@ if [ "${1:-}" = "--purge" ]; then
   rm -rf "$PRDT_HOME"
 else
   say "4) Removing $PRDT_HOME mirror (keeping overrides/ + wiki/ + register + prdt.env; --purge removes all)"
-  rm -rf "$PRDT_HOME/discipline" "$PRDT_HOME/hooks" "$PRDT_HOME/bin" "$PRDT_HOME/doctrine.md"
+  rm -rf "$PRDT_HOME/discipline" "$PRDT_HOME/hooks" "$PRDT_HOME/bin" "$PRDT_HOME/doctrine.md" "$PRDT_HOME/install-origin"
 fi
 
 say "prdt uninstall done."

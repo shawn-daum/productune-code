@@ -789,6 +789,18 @@ def deny_tracks(rp, how):
     sys.exit(0)
 
 
+def deny_install(how):
+    msg = (f"prdt install guard (T-608): install.sh rewrites the runtime mirror {prdt_home_abs} (hooks, discipline, "
+           f"bin/prdt, settings.json) for EVERY project on this machine, and the runtime root is read-only for a worker "
+           f"(contracts §Return) — denied {how}. T-504 (2026-09-11): a worker's install put a half-verified hook roster "
+           f"on every project. Installing is the PO's act. To test the installer, run it against a scratch home "
+           f"(`HOME=<scratch> PRDT_HOME=<scratch>/.prdt CLAUDE_DIR=<scratch>/.claude bash install.sh`) — that is not denied.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
 # ── T-1173 rule 5: the runtime root ($PRDT_HOME, ~/.prdt) is read-only ───────
 # contracts §Return envelope + contracts/runtime-writes.md: every persona, the
 # PO included. The PO's direct-write carve-outs are overrides/ and wiki/ (its
@@ -2801,6 +2813,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             pa = [a for a in (args if name == "prdt" else args[args.index(ops[0]) + 1:]) if not a.startswith("-")]
             if len(pa) >= 2 and pa[0] == "track" and pa[1] in ("open", "merge", "land", "drop") and same_home(env):
                 deny_tracks(tracks_abs, f"Bash prdt track {pa[1]} (a PO command)")
+        if is_worker and not CW_SNAP and same_home(env):
+            # T-608: a worker never installs into the real runtime mirror — `install.sh` /
+            # `prdt-install.sh` run directly, through a shell or interpreter, or via `prdt update`
+            # (which re-runs install.sh). A scratch PRDT_HOME / HOME (installer tests) is silent.
+            _ib = lambda w: os.path.basename(w) in ("install.sh", "prdt-install.sh")
+            if _ib(words[0]) or ((name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1])):
+                deny_install(f"Bash {name} {' '.join(ops[:1])}".strip())
+            if name == "prdt" and [a for a in args if not a.startswith("-")][:1] == ["update"]:
+                deny_install("Bash prdt update (re-runs install.sh)")
         if name in _RUNNERS:
             # T-1222: `npm exec -c '…'` · `npx -c '…'` run a shell string, read like `bash -c`
             for scr in unwrap_runner(name, args)[1]:

@@ -12,7 +12,15 @@
 # custom one) is left untouched to avoid clobbering it; pass --statusline to force
 # re-registration, or --no-statusline to opt out on a fresh install.
 #
-# Usage: install.sh [--statusline|--no-statusline]
+# Usage: install.sh [--statusline|--no-statusline] [--allow-uncommitted]
+#
+# T-608: the installed copy says which commit it came from. §7 records
+# $PRDT_HOME/install-origin (commit · tag · dirty · changed files) and `prdt doctor`
+# reads it. An install from a tree with uncommitted changes is REFUSED before anything is
+# written — it would put unverified code on every project of this machine — unless
+# `--allow-uncommitted` (or PRDT_INSTALL_ALLOW_UNCOMMITTED=1) says it is meant; the
+# record then says `dirty=true` and doctor warns for as long as that copy stays installed.
+# A worker persona never runs this script (prdt-worktree-guard.sh denies it).
 #
 # This script INSTALLS. It has no dry-run, plan or measure mode, and it writes
 # three places OUTSIDE $PRDT_HOME: $CLAUDE_DIR/agents, $CLAUDE_DIR/settings.json and
@@ -30,15 +38,18 @@
 set -euo pipefail
 
 STATUSLINE_MODE="auto"
+ALLOW_UNCOMMITTED=false
+[ "${PRDT_INSTALL_ALLOW_UNCOMMITTED:-}" != 1 ] || ALLOW_UNCOMMITTED=true
 for arg in "$@"; do
   case "$arg" in
     --statusline) STATUSLINE_MODE="on" ;;
     --no-statusline) STATUSLINE_MODE="off" ;;
+    --allow-uncommitted) ALLOW_UNCOMMITTED=true ;;
     --plan|--plan=*)
       printf 'prdt-install: `--plan` is not an install.sh flag — install.sh only installs (hooks into settings.json, agents, PATH symlink). To measure injected bytes, read-only: PRDT_HOME=<scratch copy of discipline/ + doctrine.md> bash scripts/hooks/prdt-session-start.sh --plan <persona> </dev/null — nothing installed\n' >&2
       exit 1 ;;
     *)
-      printf 'prdt-install: unknown argument %s — usage: install.sh [--statusline|--no-statusline]; every run installs, so an argument it does not know is refused rather than ignored — nothing installed\n' "$arg" >&2
+      printf 'prdt-install: unknown argument %s — usage: install.sh [--statusline|--no-statusline] [--allow-uncommitted]; every run installs, so an argument it does not know is refused rather than ignored — nothing installed\n' "$arg" >&2
       exit 1 ;;
   esac
 done
@@ -306,6 +317,21 @@ RELOCATED=false
 SYMLINK_NOTE="symlink"
 [ "$RELOCATED" = false ] || SYMLINK_NOTE="left as is — PRDT_HOME is relocated, so this mirror does not take over the PATH command"
 say "0) Writes outside PRDT_HOME=$PRDT_HOME: $CLAUDE_DIR/settings.json (hook roster) · $CLAUDE_DIR/agents (prdt-*.md) · $LOCAL_BIN/prdt ($SYMLINK_NOTE)"
+
+# T-608: which commit is this tree? Judged BEFORE the first write. `git status` is scoped to
+# packages/core (what this script copies); a tree outside git (a synthetic root, an exported
+# payload) records origin=none — nothing to compare, and doctor says so.
+ORIGIN_COMMIT="" ORIGIN_TAG="" ORIGIN_DIRTY=false ORIGIN_CHANGED=0
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && ORIGIN_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
+  ORIGIN_TAG="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || true)"
+  ORIGIN_CHANGED="$(git -C "$ROOT" status --porcelain --untracked-files=normal -- . 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$ORIGIN_CHANGED" = 0 ] || ORIGIN_DIRTY=true
+else
+  ORIGIN_COMMIT=""
+fi
+if [ "$ORIGIN_DIRTY" = true ] && [ "$ALLOW_UNCOMMITTED" != true ]; then
+  die "refused, nothing written — $ROOT has $ORIGIN_CHANGED uncommitted changed file(s) (base commit ${ORIGIN_COMMIT:0:8}); installing it would put code no commit holds on every project of this machine. Commit first, then re-run. To install the working tree on purpose: install.sh --allow-uncommitted (the installed copy then records dirty=true and prdt doctor warns)"
+fi
 
 # 1. mirror (1-way: repo → home). User content lives in the two NON-mirrored stores
 #    — overrides/ (per-turn rules) and wiki/ (machine facts, §8b) — which this step
@@ -858,6 +884,31 @@ path = sys.argv[1]
 s = open(path).read().replace("PRDT_STATUSLINE_INSTALLED=false", "PRDT_STATUSLINE_INSTALLED=true")
 open(path, "w").write(s)
 PYEOF
+fi
+
+# 7. T-608: install-origin — which commit this installed copy came from. Written LAST (every die above
+#     leaves the previous record alone — a failed run never claims a commit it did not install); atomic (temp in the same dir + rename).
+ORIGIN_FILE="$PRDT_HOME/install-origin"
+ORIGIN_TMP="$(mktemp "$ORIGIN_FILE.XXXXXX")"
+{
+  if [ -n "$ORIGIN_COMMIT" ]; then
+    printf 'commit=%s\n' "$ORIGIN_COMMIT"
+    printf 'tag=%s\n' "$ORIGIN_TAG"
+    printf 'dirty=%s\n' "$ORIGIN_DIRTY"
+    printf 'changed_files=%s\n' "$ORIGIN_CHANGED"
+  else
+    printf 'commit=none\n'
+  fi
+  printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$ORIGIN_TMP"
+chmod 644 "$ORIGIN_TMP"
+mv "$ORIGIN_TMP" "$ORIGIN_FILE"
+if [ "$ORIGIN_DIRTY" = true ]; then
+  say "7) install-origin: ${ORIGIN_COMMIT:0:8} + $ORIGIN_CHANGED uncommitted file(s) (--allow-uncommitted) — recorded dirty=true"
+elif [ -n "$ORIGIN_COMMIT" ]; then
+  say "7) install-origin: ${ORIGIN_COMMIT:0:8}${ORIGIN_TAG:+ ($ORIGIN_TAG)} — clean tree"
+else
+  say "7) install-origin: none — $ROOT is not a git checkout"
 fi
 
 say "prdt install done."

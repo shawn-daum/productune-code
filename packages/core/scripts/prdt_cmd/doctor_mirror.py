@@ -726,3 +726,69 @@ def hook_mirror_drift_warnings():
              if mirror_only else "") +
             f"If unsure, the safer default is to discard the mirror copy instead: `{repair_cmd}`")
     return warns
+
+
+# ── T-608: which commit the installed copy came from ─────────────────────────
+
+def _install_origin_read():
+    """`$PRDT_HOME/install-origin` (install.sh §7) as a dict, or None when absent."""
+    try:
+        text = (prdt_home() / "install-origin").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rec = {}
+    for line in text.splitlines():
+        k, eq, v = line.partition("=")
+        if eq:
+            rec[k.strip()] = v.strip()
+    return rec
+
+
+def _install_origin_judge():
+    """(state, line-args) — state in unrecorded · none · dirty · behind · clean. One reading
+    shared by the roster check (warnings) and the clean line, so the two cannot disagree."""
+    rec = _install_origin_read()
+    if rec is None or "commit" not in rec:
+        cmd = _statusline_install_cmd()
+        return "unrecorded", {"cmd": f": `{cmd}`" if cmd else ""}
+    commit = rec["commit"]
+    if commit == "none":
+        return "none", {"repo": prdt_repo_from_env() or "?"}
+    short, tag = commit[:8], (f" ({rec['tag']})" if rec.get("tag") else "")
+    if rec.get("dirty") == "true":
+        return "dirty", {"commit": short, "n": rec.get("changed_files", "?")}
+    head = None
+    repo = prdt_repo_from_env()
+    if repo:
+        try:
+            r = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
+                               text=True, timeout=10)
+            head = r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            head = None
+    if head and head != commit:
+        return "behind", {"commit": short, "tag": tag, "head": head[:8]}
+    return "clean", {"commit": short, "tag": tag}
+
+
+def install_origin_warnings():
+    """Doctor roster check (FAMILY_DE): an installed copy with no commit behind it — a dirty
+    tree, a non-git tree, no record — is a discipline↔execution mismatch: the tool that judges
+    what the discipline enforces has no baseline for what is installed. `behind` is not (the
+    mirror-drift checks own content); it is only the info line."""
+    state, a = _install_origin_judge()
+    if state in ("clean", "behind"):
+        return []
+    lines = ["doctor: " + msg(load_messages(), f"doctor.install.{state}", **a)]
+    # a pre-T-608 install has no record: unknown, not a mismatch — printed, counted 0 (PO, T-608)
+    return Advisory(lines) if state == "unrecorded" else lines
+
+
+def install_origin_line():
+    """The `doctor: install — …` line printed when the installed copy is clean or behind the repo
+    (the other states print as ⚠ lines from the roster)."""
+    state, a = _install_origin_judge()
+    if state not in ("clean", "behind"):
+        return None
+    a.setdefault("tag", "")
+    return msg(load_messages(), "doctor.line", line=msg(load_messages(), f"doctor.install.{state}", **a))
