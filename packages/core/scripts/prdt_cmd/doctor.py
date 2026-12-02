@@ -195,6 +195,8 @@ def cmd_doctor(_args):
         # FAMILY_PROJECT: a missing local dependency is this machine's setup, not a
         # discipline↔execution mismatch, so it never moves the verdict tail.
         ("viewer generator", FAMILY_PROJECT, lambda: viewer_doctor_warnings()),
+        # T-608: the installed copy's origin commit — dirty / non-git / unrecorded warn (screen v1.18 §4)
+        ("install origin", FAMILY_DE, lambda: install_origin_warnings()),
         # prdt script mirror↔repo drift (T-507 follow-up) — independent of whether a
         # discipline mirror exists at all.
         ("prdt script mirror drift", FAMILY_DE, lambda: prdt_script_drift_warnings()),
@@ -248,9 +250,14 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
+    inst_line = install_origin_line()   # T-608: clean / behind; the warning states print above as ⚠ lines
+    if inst_line:
+        print(inst_line)
     iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
     if iph_line:
         print(msg(mt, "doctor.line", line=iph_line))   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
-    print(msg(mt, "doctor.verdict.clean") if not warns else msg(mt, "doctor.verdict.warnings", n=len(warns)))
+    # T-608: the tail counts violations only — an Advisory prints its ⚠ line but never ends the clean verdict
+    nviol = sum(r.get("violations", len(r["warnings"])) for r in records)
+    print(msg(mt, "doctor.verdict.clean") if not nviol else msg(mt, "doctor.verdict.warnings", n=nviol))
