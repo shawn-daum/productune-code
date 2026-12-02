@@ -49,6 +49,7 @@ import { execFileSync } from 'child_process'
 import { appPackageRoot } from './app-root'
 import { installPrdtHooks } from './ipc/onboarding'
 import hookManifestJson from '../../core/scripts/hook-manifest.json'
+import { stateWriteFileSync } from '../../core/src/fs/state-write'
 
 const HOOK_BASENAMES: readonly string[] = (hookManifestJson as { basenames: string[] }).basenames
 
@@ -364,10 +365,8 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
     } catch { /* non-fatal, mirrors install.sh's `|| true` posture */ }
 
     // §7 install-origin — written last among the mirror steps, atomically (temp in the same dir + rename)
-    const originFile = path.join(prdtHome, 'install-origin')
-    const originTmp = `${originFile}.${process.pid}.tmp`
-    fs.writeFileSync(originTmp, installOriginText(payloadRoot), { mode: 0o644 })
-    fs.renameSync(originTmp, originFile)
+    // T-908: through the sanctioned link-refusing writer (tmp + rename by default), rooted at $PRDT_HOME
+    stateWriteFileSync(prdtHome, 'install-origin', installOriginText(payloadRoot), { mode: 0o644 })
 
     // marker — records this ~/.prdt as app-managed so app updates refresh it
     fs.writeFileSync(guiMarkerPath(homeDir), JSON.stringify({
