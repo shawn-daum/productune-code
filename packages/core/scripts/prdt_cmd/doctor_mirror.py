@@ -792,3 +792,19 @@ def install_origin_line():
         return None
     a.setdefault("tag", "")
     return msg(load_messages(), "doctor.line", line=msg(load_messages(), f"doctor.install.{state}", **a))
+
+
+def install_build_line(version):
+    """T-921: the `prdt --version` line — the release version plus the build recorded in
+    `$PRDT_HOME/install-origin` (tag · commit · dirty · none), read by the same judge doctor uses.
+    `version` may be None (no RELEASES.md reachable): the recorded tag stands in, else `?`."""
+    rec = _install_origin_read() or {}
+    state, a = _install_origin_judge()
+    if state == "behind":
+        state = "clean"
+    tag = rec.get("tag") or ""
+    if state == "clean" and not tag:
+        state = "untagged"
+    v = version or tag or "?"
+    return msg(load_messages(), f"cli.version.{state}", version=v, tag=tag, commit=a.get("commit", ""),
+               n=a.get("n", ""))

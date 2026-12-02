@@ -42,7 +42,7 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
   test('repo script prints the newest RELEASES.md version', () => {
     const r = run(PRDT_CLI, { PRDT_HOME: path.join(sandbox, 'empty-home') })
     expect(r.status).toBe(0)
-    expect(r.stdout.trim()).toBe(`prdt ${expected}`)
+    expect(r.stdout.trim().startsWith(`prdt ${expected}`)).toBe(true) // T-921: the build part follows
   })
 
   test('installed copy, prdt.env in the real install.sh form (PRDT_REPO=<clone>/packages/core)', () => {
@@ -53,7 +53,7 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
     fs.writeFileSync(path.join(home, 'prdt.env'), `PRDT_REPO=${CORE_ROOT}\n`)
     const r = run(copy, { PRDT_HOME: home })
     expect(r.status).toBe(0)
-    expect(r.stdout.trim()).toBe(`prdt ${expected}`)
+    expect(r.stdout.trim().startsWith(`prdt ${expected}`)).toBe(true) // T-921: the build part follows
   })
 
   test('an installed copy with PRDT_REPO at the clone root also resolves', () => {
@@ -64,7 +64,7 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
     fs.writeFileSync(path.join(home, 'prdt.env'), `PRDT_REPO=${REPO_ROOT}\n`)
     const r = run(copy, { PRDT_HOME: home })
     expect(r.status).toBe(0)
-    expect(r.stdout.trim()).toBe(`prdt ${expected}`)
+    expect(r.stdout.trim().startsWith(`prdt ${expected}`)).toBe(true) // T-921: the build part follows
   })
 
   test('no readable RELEASES.md anywhere fails loud, never prints a guessed version', () => {

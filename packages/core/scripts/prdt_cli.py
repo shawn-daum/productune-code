@@ -3169,9 +3169,10 @@ def main():
     args = ap.parse_args()
     if args.show_version and not args.cmd:
         v = installed_prdt_version()
-        if not v:
+        # T-921: the build line comes from install-origin; no version AND no record = unknown
+        if not v and _install_origin_read() is None:
             sys.exit(msg(load_messages(), "cli.error.version-unknown"))
-        print(f"prdt {v}")
+        print(install_build_line(v))
         return
     # T-773: `schedule record` is the dispatch gate's (a per-turn hook's) call —
     # contracts §Git names no per-turn hook as a meta-backup trigger, and a hook
