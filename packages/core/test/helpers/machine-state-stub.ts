@@ -29,6 +29,15 @@
  * were where time went. With the stubs the check still RUNS (both names stay
  * on PATH, so it is not reported as skipped) and finds nothing resident —
  * the same answer the load stub above already made it give.
+ *
+ * T-1677: `iph` is stubbed the same way — `iph devices` printing no device. The
+ * real one is on the host PATH (~/.local/bin), and with an iOS 27 iPhone plugged
+ * in doctor's iPhone line (T-1620) also runs `iph apps`; under the sandbox HOME
+ * that call cannot reach the iph daemon of the real home and returns
+ * `daemon_unreachable` only after 8 s (measured 2026-12-02: real HOME 0.07 s,
+ * sandbox HOME 8.03 s). Every spawned `prdt doctor` paid those 8 s.
+ * prdt-doctor-iphone.test.ts sets its own PATH without this dir, so its fake
+ * `iph` cases are untouched.
  */
 
 import fs from 'fs'
@@ -45,6 +54,7 @@ fs.writeFileSync(path.join(dir, 'memory_pressure'),
   '#!/bin/sh\necho "System-wide memory free percentage: 50%"\n', { mode: 0o755 })
 fs.writeFileSync(path.join(dir, 'lume'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 })
 fs.writeFileSync(path.join(dir, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+fs.writeFileSync(path.join(dir, 'iph'), '#!/bin/sh\necho \'{"devices": []}\'\n', { mode: 0o755 })
 process.env.PATH = `${dir}${path.delimiter}${process.env.PATH ?? ''}`
 process.env.PRDT_TEST_MACHINE_STUB = dir
 
