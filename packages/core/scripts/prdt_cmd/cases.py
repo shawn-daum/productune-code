@@ -1648,8 +1648,8 @@ def cases_candidate_add(root, persona, pattern, quote, turn, rid, project, ticke
                   "Judgement = human reading of raw text.\n")
     case_dir = led.parent / cid
     case_dir.mkdir(parents=True)
-    (case_dir / "request.txt").write_text(request + "\n", encoding="utf-8")
-    (case_dir / "grading.md").write_text(grading_md, encoding="utf-8")
+    state_write(root, case_dir / "request.txt", request + "\n")
+    state_write(root, case_dir / "grading.md", grading_md)
     sha8 = hashlib.sha256(grading_md.encode("utf-8")).hexdigest()[:8]
     guards = f"후보 · {persona}/{pattern}"
     cells = [f"{cid} · 후보", guards, "", request, f"{rule} · {sha8} · human", "session", "—"]
@@ -1663,7 +1663,7 @@ def cases_candidate_add(root, persona, pattern, quote, turn, rid, project, ticke
     got = [r for r in cases_parse_ledger(new) if r["id"] == cid]
     if len(got) != 1 or not got[0].get("candidate"):
         raise CasesError("cases.error.last_rewrite", path=str(led))
-    led.write_text(new, encoding="utf-8")
+    state_write(root, led, new)
     return {"id": cid, "request": request, "grading": rule, "guards": guards, "ledger": led}
 
 
@@ -1693,7 +1693,7 @@ def cases_candidate_accept(root, cid, guards, moment):
         after = next(r for r in cases_parse_ledger(new) if r["id"] == cid)
         if after.get("candidate") or after["guards"] != _cases_cell(guards):
             raise CasesError("cases.error.last_rewrite", path=str(led))
-        led.write_text(new, encoding="utf-8")
+        state_write(root, led, new)
         return led
     raise CasesError("cases.error.unknown_id", id=cid)
 
