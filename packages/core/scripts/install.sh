@@ -806,8 +806,11 @@ jq --arg h "$PRDT_HOME/hooks/" --slurpfile manifest "$MANIFEST" '
   ($regs | map(.event) | unique) as $events |
   reduce $events[] as $ev (.;
     .hooks[$ev] = (strip($ev) + ($regs | map(select(.event == $ev)) | map(
+      # T-1639: the optional `if` of a registration (handler permission-rule filter)
+      # goes onto every handler of the entry; none → the handler shape is unchanged.
       (if .matcher == null then {} else {matcher: .matcher} end)
-      + {hooks: (.hooks | map({type: "command", command: ("\"" + $h + . + "\"")}))}
+      + (.["if"] as $if | {hooks: (.hooks | map({type: "command", command: ("\"" + $h + . + "\"")}
+                                                 + (if $if == null then {} else {"if": $if} end)))})
     )))
   ) |
   # C3a: drop the legacy statusline (deleted statusline-productune.sh). The prdt
@@ -832,9 +835,9 @@ jq -e --arg h "$PRDT_HOME/hooks/" --slurpfile manifest "$MANIFEST" '
     | (if startswith("\"") then .[1:] else . end)
     | (if endswith("\"") then .[:-1] else . end)
     | split("/") | last;
-  ([$regs[] | .event as $ev | .hooks[] | {ev: $ev, cmd: ("\"" + $h + . + "\"")}]) as $want |
+  ([$regs[] | .event as $ev | .["if"] as $if | .hooks[] | {ev: $ev, cmd: ("\"" + $h + . + "\""), "if": $if}]) as $want |
   ([(.hooks // {}) | to_entries[] | .key as $ev | (.value // [])[]
-    | (.hooks // [])[] | {ev: $ev, cmd: (.command // "")}]) as $got |
+    | (.hooks // [])[] | {ev: $ev, cmd: (.command // ""), "if": .["if"]}]) as $got |
   all($want[]; . as $w | any($got[]; . == $w))
   and all($got[]; . as $g
     | (($ours | index(cmdBasename($g.cmd))) == null)

@@ -112,7 +112,7 @@ export const CASES: readonly Case[] = [
       const home = makeHome(true)
       const h = (b: string) => ({ type: 'command', command: `"${path.join(home, '.prdt', 'hooks', b)}"` })
       fs.mkdirSync(path.dirname(settingsPath(home)), { recursive: true })
-      fs.writeFileSync(settingsPath(home), JSON.stringify({
+      const seeded = {
         hooks: {
           SessionStart: [
             // T-577: the discipline part slots (prdt-session-start-p<k>.sh) ride
@@ -161,7 +161,13 @@ export const CASES: readonly Case[] = [
           // T-1143: prdt-message-display-autolink.sh, the only MessageDisplay entry (matcher-less).
           MessageDisplay: [{ hooks: [h('prdt-message-display-autolink.sh')] }],
         },
-      }))
+      }
+      // T-1639: prdt-tool-notes.sh's three entries, derived from the manifest (with their `if`).
+      for (const r of (hookManifest.registrations as any[]).filter((x) => x.hooks.includes('prdt-tool-notes.sh'))) {
+        const ev = (seeded.hooks as any)[r.event] ?? ((seeded.hooks as any)[r.event] = [])
+        ev.push({ matcher: r.matcher, hooks: r.hooks.map((b: string) => ({ ...h(b), if: r.if })) })
+      }
+      fs.writeFileSync(settingsPath(home), JSON.stringify(seeded))
       const status = checkPrdtHooksStatus(home)
       if (status.installed !== true) return fail(`installed=${status.installed}`)
       return ok
