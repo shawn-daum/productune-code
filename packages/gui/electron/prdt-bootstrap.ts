@@ -13,6 +13,10 @@
  *       onboarding.ts installPrdtHooks, whose registration is derived from the
  *       same hook-manifest.json SoT install.sh reduces over (T-414 parity test)
  *   §5 ~/.local/bin/prdt symlink    (best-effort)
+ *   §7 ~/.prdt/install-origin       (T-608: commit · tag · dirty · changed files, same file
+ *       format as install.sh; a bundled payload outside git → `commit=none`. Unlike install.sh
+ *       there is NO dirty-tree refusal: a packaged app has no working tree to be dirty, and a
+ *       dev run from a checkout records dirty=true so `prdt doctor` warns, as for --allow-uncommitted)
  *
  * Why TS instead of spawning the bundled install.sh: install.sh hard-requires
  * `jq` (and python3), and a fresh participant Mac ships neither jq nor working
@@ -191,6 +195,30 @@ export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
   return { action: 'skip', reason: 'current' }
 }
 
+// ── install-origin (install.sh §7 parity) ─────────────────────────────────────
+
+function gitOut(root: string, args: string[]): string | null {
+  try {
+    return execFileSync('git', ['-C', root, ...args], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 }).trim()
+  } catch { return null }
+}
+
+/** The install-origin record text, field-for-field what install.sh §7 writes. */
+export function installOriginText(payloadRoot: string): string {
+  const lines: string[] = []
+  const commit = gitOut(payloadRoot, ['rev-parse', '--git-dir']) !== null ? gitOut(payloadRoot, ['rev-parse', 'HEAD']) : null
+  if (commit) {
+    const tag = gitOut(payloadRoot, ['describe', '--tags', '--abbrev=0']) ?? ''
+    const status = gitOut(payloadRoot, ['status', '--porcelain', '--untracked-files=normal', '--', '.']) ?? ''
+    const changed = status ? status.split('\n').length : 0
+    lines.push(`commit=${commit}`, `tag=${tag}`, `dirty=${changed > 0}`, `changed_files=${changed}`)
+  } else {
+    lines.push('commit=none')
+  }
+  lines.push(`installed_at=${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}`)
+  return lines.join('\n') + '\n'
+}
+
 // ── Provision ─────────────────────────────────────────────────────────────────
 
 function payloadValid(payloadRoot: string): boolean {
@@ -334,6 +362,12 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       try { fs.unlinkSync(link) } catch { /* absent */ }
       fs.symlinkSync(binPrdt, link)
     } catch { /* non-fatal, mirrors install.sh's `|| true` posture */ }
+
+    // §7 install-origin — written last among the mirror steps, atomically (temp in the same dir + rename)
+    const originFile = path.join(prdtHome, 'install-origin')
+    const originTmp = `${originFile}.${process.pid}.tmp`
+    fs.writeFileSync(originTmp, installOriginText(payloadRoot), { mode: 0o644 })
+    fs.renameSync(originTmp, originFile)
 
     // marker — records this ~/.prdt as app-managed so app updates refresh it
     fs.writeFileSync(guiMarkerPath(homeDir), JSON.stringify({
