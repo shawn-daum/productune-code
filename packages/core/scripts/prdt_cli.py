@@ -2686,6 +2686,9 @@ def main():
     p.add_argument("rest", nargs="*")
     p.add_argument("--ticket", help="record: the ticket in THIS project whose body holds the user's words")
     p.add_argument("--quote", help="record: the user's words, verbatim as that ticket holds them")
+    p.add_argument("--turn", default=None,
+                   help="record: the faulted turn's request sentence, for the case draft (default: the first line "
+                        "under the ticket's ## Request; none → no draft)")
     p.add_argument("--new-pattern", action="store_true",
                    help="record: this persona's complaint is a different behaviour from its existing patterns")
     p.set_defaults(fn=cmd_feedback)
@@ -3099,9 +3102,11 @@ def main():
                                      "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
                                      "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
                                      "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
-                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines · "
+                                     "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
+                                     "waits as `ID · 후보` and runs nowhere until accepted; this clears the mark")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
-    p.add_argument("action", choices=("plan", "run", "record"))
+    p.add_argument("action", choices=("plan", "run", "record", "accept"))
     p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
     p.add_argument("--repo", default=None, metavar="DIR")
@@ -3132,6 +3137,8 @@ def main():
     p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
     p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")
     p.add_argument("--commit", default=None, metavar="SHA")
+    p.add_argument("--guards", default=None, metavar="TEXT", help="accept: the guards cell (`path` 「quote」 …)")
+    p.add_argument("--moment", default=None, metavar="TEXT", help="accept: the moment cell (a · b)")
     p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "

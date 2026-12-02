@@ -15,6 +15,18 @@ import { execFileSync, spawnSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
+import { prdtDoctorSubset, type DoctorCheck } from '../helpers/prdt-call'
+
+// Every `prdt doctor` roster check whose lines can hold `wiki:`, in roster order — the lines
+// `prdt doctor` prints for them, called in-process (T-1677: the whole command, spawned once per
+// current product, was ~10 s a run).
+const DOCTOR_WIKI_CHECKS: DoctorCheck[] = [
+  { name: 'wiki ticket edge (E2)', family: 'project', expr: 'wiki_ticket_edge_warnings(root, tickets)' },
+  { name: 'wiki version edge (E3)', family: 'project', expr: 'wiki_version_edge_warnings(root, st)' },
+  { name: 'wiki lint', family: 'project', expr: 'wiki_lint(root)' },
+  { name: 'wiki-single-site', family: 'project', expr: 'wiki_single_site_warnings(root, trows)' },
+  { name: 'machine wiki', family: 'project', expr: 'machine_wiki_warnings()' },
+]
 
 const PRDT_CLI = path.join(path.resolve(__dirname, '..', '..'), 'scripts', 'prdt')
 const PYTHON3 = (() => { try { return execFileSync('which', ['python3'], { encoding: 'utf8' }).trim() || null } catch { return null } })()
@@ -135,7 +147,7 @@ describe.skipIf(!PYTHON3)('T-1218 per-product artifacts · messages · wiki · P
     write('docs/arch/wiki/fact--c.md', '---\ntype: fact\ntitle: c\n---\n\nsee [[fact--nope]]\n')
     write('docs/home/wiki/fact--h.md', '---\ntype: fact\ntitle: h\n---\n\nsee [[arch:fact--b]] and [[retro--v0.0]]\n')
     write('docs/_shared/wiki/fact--s.md', '---\ntype: fact\ntitle: s\n---\n\nsee [[home:fact--h]]\n')
-    cli(['wiki', 'reindex'])   // doctor regenerates index.md itself — start every run from the same tree
+    cli(['wiki', 'reindex'])   // index.md present and current, so every run reads the same tree
     let first: string[] | null = null
     let doctorFirst: string[] | null = null
     for (const cur of CURS) {
@@ -149,8 +161,7 @@ describe.skipIf(!PYTHON3)('T-1218 per-product artifacts · messages · wiki · P
         ['wiki: [[fact--nope]] referenced from arch:fact--c does not exist'])
       if (first === null) first = out
       else expect(out).toEqual(first)
-      const d = cli(['doctor'])
-      const dw = (d.stdout + d.stderr).split('\n').filter(l => l.includes('wiki:'))
+      const dw = prdtDoctorSubset(root, DOCTOR_WIKI_CHECKS, env()).filter(l => l.includes('wiki:'))
       if (doctorFirst === null) doctorFirst = dw
       else expect(dw).toEqual(doctorFirst)
     }
