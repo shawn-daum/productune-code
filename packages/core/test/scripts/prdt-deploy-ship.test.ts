@@ -1119,4 +1119,111 @@ describe('prdt deploy: no public release in the middle of a version (T-1720)', (
     expect(remoteRef(p, 'refs/tags/v1.16.5')).toBe(hf)
     expect(remoteRef(p, 'refs/heads/dev')).toBe(p.dev)
   }, T)
+
+  // QA grill of b0c0665f, hole 1: the open version's own `readiness N/A-skip` line is not a ship entry mid-version
+  test('the open version\'s own N/A-skip log line lets no mid-Build release through (v1.17 and v1.17.0 spelling); a real ship entry does', () => {
+    for (const [stage, ver] of [['build', 'v1.17'], ['define', 'v1.17.0'], ['build', 'v1.17.0']]) {
+      const p = setup(stage, 'v1.17', ver)
+      p.put(`docs/home/tickets/${ver}/T-9.md`, dec(p.dev, { ver }))
+      p.put('docs/_shared/wiki/log.md', `# log\n\n- PO: ${ver} readiness N/A-skip\n`)
+      const before = remoteRefs(p)
+      expect(refusedKo(cli(p, ['deploy', 'push', 'T-9'], { PRDT_LANG: 'ko' }), 'v1.17')).toContain(stage)
+      expect(refusedKo(cli(p, ['deploy', 'merge', 'T-9'], { PRDT_LANG: 'ko' }), 'v1.17')).toContain(stage)
+      expect(remoteRefs(p)).toBe(before)
+      expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('pr merge')
+      if (ver === 'v1.17') {
+        p.put('.prdt/po-state.json', JSON.stringify({ schema_version: 1, stage: 'ship', version: 'v1.17', current_task: null }) + '\n')
+        const ok = cli(p, ['deploy', 'push', 'T-9'])
+        expect(ok.err).toBe('')
+        expect(remoteRef(p, 'refs/tags/v1.17')).toBe(p.dev)
+      }
+    }
+  }, T)
+
+  // holes 2 · 3: dev work copied onto main (cherry-pick · squash · rebase) and a hotfix merged into dev before push.
+  // main already carries the v1.16.5 notes (p.dev); dev then holds three round commits, none with main as parent
+  // except s1 — so every copy below gets a new sha (QA fixture trap: a copy onto its own parent can rebuild the sha).
+  function round(p: P) {
+    git(p.root, ['update-ref', 'refs/heads/main', p.dev]); git(p.root, ['push', '-q', p.bare, 'main'])
+    const c = (file: string, body: string, m: string) => {
+      p.put(file, body); git(p.root, ['add', file]); git(p.root, ['commit', '-q', '-m', m]); return git(p.root, ['rev-parse', 'HEAD'])
+    }
+    const s1 = c('a.txt', '1\n', 'feat: s1'), s2 = c('b.txt', 'x\n', 'feat: s2'), s3 = c('a.txt', '1\n2\n', 'feat: s3')
+    git(p.root, ['push', '-q', p.bare, 'dev'])
+    p.put('docs/_shared/wiki/log.md', '# log\n\n- PO: v1.16.5 readiness N/A-skip\n')
+    return { s1, s2, s3 }
+  }
+  // a branch from main, `build` run on it, its tip = the decision's target; dev stays checked out
+  function onMain(p: P, name: string, build: () => void) {
+    git(p.root, ['checkout', '-q', '-b', name, p.dev]); build()
+    const oid = git(p.root, ['rev-parse', 'HEAD'])
+    git(p.root, ['checkout', '-q', '-f', 'dev'])
+    p.put('docs/home/tickets/v1.16.5/T-9.md', dec(oid, { ver: 'v1.16.5' }))
+    return oid
+  }
+  const commitAll = (p: P, m: string, files: string[]) => { git(p.root, ['add', ...files]); git(p.root, ['commit', '-q', '-m', m]) }
+
+  test('dev work copied onto main — cherry-pick -x, merge --squash, rebase --onto main, a file taken from dev — is refused mid-version', () => {
+    const p = setup('build', 'v1.17', 'v1.16.5')
+    const { s1, s2 } = round(p)
+    const before = remoteRefs(p)
+    const shapes: [string, () => void][] = [
+      ['cherry-pick', () => git(p.root, ['cherry-pick', '-x', s2])],
+      ['squash', () => { git(p.root, ['merge', '--squash', 'dev']); git(p.root, ['commit', '-q', '-m', 'squash dev']) }],
+      ['rebase', () => { git(p.root, ['reset', '-q', '--hard', s2]); git(p.root, ['rebase', '-q', '--onto', p.dev, s1]) }],
+      // a file touched twice on dev, brought over whole: only the cumulative dev change matches it
+      ['file', () => { git(p.root, ['checkout', 'dev', '--', 'a.txt']); commitAll(p, 'fix: a', ['a.txt']) }],
+    ]
+    for (const [name, build] of shapes) {
+      const oid = onMain(p, `copy-${name}`, build)
+      expect(spawnSync('git', ['-C', p.root, 'merge-base', '--is-ancestor', oid, 'dev']).status, name).toBe(1)   // a copy, not dev's own commit
+    }
+    for (const [name] of shapes) {
+      const oid = git(p.root, ['rev-parse', `copy-${name}`])
+      p.put('docs/home/tickets/v1.16.5/T-9.md', dec(oid, { ver: 'v1.16.5' }))
+      const fact = refusedKo(cli(p, ['deploy', 'push', 'T-9'], { PRDT_LANG: 'ko' }), 'v1.17')
+      expect(fact, name).toContain(oid.slice(0, 8))
+      expect(fact, name).toContain('--hotfix')
+      expect(remoteRefs(p)).toBe(before)
+    }
+  }, T)
+
+  test('--hotfix lets an emergency cherry-pick through mid-version, and the output and wiki/log.md record it; a main-built fix needs no flag', () => {
+    const p = setup('build', 'v1.17', 'v1.16.5')
+    const { s2 } = round(p)
+    const oid = onMain(p, 'hf-pick', () => git(p.root, ['cherry-pick', '-x', s2]))
+    const r = cli(p, ['deploy', 'push', 'T-9', '--hotfix'], { PRDT_LANG: 'ko' })
+    expect(r.err).toBe('')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('--hotfix')
+    expect(r.out).toContain(oid.slice(0, 8))
+    expect(remoteRef(p, 'refs/heads/main')).toBe(oid)
+    expect(remoteRef(p, 'refs/tags/v1.16.5')).toBe(oid)
+    const log = fs.readFileSync(path.join(p.root, 'docs/_shared/wiki/log.md'), 'utf8').trimEnd().split('\n')
+    expect(log[log.length - 1]).toMatch(/^- \d{4}-\d{2}-\d{2} prdt deploy: T-9 v1\.16\.5 --hotfix/)
+    expect(log[log.length - 1]).toContain(oid.slice(0, 8))
+    // a fix written on main with no dev counterpart: no flag, nothing logged
+    const q = setup('build', 'v1.17', 'v1.16.5')
+    round(q)
+    const fix = onMain(q, 'hf-own', () => { q.put('hot.txt', 'fix\n'); commitAll(q, 'fix: hot', ['hot.txt']) })
+    const ok = cli(q, ['deploy', 'push', 'T-9'])
+    expect(ok.err).toBe('')
+    expect(remoteRef(q, 'refs/tags/v1.16.5')).toBe(fix)
+    expect(fs.readFileSync(path.join(q.root, 'docs/_shared/wiki/log.md'), 'utf8')).not.toContain('--hotfix')
+  }, T)
+
+  test('a hotfix merged into dev before the push is refused with the order: release from main first, then merge back to dev', () => {
+    const p = setup('build', 'v1.17', 'v1.16.5')
+    round(p)
+    const fix = onMain(p, 'hf-early', () => { p.put('hot.txt', 'fix\n'); commitAll(p, 'fix: hot', ['hot.txt']) })
+    git(p.root, ['merge', '-q', '--no-ff', '-m', 'merge hotfix', 'hf-early'])   // on dev, before deploy push
+    const before = remoteRefs(p)
+    for (const extra of [[], ['--hotfix']]) {
+      const r = cli(p, ['deploy', 'push', 'T-9', ...extra], { PRDT_LANG: 'ko' })
+      const fact = refusedKo(r, 'v1.17')
+      expect(fact).toContain(fix.slice(0, 8))
+      expect(fact).toContain('main 에서 먼저 배포한 뒤 dev 로 합쳐요')
+      expect(remoteRefs(p)).toBe(before)
+    }
+  }, T)
 })

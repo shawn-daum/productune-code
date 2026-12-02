@@ -442,7 +442,11 @@
     "deploy.midversion.next": "어느 쪽으로 할지 PO 에게 말해 주세요.",
     "deploy.midversion.fact.open": "근거: {tid} 는 {version} 의 배포 결정인데 {version} 의 단계 기록이 {stage} 예요. 보낸 것은 없어요.",
     "deploy.midversion.fact.record": "근거: {tid} 의 폴더 {version} 에 {open} 작업을 먼저 내는 기록 {ops} 이 있어요. 보낸 것은 없어요.",
-    "deploy.midversion.fact.dev": "근거: {tid} 의 대상 {target} 에 {remote}/main 에 없는 dev 커밋 {n} 개가 실려 있어요. 보낸 것은 없어요."
+    "deploy.midversion.fact.dev": "근거: {tid} 의 대상 {target} 에 {remote}/main 에 없는 dev 커밋 {n} 개가 실려 있어요. 보낸 것은 없어요.",
+    "deploy.midversion.fact.copy": "근거: {tid} 의 대상 {target} 에 {remote}/main 에 없는 dev 작업을 옮긴 커밋 {n} 개 ({shas}) 가 있어요. 긴급 hotfix 라면 --hotfix 를 붙여 다시 실행하세요. 보낸 것은 없어요.",
+    "deploy.midversion.fact.merged": "근거: {tid} 의 대상 {target} 은 main 에서 만든 hotfix 인데 배포 전에 dev 에 합쳐졌어요. hotfix 는 main 에서 먼저 배포한 뒤 dev 로 합쳐요. 보낸 것은 없어요.",
+    "deploy.hotfix.out": "긴급 hotfix (--hotfix): 대상 {target} 를 보내요. dev 작업을 옮긴 커밋 {n} 개 ({shas}). wiki/log.md 에 기록해요.",
+    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix — {open} 개발 중 긴급 hotfix, 대상 {target}, dev 작업을 옮긴 커밋 {n} 개 ({shas})"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -887,6 +891,10 @@
     "deploy.midversion.next": "Tell the PO which one to take.",
     "deploy.midversion.fact.open": "Why: {tid} deploys {version}, and the stage record of {version} is {stage}. Nothing was sent.",
     "deploy.midversion.fact.record": "Why: the folder {version} of {tid} holds {ops}, a record that ships {open} work early. Nothing was sent.",
-    "deploy.midversion.fact.dev": "Why: the target {target} of {tid} carries {n} dev commit(s) that are not on {remote}/main. Nothing was sent."
+    "deploy.midversion.fact.dev": "Why: the target {target} of {tid} carries {n} dev commit(s) that are not on {remote}/main. Nothing was sent.",
+    "deploy.midversion.fact.copy": "Why: the target {target} of {tid} holds {n} commit(s) ({shas}) that copy dev work not on {remote}/main. If this is an emergency hotfix, run again with --hotfix. Nothing was sent.",
+    "deploy.midversion.fact.merged": "Why: the target {target} of {tid} is a hotfix built on main, but it was merged into dev before the release. A hotfix is released from main first, then merged back to dev. Nothing was sent.",
+    "deploy.hotfix.out": "Emergency hotfix (--hotfix): sending the target {target}; {n} commit(s) copy dev work ({shas}). Recorded in wiki/log.md.",
+    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix — emergency hotfix while {open} is in development, target {target}, {n} commit(s) copying dev work ({shas})"
   }
 }
