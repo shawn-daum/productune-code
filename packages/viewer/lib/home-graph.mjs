@@ -367,24 +367,25 @@ export function waitLists(rows, allRows = rows) {
 }
 
 /**
- * T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice records of the schedule JSON (`early`, computed once by
- * prdt_lanes.early_slices — never re-derived here) → what the home line draws: the patch version, the ops ticket, each
- * slice ticket with done or not, n/m, and the deploy day (`null` before deploy, '' shipped without a day). [] when absent.
- * Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
+ * T-1567 → T-1720 (T-1700 supersedes T-1511 X1): the 「먼저 써 보기」 records of the schedule JSON (`early`, computed
+ * once by prdt_lanes.early_slices — never re-derived here) → what the home line draws: the path (install · local ·
+ * staging), the ops ticket, each ticket to try with done or not, n/m, and the tried day (`null` while open, '' done
+ * without a day). [] when absent. Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
  */
+const TRY_PATHS = new Set(['install', 'local', 'staging'])
 export function earlySlices(schedule) {
   const raw = schedule && Array.isArray(schedule.early) ? schedule.early : []
   return raw
-    .filter((e) => e && typeof e.ticket === 'string' && typeof e.version === 'string')
+    .filter((e) => e && typeof e.ticket === 'string' && TRY_PATHS.has(e.path))
     .map((e) => {
       const deps = Array.isArray(e.deps) ? e.deps.filter((d) => d && typeof d.id === 'string').map((d) => ({ id: d.id, done: d.status === 'done' })) : []
       return {
         ticket: e.ticket,
-        version: e.version,
+        path: e.path,
         deps,
         done: deps.filter((d) => d.done).length,
         total: deps.length,
-        deployed: typeof e.deployed === 'string' ? e.deployed : null,
+        tried: typeof e.tried === 'string' ? e.tried : null,
       }
     })
 }

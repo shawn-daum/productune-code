@@ -959,6 +959,7 @@ def cmd_tickets_fmt(args, root):
             check_violations += ticket_place_problems(fm)  # T-1497
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
             check_violations += ticket_vercel_deployment_problems(fm)  # T-1581
+            check_violations += ticket_try_problems(fm)  # T-1720
             effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:

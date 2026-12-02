@@ -91,6 +91,7 @@ from prdt_lanes import (
     _version_id_canon,
     compute_lanes,
     compute_schedule,
+    FIRST_TRY_PATHS,
     early_lane_cell,
     early_slice_lines,
     current_product,
@@ -3031,6 +3032,10 @@ def main():
     p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
+    p.add_argument("--hotfix", action="store_true",
+                   help="merge/push (T-1720): declare a patch-cycle emergency hotfix — while the line is mid-version "
+                        "a target copying dev work (cherry-pick · squash · rebase) passes only with it; the output "
+                        "and wiki/log.md record it")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "

@@ -38,6 +38,19 @@ def options_have_target(options_text, tgt):
     return bool(re.search(r"(?<![0-9A-Za-z])" + re.escape(tgt), options_text or ""))
 
 
+def ticket_try_problems(fm):
+    """`try:` of one ticket → findings (none when absent). T-1720: the 「먼저 써 보기」 record — `type: ops` only,
+    value one of install · local · staging (FIRST_TRY_PATHS)."""
+    if "try" not in fm:
+        return []
+    v = fm.get("try")
+    if fm.get("type") != "ops":
+        return ["try: is for a `type: ops` 「먼저 써 보기」 record only"]
+    if not (isinstance(v, str) and v.strip() in FIRST_TRY_PATHS):
+        return [f"try: {v!r} is not one of {' · '.join(FIRST_TRY_PATHS)}"]
+    return []
+
+
 VERCEL_DEPLOYMENT_RE = re.compile(r"dpl_[A-Za-z0-9]+", re.ASCII)
 
 

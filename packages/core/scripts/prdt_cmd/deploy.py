@@ -122,6 +122,8 @@ def cmd_deploy(args):
     os.environ.pop("ALLOW_MAIN_PUSH", None)
     if args.action in ("merge", "push"):
         return cmd_deploy_ship(args)
+    if getattr(args, "hotfix", False) and args.action not in ("merge", "push"):
+        sys.exit(msg(load_messages(), "deploy.hotfix.misplaced", action=args.action))
     if args.action == "promote":
         return cmd_deploy_promote(args)
     root = Path(require_root())
@@ -355,6 +357,165 @@ def _ship_entered(root, version_id):
     if any(vre.search(ln) for ln in text.splitlines()):
         return True, ""
     return False, docs_rel(root, log)
+
+
+# ── T-1720 (T-1700 supersedes T-1511 X1): no public release in the middle of a version ──
+# Mid-version = the decision's line has an open version at stage define or build. Then a release passes only
+# as a patch-cycle hotfix — a fix built on main (in-build regression · emergency cherry-pick) that carries no
+# work of the open round. Refused, with the three private alternatives (screen set T-1719 screen 3, option A):
+# the open version itself before ship entry; a patch folder holding a record that ships open-version work early
+# (the X1 `type: ops` slice record); a target carrying dev commits main lacks (dev is the round's residence —
+# the v1.17 → v1.16.4 release of T-1440 · T-1508 was this shape). Version end (stage ship · its N/A-skip line)
+# and post-close patches (stage idle · retro) are untouched.
+MIDVERSION_ALTERNATIVES = ("install", "local", "staging")   # option A's order; a numbered pick (B) reuses it
+
+
+def midversion_refusal(table, open_label, fact):
+    """Option A: refusal · reason · the three alternatives, numbered · whom to tell · the fact behind it."""
+    lines = [msg(table, "deploy.midversion.refused", version=open_label), msg(table, "deploy.midversion.why"),
+             msg(table, "deploy.midversion.pick")]
+    lines += [f"  {i}. {msg(table, 'deploy.midversion.alt.' + k)}" for i, k in enumerate(MIDVERSION_ALTERNATIVES, 1)]
+    lines += [msg(table, "deploy.midversion.next"), fact]
+    return "\n".join(lines)
+
+
+def _ship_open_round(root, version_id):
+    """(stage, open version id or None) of the line `version_id` belongs to; the id only while that line is
+    mid-version (stage define or build)."""
+    prods = project_products(root)
+    pref, _bare = split_line_id(version_id)
+    line = pref if (pref and prods and pref != prods[0]) else None
+    stage, vid, _ = line_state(read_json(root / ".prdt" / "po-state.json"), line)
+    return stage, (vid if stage in ("define", "build") and vid else None)
+
+
+def _ship_same_version(a, b):
+    (la, va), (lb, vb) = split_line_id(a), split_line_id(b)
+    ca = _version_id_canon(va)
+    return la == lb and ca is not None and ca == _version_id_canon(vb)
+
+
+def _ship_early_record(path, open_vid):
+    """Id of a `type: ops` ticket in the decision's own folder that ships open-version work early — a dep whose
+    file sits in the open version's folder, or `prd_item: <open version>#…` (the T-1511 X1 record) — or None."""
+    folder = path.parent
+    open_dir = folder.parent / split_line_id(open_vid)[1]
+    for p in sorted(folder.glob("T-*.md")):
+        try:
+            fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue
+        if fm.get("type") != "ops":
+            continue
+        rid = fm.get("id") if isinstance(fm.get("id"), str) else p.stem
+        deps, _shape = index_list(fm.get("deps"))
+        if any(isinstance(d, str) and TICKET_ID_RE.fullmatch(d) and (open_dir / f"{d}.md").is_file() for d in deps):
+            return rid
+        pi = fm.get("prd_item")
+        m = PRD_ITEM_RE.match(pi.strip()) if isinstance(pi, str) else None
+        if m and _ship_same_version(m.group(1), open_vid):
+            return rid
+    return None
+
+
+def _ship_dev_commits(croot, oid, main_oid, dev_oids):
+    """How many commits `oid` carries from dev that main lacks: per dev tip, the commits reachable from
+    merge-base(oid, dev) and not from main. 0 when the target shares nothing with dev beyond main."""
+    most = 0
+    for d in dev_oids:
+        mb = _ship_git(croot, ["merge-base", oid, d])
+        base = mb.stdout.strip() if mb.returncode == 0 else ""
+        if not base:
+            continue
+        r = _ship_git(croot, ["rev-list", "--count", base, *([f"^{main_oid}"] if main_oid else [])])
+        n = r.stdout.strip() if r.returncode == 0 else ""
+        if n.isdigit():
+            most = max(most, int(n))
+    return most
+
+
+def _ship_first_parent_hotfix(croot, oid, main_oid, dev_oids):
+    """True when `oid` is a commit built off main that dev took in through a merge before the release (patch-cycle
+    orders the release first, then main → dev): none of its own commits (`oid ^main`) sits on a dev tip's
+    first-parent line. A dev promotion's target lies on that line."""
+    own = _ship_git(croot, ["rev-list", oid, *([f"^{main_oid}"] if main_oid else [])])
+    mine = set(own.stdout.split()) if own.returncode == 0 else set()
+    if not mine:
+        return False
+    for d in dev_oids:
+        fp = _ship_git(croot, ["rev-list", "--first-parent", d, *([f"^{main_oid}"] if main_oid else [])])
+        if fp.returncode != 0 or mine & set(fp.stdout.split()):
+            return False
+    return True
+
+
+def _ship_file_patch_ids(croot, diff_text):
+    """{sha: {patch-id per file}} over `diff_text` — `commit <sha>` header lines, each followed by its
+    `diff --git` sections. One file's change keeps one id wherever it was copied (cherry-pick · rebase · squash ·
+    a file checked out from dev): `git patch-id --stable` ignores line numbers and the commit around it."""
+    chunks, cur, buf = [], None, []
+
+    def flush():
+        if cur and buf:
+            chunks.append((cur, "".join(buf)))
+    for ln in diff_text.splitlines(keepends=True):
+        if ln.startswith("commit ") and len(ln.split()) == 2:
+            flush(); cur, buf = ln.split()[1], []
+        elif ln.startswith("diff --git "):
+            flush(); buf = [ln]
+        elif buf:
+            buf.append(ln)
+    flush()
+    if not chunks:
+        return {}
+    feed = "".join(f"commit {i:040x}\n{body}" for i, (_sha, body) in enumerate(chunks))
+    env = _scrubbed_git_env()
+    env.pop("ALLOW_MAIN_PUSH", None)
+    try:
+        r = subprocess.run(["git", "-C", str(croot), "patch-id", "--stable"], env=env, input=feed,
+                           capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for ln in r.stdout.splitlines() if r.returncode == 0 else []:
+        parts = ln.split()
+        if len(parts) == 2:
+            out.setdefault(chunks[int(parts[1], 16)][0], set()).add(parts[0])
+    return out
+
+
+def _ship_dev_copies(croot, oid, main_oid, dev_oids):
+    """Short shas of the target's own commits (`oid ^main`, merges left out) whose change copies dev work main
+    lacks — a file's change equal to one dev commit's (cherry-pick -x · rebase --onto main) or to dev's whole
+    change of that file since main (merge --squash · a file taken from dev). Reachability cannot see a copy;
+    the patch id can. Empty when the target shares no change with dev's round."""
+    excl = [f"^{main_oid}"] if main_oid else []
+    fmt = ["--no-merges", "--no-renames", "--format=commit %H", "-p", "--no-color", "--no-ext-diff"]
+    mine = _ship_git(croot, ["log", *fmt, oid, *excl], 60)
+    if mine.returncode != 0:
+        return []
+    ours = _ship_file_patch_ids(croot, mine.stdout)
+    theirs = set()
+    for d in dev_oids:
+        r = _ship_git(croot, ["log", *fmt, d, *excl, f"^{oid}"], 60)
+        for ids in _ship_file_patch_ids(croot, r.stdout if r.returncode == 0 else "").values():
+            theirs |= ids
+        mb = _ship_git(croot, ["merge-base", main_oid or oid, d])
+        base = mb.stdout.strip() if mb.returncode == 0 else ""
+        if base and base != d:
+            c = _ship_git(croot, ["diff", "--no-renames", "--no-color", "--no-ext-diff", base, d], 60)
+            for ids in _ship_file_patch_ids(croot, f"commit {d}\n" + (c.stdout if c.returncode == 0 else "")).values():
+                theirs |= ids
+    seen = [ln for ln in (mine.stdout.splitlines()) if ln.startswith("commit ") and len(ln.split()) == 2]
+    return [ln.split()[1][:8] for ln in seen if ours.get(ln.split()[1], set()) & theirs]
+
+
+def _ship_log_hotfix(root, line):
+    """Append the --hotfix record to the wiki log (patch-cycle's one-line record of a release outside the round)."""
+    lp = shared_docs_dir(root) / "wiki" / "log.md"
+    state_append(root, lp, line + "\n")
+    note_docs_write(lp)
+    return docs_rel(root, lp)
 
 
 def _ship_remote_heads(croot, act, names, after=None, remote="origin"):
@@ -688,15 +849,52 @@ def cmd_deploy_ship(args):
         _ship_die(act, f"{tid} already shipped as tag {tag} on the remote — this deploy is complete (tag on "
                        f"{remote}/main {mo[:8]}, tree {tree[:8]}) — nothing sent\n"
                        f"Next: live-verify, then `{rec}`")
+    hotfix, hotfix_line = bool(getattr(args, "hotfix", False)), None
     entered, log = _ship_entered(root, version)
+    _stage, open_vid = _ship_open_round(root, version)
+    patch_mid = bool(open_vid) and not _ship_same_version(version, open_vid)
+    if open_vid:
+        table = load_messages()
+
+        def refuse(key, **kw):
+            sys.exit(midversion_refusal(table, open_vid, msg(table, f"deploy.midversion.fact.{key}", tid=tid, **kw)))
+        if not patch_mid:
+            # the open version itself never ships mid-version — its own `readiness N/A-skip` line included
+            # (QA grill of b0c0665f: that line let v1.17 · v1.17.0 out at build/define); its ship entry is stage ship
+            refuse("open", version=version, stage=_stage)
+        early = _ship_early_record(_path, open_vid) if patch_mid else None
+        if early:
+            refuse("record", version=version, open=open_vid, ops=early)
     if not entered:
         _ship_die(act, f"{version} has not entered ship: po-state stage is not `ship` at {version}, and {log} has "
                        f"no `{version} readiness N/A-skip` line — nothing sent")
     if not tree:
         _ship_die(act, f"{tid} target {tgt} is not one commit in {croot} — nothing sent")
     repo = _ship_origin(croot, act, act == "merge", remote)
-    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" else ["main", "dev"], remote=remote)
+    heads = _ship_remote_heads(croot, act, ["main"] if act == "push" and not patch_mid else ["main", "dev"],
+                               remote=remote)
     mo = heads.get("main")
+    if patch_mid:
+        # T-1720: a patch built on main (hotfix) shares no commit with dev beyond main; a dev promotion does
+        devs = [heads["dev"]] if heads.get("dev") else []
+        ld = _ship_git(croot, ["rev-parse", "-q", "--verify", "refs/heads/dev^{commit}"])
+        if ld.returncode == 0 and ld.stdout.strip() and ld.stdout.strip() not in devs:
+            devs.append(ld.stdout.strip())
+        n = _ship_dev_commits(croot, oid, mo, devs)
+        if n and _ship_first_parent_hotfix(croot, oid, mo, devs):
+            refuse("merged", target=oid[:8])
+        if n:
+            refuse("dev", target=oid[:8], remote=remote, n=n)
+        # a copy of dev work (cherry-pick · squash · rebase) passes only as the declared emergency hotfix:
+        # patch-cycle names that path (cherry-pick the fix from dev onto main) but no ticket key marks it
+        copies = _ship_dev_copies(croot, oid, mo, devs)
+        if copies and not hotfix:
+            refuse("copy", target=oid[:8], remote=remote, n=len(copies), shas=", ".join(copies))
+        if hotfix:
+            hotfix_line = msg(table, "deploy.hotfix.log", date=datetime.now(timezone(timedelta(hours=9))).strftime(
+                "%Y-%m-%d"), tid=tid, version=version, target=oid[:8], n=len(copies), shas=", ".join(copies) or "-",
+                open=open_vid)
+            print(msg(table, "deploy.hotfix.out", target=oid[:8], n=len(copies), shas=", ".join(copies) or "-"))
     resume = bool(mo) and _target_tree(croot, mo) == tree
     # The tag step puts <tag> on the commit main ends at, and accepts an existing local <tag> only there. Check
     # that same key here, before anything is sent, so a stray local tag never stops a run after main moved
@@ -817,4 +1015,10 @@ def cmd_deploy_ship(args):
     print(f"{tid}: {version} shipped — {how}, tree {tree[:8]}; tag {tag} on {main_now[:8]} pushed")
     if vc:
         _vercel_record(root, tid, _path, vc, croot, main_now)
+    if hotfix_line:
+        try:
+            print(f"{_ship_log_hotfix(root, hotfix_line)}: {hotfix_line}")
+        except OSError as e:
+            sys.exit(msg(load_messages(), "deploy.hotfix.logfail", act=act, tid=tid,
+                         err=safe_label(str(e), limit=120, ellipsis=True), line=hotfix_line))
     print(f"Next: live-verify, then `{rec}`")
