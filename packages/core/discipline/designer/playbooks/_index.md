@@ -9,3 +9,4 @@
 | prd-clarity | Define entry · net-new or changed product scope · PRD refinement | opus/high |
 | report | report page · slide deck the user reads | sonnet/medium |
 | scope-challenge | Define entry on a net-new version whose scope arrived already complete — the PO has no fork material to put to the user | opus/high |
+| terms | term table · term-- page draft | sonnet/medium |
