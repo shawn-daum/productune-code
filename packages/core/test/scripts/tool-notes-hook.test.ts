@@ -1,22 +1,22 @@
 /**
  * prdt-tool-notes.sh decision table — T-1639.
  *
- * Rows = docs/productune/artifacts/v1.18/wiki-rule-moves-1.md §2 (rule · event ·
- * when) + §3 (false positive: an array assigned in the same command is exempt from
- * zsh-word-split; missed path: clustered `pgrep -fl` is caught). The wording a
- * row expects is read from discipline/tool-notes/bash.md — the hook's only
- * source — so a wording edit never touches this file.
+ * Rows = docs/productune/artifacts/v1.18/wiki-rule-moves-1.md §8.2 (deny and
+ * allow shapes per rule, QA's false-deny examples among the allow rows) and §8.5
+ * (pgrep-self denies only while another live process holds `pgrep` and the same
+ * pattern). The wording a row expects is read from discipline/tool-notes/bash.md
+ * — the hook's only source — so a wording edit never touches this file.
  *
- * Machine facts the hook checks at run time (BSD sed, `timeout` on PATH, Darwin)
- * are pinned with PATH stubs where a stub can show them; rows that need the real
- * OS fact skip elsewhere.
+ * Machine facts the hook checks at run time (BSD sed, `timeout` on PATH, Darwin,
+ * the Bash tool's shell) are pinned with PATH stubs or SHELL where a stub can show
+ * them; rows that need the real OS fact skip elsewhere.
  */
 
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { spawnSync } from 'child_process'
-import { describe, test, expect, beforeAll } from 'vitest'
+import { spawn, spawnSync, type ChildProcess } from 'child_process'
+import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
@@ -68,8 +68,9 @@ function run(payload: unknown, o: Run = {}): { status: number | null; out: any; 
   return { status: res.status, out: raw.trim() ? JSON.parse(raw) : null, raw }
 }
 
+// The harness sends compact JSON; the pre-filter cuts the command at `","`.
 const pre = (command: string, o?: Run) =>
-  run({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command, description: 'x' } }, o)
+  run(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command, description: 'x' } }), o)
 
 function expectDeny(command: string, rules: string[], o?: Run): void {
   const { status, out } = pre(command, o)
@@ -86,112 +87,174 @@ function expectSilent(command: string, o?: Run): void {
   expect(raw, `expected no output for: ${command}`).toBe('')
 }
 
-describe('sed-bsd (PreToolUse deny, Darwin + BSD sed)', () => {
+describe('sed-bsd (§8.2, Darwin + BSD sed)', () => {
   const t = test.skipIf(!darwin || !sysBsdSed)
   t.each([
-    ["sed -i 's/a/b/' f && git commit -m x"],
+    ["sed -i 's/a/b/' f"],
+    ["sed -i -E 's/a/b/' f"],
     ["sed --in-place 's/a/b/' f"],
-    ["sed -i '' 's/\\bfoo/bar/' f"],
-    ["sed -i '' '1a hello' f"],
-    ["sed -i '' 's/a/한글/' f"],
-    ["sed -i '' 's/a/b\nc/' f"],
+    ["sed 's/\\bcat\\b/X/' f"],
+    ["sed '1a hello' f"],
+    ["sed '/abc/ i text' f"],
+    ["sed 's/x/y/;2c new' f"],
+    ["sed '1a\\hello' f"],
+    ["sed -n '/tbl\\b/,/);/p' f"],
+    ["sed '782i\\  diff x' f"],
+    ["cd x && sed -i 's/a/b/' f && git commit -m m"],
+    ['cd x\nsed -i \'s/a/b/\' f'],
     ["ls | xargs sed -i 's/a/b/'"],
-    ["cd x\nsed -i 's/a/b/' f"],
   ])('deny: %s', (cmd) => expectDeny(cmd, ['sed-bsd']))
   t.each([
-    ["sed -i '' 's/a/b/' f"],
+    ["sed -i '' 's/가나/라마/' f"],
+    ["sed -n '/둘째/p' f"],
+    ["sed 's/foo/a bar/' f"],
+    ["sed -n '/^## a b/,/^## /p' f"],
+    ["sed '1a\\\nhello\n' f"],
+    ["sed '/둘째/i\\\n앞줄' f"],
     ["sed -i.bak 's/a/b/' f"],
-    ["sed -n '1,5p' f"],
+    ["sed -i '' 's/a/b/' f"],
+    ["sed -E 's/(a) (b)/\\2 \\1/' f"],
+    ["sed -n '1,20p' f"],
+    ["sed -e 's/a/b/' -e 's/c i/d/' f"],
+    ["sed 'y/abc/xyz/' f"],
+    ['sed -n "${a},${b}p" f'],
+    ['sed -n "$a,${b}p" f'],
+    ["sed -i.bak 's#x#\\\\b1#' f"],
+    ["git log --oneline | sed 's/^/  /'"],
+    ['grep -n sed f'],
     ['git commit -m "use sed -i to edit"'],
   ])('allow: %s', (cmd) => expectSilent(cmd))
   test.skipIf(!darwin)('GNU sed on PATH: no deny', () =>
     expectSilent("sed -i 's/a/b/' f", { pathPrefix: stubs.gnuSed }))
 })
 
-describe('pgrep-self (PreToolUse deny)', () => {
+describe('pgrep-self (§8.5 live check: another process holds `pgrep` and the pattern)', () => {
+  const tag = `t1639probe${process.pid}x${Date.now()}`
+  let sibling: ChildProcess | undefined
+  beforeAll(async () => {
+    // A wait loop on the same pattern, as another Bash call would leave it.
+    // `sleep 1` children end on their own within a second once the loop is gone.
+    sibling = spawn('sh', ['-c', `while :; do sleep 1; done; : pgrep -f ${tag}`], { stdio: 'ignore' })
+    await new Promise((r) => setTimeout(r, 200))
+  })
+  afterAll(async () => {
+    const c = sibling
+    if (!c || c.exitCode !== null || c.signalCode !== null) return
+    const gone = new Promise((r) => c.once('exit', r))
+    c.kill('SIGKILL')
+    await gone
+  })
   test.each([
-    ['pgrep -f worker'],
-    ['pgrep -fl worker'], // §3 missed path: clustered options
-    ['while pgrep -f vitest >/dev/null; do sleep 1; done'],
-    ['pgrep -lf "node server"'],
-  ])('deny: %s', (cmd) => expectDeny(cmd, ['pgrep-self']))
+    [`pgrep -f ${tag}`],
+    [`pgrep -fl ${tag}`], // clustered options
+    [`while pgrep -f ${tag} >/dev/null; do sleep 1; done`],
+  ])('deny while the sibling runs: %s', (cmd) => expectDeny(cmd, ['pgrep-self']))
   test.each([
-    ["pgrep -f '[w]orker'"],
-    ['pgrep worker'],
-    ['pgrep -l worker'],
+    [`pgrep -f ${tag}other`], // no live process on this pattern
+    [`pgrep -f '[t]${tag.slice(1)}'`],
+    [`pgrep ${tag}`],
+    [`pgrep -l ${tag}`],
+    [`echo 'pgrep -f ${tag}'`],
   ])('allow: %s', (cmd) => expectSilent(cmd))
 })
 
-describe('timeout-missing (PreToolUse deny when `timeout` is not on PATH)', () => {
-  test.skipIf(sysHas('timeout'))('deny: timeout 5 ls', () => expectDeny('timeout 5 ls', ['timeout-missing']))
-  test.skipIf(sysHas('timeout'))('deny after an operator', () =>
-    expectDeny('cd x && timeout 60 pnpm test', ['timeout-missing']))
+describe('timeout-missing (§8.2, `timeout` not on PATH)', () => {
+  const t = test.skipIf(sysHas('timeout'))
+  t.each([
+    ['timeout 5 curl x'],
+    ['FOO=1 timeout 5 x'],
+    ['cd a && timeout 30 pnpm test'],
+    ['case $u in http*) timeout 5 git ls-remote $u;; esac'],
+    ['x=$(pwd); case "$u" in a) :;; http*) timeout 5 git ls-remote;; esac'],
+  ])('deny: %s', (cmd) => expectDeny(cmd, ['timeout-missing']))
+  test.each([
+    ['grep -rn timeout src'],
+    ["rg 'timeout ' src"],
+    ['which timeout'],
+    ['curl --max-time 5 -m 3 x # timeout'],
+    ['git commit -m "add timeout handling"'],
+  ])('allow: %s', (cmd) => expectSilent(cmd))
   test('allow when timeout exists', () => expectSilent('timeout 5 ls', { pathPrefix: stubs.timeout }))
-  test('allow: the word inside quotes', () => expectSilent('git commit -m "add timeout handling"'))
 })
 
-describe('log-builtin (PreToolUse deny, Darwin)', () => {
+describe('log-builtin (§8.2, Darwin)', () => {
   const t = test.skipIf(!darwin)
   t.each([
     ['log show --last 1m'],
-    ['cd x && log stream --predicate x'],
+    ['x; log stream'],
+    ['(cd a; ls) && log show'],
     ['cd x\nlog show'],
     ['echo $(log show --last 1m)'],
   ])('deny: %s', (cmd) => expectDeny(cmd, ['log-builtin']))
   t.each([
+    ['git log --oneline'],
+    ['git -C $(dirname $P) log -1'],
+    ['pmset -g log'],
     ['/usr/bin/log show --last 1m'],
-    ['git log -3'],
     ['tail -f build.log show'],
   ])('allow: %s', (cmd) => expectSilent(cmd))
 })
 
-describe('find-root (PreToolUse deny)', () => {
-  test.each([['find / -name foo'], ['find /'], ['sudo find / -type f']])('deny: %s', (cmd) =>
-    expectDeny(cmd, ['find-root']))
-  test.each([['find /Users/x -name foo'], ['find . -name foo']])('allow: %s', (cmd) => expectSilent(cmd))
-})
-
-describe('zsh-equals (PreToolUse deny, shell zsh)', () => {
-  test.each([['echo ==='], ['[ a == b ]'], ['[ "$a" == "$b" ] && echo y'], ['test x == y']])(
-    'deny: %s', (cmd) => expectDeny(cmd, ['zsh-equals']))
+describe('find-root (§8.2)', () => {
   test.each([
-    ['[[ a == b ]]'],
-    ['[ a = b ]'],
-    ['echo "==="'],
-    ['git log --format=%H'],
-    ["python3 - <<'EOF'\nif a == b:\n    print(1)\nEOF"],
-    ['echo $(( 1 == 1 ))'],
+    ['find / -name x'],
+    ['sudo find / -name x'],
+    ['find / -name x | head'],
+    ['find /'],
+  ])('deny: %s', (cmd) => expectDeny(cmd, ['find-root']))
+  test.each([
+    ['find / -maxdepth 0'],
+    ['find / -maxdepth 1 -name x'],
+    ['find / -maxdepth 6 -name x | head -3'],
+    ['find /Users -name x'],
+    ['find . -name foo'],
+    ["echo 'find / -name x'"],
   ])('allow: %s', (cmd) => expectSilent(cmd))
-  test('bash shell: no deny', () => expectSilent('echo ===', { shell: '/bin/bash' }))
 })
 
-describe('zsh-path-var (PreToolUse deny, shell zsh)', () => {
-  test.each([['for path in a b; do echo $path; done'], ['local path=/x'], ['path=/x; ls'], ['GID=5 id']])(
-    'deny: %s', (cmd) => expectDeny(cmd, ['zsh-path-var']))
-  test.each([['file_path=/x; ls'], ['ls --path=/x'], ['export PATH=/x:$PATH']])('allow: %s', (cmd) =>
-    expectSilent(cmd))
+describe('zsh-path-var (§8.2, shell zsh)', () => {
+  test.each([
+    ['for path in a b; do echo $path; done'],
+    ['local path=/x'],
+    ['path=/x; ls'],
+    ['GID=5 cmd'],
+  ])('deny: %s', (cmd) => expectDeny(cmd, ['zsh-path-var']))
+  test.each([
+    ['gh api repos/o/r/contents -f path=src/a.ts'],
+    ['curl -d path=/x u'],
+    ['echo path=/x'],
+    ['file_path=/x; ls'],
+    ['ls --path=/x'],
+    ['export PATH=/x:$PATH'],
+  ])('allow: %s', (cmd) => expectSilent(cmd))
   test('bash shell: no deny', () => expectSilent('for path in a b; do :; done', { shell: '/bin/bash' }))
 })
 
-describe('zsh-word-split (PreToolUse deny, shell zsh)', () => {
+describe('zsh-word-split (§8.2, shell zsh)', () => {
   test.each([
-    ['files=$(ls); for f in $files; do echo $f; done'],
-    ['for f in ${files}; do echo $f; done'],
+    ['files=$(ls t); for f in $files; do echo $f; done'],
+    ['F=$(git diff --name-only); pnpm vitest run $F'],
+    ['F="a b"; for f in $F; do :; done'],
     ['F="a.test.ts b.test.ts"; vitest run $F'],
-    ['env $VARS node x.js'],
   ])('deny: %s', (cmd) => expectDeny(cmd, ['zsh-word-split']))
   test.each([
-    ['files=(a b); for f in $files; do echo $f; done'], // §3 false positive: array in the same command
+    ['pnpm build --dry-run $PKG'],
+    ['X=build; npm run $X'],
+    ['docker run $IMG'],
+    ['npm run $SCRIPT'],
+    ['env $VARS node x.js'],
+    ['for f in ${files}; do echo $f; done'],
+    ['files=(a b); for f in $files; do :; done'], // an array in the same command
     ['files+=(c); for f in $files; do echo $f; done'],
-    ['for f in ${=F}; do echo $f; done'],
-    ['vitest run ${=F}'],
-    ['for f in "$F"; do echo $f; done'],
+    ['for f in ${=F}; do :; done'],
+    ['F=$(ls); vitest run ${=F}'],
+    ['F=$(ls); for f in "$F"; do :; done'],
     ['for f in $(ls); do echo $f; done'],
   ])('allow: %s', (cmd) => expectSilent(cmd))
-  test('bash shell: no deny', () => expectSilent('for f in $files; do :; done', { shell: '/bin/bash' }))
+  test('bash shell: no deny', () => expectSilent('F="a b"; for f in $F; do :; done', { shell: '/bin/bash' }))
   test('CLAUDE_CODE_SHELL outranks SHELL', () => {
     const res = spawnSync('bash', [HOOK], {
-      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'for f in $F; do :; done' } }),
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'F="a b"; for f in $F; do :; done' } }),
       env: { ...process.env, PRDT_HOME: CORE_ROOT, SHELL: '/bin/zsh', CLAUDE_CODE_SHELL: '/bin/bash' },
       encoding: 'utf8', timeout: subprocessTimeout('hook'),
     })
@@ -199,9 +262,14 @@ describe('zsh-word-split (PreToolUse deny, shell zsh)', () => {
   })
 })
 
+describe('zsh `=` words (rule removed: the Bash tool runs zsh with NO_EQUALS)', () => {
+  test.each([['echo ===='], ['echo ==='], ['[ a == b ]'], ['test x == y'], ['[ "$a" == "$b" ] && echo y']])(
+    'allow: %s', (cmd) => expectSilent(cmd))
+})
+
 describe('several rules in one command', () => {
-  test('find-root + zsh-equals → both lines, table order', () =>
-    expectDeny('find / -name x; echo ===', ['find-root', 'zsh-equals']))
+  test('find-root + zsh-path-var → both lines, table order', () =>
+    expectDeny('find / -name x; local path=/x', ['find-root', 'zsh-path-var']))
 })
 
 describe('post events (additionalContext notes)', () => {
@@ -243,12 +311,12 @@ describe('cost and fail-open', () => {
   })
   test('a trigger word does start python3 (the spy works)', () => {
     fs.rmSync(stubs.marker, { force: true })
-    expectSilent('find . -name x; pgrep worker', { pathPrefix: stubs.spyPy })
+    expectSilent('find / -maxdepth 1 -name x', { pathPrefix: stubs.spyPy })
     expect(fs.existsSync(stubs.marker)).toBe(true)
   })
   test('bash shell: zsh-only trigger words never start python3', () => {
     fs.rmSync(stubs.marker, { force: true })
-    expectSilent('for f in $F; do echo ===; done', { pathPrefix: stubs.spyPy, shell: '/bin/bash' })
+    expectSilent('F="a b"; for f in $F; do path=1; done', { pathPrefix: stubs.spyPy, shell: '/bin/bash' })
     expect(fs.existsSync(stubs.marker)).toBe(false)
   })
   test('no bash.md under PRDT_HOME: silent', () => {
@@ -271,7 +339,7 @@ describe('cost and fail-open', () => {
   test('the hook holds no copy of any rule line', () => {
     const hook = fs.readFileSync(HOOK, 'utf8')
     for (const rule of ['sed-bsd', 'pgrep-self', 'timeout-missing', 'log-builtin', 'find-root',
-      'zsh-equals', 'zsh-path-var', 'zsh-word-split', 'glob-nomatch', 'npx-tsc']) {
+      'zsh-path-var', 'zsh-word-split', 'glob-nomatch', 'npx-tsc']) {
       expect(hook).not.toContain(noteText(rule))
     }
   })

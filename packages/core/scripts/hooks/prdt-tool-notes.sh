@@ -8,17 +8,17 @@
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
 #
-# Decision table: docs/productune/artifacts/v1.18/wiki-rule-moves-1.md §2 + §3.
+# Decision table: docs/productune/artifacts/v1.18/wiki-rule-moves-1.md §8.2
+# (deny / allow shapes per rule) + §8.5 (pgrep live check).
 # WORDING lives in ONE place: $PRDT_HOME/discipline/tool-notes/bash.md — the
 # `> ` lines of the section named after each rule. This file holds no copy of
 # any rule text; a missing file or section means that rule stays silent.
 #
-# Cost: `Bash(*)` spawns this hook on every Bash call, so a fork-0 bash `case`
-# on the command text drops every command holding none of the trigger words
-# (sed · pgrep · timeout · log · find / — and, only when the Bash tool's shell
-# is zsh, a word starting with `=` · path= · GID= · `in|run|env $VAR`) before
-# python3 starts. Post events pass only on the two output markers. Any failure
-# fails OPEN: exit 0, no output.
+# Cost: `Bash(*)` spawns this hook on every Bash call, so a fork-0 bash pre-filter
+# (`case` + `[[ =~ ]]`) on the JSON-escaped command text drops every command that
+# cannot match a deny shape before python3 starts. It may pass more than python
+# denies, never less. Post events pass only on the two output markers. Any
+# failure fails OPEN: exit 0, no output.
 payload="$(cat 2>/dev/null)" || exit 0
 
 case "$payload" in
@@ -44,19 +44,40 @@ if [ "$ev" = pre ]; then
   c="${c//\\n/;}"
   c="${c//\\t/ }"
   sh_name="${CLAUDE_CODE_SHELL:-$SHELL}"; sh_name="${sh_name##*/}"
+  # Regexes run on JSON-escaped text: `\\` is one backslash, `\"` one quote.
+  re_sed_i='(^|[^[:alnum:]_.-])sed[[:space:]]([^&]*[[:space:]])?(-[A-Za-z]*i([[:space:]]|$)|--in-place)'
+  re_sed_x='(^|[^[:alnum:]_.-])sed[[:space:]][^&]*(\\\\b|[0-9$/}{;'"'"'][[:space:]]*[aic]([[:space:]]|\\\\))'
+  re_log='(^|[;&|(`]|then|do|else)[[:space:]]*log[[:space:]]'
+  re_find='(^|[^[:alnum:]_.-])find[[:space:]]+(-[HLPEXdsx][[:space:]]+)*/([[:space:]]|$|[;&|)])'
+  re_pgrep='pgrep[[:space:]]([^;&|]*[[:space:]])?-[A-Za-z]*f'
   hit=
   case "$c" in
-    *pgrep*|*timeout[[:space:]]*|*'find /'*) hit=1 ;;
-    sed[[:space:]]*|*[^[:alnum:]_.-]sed[[:space:]]*) hit=1 ;;
-    log[[:space:]]*|*[\;\&\|\(]log[[:space:]]*|*[\;\&\|\(][[:space:]]log[[:space:]]*|*[\;\&\|\(][[:space:]][[:space:]]log[[:space:]]*) hit=1 ;;
+    *timeout[[:space:]]*) hit=1 ;;
+    *pgrep*) [[ $c =~ $re_pgrep ]] && hit=1 ;;
   esac
+  if [ -z "$hit" ]; then
+    case "$c" in
+      *log*) [[ $c =~ $re_log ]] && hit=1 ;;
+    esac
+  fi
+  if [ -z "$hit" ]; then
+    case "$c" in
+      *find*) [[ $c =~ $re_find ]] && hit=1 ;;
+    esac
+  fi
+  if [ -z "$hit" ]; then
+    case "$c" in
+      *sed*) { [[ $c =~ $re_sed_i ]] || [[ $c =~ $re_sed_x ]]; } && hit=1 ;;
+    esac
+  fi
   if [ -z "$hit" ] && [ "$sh_name" = zsh ]; then
     case "$c" in
-      =*|*[[:space:]\;]=*|*path=*|*'path in'*|*GID=*) hit=1 ;;
+      *path=*|*'path in'*|*GID=*|*'GID in'*) hit=1 ;;
+      *[[:space:]]path|*[[:space:]]path[[:space:]\;]*|*[[:space:]]GID|*[[:space:]]GID[[:space:]\;]*) hit=1 ;;
       *'$'*)
-        case "$c" in
-          *[[:space:]]in[[:space:]]*|*run[[:space:]]*|*env[[:space:]]*) hit=1 ;;
-        esac ;;
+        re_ws_use='(^|[[:space:]])(in|run|env)[[:space:]]+\$'
+        re_ws_set='=(\$\(|`|\\"|'"'"')'
+        [[ $c =~ $re_ws_use ]] && [[ $c =~ $re_ws_set ]] && hit=1 ;;
     esac
   fi
   [ -n "$hit" ] || exit 0
@@ -66,7 +87,10 @@ command -v python3 >/dev/null 2>&1 || exit 0
 notes="${PRDT_HOME:-$HOME/.prdt}/discipline/tool-notes/bash.md"
 [ -f "$notes" ] || exit 0
 
-PY=$(cat <<'PYEOF'
+# A plain heredoc, never $(cat <<…): bash 3.2 parses quotes and parens inside one
+# held in $(…) and ends it early on this python text.
+IFS= read -r -d '' PY <<'PYEOF'
+# prdt-tool-notes judge
 import json, os, re, shlex, subprocess, sys, platform
 
 def main():
@@ -104,6 +128,10 @@ def main():
             "additionalContext": "[prdt tool-note] " + "\n".join(texts[h] for h in hits)}}))
 
 PUNCT = ";&|()\n"
+KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
+PREFIX = {"sudo", "nohup", "exec", "command", "builtin", "nice", "noglob", "time"}
+DECL = {"local", "typeset", "declare", "export", "readonly", "integer", "float"}
+ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 
 def is_op(t):
     return t != "" and all(ch in PUNCT for ch in t)
@@ -128,9 +156,6 @@ def strip_heredocs(cmd):
                     break
     return "\n".join(out)
 
-def strip_quotes(s):
-    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", s)
-
 def tokens(cmd):
     try:
         lx = shlex.shlex(cmd, posix=True, punctuation_chars=PUNCT)
@@ -139,6 +164,53 @@ def tokens(cmd):
         return list(lx)
     except ValueError:
         return cmd.split()
+
+def command_words(toks):
+    """Indexes of tokens the shell runs as a command name: first word after an
+    operator, ( or $(, a keyword or a case arm's ), past leading NAME=v
+    and prefix commands (sudo · env · xargs · nohup · exec · command · time).
+    A word after a closing ) is not one."""
+    out, start, depth, case_pat = [], True, 0, False
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == ")" and case_pat:
+            start, case_pat = True, False
+        elif t in (";;", ";&"):
+            start, case_pat = True, True
+        elif t == "in" and i >= 2 and toks[i - 2] == "case":
+            case_pat = True
+        elif t == "esac":
+            case_pat, start = False, False
+        elif is_op(t):
+            if t == ")":
+                start = depth == 0
+                depth = max(0, depth - 1)
+            else:
+                depth += t.count("(")
+                start = True
+        elif start:
+            if t in KEYWORDS or t in PREFIX or ASSIGN.match(t):
+                pass
+            elif t in ("env", "xargs"):
+                j = i + 1
+                while j < len(toks) and not is_op(toks[j]) and (
+                        toks[j].startswith("-") or ASSIGN.match(toks[j]) or toks[j].isdigit()):
+                    j += 1
+                out.append(i)
+                i = j
+                continue
+            else:
+                out.append(i)
+                start = False
+        i += 1
+    return out
+
+def args_of(toks, i):
+    j = i + 1
+    while j < len(toks) and not is_op(toks[j]):
+        j += 1
+    return toks[i + 1:j]
 
 def bsd_sed():
     try:
@@ -152,82 +224,255 @@ def has_timeout():
     except Exception:
         return True
 
-def sed_bad(toks):
-    for i, t in enumerate(toks):
-        if os.path.basename(t) != "sed":
+# ---- sed-bsd
+
+def _skip_delimited(s, i, delim):
+    """s[i] is just past an opening delimiter; index past the closing one."""
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
             continue
-        bad, script, j = False, None, i + 1
-        while j < len(toks) and not is_op(toks[j]):
-            a = toks[j]
-            if a == "--in-place" or a.startswith("--in-place="):
-                bad = True
-            elif re.fullmatch(r"-[A-Za-z]*i", a):
-                if j + 1 >= len(toks) or toks[j + 1] != "":
-                    bad = True
-                else:
-                    j += 1
-            elif a in ("-e", "-f"):
+        if ch == "\n":
+            return n
+        if ch == delim:
+            return i + 1
+        i += 1
+    return n
+
+def aic_oneline(s):
+    """An a / i / c command at the script's command position (never inside
+    s///, y/// or an address regex) not followed by a backslash-newline."""
+    i, n = 0, len(s)
+    while i < n:
+        while i < n and s[i] in " \t\n;":
+            i += 1
+        if i >= n:
+            break
+        for k in range(2):
+            if i < n and s[i].isdigit():
+                while i < n and (s[i].isdigit() or s[i] == "~"):
+                    i += 1
+            elif i + 1 < n and s[i] == "$" and s[i + 1] == "{":
+                e = s.find("}", i)
+                i = n if e < 0 else e + 1
+            elif i + 1 < n and s[i] == "$" and (s[i + 1].isalpha() or s[i + 1] == "_"):
+                i += 1
+                while i < n and (s[i].isalnum() or s[i] == "_"):
+                    i += 1
+            elif i < n and s[i] == "$":
+                i += 1
+            elif i < n and s[i] == "/":
+                i = _skip_delimited(s, i + 1, "/")
+                while i < n and s[i] in "IM":
+                    i += 1
+            elif i + 1 < n and s[i] == "\\":
+                i = _skip_delimited(s, i + 2, s[i + 1])
+            else:
+                break
+            while i < n and s[i] in " \t":
+                i += 1
+            if k == 0 and i < n and s[i] == ",":
+                i += 1
+                while i < n and s[i] in " \t":
+                    i += 1
+                continue
+            break
+        while i < n and s[i] in " \t!":
+            i += 1
+        if i >= n:
+            break
+        c = s[i]
+        i += 1
+        if c in "{}":
+            continue
+        if c in "aic":
+            rest = s[i:].lstrip(" \t")
+            if not rest.startswith("\\\n"):
+                return True
+            i = n - len(rest) + 2
+            while i < n:
+                e = s.find("\n", i)
+                if e < 0:
+                    i = n
+                    break
+                i = e + 1
+                if e > 0 and s[e - 1] == "\\":
+                    continue
+                break
+            continue
+        if c in "sy":
+            if i >= n:
+                break
+            d = s[i]
+            i = _skip_delimited(s, i + 1, d)
+            i = _skip_delimited(s, i, d)
+            while i < n and s[i] not in ";\n}":
+                if s[i] == "w":
+                    e = s.find("\n", i)
+                    i = n if e < 0 else e
+                    break
+                i += 1
+            continue
+        stop = "\n" if c in ":btrwRW#" else ";\n}"
+        while i < n and s[i] not in stop:
+            i += 1
+    return False
+
+def sed_bad(toks):
+    for i in command_words(toks):
+        if os.path.basename(toks[i]) != "sed":
+            continue
+        a = args_of(toks, i)
+        scripts, explicit, j = [], False, 0
+        while j < len(a):
+            t = a[j]
+            if t == "--in-place" or t.startswith("--in-place="):
+                return True
+            if re.fullmatch(r"-[A-Za-z]*i", t):
+                if j + 1 >= len(a) or a[j + 1] != "":
+                    return True
+                j += 2
+                continue
+            if t in ("-e", "--expression"):
+                if j + 1 < len(a):
+                    scripts.append(a[j + 1])
+                explicit = True
+                j += 2
+                continue
+            if t in ("-f", "--file"):
+                explicit = True
+                j += 2
+                continue
+            if t.startswith("-") and t != "-":
                 j += 1
-                if j < len(toks) and a == "-e":
-                    script = toks[j]
-            elif a.startswith("-") and a != "-":
-                pass
-            elif script is None:
-                script = a
+                continue
+            if not explicit and not scripts:
+                scripts.append(t)
             j += 1
-        if script is not None:
-            if "\\b" in script or "\n" in script or any(ord(ch) > 127 for ch in script):
-                bad = True
-            if re.search(r"(^|[/;0-9$}])\s*[aic]\s+[^\\\s]", script):
-                bad = True
-        if bad:
+        for s in scripts:
+            if re.search(r"(?<!\\)(?:\\\\)*\\b", s) or aic_oneline(s):
+                return True
+    return False
+
+# ---- pgrep-self
+
+def pgrep_pattern(toks):
+    """pgrep -f <pat> at command position, <pat> without a [ class."""
+    for i in command_words(toks):
+        if os.path.basename(toks[i]) != "pgrep":
+            continue
+        full, pat = False, None
+        for t in args_of(toks, i):
+            if re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", t):
+                full = True
+            elif not t.startswith("-") and pat is None:
+                pat = t
+        if full and pat is not None and "[" not in pat:
+            return pat
+    return None
+
+def sibling_pgrep(pat):
+    """A live process outside this hook's own ancestry whose command line holds
+    both pgrep and <pat>: another wait loop or check on the same pattern."""
+    try:
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="],
+                            capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return False
+    procs = {}
+    for line in ps.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            procs[int(f[0])] = (int(f[1]), f[2] if len(f) > 2 else "")
+    mine, p = set(), os.getpid()
+    while p and p not in mine:
+        mine.add(p)
+        p = procs.get(p, (0, ""))[0]
+    # A parallel run of this judge holds its own source (pgrep and most words)
+    # on its command line: never a sibling.
+    return any("pgrep" in cl and pat in cl and "# prdt-tool-notes judge" not in cl
+               for pid, (_, cl) in procs.items() if pid not in mine)
+
+# ---- timeout · log · find
+
+FIND_OPTS = {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"}
+
+def find_root(toks):
+    for i in command_words(toks):
+        if os.path.basename(toks[i]) != "find":
+            continue
+        a = args_of(toks, i)
+        j = 0
+        while j < len(a) and a[j] in FIND_OPTS:
+            j += 1
+        if j < len(a) and a[j] == "/" and "-maxdepth" not in a[j + 1:]:
             return True
     return False
 
-def pgrep_self(toks):
+# ---- zsh
+
+def path_var(toks):
     for i, t in enumerate(toks):
-        if os.path.basename(t) != "pgrep":
-            continue
-        full, pat, j = False, None, i + 1
-        while j < len(toks) and not is_op(toks[j]):
-            a = toks[j]
-            if re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", a):
-                full = True
-            elif not a.startswith("-") and pat is None:
-                pat = a
-            j += 1
-        if full and pat is not None and "[" not in pat:
+        prev = toks[i - 1] if i else ";"
+        if re.fullmatch(r"(path|GID)\+?=.*", t, re.S):
+            k = i - 1
+            while k >= 0 and ASSIGN.match(toks[k]) and not is_op(toks[k]):
+                k -= 1
+            before = toks[k] if k >= 0 else ";"
+            if is_op(before) or before in KEYWORDS or before in DECL:
+                return True
+        if t in ("path", "GID") and prev in {"for", "select"} | DECL:
             return True
+    return False
+
+def multiword_assigned(body, var):
+    v = re.escape(var)
+    pat = r"(^|[\s;&|(])" + v + r"\+?=(\$\(|\x60|\"[^\"]*\s[^\"]*\"|'[^']*\s[^']*')"
+    arr = r"(^|[\s;&|(])" + v + r"\+?=\("
+    return re.search(pat, body) is not None and re.search(arr, body) is None
+
+def word_split(toks, body):
+    for i, t in enumerate(toks):
+        var = None
+        if t == "for" and i + 3 < len(toks) and toks[i + 2] == "in":
+            m = re.fullmatch(r"\$\{?(\w+)\}?", toks[i + 3])
+            nxt = toks[i + 4] if i + 4 < len(toks) else ";"
+            if m and (is_op(nxt) or nxt == "do"):
+                var = m.group(1)
+        elif t in ("run", "env") and i + 1 < len(toks):
+            m = re.fullmatch(r"\$\{?(\w+)\}?", toks[i + 1])
+            if m:
+                var = m.group(1)
+        if var and multiword_assigned(body, var):
+            if re.search(r"(^|[^\"'\w])\$\{?" + re.escape(var) + r"\b\}?(?![\"'])", body):
+                return True
     return False
 
 def judge_pre(cmd):
     out = []
     body = strip_heredocs(cmd)
     toks = tokens(body)
-    bare = strip_quotes(body)
+    cmds = [toks[i] for i in command_words(toks)]
     darwin = platform.system() == "Darwin"
     if darwin and sed_bad(toks) and bsd_sed():
         out.append("sed-bsd")
-    if pgrep_self(toks):
+    pat = pgrep_pattern(toks)
+    if pat is not None and sibling_pgrep(pat):
         out.append("pgrep-self")
-    if re.search(r"(^|[\s;&|(])timeout\s", bare) and not has_timeout():
+    if "timeout" in cmds and not has_timeout():
         out.append("timeout-missing")
-    if darwin and re.search(r"(^|[;&|(\n])\s*log\s", bare):
+    if darwin and "log" in cmds:
         out.append("log-builtin")
-    if re.search(r"(^|[\s;&|(])find\s+/(\s|$|[;&|)])", bare):
+    if find_root(toks):
         out.append("find-root")
     shell = os.path.basename(os.environ.get("CLAUDE_CODE_SHELL") or os.environ.get("SHELL", ""))
     if shell == "zsh":
-        z = re.sub(r"\(\([^()]*\)\)", "", bare)
-        if "[[" not in z and re.search(r"(^|\s)=[^\s=]*=|(^|\s)==?\S|\[\s[^\]]*\s==\s", z):
-            out.append("zsh-equals")
-        if re.search(r"(^|[\s;&|(])(for\s+(path|GID)\s+in|path=|GID=)", z):
+        if path_var(toks):
             out.append("zsh-path-var")
-        for m in re.finditer(r"for\s+\w+\s+in\s+\$\{?(\w+)\}?\s*(?:[;\n]|$)|\b(?:run|env)\s+\$\{?(\w+)", z):
-            v = m.group(1) or m.group(2)
-            if not re.search(r"(^|[\s;&(])" + re.escape(v) + r"\+?=\(", z):
-                out.append("zsh-word-split")
-                break
+        if word_split(toks, body):
+            out.append("zsh-word-split")
     return out
 
 try:
@@ -235,7 +480,6 @@ try:
 except Exception:
     pass
 PYEOF
-)
 
 printf '%s' "$payload" | python3 -c "$PY" "$notes" 2>/dev/null
 exit 0
