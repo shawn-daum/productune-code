@@ -123,7 +123,7 @@ def cmd_deploy(args):
     if args.action in ("merge", "push"):
         return cmd_deploy_ship(args)
     if getattr(args, "hotfix", False) and args.action not in ("merge", "push"):
-        sys.exit(f"prdt deploy {args.action}: --hotfix belongs to `merge|push <T-NNN>` — nothing done")
+        sys.exit(msg(load_messages(), "deploy.hotfix.misplaced", action=args.action))
     if args.action == "promote":
         return cmd_deploy_promote(args)
     root = Path(require_root())
@@ -1019,6 +1019,6 @@ def cmd_deploy_ship(args):
         try:
             print(f"{_ship_log_hotfix(root, hotfix_line)}: {hotfix_line}")
         except OSError as e:
-            sys.exit(f"prdt deploy {act}: {tid} shipped, but the --hotfix line was not written to the wiki log "
-                     f"({safe_label(str(e), limit=120, ellipsis=True)}); add it by hand: {hotfix_line}")
+            sys.exit(msg(load_messages(), "deploy.hotfix.logfail", act=act, tid=tid,
+                         err=safe_label(str(e), limit=120, ellipsis=True), line=hotfix_line))
     print(f"Next: live-verify, then `{rec}`")

@@ -446,7 +446,9 @@
     "deploy.midversion.fact.copy": "근거: {tid} 의 대상 {target} 에 {remote}/main 에 없는 dev 작업을 옮긴 커밋 {n} 개 ({shas}) 가 있어요. 긴급 hotfix 라면 --hotfix 를 붙여 다시 실행하세요. 보낸 것은 없어요.",
     "deploy.midversion.fact.merged": "근거: {tid} 의 대상 {target} 은 main 에서 만든 hotfix 인데 배포 전에 dev 에 합쳐졌어요. hotfix 는 main 에서 먼저 배포한 뒤 dev 로 합쳐요. 보낸 것은 없어요.",
     "deploy.hotfix.out": "긴급 hotfix (--hotfix): 대상 {target} 를 보내요. dev 작업을 옮긴 커밋 {n} 개 ({shas}). wiki/log.md 에 기록해요.",
-    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix — {open} 개발 중 긴급 hotfix, 대상 {target}, dev 작업을 옮긴 커밋 {n} 개 ({shas})"
+    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix, {open} 개발 중 긴급 hotfix, 대상 {target}, dev 작업을 옮긴 커밋 {n} 개 ({shas})",
+    "deploy.hotfix.misplaced": "prdt deploy {action}: --hotfix 는 `merge|push <T-NNN>` 에만 붙일 수 있어요. 한 것은 없어요.",
+    "deploy.hotfix.logfail": "prdt deploy {act}: {tid} 는 보냈지만 --hotfix 기록을 wiki 로그에 쓰지 못했어요 ({err}). 직접 추가하세요: {line}"
   },
   "en": {
     "settings.list.header.key": "Key",
@@ -895,6 +897,8 @@
     "deploy.midversion.fact.copy": "Why: the target {target} of {tid} holds {n} commit(s) ({shas}) that copy dev work not on {remote}/main. If this is an emergency hotfix, run again with --hotfix. Nothing was sent.",
     "deploy.midversion.fact.merged": "Why: the target {target} of {tid} is a hotfix built on main, but it was merged into dev before the release. A hotfix is released from main first, then merged back to dev. Nothing was sent.",
     "deploy.hotfix.out": "Emergency hotfix (--hotfix): sending the target {target}; {n} commit(s) copy dev work ({shas}). Recorded in wiki/log.md.",
-    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix — emergency hotfix while {open} is in development, target {target}, {n} commit(s) copying dev work ({shas})"
+    "deploy.hotfix.log": "- {date} prdt deploy: {tid} {version} --hotfix, emergency hotfix while {open} is in development, target {target}, {n} commit(s) copying dev work ({shas})",
+    "deploy.hotfix.misplaced": "prdt deploy {action}: --hotfix only goes with `merge|push <T-NNN>`. Nothing was done.",
+    "deploy.hotfix.logfail": "prdt deploy {act}: {tid} was shipped, but the --hotfix line was not written to the wiki log ({err}). Add it by hand: {line}"
   }
 }
