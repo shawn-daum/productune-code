@@ -10,7 +10,7 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 ## sed-bsd
 - if: `Bash(sed *)` · PreToolUse · deny
 - when: Darwin, `sed --version` fails (BSD sed), `sed` at command position, and one of: `-i` (alone or ending a flag group) not followed by a separate `''` argument · `--in-place` · `\b` not after an escaping `\` · an `a`/`i`/`c` command at the script's command position (script start, after `;` · newline · `{`, or after an address `N` · `$` · `/re/` · `N,M`) not followed by `\` + newline. Never inside `s///` · `y///` · an address regex; non-ASCII text and multi-line `a\` text are fine.
-> BSD sed: `-i` takes a separate suffix argument — `sed -i '' 's/a/b/' f` (`sed -i -E` leaves an `f-E` backup); `\b` matches nothing and exits 0; `a`/`i`/`c` text goes on the next line (`1a\` newline `text`). A silent failure passes an `&&` chain: check each edited file before commit.
+> BSD sed: `-i` takes a separate suffix argument — `sed -i '' 's/a/b/' f` (`sed -i -E` leaves an `f-E` backup); `\b` is a literal `b` (`s/a\b/X/` turns `ab` into `X`, word-end `a` untouched) and exits 0; `a`/`i`/`c` text goes on the next line (`1a\` newline `text`). A silent failure passes an `&&` chain: check each edited file before commit.
 
 ## pgrep-self
 - if: `Bash(pgrep *)` · PreToolUse · deny
@@ -39,7 +39,7 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 
 ## zsh-word-split
 - if: `Bash(*)` · PreToolUse · deny
-- when: shell is zsh; unquoted `$VAR` / `${VAR}` (never `${=VAR}`) as the list of `for <v> in $VAR` (alone, then `;` · newline · `do`), or as the word right after a standalone `run` · `env` word (not `--dry-run`, not any `-…run`); and the same command assigns `VAR` a multi-word value — `VAR=$(…)` · `` VAR=`…` `` · a quoted value holding a space or newline — and never an array (`VAR=(`). `$VAR` assigned one word (`X=build; npm run $X`) or not assigned in the command (`docker run $IMG`) never qualifies.
+- when: shell is zsh; unquoted `$VAR` / `${VAR}` (never `${=VAR}`) as the list of `for <v> in $VAR` (alone, then `;` · newline · `do`), or as the word right after a standalone `run` · `env` word (not `--dry-run`, not any `-…run`); and the same command assigns `VAR` (`VAR=` · `VAR+=`), never an array (`VAR=(`). Deny only where the value is several words whatever the runtime data: a value still ≥2 words once quotes and `$…` expansions drop (`F="a b"` · `E="A=$x B=$y"`) at `for` · `run` · `env`; a `$(…)` / backtick through `tr '\n' ' '` at `run` (its trailing space fails even one file). Note (additionalContext, same text) instead: any other `$(…)` / backtick line list (`F=$(git diff --name-only)` — one item, none, or a filter still matching), a quoted expansion with a space (accumulator `alive="$alive $p"`), a `tr` join at `for` · `env`, a `for` inside `$(…)`. `$VAR` assigned one word (`X=build; npm run $X`) or not assigned in the command (`docker run $IMG`) never qualifies.
 > zsh never splits an unquoted `$VAR` into words: a list in `$F` arrives as one argument (`vitest run $F` → "No test files found", `for f in $F` runs once). Use an array, `${=F}`, xargs, or `bash -c`.
 
 ## glob-nomatch
