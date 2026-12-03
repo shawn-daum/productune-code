@@ -541,7 +541,7 @@ def _render_lane(ln, rows, lab, indent=""):
     if ln["blockers"]:
         cells.append("blocker " + " ".join(f"{lab(b['id'])} ({b['kind']})" for b in ln["blockers"]))
     if ln.get("early"):   # T-1567: the lane's slice tickets that ship first (design I6)
-        cells.append(early_lane_cell(ln, lab))
+        cells.append(early_lane_cell(ln, lab, load_messages()))
     return " | ".join(cells)
 
 
@@ -631,7 +631,7 @@ def _render_schedule(s, stage=None):
         return True
     rows = s["rows"]
     print(f"schedule {lab(s['version'])} — {len(rows)} open ticket(s) in the graph")
-    for el in early_slice_lines(s, lab):   # T-1567: the 「먼저」 slice line above the lanes (design I6)
+    for el in early_slice_lines(s, lab, load_messages()):   # T-1567: the 「먼저」 slice line above the lanes (design I6)
         print(el)
     lanes = s.get("lanes") or []
     if real_lanes(lanes):

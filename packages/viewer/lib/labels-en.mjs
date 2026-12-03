@@ -65,7 +65,7 @@ const HOME = {
   },
   stageDone: (done, total) => `Tickets done ${done}/${total}`,
   scope: 'Scope',
-  early: { head: 'Try first', paths: { install: 'Install on this machine', local: 'Local test from dev', staging: 'Push to staging' }, tried: { install: 'Installed here', local: 'Tested locally', staging: 'On staging' }, pending: 'Not tried yet', measuring: (t) => `Measuring ${t} acceptance`, depsLabel: (done, total) => `Tickets to try ${done}/${total}`, done: 'done', open: 'open' },
+  early: { head: 'Try first', paths: { install: 'Install on this machine', local: 'Local test from dev', staging: 'Push to staging' }, tried: { install: 'Installed on this machine', local: 'Tested locally from dev', staging: 'Pushed to staging' }, pending: 'Not tried yet', measuring: (t) => `Measuring ${t} against its acceptance`, depsLabel: (done, total) => `Tickets to try ${done}/${total}`, done: 'done', open: 'open' },
   laneDefault: '기본', // same name prdt_lanes.LANE_DEFAULT_NAME gives it (a lane name is data, not translated)
   scopeSubLanes: (l, b) => `Lanes ${l} · bundles ${b} this version`,
   laneNo: (n) => `레인${n}`,

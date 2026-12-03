@@ -90,6 +90,7 @@ from prdt_lanes import (
     _ticket_num_key,
     _version_id_canon,
     compute_lanes,
+    lane_pick,
     compute_schedule,
     FIRST_TRY_PATHS,
     early_lane_cell,
@@ -2938,6 +2939,9 @@ def main():
                    help="new: an added product (.prdt/config.json `products`) — the ticket "
                         "lands in that product's tickets/<its version>/; default the first product")
     p.add_argument("--deps", nargs="+", metavar="ID", help="new: `deps` ticket ids")
+    p.add_argument("--lane", metavar="LANE",
+                   help="new: the lane record (id, `lane:` name, or 자투리) whose `deps` the new ticket joins; "
+                        "required for a work ticket in a version with a gate lane (T-1734)")
     p.add_argument("--check", action="store_true",
                    help="fmt: report violations and exit non-zero instead of writing")
     p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")
@@ -3178,9 +3182,8 @@ def main():
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.add_argument("--hotfix", action="store_true",
-                   help="merge/push (T-1720): declare a patch-cycle emergency hotfix — while the line is mid-version "
-                        "a target copying dev work (cherry-pick · squash · rebase) passes only with it; the output "
-                        "and wiki/log.md record it")
+                   help="merge/push: emergency hotfix while a version is at define · build: a target copying "
+                        "dev work (cherry-pick · squash · rebase) passes only with this flag; wiki/log.md records it")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "
