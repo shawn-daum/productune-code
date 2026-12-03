@@ -819,6 +819,11 @@ def install_build_line(version):
     tag = (rec.get("tag") or "") if state != "unrecorded" else ""
     if state == "clean" and not tag:
         state = "untagged"
+    # T-1731: `ahead` = commits from `tag` to the installed commit (install.sh §7). Above 0 the line says
+    # so, so a build after a release tag is never read as that release; 0 or no key → the plain line.
+    ahead = (rec.get("ahead") or "").strip()
+    if state == "clean" and ahead.isdigit() and int(ahead) > 0:
+        state = "ahead"
     v = install_build_version(version) or "?"
     return msg(load_messages(), f"cli.version.{state}", version=v, tag=tag, commit=a.get("commit", ""),
-               n=a.get("n", ""))
+               n=a.get("n", ""), ahead=ahead)

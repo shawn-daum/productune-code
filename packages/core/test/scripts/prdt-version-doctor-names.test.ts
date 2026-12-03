@@ -25,20 +25,36 @@ function home(record: string | null): string {
   if (record !== null) fs.writeFileSync(path.join(h, 'install-origin'), record)
   return h
 }
-function py(body: string, h: string) {
+function py(body: string, h: string, lang = 'en') {
   const r = spawnSync('python3', ['-c', LOADER + body, PRDT_CLI], {
-    encoding: 'utf8', timeout: 60_000, env: { ...process.env, PRDT_HOME: h, PRDT_LANG: 'en', PRDT_REPO: '' },
+    encoding: 'utf8', timeout: 60_000, env: { ...process.env, PRDT_HOME: h, PRDT_LANG: lang, PRDT_REPO: '' },
   })
   expect(r.stderr).toBe('')
   return JSON.parse(r.stdout)
 }
-const build = (h: string, v: string | null) => py(`print(json.dumps(m.install_build_line(${v === null ? 'None' : JSON.stringify(v)})))`, h)
+const build = (h: string, v: string | null, lang = 'en') =>
+  py(`print(json.dumps(m.install_build_line(${v === null ? 'None' : JSON.stringify(v)})))`, h, lang)
 
 describe('install_build_line', () => {
   const C = '0b7ee6f1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
   test('tag and commit on one line', () => {
     expect(build(home(`commit=${C}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), 'v1.17'))
       .toBe('prdt v1.17 · installed build commit 0b7ee6f1')
+  })
+  // T-1731: a build after the release tag says how far after it, so it is never read as that release
+  test('ahead of the tag: the line names the tag and the commit count (ko + en)', () => {
+    const rec = `commit=${C}\ntag=v1.17\nahead=30\ndirty=false\nchanged_files=0\n`
+    expect(build(home(rec), 'v1.17', 'ko')).toBe('prdt v1.17 · 설치본 커밋 0b7ee6f1 (v1.17 뒤 커밋 30개)')
+    expect(build(home(rec), 'v1.17')).toBe('prdt v1.17 · installed build commit 0b7ee6f1 (30 commit(s) after v1.17)')
+  })
+  test('ahead=0 is the tagged release itself: the plain line', () => {
+    const rec = `commit=${C}\ntag=v1.17\nahead=0\ndirty=false\nchanged_files=0\n`
+    expect(build(home(rec), 'v1.17', 'ko')).toBe('prdt v1.17 · 설치본 커밋 0b7ee6f1')
+    expect(build(home(rec), 'v1.17')).toBe('prdt v1.17 · installed build commit 0b7ee6f1')
+  })
+  test('a record without the ahead key (installed before T-1731) keeps the plain line', () => {
+    expect(build(home(`commit=${C}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), 'v1.17', 'ko'))
+      .toBe('prdt v1.17 · 설치본 커밋 0b7ee6f1')
   })
   test('no tag', () => {
     expect(build(home(`commit=${C}\ntag=\ndirty=false\nchanged_files=0\n`), 'v1.17')).toBe('prdt v1.17 · installed build commit 0b7ee6f1')

@@ -3033,9 +3033,8 @@ def main():
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
     p.add_argument("--hotfix", action="store_true",
-                   help="merge/push (T-1720): declare a patch-cycle emergency hotfix — while the line is mid-version "
-                        "a target copying dev work (cherry-pick · squash · rebase) passes only with it; the output "
-                        "and wiki/log.md record it")
+                   help="merge/push: emergency hotfix while a version is at define · build: a target copying "
+                        "dev work (cherry-pick · squash · rebase) passes only with this flag; wiki/log.md records it")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "

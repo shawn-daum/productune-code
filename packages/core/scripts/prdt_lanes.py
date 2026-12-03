@@ -1908,8 +1908,35 @@ def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: Fals
 # shape `prdt deploy` now refuses). Its record is a `type: ops` ticket in the OPEN version's own folder
 # carrying `try: install|local|staging` (the path: 이 기기 설치 · dev 로컬 테스트 · staging에 올리기);
 # its `deps` are the tickets to try. Open → 「써 보기 전」; done → tried on its `closed` day, measuring starts.
-FIRST_TRY_PATHS = {"install": "이 기기 설치", "local": "dev 로컬 테스트", "staging": "staging에 올리기"}
-FIRST_TRY_DONE = {"install": "이 기기에 설치됨", "local": "dev 로컬 테스트함", "staging": "staging에 올림"}
+# T-1731: the words of these lines live in prdt-messages.json (`schedule.early.*`, ko + en); this file
+# keeps only the `try:` values.
+FIRST_TRY_PATHS = ("install", "local", "staging")
+
+
+def _early_table(table):
+    """The catalog table the 「먼저 써 보기」 lines read: the caller's (`load_messages()`, CLI language),
+    else the Korean table of the sibling prdt-messages.json (a direct module call)."""
+    if table is not None:
+        return table
+    try:
+        data = json.loads((Path(__file__).resolve().parent / "prdt-messages.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    t = data.get("ko") if isinstance(data, dict) else None
+    return t if isinstance(t, dict) else {}
+
+
+def _early_msg(table, key, **kw):
+    text = table.get(key, key)
+    try:
+        return text.format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return text
+
+
+def _early_head(table, how, lab):
+    path = (_early_msg(table, f"schedule.early.path.{how}") if how in FIRST_TRY_PATHS else lab(str(how)))
+    return _early_msg(table, "schedule.early.head", path=path)
 
 
 def _same_version(a, b):
@@ -1965,29 +1992,37 @@ def _try_day(day):
     return day[5:] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day or "") else (day or "")
 
 
-def early_slice_lines(s, lab=str):
+def early_slice_lines(s, lab=str, table=None):
     """The `prdt schedule` lines above the lanes, one per 「먼저 써 보기」 record of the schedule dict `s`
     (screen set T-1719 screen 2): open `먼저 써 보기 <path> · <ops> · 써 볼 티켓 n/m (T-a 완료 · T-b 열림) · 써 보기 전`,
-    done `먼저 써 보기 <path> · <tried> <MM-DD> · <ops> 완료 기준 측정 시작`. `lab` = the caller's safe label."""
+    done `먼저 써 보기 <path> · <tried> <MM-DD> · <ops> 완료 기준 측정 시작`. `lab` = the caller's safe label;
+    `table` = the catalog table (`schedule.early.*`, T-1731), default Korean."""
+    t = _early_table(table)
     out = []
     for e in s.get("early") or []:
-        head = f"먼저 써 보기 {FIRST_TRY_PATHS.get(e.get('path'), lab(str(e.get('path'))))}"
+        how = e.get("path")
+        head = _early_head(t, how, lab)
         if e.get("tried") is not None:
             day = _try_day(e["tried"])
-            done = FIRST_TRY_DONE.get(e.get("path"), "")
-            out.append(f"{head} · {done}{' ' + lab(day) if day else ''} · {lab(e['ticket'])} 완료 기준 측정 시작")
+            done = _early_msg(t, f"schedule.early.tried.{how}") if how in FIRST_TRY_PATHS else ""
+            out.append(_early_msg(t, "schedule.early.after", head=head, tried=done,
+                                  day=(" " + lab(day)) if day else "", ops=lab(e["ticket"])))
             continue
-        deps = " · ".join(f"{lab(d['id'])} {'완료' if d['status'] == 'done' else '열림'}" for d in e["deps"])
-        out.append(f"{head} · {lab(e['ticket'])} · 써 볼 티켓 {e['done']}/{e['total']} ({deps}) · 써 보기 전")
+        deps = " · ".join(_early_msg(t, "schedule.early.dep.done" if d["status"] == "done" else "schedule.early.dep.open",
+                                     id=lab(d["id"])) for d in e["deps"])
+        out.append(_early_msg(t, "schedule.early.before", head=head, ops=lab(e["ticket"]),
+                              done=e["done"], total=e["total"], deps=deps))
     return out
 
 
-def early_lane_cell(ln, lab=str):
+def early_lane_cell(ln, lab=str, table=None):
     """The lane-line cell naming the lane's tickets to try: `먼저 써 보기 <path>: T-a · T-b` per path; '' when none."""
+    t = _early_table(table)
     by_p = {}
-    for t, how in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
-        by_p.setdefault(how, []).append(t)
-    return " · ".join(f"먼저 써 보기 {FIRST_TRY_PATHS.get(h, lab(str(h)))}: " + " · ".join(lab(t) for t in ids)
+    for tid, how in sorted((ln.get("early") or {}).items(), key=lambda kv: _ticket_num_key(kv[0])):
+        by_p.setdefault(how, []).append(tid)
+    return " · ".join(_early_msg(t, "schedule.early.cell", head=_early_head(t, h, lab),
+                                 ids=" · ".join(lab(x) for x in ids))
                       for h, ids in by_p.items())
 
 

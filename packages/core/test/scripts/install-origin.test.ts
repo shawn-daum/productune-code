@@ -63,7 +63,23 @@ describe.skipIf(!hasJq())('T-608 install.sh records its origin commit', () => {
     const sb = sandbox()
     const r = install(sb)
     expect(r.status, r.stderr).toBe(0)
-    expect(origin(sb)).toMatchObject({ commit: head(sb), dirty: 'false', changed_files: '0' })
+    expect(origin(sb)).toMatchObject({ commit: head(sb), dirty: 'false', changed_files: '0', tag: '' })
+    expect(origin(sb).ahead).toBeUndefined()   // T-1731: no tag → no ahead key
+  })
+
+  // T-1731: the distance from the nearest tag is recorded beside it; no tag → no `ahead` key
+  test('tagged history: records ahead = commits after the nearest tag (0 on the tag itself)', () => {
+    const onTag = sandbox()
+    execFileSync('git', ['-C', onTag.payload, ...GIT, 'tag', 'v9.0'])
+    const r0 = install(onTag)
+    expect(r0.status, r0.stderr).toBe(0)
+    expect(origin(onTag)).toMatchObject({ tag: 'v9.0', ahead: '0' })
+    const after = sandbox()   // a fresh payload: an install leaves untracked files in the one it ran from
+    execFileSync('git', ['-C', after.payload, ...GIT, 'tag', 'v9.0'])
+    for (const i of [1, 2]) execFileSync('git', ['-C', after.payload, ...GIT, 'commit', '-q', '--allow-empty', '-m', `c${i}`])
+    const r = install(after)
+    expect(r.status, r.stderr).toBe(0)
+    expect(origin(after)).toMatchObject({ commit: head(after), tag: 'v9.0', ahead: '2', dirty: 'false' })
   })
 
   test('uncommitted tree: refused before anything is written (the accident case)', () => {

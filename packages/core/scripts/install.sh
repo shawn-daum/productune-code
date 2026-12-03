@@ -15,7 +15,7 @@
 # Usage: install.sh [--statusline|--no-statusline] [--allow-uncommitted]
 #
 # T-608: the installed copy says which commit it came from. §7 records
-# $PRDT_HOME/install-origin (commit · tag · dirty · changed files) and `prdt doctor`
+# $PRDT_HOME/install-origin (commit · tag · ahead · dirty · changed files) and `prdt doctor`
 # reads it. An install from a tree with uncommitted changes is REFUSED before anything is
 # written — it would put unverified code on every project of this machine — unless
 # `--allow-uncommitted` (or PRDT_INSTALL_ALLOW_UNCOMMITTED=1) says it is meant; the
@@ -321,9 +321,11 @@ say "0) Writes outside PRDT_HOME=$PRDT_HOME: $CLAUDE_DIR/settings.json (hook ros
 # T-608: which commit is this tree? Judged BEFORE the first write. `git status` is scoped to
 # packages/core (what this script copies); a tree outside git (a synthetic root, an exported
 # payload) records origin=none — nothing to compare, and doctor says so.
-ORIGIN_COMMIT="" ORIGIN_TAG="" ORIGIN_DIRTY=false ORIGIN_CHANGED=0
+ORIGIN_COMMIT="" ORIGIN_TAG="" ORIGIN_AHEAD="" ORIGIN_DIRTY=false ORIGIN_CHANGED=0
 if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && ORIGIN_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
   ORIGIN_TAG="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || true)"
+  # T-1731: how far HEAD is past that tag, so `prdt --version` never reads a later build as the tagged release
+  [ -z "$ORIGIN_TAG" ] || ORIGIN_AHEAD="$(git -C "$ROOT" rev-list --count "$ORIGIN_TAG..HEAD" 2>/dev/null || true)"
   ORIGIN_CHANGED="$(git -C "$ROOT" status --porcelain --untracked-files=normal -- . 2>/dev/null | wc -l | tr -d ' ')"
   [ "$ORIGIN_CHANGED" = 0 ] || ORIGIN_DIRTY=true
 else
@@ -897,6 +899,7 @@ ORIGIN_TMP="$(mktemp "$ORIGIN_FILE.XXXXXX")"
   if [ -n "$ORIGIN_COMMIT" ]; then
     printf 'commit=%s\n' "$ORIGIN_COMMIT"
     printf 'tag=%s\n' "$ORIGIN_TAG"
+    [ -z "$ORIGIN_AHEAD" ] || printf 'ahead=%s\n' "$ORIGIN_AHEAD"
     printf 'dirty=%s\n' "$ORIGIN_DIRTY"
     printf 'changed_files=%s\n' "$ORIGIN_CHANGED"
   else
