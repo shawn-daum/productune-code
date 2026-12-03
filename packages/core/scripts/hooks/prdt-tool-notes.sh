@@ -663,7 +663,54 @@ def resolve_word(w, body):
     return None if "$" in w or "`" in w else w
 
 
+def literal_ppids_ok(v):
+    """A literal `-P` value: a ','-list of PIDs, none of them 0 · 1 (`01` is 1)."""
+    try:
+        return all(int(x) not in (0, 1) for x in v.split(","))
+    except ValueError:
+        return False
+
+
+PIDS_CAT = r"\s*cat\s+[\"']?[^\s;&|()`]*/pids[\"']?\s*"
+
+
+def ppid_from_pids(body):
+    """Every non-literal `pkill -P` value in `body` comes from the dispatch's own pids file: `$(cat …/pids)` ·
+    backticks, or `$v` of a `for v in $(cat …/pids)` loop; or is `$$`, the command's own shell. Read on the raw
+    text: shlex splits `$(`."""
+    flat = body.replace("\n", ";")
+    loop_vars = {m.group(1) for m in re.finditer(
+        r"\bfor\s+(\w+)\s+in\s+(?:\$\(" + PIDS_CAT + r"\)|`" + PIDS_CAT + r"`)\s*[;\n]", flat)}
+    seen = False
+    for m in re.finditer(r"(?<![\w.-])pkill\b[^;&|]*?-P\s*", flat):
+        rest = flat[m.end():]
+        if rest[:1] == '"':
+            rest = rest[1:]
+        if rest[:1] not in ("$", "`"):
+            continue   # literal: judged on the tokens
+        seen = True
+        if rest.startswith("$(") and not rest.startswith("$(("):
+            e = _close_paren(rest, 2)
+            if not re.fullmatch(PIDS_CAT, rest[2:e - 1]):
+                return False
+        elif rest.startswith("`"):
+            e = rest.find("`", 1)
+            if e < 0 or not re.fullmatch(PIDS_CAT, rest[1:e]):
+                return False
+        elif rest.startswith("$$"):
+            continue   # the command's own shell: its children are what this same call started (C-015 l5)
+        else:
+            v = re.match(r"\$\{?([A-Za-z_]\w*)\}?", rest)
+            if not v or v.group(1) not in loop_vars:
+                return False
+    return seen
+
+
 def kill_scope(cmd, ev):
+    # Basis: the incident shapes are direct commands (2026-09-23 `pkill -f "$S/mut"`, 2026-12-02 `pkill -P 0`), so
+    # only the command's own words are read. Known misses, left by PO decision (T-1460 log, QA qa1): `bash -c` ·
+    # `sh -c` · `eval` strings, a script file, `P=$(pgrep …); kill $P`, a `while read` loop into kill, `fuser -k`,
+    # python `os.kill`, `timeout … pkill`, a direct `prdt_cli.py resource kill` naming another dispatch.
     if ev.get("agent_type") not in KILL_WORKERS:
         return False
     body = strip_heredocs(cmd)
@@ -681,9 +728,15 @@ def kill_scope(cmd, ev):
                     ppid = a[j + 1]
                 elif t.startswith("-P") and len(t) > 2:
                     ppid = t[2:]
-            if ppid is not None and ppid not in ("0", "1"):
+            if ppid is None:
+                return True
+            if "$" in ppid or "`" in ppid:
+                if not ppid_from_pids(body):
+                    return True
                 continue
-            return True
+            if not literal_ppids_ok(ppid):
+                return True
+            continue
         if name == "kill":
             j = 0
             if a and a[0] in ("-s", "-n"):
@@ -729,15 +782,31 @@ def kill_scope(cmd, ev):
     return False
 
 
+def blank_arith(s):
+    """s with every `$((…))` span blanked: an `&` there is bitwise and, never a background start."""
+    out, i = [], 0
+    while True:
+        k = s.find("$((", i)
+        if k < 0:
+            out.append(s[i:])
+            return "".join(out)
+        e = _close_paren(s, k + 2)
+        out.append(s[i:k])
+        out.append(" " * (e - k))
+        i = e
+
+
 def bg_start(cmd):
     """bg-pid (T-1460): a lone `&` token ends a command (never `&&` · `|&` · `>&` · `&>`, quotes or a heredoc
     body) and the command holds no `$!`."""
     body = strip_heredocs(cmd)
     if "$!" in body:
         return False
+    body = blank_arith(body)
     toks = tokens(body)
     for i, t in enumerate(toks):
-        if t != "&":
+        # shlex groups adjacent operator chars: `&` before a newline · `)` · `;` comes as one token
+        if not (t[:1] == "&" and all(ch in "\n);" for ch in t[1:])):
             continue
         prev = toks[i - 1] if i else ""
         nxt = toks[i + 1] if i + 1 < len(toks) else ""

@@ -57,6 +57,17 @@ describe('resource_kill_targets', () => {
     expect(call(`resource_kill_targets(["${SP}/d-x1/"], ${procs}, 11)`)).toEqual([20]))
 })
 
+// /tmp is a link to /private/tmp on macOS: a process started through either spelling is the dispatch's own (QA qa1).
+describe('resource_kill_patterns', () => {
+  test.each([
+    ['/private/tmp/c/d-x1/', ['/private/tmp/c/d-x1/', '/tmp/c/d-x1/']],
+    ['/tmp/c/d-x1/', ['/private/tmp/c/d-x1/', '/tmp/c/d-x1/']],
+    ['/private/tmp/', ['/private/tmp/', '/tmp/']],
+    ['/private/tmpx/d-x1/', ['/private/tmpx/d-x1/']],
+    ['/var/x/d-x1/', ['/var/x/d-x1/']],
+  ])('%s → %j', (pat, want) => expect(call(`[p for p in resource_kill_patterns(${JSON.stringify(pat)}) if not p.startswith('/private/var/')]`)).toEqual(want))
+})
+
 describe('prdt resource kill (argv wiring)', () => {
   test('kills the process under the dispatch dir, leaves the sibling dispatch and its own shell', async () => {
     const sp = fs.realpathSync(tmpDir('rk-sp-'))
@@ -84,6 +95,39 @@ describe('prdt resource kill (argv wiring)', () => {
       expect(b.exitCode).toBe(null)
     } finally {
       a.kill(); b.kill()
+    }
+  })
+
+  // Real processes under /private/tmp (os.tmpdir() may not be /tmp): started through one spelling, killed through the other.
+  test.runIf(process.platform === 'darwin')('/tmp ↔ /private/tmp: the own process dies either way, the sibling and the shell survive', async () => {
+    const root = fs.mkdtempSync('/private/tmp/prdt-rk-')
+    try {
+      for (const [startVia, killVia] of [['/tmp', '/private/tmp'], ['/private/tmp', '/tmp']]) {
+        const name = path.basename(root)
+        const mine = path.join(root, `d-rk2${startVia.length}`), other = path.join(root, `d-rk2${startVia.length}0`)
+        fs.mkdirSync(mine); fs.mkdirSync(other)
+        const at = (base: string, d: string) => path.join(base, name, path.basename(d), 'marker')
+        const a = spawn('python3', ['-c', 'import time; time.sleep(60)', at(startVia, mine)], { stdio: 'ignore' })
+        const b = spawn('python3', ['-c', 'import time; time.sleep(60)', at(startVia, other)], { stdio: 'ignore' })
+        const exitA = new Promise<number | null>((res) => a.on('exit', (_c, s) => res(s as any)))
+        await new Promise((r) => setTimeout(r, 300))
+        try {
+          const dir = path.join(killVia, name, path.basename(mine))
+          const r = spawnSync('bash', ['-c', `python3 "${PRDT_CLI}" resource kill "${dir}" --dispatch ${path.basename(mine)}; echo after`], {
+            encoding: 'utf8', env: { ...process.env, PRDT_HOME: tmpDir('rk-home-') }, timeout: subprocessTimeout('cli'),
+          })
+          expect(r.status).toBe(0)
+          expect(r.stdout).toContain(String(a.pid))
+          expect(r.stdout).not.toContain(String(b.pid))
+          expect(r.stdout.trim().endsWith('after')).toBe(true)
+          expect(await exitA).toBe('SIGTERM')
+          expect(b.exitCode).toBe(null)
+        } finally {
+          a.kill(); b.kill()
+        }
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
     }
   })
 })

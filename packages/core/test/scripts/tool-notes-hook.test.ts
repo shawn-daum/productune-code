@@ -417,8 +417,10 @@ describe('kill-scope (T-1460)', () => {
   const denied = (command: string, agent_type?: string, agent_id?: string) => {
     const { status, out } = worker(command, agent_type, agent_id)
     expect(status).toBe(0)
-    return out?.hookSpecificOutput?.permissionDecision === 'deny'
-      && out.hookSpecificOutput.permissionDecisionReason === '[prdt tool-note] ' + noteText('kill-scope')
+    // contains, not equals: a pgrep row may also draw pgrep-self while another session's live shell holds `pgrep`
+    const why: string = out?.hookSpecificOutput?.permissionDecisionReason ?? ''
+    return out?.hookSpecificOutput?.permissionDecision === 'deny' && why.startsWith('[prdt tool-note] ')
+      && why.includes(noteText('kill-scope'))
   }
 
   test.each([
@@ -446,6 +448,20 @@ describe('kill-scope (T-1460)', () => {
     [`prdt resource kill ${SP}/${ID}x --dispatch ${ID}`],
     [`prdt resource kill $S --dispatch ${ID}`],
     [`prdt resource kill ${SP}/${ID} --dispatch $D`],
+    // -P: a literal list holding 0 · 1, a number that parses to one, a value that is no number (QA qa1)
+    ['pkill -P 1,2'],
+    ['pkill -P 4242,0 -f x'],
+    ['pkill -P 01'],
+    ['pkill -P01'],
+    ['pkill -P abc'],
+    ['kill $(pgrep -P 1,2)'],
+    // -P: a value that does not come from the dispatch's own pids file
+    ['pkill -P $PPID'],
+    ['pkill -P "$(echo 1)"'],
+    ['pkill -P $(cat /etc/x)'],
+    ['pkill -P $(cat $D/pids | head -1)'],
+    ['for p in $(cat $D/pids); do pkill -P $q; done'],
+    ['for p in $(cat $D/pids); do :; done; pkill -P $PPID'],
   ])('deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
 
   test.each([
@@ -460,7 +476,13 @@ describe('kill-scope (T-1460)', () => {
     [`S=${SP}/${ID}; prdt resource kill $S --dispatch ${ID}`],
     [`prdt resource kill ${SP}/${ID}/ --dispatch ${ID}`],
     [`prdt resource kill "${SP}/${ID}/sub" --dispatch=${ID}`],
-    ['pkill -P $$ -f run-tests 2>/dev/null; true'],
+    ['pkill -P $$ -f run-tests 2>/dev/null; true'], // C-015 l5: the command's own shell
+    ['pkill -P 4242'],
+    ['pkill -P 4242,4243 -f run-tests'],
+    ['pkill -P $(cat $D/pids) 2>/dev/null; kill $(cat $D/pids)'],
+    ['pkill -P "$(cat "$D/pids")"'],
+    ['pkill -P `cat $D/pids`'],
+    [`S=${SP}/${ID}; for p in \`cat $S/pids\`; do pkill -P "$p"; done`],
     ['for p in $(cat $D/pids); do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done'],
     ['pkill -0 -f nothing 2>/dev/null'],
     ['head -1 pids | xargs kill -INT'],
@@ -503,6 +525,12 @@ describe('bg-pid (T-1460)', () => {
     ['nohup x > log 2>&1 &'],
     ['python3 -m http.server 8765 &'],
     ['cd d && node server.js & sleep 2; curl -s localhost:3000'],
+    // `&` glued to a newline · `)` · `;` (QA qa1)
+    ['sleep 30 &\nwait'],
+    ['cd /x && sleep 30 &\necho hi'],
+    ['(sleep 30 &)'],
+    ['sleep 30 &; echo hi'],
+    ['cmd & cmd & wait'],
   ])('note: %s', (cmd) => expect(bg(cmd).out?.hookSpecificOutput).toEqual({
     hookEventName: 'PreToolUse', additionalContext: '[prdt tool-note] ' + noteText('bg-pid'),
   }))
@@ -514,6 +542,9 @@ describe('bg-pid (T-1460)', () => {
     ['x & echo $! >> $S/pids'],
     ['echo "a & b"'],
     ["cat > f <<'EOF'\nx &\nEOF"],
+    ['echo $((1 & 3))'],
+    ['x=$(( (a & 3) + 1 )); echo $x'],
+    ['cmd >&\necho hi'],
   ])('silent: %s', (cmd) => expect(bg(cmd).raw).toBe(''))
   test('run_in_background only (no &): silent', () =>
     expect(run(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-qa',

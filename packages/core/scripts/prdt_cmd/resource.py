@@ -594,6 +594,19 @@ def resource_kill_targets(pats, procs, me):
                   if pid > 1 and pid not in mine and any(x in cl for x in pats))
 
 
+def resource_kill_patterns(pat):
+    """`pat`, its realpath, and each one's /tmp ↔ /private/tmp spelling (macOS links /tmp to /private/tmp: a
+    process started through either spelling holds that one on its command line)."""
+    out = set()
+    for p in (pat, os.path.realpath(pat.rstrip("/")) + "/"):
+        out.add(p)
+        if p.startswith("/private/tmp/"):
+            out.add(p[len("/private"):])
+        elif p.startswith("/tmp/"):
+            out.add("/private" + p)
+    return sorted(out)
+
+
 def resource_kill(rest, dispatch):
     """`prdt resource kill <dir> --dispatch <id>`: SIGTERM every process whose command line holds `<dir>/`."""
     import signal
@@ -604,7 +617,7 @@ def resource_kill(rest, dispatch):
     pat = resource_kill_pattern(rest[0], (dispatch or "").strip())
     if pat is None:
         sys.exit(msg(m, "resource.kill.refused"))
-    pats = sorted({pat, os.path.realpath(pat.rstrip("/")) + "/"})
+    pats = resource_kill_patterns(pat)
     killed = []
     for pid in resource_kill_targets(pats, _resource_ps(), os.getpid()):
         try:
