@@ -1193,8 +1193,8 @@ sys.stdout.write(text)
           fi
           jq -nc --arg id "$M5_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
             permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
-              + " changes hook-injected text or moves a rule into a hook (`change_meta.files` names `discipline/` · `overrides/` · `override-defaults/` · `agents/*.md`, `feature: discipline`, or a hook script plus the rule source it takes in), but neither the ticket `## acceptance` nor `[ctx].acceptance` names a case-ledger id."
-              + "\nNext: add an acceptance line naming each case the change must flip — its `C-NNN` row in `docs/<product>/cases/ledger.md`; none fits → a new row at the next free `C-NNN` with `C-NNN/request.txt` (request sentence) · `C-NNN/grading.md` (grading rule), fixed before any run — then re-dispatch.")}}' 2>/dev/null && exit 0
+              + " changes hook-injected text or moves a rule into a hook, but neither the ticket `## acceptance` nor `[ctx].acceptance` names a case id."
+              + "\nNext: add an acceptance line naming each case it must flip — its `C-NNN` row in `docs/<product>/cases/ledger.md`, else a new row at the next free `C-NNN` with `C-NNN/request.txt` · `C-NNN/grading.md` fixed before any run — then re-dispatch.")}}' 2>/dev/null && exit 0
         fi
       fi
     fi
