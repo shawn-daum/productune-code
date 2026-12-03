@@ -88,8 +88,8 @@ describe.skipIf(!PYTHON3)('`prdt schedule` prints the 「먼저 써 보기」 li
     expect(ko).not.toContain('먼저 배포')
     const en = schedText('en')
     expect(en.split('\n')).toContain(
-      'Try first (Install on this machine) · T-010 · Tickets to try 1/3 (T-002 done · T-003 open · T-004 open) · Not tried yet')
-    expect(en).toContain('Try first (Install on this machine): T-002 · T-003 · T-004')
+      'Try first Install on this machine · T-010 · Tickets to try 1/3 (T-002 done · T-003 open · T-004 open) · Not tried yet')
+    expect(en).toContain('Try first Install on this machine: T-002 · T-003 · T-004')
     expect(en).not.toMatch(/써 보기|설치|완료|열림/)
   })
 
@@ -97,7 +97,7 @@ describe.skipIf(!PYTHON3)('`prdt schedule` prints the 「먼저 써 보기」 li
     plan(['try: install', 'closed: 2026-12-09'], 'done')
     expect(schedText('ko').split('\n')).toContain('먼저 써 보기 이 기기 설치 · 이 기기에 설치됨 12-09 · T-010 완료 기준 측정 시작')
     expect(schedText('en').split('\n')).toContain(
-      'Try first (Install on this machine) · Installed on this machine 12-09 · Measuring T-010 against its acceptance')
+      'Try first Install on this machine · Installed on this machine 12-09 · Measuring T-010 against its acceptance')
   })
 
   test('the old public-patch record (ops in an earlier version folder) prints no 먼저 line', () => {
