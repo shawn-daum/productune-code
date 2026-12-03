@@ -168,9 +168,9 @@ def prd_ticket_link_warnings(root):
     def proj_view(f):
         p = _product_from_docs_path(root, f, prods)
         if p not in views:
-            views[p] = {pg["name"]: pg for pg in scan_wiki(root, p)}
+            views[p] = wiki_name_map(scan_wiki(root, p))   # T-1703: `[[<page>]]` of a chunk directory resolves
         return views[p]
-    mach_pages = {p["name"]: p for p in scan_machine_wiki()}
+    mach_pages = wiki_name_map(scan_machine_wiki())
     warns = []
     for f in _prd_and_ticket_files(root):
         try:

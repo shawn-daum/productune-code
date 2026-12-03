@@ -1068,9 +1068,37 @@ def scan_wiki(root, product=None):
         mine = list(wiki_store_pages(wdir, relative_to=root,
                                      prefix="" if prod == cur else f"{prod}:",
                                      no_links_below=Path(root)))
-        names = {pg["name"] for pg in mine}
-        pages = [pg for pg in pages if pg["name"] not in names] + mine
+        # same name → product › _shared, page by page (T-1703): a product's
+        # `<page>.md` or `<page>/` hides every row of the `_shared` page of
+        # that name, its chunks included — never chunk by chunk
+        keys = {wiki_page_key(pg["name"]) for pg in mine}
+        pages = [pg for pg in pages if wiki_page_key(pg["name"]) not in keys] + mine
     return pages
+
+
+def wiki_page_key(name):
+    """The page a row belongs to: `<page>` of a chunk row `<page>/<chunk>`
+    (store prefix kept), a one-case page's own name (T-1703)."""
+    return name.split("/", 1)[0]
+
+
+def wiki_name_map(pages):
+    """name → row for link resolution (T-1703): every row under its own name,
+    plus, for a chunk directory, one page entry under `<page>` — `[[<page>]]`
+    names the whole directory. The entry carries `chunks` (its rows) and is
+    superseded only when every chunk is. A file and a directory of one name
+    (a lint error) leave the file's row under that name."""
+    by = {p["name"]: p for p in pages}
+    groups = {}
+    for p in pages:
+        if "/" in p["name"]:
+            groups.setdefault(wiki_page_key(p["name"]), []).append(p)
+    for k, chunks in groups.items():
+        by.setdefault(k, {"name": k, "chunks": chunks, "links": [],
+                          "path": str(Path(chunks[0]["path"]).parent),
+                          "status": ("superseded" if all(c["status"] == "superseded" for c in chunks)
+                                     else "live")})
+    return by
 
 
 def machine_wiki_root():
@@ -1085,12 +1113,25 @@ def scan_machine_wiki():
 
 
 def render_wiki_index(pages, header):
-    """Derived index — 1 line per page (§11), identical rule for both stores."""
+    """Derived index — 1 line per page (§11), identical rule for both stores.
+    T-1703: a chunk directory is one page line (`[[<page>]] <type> · N chunks`)
+    with one indented line per chunk under it — chunk name, version, mark,
+    title; the page name and type are not repeated per chunk."""
     lines = [header, ""]
+    groups = {}
     for pg in pages:
-        mark = " ⚠superseded" if pg["status"] == "superseded" else ""
-        ver = f" · {pg['version']}" if pg["version"] else ""
-        lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
+        groups.setdefault(wiki_page_key(pg["name"]), []).append(pg)
+    for key, rows in groups.items():
+        for pg in rows:
+            mark = " ⚠superseded" if pg["status"] == "superseded" else ""
+            ver = f" · {pg['version']}" if pg["version"] else ""
+            if "/" not in pg["name"]:
+                lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
+                continue
+            if pg is next(r for r in rows if "/" in r["name"]):
+                n = sum(1 for r in rows if "/" in r["name"])
+                lines.append(f"- [[{key}]] {pg['type']} · {n} chunks")
+            lines.append(f"  - {pg['name'].split('/', 1)[1]}{ver}{mark} — {pg['title']}")
     return "\n".join(lines) + "\n"
 
 
@@ -1707,14 +1748,14 @@ def _wiki_lint_view(root):
     prods = project_products(root)
     pages = scan_wiki(root, prods[0] if prods else None)
     if len(prods) < 2:
-        by_name = {p["name"]: p for p in pages}
+        by_name = wiki_name_map(pages)
         return pages, lambda pg, l: (l in by_name, by_name.get(l))
     by_path = {p["path"]: p for p in pages}
     views = {}
 
     def view(p):
         if p not in views:
-            views[p] = {x["name"]: x for x in scan_wiki(root, p)}
+            views[p] = wiki_name_map(scan_wiki(root, p))
         return views[p]
 
     def resolve(pg, l):
@@ -1723,8 +1764,42 @@ def _wiki_lint_view(root):
             hit = view(pfx).get(rest)
         else:
             hit = view(_product_from_docs_path(root, pg["path"], prods) or prods[0]).get(l)
+        if hit is not None and "chunks" in hit:   # T-1703: `[[<page>]]` = a chunk directory
+            return True, dict(hit, chunks=[by_path[c["path"]] for c in hit["chunks"] if c["path"] in by_path])
         return (hit is not None, by_path.get(hit["path"]) if hit else None)
     return pages, resolve
+
+
+WIKI_CHUNK_WARN_BYTES = 4096   # T-1703: a chunk is one case — past 4 KB lint warns, never blocks
+
+
+def wiki_store_shape_warnings(wdir, label, pages):
+    """T-1703 chunk-directory shape of ONE store: a file `<page>.md` beside a
+    directory `<page>/` is an error (one page, two shapes); a directory inside
+    a chunk directory is reported (one level only, never read); a chunk over
+    4 KB warns. `pages` = that store's rows; `label` = the path prefix each
+    line names the store by (`docs/_shared/wiki/` · `machine:`). Links are
+    not followed (T-1079) — a linked directory is skipped."""
+    out = []
+    try:
+        entries = sorted(wdir.iterdir()) if wdir.is_dir() else []
+    except OSError:
+        entries = []
+    for d in entries:
+        if d.name.startswith(".") or d.name.endswith(".md") or d.is_symlink() or not d.is_dir():
+            continue
+        if (wdir / f"{d.name}.md").exists():
+            out.append(f"wiki: error: {label}{d.name}.md and {label}{d.name}/ both exist — "
+                       f"one page, two shapes; keep the file or the chunk directory")
+        try:
+            subs = sorted(x for x in d.iterdir() if not x.name.startswith(".") and x.is_dir())
+        except OSError:
+            subs = []
+        out += [f"wiki: {label}{d.name}/{x.name}/ is a directory inside a chunk directory — "
+                f"not read (one level only)" for x in subs]
+    out += [f"wiki: chunk {pg['name']} is {pg['bytes'] / 1024:.1f} KB (> 4 KB) — one case per chunk"
+            for pg in pages if "/" in pg["name"] and (pg.get("bytes") or 0) > WIKI_CHUNK_WARN_BYTES]
+    return out
 
 
 def wiki_lint(root):
@@ -1737,7 +1812,7 @@ def wiki_lint(root):
     # linkage §2 C2, T-674 slice 2c) — a project-wiki page citing one is legal
     # (curate-wiki.md's own prescribed form), so it is checked, not just
     # skipped: dead against the RIGHT store instead of the wrong one.
-    mach_by_name = {p["name"]: p for p in scan_machine_wiki()}
+    mach_by_name = wiki_name_map(scan_machine_wiki())
     inbound = set()
     for pg in pages:
         for l in pg["links"]:
@@ -1747,17 +1822,31 @@ def wiki_lint(root):
                                  f"exist (machine wiki)")
                 continue
             found, tgt = resolve(pg, l)
-            if tgt is not None:
-                inbound.add(tgt["path"])
+            if tgt is not None:   # `[[<page>]]` of a chunk directory reaches every chunk
+                inbound.update(c["path"] for c in tgt.get("chunks") or [tgt])
             if not found:
                 warns.append(f"wiki: [[{l}]] referenced from {pg['name']} does not exist")
+    # orphan = a page no link reaches and that links nowhere. A chunk directory
+    # is one page (T-1703): reached when any chunk is, linking when any chunk does.
+    groups = {}
     for pg in pages:
-        if pg["status"] == "live" and pg["path"] not in inbound and not pg["links"]:
-            warns.append(f"wiki: orphan page {pg['name']} (no links in or out)")
+        groups.setdefault(wiki_page_key(pg["name"]), []).append(pg)
+    for key, rows in groups.items():
+        if (any(r["status"] == "live" for r in rows) and not any(r["path"] in inbound for r in rows)
+                and not any(r["links"] for r in rows)):
+            warns.append(f"wiki: orphan page {key} (no links in or out)")
+    for pg in pages:
         for l in pg["links"]:
             tgt = mach_by_name.get(l) if l.startswith(MACHINE) else resolve(pg, l)[1]
             if tgt and tgt["status"] == "superseded" and pg["status"] == "live":
                 warns.append(f"wiki: live page {pg['name']} references superseded [[{l}]]")
+    stores = [(shared_docs_dir(root) / "wiki", docs_rel(root, shared_docs_dir(root) / "wiki") + "/")]
+    stores += [(Path(root) / "docs" / p / "wiki", f"docs/{p}/wiki/") for p in project_products(root)]
+    for wdir, label in dict.fromkeys(stores):
+        if wdir.is_dir():
+            warns += wiki_store_shape_warnings(
+                wdir, label, wiki_store_pages(wdir, relative_to=root, no_links_below=Path(root)))
+    warns += wiki_store_shape_warnings(machine_wiki_root(), MACHINE, scan_machine_wiki())
     inbox = docs_path(root, "wiki") / "inbox.md"
     if inbox.exists():
         n = sum(1 for l in inbox.read_text(encoding="utf-8").splitlines()
@@ -1856,10 +1945,11 @@ def wiki_single_site_warnings(root, trows):
     wiki_dir = docs_path(root, "wiki")
     sites = []  # (slug, path, subject_tokens, claim_tokens)
     if wiki_dir.is_dir():
-        for p in sorted(wiki_dir.glob("*.md")):
+        # T-1703: a chunk `<page>/<chunk>.md` is a site too, slug `<page>/<chunk>`
+        for slug, p, _t in _wiki_store_files(wiki_dir, True):
             subj, claim = _wiki_single_site_tokens(p)
             if subj and claim:
-                sites.append((p.stem, p, subj, claim))
+                sites.append((slug, p, subj, claim))
     if not sites:
         return Skipped("no single_site page")
 
@@ -1881,6 +1971,8 @@ def wiki_single_site_warnings(root, trows):
                     continue  # a page never needs to cite itself
                 if f"[[{slug}]]" in text or f"docs/wiki/{slug}.md" in text:
                     continue
+                if "/" in slug and f"[[{wiki_page_key(slug)}]]" in text:
+                    continue  # citing the whole page cites its chunk
                 if any(t in text for t in subj_tokens) and any(t in text for t in claim_tokens):
                     warns.append(f"wiki-single-site: {rel_path}:{lineno} restates {slug} without citing it")
 
@@ -1924,8 +2016,9 @@ def machine_wiki_warnings():
     warns = []
     for pg in pages:
         warns += [f"machine wiki: {pg['path']}: {x}" for x in pg.get("problems") or []]
-    if len(pages) > CAPS["machine_wiki_pages"]:
-        warns.append(f"machine wiki: {len(pages)} pages (budget ~{CAPS['machine_wiki_pages']}) — "
+    n_pages = len({wiki_page_key(pg["name"]) for pg in pages})   # T-1703: a chunk directory is one page
+    if n_pages > CAPS["machine_wiki_pages"]:
+        warns.append(f"machine wiki: {n_pages} pages (budget ~{CAPS['machine_wiki_pages']}) — "
                      f"merge, split, or move project-scope knowledge back to docs/wiki/")
     if pages:
         idx = wdir / "index.md"
