@@ -994,30 +994,79 @@ def prose_before_tool(transcript_path, tool_use_id):
     return None
 
 
+# T-1726: the two hot lines ride a PO tool call only when due — UserPromptSubmit
+# prints both and resets the count; then every HOT_LINES_EVERY-th PostToolUse
+# prints both again (no count file → due: a resumed or compacted session gets them
+# at its first call). A `prdt wordlist check` call is the reply-draft moment: the
+# form=outline line rides it as well. Measured (T-1726, one PO session): 774 calls ×
+# ~590 B → the gate prints the reply line on 174 and the form line on 307.
+HOT_LINES_EVERY = 3
+HOT_LINES_DRAFT_RE = re.compile(r"\bwordlist\s+check\b")
+
+
+def _hot_lines_path():
+    sid = ev.get("session_id")
+    if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
+        return None
+    return os.path.join(_moment_home(), "run", "hot-lines", sid)
+
+
+def hot_lines_count(reset=False):
+    """True when this PostToolUse is due for the two hot lines. reset=True (the
+    UserPromptSubmit print) writes 0 and returns False. Any failure → due."""
+    p = _hot_lines_path()
+    if not p:
+        return True
+    n = None
+    if not reset:
+        try:
+            with open(p) as f:
+                n = int(f.read(8).strip() or "x") + 1
+        except (OSError, ValueError):
+            n = None
+    due = (not reset) and (n is None or n >= HOT_LINES_EVERY)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("0" if (reset or due) else str(n))
+    except OSError:
+        pass
+    return due
+
+
 def post_tool_main():
-    """T-1025 / T-1072: after every PO tool call, the reply hot line — joined by the
+    """T-1025 / T-1072: after a PO tool call, the reply hot line — joined by the
     form=outline hot line in the same additionalContext while form=outline is bound.
+    T-1726: only when hot_lines_count() says due; the form line also after a
+    `prdt wordlist check` call (the reply-draft moment). Nothing to say → no output.
     T-1307: plus LANG_MIDTURN_NOTICE when the prose right before this tool call is not
     in the session language (nothing drifted → the same bytes as before)."""
     if ev.get("agent_type") != "prdt-po":
         return
-    ctx = reply_hot_line()
-    if form_outline_bound():
-        ctx += "\n" + FORM_OUTLINE_HOT_LINE
+    due = hot_lines_count()
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
+    draft = ev.get("tool_name") == "Bash" and bool(HOT_LINES_DRAFT_RE.search(cmd))
+    parts = [reply_hot_line()] if due else []
+    if (due or draft) and form_outline_bound():
+        parts.append(FORM_OUTLINE_HOT_LINE)
     try:
         lang = session_lang()
         if lang in LANG_SCRIPT and lang_drift(
                 prose_before_tool(ev.get("transcript_path"), ev.get("tool_use_id")), lang,
                 LANG_MIDTURN_MIN_WORDS):
-            ctx += "\n" + LANG_MIDTURN_NOTICE % lang
+            parts.append(LANG_MIDTURN_NOTICE % lang)
     except Exception:
         pass
     mctx = moment_ctx("PostToolUse")
     if mctx:
-        ctx += "\n" + mctx
+        parts.append(mctx)
     sa = stage_act_line()
     if sa:
-        ctx += "\n" + sa
+        parts.append(sa)
+    ctx = "\n".join(parts)
+    if not ctx:
+        return
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
@@ -2265,6 +2314,10 @@ if hook_dir and os.path.isfile(resolver):
 # resolver's outcome — a turn with no tool call (~18%, T-1024) still gets it.
 lines.append(reply_hot_line())
 if ev.get("agent_type") in (None, "", "prdt-po"):
+    try:
+        hot_lines_count(reset=True)  # T-1726: this prompt printed both lines
+    except Exception:
+        pass
     try:
         _md_n = many_decisions_count(ev.get("prompt"))
     except Exception:

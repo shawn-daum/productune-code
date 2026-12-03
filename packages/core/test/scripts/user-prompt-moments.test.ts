@@ -88,7 +88,7 @@ describe('reply', () => {
     expect(marked('reply')).toBe(true)
     expect(has(bash('prdt wordlist check /tmp/draft.md'), 'reply')).toBe(false)
   })
-  test('a PostToolUse stays the existing reply hot line when nothing matches', () => {
+  test('a PostToolUse carries no moment when nothing matches (the hot lines are scheduled, T-1726)', () => {
     expect(bash('ls')).not.toContain('[prdt moment')
   })
 })
@@ -247,7 +247,8 @@ describe('claim and budget (T-1553 round 2)', () => {
     })
     const outs = await Promise.all(Array.from({ length: 6 }, one))
     expect(outs.filter((o) => ctx(o).includes('[prdt moment reply]'))).toHaveLength(1)
-    expect(outs.every((o) => ctx(o).includes('[prdt reply]'))).toBe(true)
+    // T-1726: the hot line is scheduled per session, so racing calls do not all print it
+    expect(outs.some((o) => ctx(o).includes('[prdt reply]'))).toBe(true)
   })
   test('marks share one budget: a CLI that hangs costs the run ~4s total, not per moment', () => {
     setup(['dispatch', 'rule-text', 'reply', 'stage', 'return'])
@@ -332,7 +333,10 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
       if (base === null) return   // git cannot show the base ref here
       const baseFile = path.join(tmp, 'base-user-prompt.sh')
       fs.writeFileSync(baseFile, base)
-      for (const e of events) {
+      // T-1726: a PostToolUse prints the hot lines on a schedule, so each runs on its own
+      // session (a missing count file = due) to compare the due print against the base.
+      for (const [i, ev0] of events.entries()) {
+        const e = ev0.hook_event_name === 'PostToolUse' ? { ...ev0, session_id: `bi-${i}` } : ev0
         const now = run(e)
         expect(now.length).toBeGreaterThan(0)
         expect(now).toBe(run(e, {}, baseFile))
