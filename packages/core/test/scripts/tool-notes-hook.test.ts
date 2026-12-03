@@ -474,6 +474,21 @@ describe('kill-scope (T-1460)', () => {
     ['pkill --parent 1 -P 4242'],
     ['pkill -P 4242 --parent=1'],
     ['pkill -P'],
+    // a `#` comment is read the way bash reads it (QA qa3): a quote inside it opens nothing, its newline still
+    // ends the command, and a `#` inside a word · `${…}` · `$((…))` is no comment
+    ["# don't leave orphans\nkill $(pgrep -f vitest)"],
+    ["# don't leave orphans\npgrep -f vitest | xargs kill"],
+    ["# don't leave orphans\nfor p in $(pgrep -f vitest); do kill $p; done"],
+    ["# don't leave orphans\nkill $(lsof -ti :3000)"],
+    ['# say "hi\nkill $(pgrep -f vitest)'],
+    ["ls # can't\nkill `pgrep vitest`"],
+    ['echo x # comment\npkill -f vitest'],
+    ['sleep 1 # wait\nkillall node'],
+    ['cd /x # go\nkill -9 1'],
+    ['echo a#b; pkill -f vitest'],
+    ['x=${a#prefix}; pkill -f vitest'],
+    ['echo $((16#ff)); pkill -f vitest'],
+    ['ls # cat <<EOF\nkill 1'],
   ])('deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
 
   test.each([
@@ -509,6 +524,10 @@ describe('kill-scope (T-1460)', () => {
     ["echo 'for p in $(pgrep -f x); do kill $p; done'"],
     ['echo "for p in $(pgrep -f x); do kill $p; done"'],
     ["bash -c 'pgrep -f x | xargs kill'"],
+    ["# don't leave orphans\npkill -P $(cat $D/pids)"],
+    ["echo '# x'; pkill -P $(cat $D/pids)"],
+    ['ls # kill 1\nls'],
+    ['ls # pkill -f vitest; killall node'],
   ])('allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
   test('designer · PO · main session: not judged', () => {
@@ -552,6 +571,7 @@ describe('bg-pid (T-1460)', () => {
     ['(sleep 30 &)'],
     ['sleep 30 &; echo hi'],
     ['cmd & cmd & wait'],
+    ['sleep 30 & # no $! here\nwait'],
   ])('note: %s', (cmd) => expect(bg(cmd).out?.hookSpecificOutput).toEqual({
     hookEventName: 'PreToolUse', additionalContext: '[prdt tool-note] ' + noteText('bg-pid'),
   }))
@@ -568,6 +588,7 @@ describe('bg-pid (T-1460)', () => {
     ['cmd >&\necho hi'],
     ['(( x = 1 & 3 ))'],
     ['echo $[1 & 3]'],
+    ["ls # don't & run\nls"],
   ])('silent: %s', (cmd) => expect(bg(cmd).raw).toBe(''))
   test('run_in_background only (no &): silent', () =>
     expect(run(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-qa',

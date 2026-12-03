@@ -172,11 +172,15 @@ def strip_heredocs(cmd):
                     break
     return "\n".join(out)
 
-def tokens(cmd):
+def tokens(cmd, comments=True):
+    """comments=False: `cmd` has its comments blanked already (blank_comments); shlex's own `#` handling reads
+    one inside a word and swallows the newline after one, so it stays off."""
     try:
         lx = shlex.shlex(cmd, posix=True, punctuation_chars=PUNCT)
         lx.whitespace_split = True
         lx.whitespace = " \t\r"
+        if not comments:
+            lx.commenters = ""
         return list(lx)
     except ValueError:
         return cmd.split()
@@ -710,6 +714,102 @@ def blank_quotes(s):
     return "".join(out)
 
 
+HEREDOC_OP = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def _close_brace(s, i):
+    """s[i] is just past `${`; index past its matching `}`."""
+    depth, n = 1, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'":
+            e = s.find("'", i + 1)
+            i = n if e < 0 else e + 1
+            continue
+        if ch == '"':
+            i = _close_dq(s, i + 1)
+            continue
+        if s.startswith("$(", i):
+            i = _close_paren(s, i + 2)
+            continue
+        if s.startswith("${", i):
+            depth += 1
+            i += 2
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def blank_comments(s):
+    """s, same length, with every bash `#` comment blanked, its newline kept (a command separator). A `#` opens
+    one only at a word's start (line start, or after unquoted whitespace or one of ; & | ( ) < >), outside '…',
+    "…", $'…', backticks, $(…), ${…} and heredoc bodies: a quote inside a comment opens nothing (QA qa3)."""
+    out, i, n, start, pending = list(s), 0, len(s), True, []
+    while i < n:
+        ch = s[i]
+        if ch == "\n":
+            i += 1
+            start = True
+            for dash, tag in pending:
+                while i < n:
+                    e = s.find("\n", i)
+                    e = n if e < 0 else e
+                    line = s[i:e]
+                    i = e + 1
+                    if (line.lstrip("\t") if dash else line) == tag:
+                        break
+            pending = []
+            continue
+        if ch == "#" and start:
+            e = s.find("\n", i)
+            e = n if e < 0 else e
+            out[i:e] = " " * (e - i)
+            i = e
+            continue
+        if ch in " \t\r;&|()<>":
+            m = HEREDOC_OP.match(s, i) if s.startswith("<<", i) and not s.startswith("<<<", i) else None
+            if m:
+                pending.append((m.group(1), m.group(3)))
+                i = m.end()
+                start = False
+                continue
+            i += 1
+            start = True
+            continue
+        start = False
+        if ch == "\\":
+            i += 2
+        elif ch == "'":
+            e = s.find("'", i + 1)
+            i = n if e < 0 else e + 1
+        elif s.startswith("$'", i):
+            i += 2
+            while i < n and s[i] != "'":
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+        elif ch == '"':
+            i = _close_dq(s, i + 1)
+        elif ch == "\x60":
+            i += 1
+            while i < n and s[i] != "\x60":
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+        elif s.startswith("$(", i):
+            i = _close_paren(s, i + 2)
+        elif s.startswith("${", i):
+            i = _close_brace(s, i + 2)
+        else:
+            i += 1
+    return "".join(out)
+
+
 def pkill_words(flat, i):
     """The words of the pkill call starting at flat[i], raw (quotes kept), redirections skipped."""
     words, n = [], len(flat)
@@ -791,8 +891,8 @@ def kill_scope(cmd, ev):
     # python `os.kill`, `timeout … pkill`, a direct `prdt_cli.py resource kill` naming another dispatch.
     if ev.get("agent_type") not in KILL_WORKERS:
         return False
-    body = strip_heredocs(cmd)
-    toks = tokens(body)
+    body = strip_heredocs(blank_comments(cmd))
+    toks = tokens(body, comments=False)
     for i in command_words(toks):
         name, a = os.path.basename(toks[i]), args_of(toks, i)
         if name == "killall":
@@ -869,11 +969,11 @@ def blank_arith(s):
 def bg_start(cmd):
     """bg-pid (T-1460): a lone `&` token ends a command (never `&&` · `|&` · `>&` · `&>`, quotes or a heredoc
     body) and the command holds no `$!`."""
-    body = strip_heredocs(cmd)
+    body = strip_heredocs(blank_comments(cmd))
     if "$!" in body:
         return False
     body = blank_arith(body)
-    toks = tokens(body)
+    toks = tokens(body, comments=False)
     for i, t in enumerate(toks):
         # shlex groups adjacent operator chars: `&` before a newline · `)` · `;` comes as one token
         if not (t[:1] == "&" and all(ch in "\n);" for ch in t[1:])):
