@@ -106,9 +106,9 @@ describe('prdt doctor — override history lines, beside the cap (T-609)', () =>
     expect(Buffer.byteLength(PO_BEFORE)).toBe(778)
     writeFile(projectPo(), PO_BEFORE)
     const out = doctor()
-    expect(out).toMatch(/override: project po\.md L6 is a history line \(provenance label · date\)/)
-    expect(out).toMatch(/override: project po\.md L7 is a history line \(provenance label · ticket id\)/)
-    expect(out).toMatch(/override: project po\.md L8 is a history line \(provenance label\)/)
+    expect(out).toMatch(/override: project po\.md L6 history line \(provenance label · date\)/)
+    expect(out).toMatch(/override: project po\.md L7 history line \(provenance label · ticket id\)/)
+    expect(out).toMatch(/override: project po\.md L8 history line \(provenance label\)/)
     expect(out.split('\n')).toHaveLength(3)
   })
 
@@ -122,8 +122,8 @@ describe('prdt doctor — override history lines, beside the cap (T-609)', () =>
     writeFile(path.join(machineHome, 'overrides', 'qa.md'), '- Boot the VM first (T-591).\n')
     writeFile(path.join(machineHome, 'overrides', 'playbooks', 'grill.md'), '- History: added after v1.9.\n')
     const out = doctor()
-    expect(out).toMatch(/override: machine qa\.md L1 is a history line \(ticket id\)/)
-    expect(out).toMatch(/override: machine playbooks\/grill\.md L1 is a history line \(provenance label\)/)
+    expect(out).toMatch(/override: machine qa\.md L1 history line \(ticket id\)/)
+    expect(out).toMatch(/override: machine playbooks\/grill\.md L1 history line \(provenance label\)/)
   })
 })
 
@@ -134,7 +134,7 @@ describe('prdt doctor — hot discipline history lines (T-609)', () => {
     fs.cpSync(REPO_DISCIPLINE, copy, { recursive: true })
     fs.appendFileSync(path.join(copy, 'developer', 'habit.md'), '- Learned 2026-09-10 the hard way.\n')
     const out = prdtCall(projectDir, 'discipline_history_warnings(droot)', { ...env(), PRDT_DISCIPLINE: copy })
-    expect(out.join('\n')).toMatch(/discipline: developer\/habit\.md L\d+ is a history line \(date\)/)
+    expect(out.join('\n')).toMatch(/discipline: developer\/habit\.md L\d+ history line \(date\)/)
   })
 })
 
@@ -142,10 +142,10 @@ describe('write-time notice — the session that wrote it hears it that turn (T-
   test('positive: Write of the before file names lines 6-8', () => {
     writeFile(projectPo(), PO_BEFORE)
     const ctx = runHook({ tool_name: 'Write', tool_input: { file_path: projectPo(), content: PO_BEFORE }, tool_response: {} })
-    expect(ctx).toMatch(/^\[prdt history-line\] \.prdt\/overrides\/po\.md is injected into sessions; 3 added line/)
-    expect(ctx).toMatch(/- line 6 \(provenance label · date\)/)
-    expect(ctx).toMatch(/- line 7 \(provenance label · ticket id\)/)
-    expect(ctx).toMatch(/- line 8 \(provenance label\)/)
+    expect(ctx).toMatch(/^\[prdt history-line\] \.prdt\/overrides\/po\.md is injected; 3 added line/)
+    expect(ctx).toMatch(/- L6 \(provenance label · date\)/)
+    expect(ctx).toMatch(/- L7 \(provenance label · ticket id\)/)
+    expect(ctx).toMatch(/- L8 \(provenance label\)/)
   })
 
   test('negative: Write of the corrected file is silent', () => {
@@ -165,7 +165,7 @@ describe('write-time notice — the session that wrote it hears it that turn (T-
     writeFile(habit, '# QA habit\n- Smoke first.\n- Recorded twice in v1.15 retro.\n')
     const ctx = runHook({ tool_name: 'Edit', tool_input: { file_path: habit, old_string: '- Smoke first.',
       new_string: '- Smoke first.\n- Recorded twice in v1.15 retro.' } })
-    expect(ctx).toMatch(/line 3 \(precedent count\)/)
+    expect(ctx).toMatch(/L3 \(precedent count\)/)
     const note = path.join(projectDir, 'docs', 'notes.md')
     writeFile(note, '- Source: T-1 2026-01-01\n')
     expect(runHook({ tool_name: 'Write', tool_input: { file_path: note, content: '- Source: T-1 2026-01-01\n' } }))

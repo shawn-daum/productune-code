@@ -585,8 +585,8 @@ def history_line_hits(text):
 
 
 def _history_doctor_line(label, n, reasons, raw):
-    return (f"{label} L{n} is a history line ({' · '.join(reasons)}): \"{one_line(raw)[:80]}\" "
-            f"— injected text carries behavior; move the provenance to the ticket or the wiki log")
+    return (f"{label} L{n} history line ({' · '.join(reasons)}): \"{one_line(raw)[:80]}\" "
+            f"— keep the rule, move the provenance to the ticket or the wiki log")
 
 
 def override_history_warnings(root):
@@ -692,12 +692,11 @@ def history_line_notice(ev):
         if base and posix.startswith(base.rstrip("/") + "/"):
             shown = ("~" if base == str(Path.home()) else "") + posix[len(base.rstrip("/")) + (0 if base == str(Path.home()) else 1):]
             break
-    out = [f"[prdt history-line] {one_line(shown)} is injected into sessions; "
-           f"{len(added)} added line(s) say where a rule came from, not what to do. "
-           f"Edit it this turn: keep the act, move the provenance to the ticket or the wiki log."]
+    out = [f"[prdt history-line] {one_line(shown)} is injected; {len(added)} added line(s) are history. "
+           f"This turn: keep the rule, move the provenance to the ticket or the wiki log."]
     for raw in added[:_HISTORY_HOOK_MAX]:
         n = next((i for i, l in enumerate(lines, 1) if l == raw), "?")
-        out.append(f"- line {n} ({' · '.join(history_line_reasons(raw))}): \"{one_line(raw.strip())[:80]}\"")
+        out.append(f"- L{n} ({' · '.join(history_line_reasons(raw))}): \"{one_line(raw.strip())[:80]}\"")
     if len(added) > _HISTORY_HOOK_MAX:
         out.append(f"- {len(added) - _HISTORY_HOOK_MAX} more: prdt doctor")
     return "\n".join(out)
