@@ -696,6 +696,20 @@ if [ -f "$VIEWER_PKG/package.json" ] && [ -f "$ROOT/../../pnpm-lock.yaml" ]; the
   fi
 fi
 
+# 1d. T-1736: package-default override lines → $PRDT_HOME/overrides/<persona>.md. Each line goes in
+#     once (appended after the user's lines, or a new file with its header); what was handled is
+#     recorded in $PRDT_HOME/override-defaults.json, so a line the user removed is never re-added.
+#     One implementation, shared with the GUI bootstrap: the installed `prdt _override-defaults`.
+if [ -d "$ROOT/override-defaults" ]; then
+  OVR_NOTES="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _override-defaults "$ROOT/override-defaults")" \
+    || die "package-default override lines failed — $PRDT_HOME/overrides left as it was; settings.json not touched"
+  if [ -n "$OVR_NOTES" ]; then
+    printf '%s\n' "$OVR_NOTES" | sed 's/^/1d) /'
+  else
+    say "1d) override defaults: nothing new"
+  fi
+fi
+
 # 2. prdt.env (잠정 확정 — 열린 항목 ①: 미니멀 계승)
 ENV_FILE="$PRDT_HOME/prdt.env"
 if [ ! -f "$ENV_FILE" ]; then

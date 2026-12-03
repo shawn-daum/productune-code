@@ -5,6 +5,8 @@
  *
  * This is the TS equivalent of packages/core/scripts/install.sh:
  *   §1 mirror discipline/doctrine/hooks/bin → ~/.prdt  (+ `prdt menus` regen)
+ *   §1b package-default override lines (T-1736) → ~/.prdt/overrides/<persona>.md, through the
+ *       same installed `prdt _override-defaults` install.sh calls
  *   §2 ~/.prdt/prdt.env             (created only when absent — NEVER rewritten:
  *       repointing a repo install's PRDT_REPO at the app bundle would break
  *       `prdt update` on that machine)
@@ -309,6 +311,17 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       stdio: 'ignore',
       timeout: 30_000,
     })
+
+    // §1b T-1736: package-default override lines (install.sh §1b parity — the SAME installed
+    // `prdt _override-defaults`, so both writers produce identical override files and record)
+    const overrideDefaults = path.join(payloadRoot, 'override-defaults')
+    if (fs.existsSync(overrideDefaults)) {
+      execFileSync(binPrdt, ['_override-defaults', overrideDefaults], {
+        env: { ...process.env, PRDT_HOME: prdtHome },
+        stdio: 'ignore',
+        timeout: 30_000,
+      })
+    }
 
     // §2 prdt.env — created only when absent; an existing env is NEVER rewritten
     // (deliberate divergence from install.sh, which repoints PRDT_REPO: here an

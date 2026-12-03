@@ -1,0 +1,180 @@
+/**
+ * T-1736: package-default override lines.
+ *
+ * WHY (T-1462 replay, 2026-12-03): the PO's one-hand-off-per-turn rule held only while it sat in the
+ * machine-override layer (violations 1-4/21) and regressed in every canonical placement (16/21, 8/21,
+ * 7/21). So the package ships it AS an override line: `override-defaults/<persona>.md`, put into
+ * `$PRDT_HOME/overrides/<persona>.md` by install.sh and the GUI bootstrap through one seam,
+ * `prdt _override-defaults <dir>`. What install handled is recorded in `$PRDT_HOME/override-defaults.json`
+ * (outside overrides/), so a line the user removed is never re-added.
+ *
+ * Two lanes: the merge function called directly (one python3 start per case, scratch PRDT_HOME), and
+ * ONE real install.sh sandbox whose subject is the install run itself (fresh → re-install → user edit →
+ * re-install, in sequence on the same home).
+ */
+import fs from 'fs'
+import path from 'path'
+import { spawnSync, execFileSync } from 'child_process'
+import { createRequire } from 'module'
+import { test, expect } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
+import { subprocessTimeout } from '../helpers/subprocess-timeout'
+import { makeSandbox, runInstall, hasJq, CORE_ROOT } from '../helpers/install-fixture'
+
+// three real install.sh runs in sequence: three load-scaled test budgets (T-790/T-649 shared module)
+const INSTALL_RUNS_TIMEOUT_MS = 3 * (createRequire(__filename)('../../../../scripts/vitest-timeouts.cjs') as { testTimeoutMs: () => number }).testTimeoutMs()
+
+const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
+const DEFAULTS = path.join(CORE_ROOT, 'override-defaults')
+const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-overrides-inject.sh')
+
+/** This machine's `~/.prdt/overrides/po.md` on 2026-12-03, byte for byte (read once, read-only, when
+ *  T-1736 was built) — the block a fresh install must render. */
+const PO_LINE = '- Handing the user something to observe, review or do by hand → one ask per turn: its entry point (link or screen) · what to look at there · what to report back; a page holding many items → name the one item this ask is about.'
+const TODAY_PO_MD = `# PO overrides — this machine.\n${PO_LINE}\n`
+
+const LOADER = `
+import importlib.util, importlib.machinery, sys, json
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+print(json.dumps(eval(sys.argv[2], dict(vars(m)))))
+`
+
+function call(prdtHome: string, expr: string): any {
+  const r = spawnSync('python3', ['-c', LOADER, PRDT_CLI, expr], {
+    encoding: 'utf8',
+    env: { ...process.env, PRDT_HOME: prdtHome, PRDT_LANG: 'en', PRDT_BRIDGE_CHECK: '0' },
+    timeout: subprocessTimeout('cli'),
+  })
+  if (r.status !== 0) throw new Error(`prdt call failed (${expr}): ${r.stderr || r.stdout}`)
+  return JSON.parse(r.stdout)
+}
+
+const apply = (home: string, src = DEFAULTS): string[] => call(home, `apply_override_defaults(${JSON.stringify(src)})`)
+const poFile = (home: string) => path.join(home, 'overrides', 'po.md')
+const record = (home: string) => JSON.parse(fs.readFileSync(path.join(home, 'override-defaults.json'), 'utf8'))
+
+function scratchHome(seedPo?: string): string {
+  const home = tmpDir('t1736-home-')
+  fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
+  if (seedPo !== undefined) fs.writeFileSync(poFile(home), seedPo)
+  return home
+}
+
+/** The machine-override block prdt-overrides-inject.sh renders for a PO session, the home prefix folded. */
+function renderPoBlock(prdtHome: string): string {
+  const out = execFileSync('bash', [HOOK], {
+    input: '{"hook_event_name":"SessionStart","agent_type":"prdt-po"}',
+    env: { ...process.env, PRDT_HOME: prdtHome, HOME: prdtHome },
+    encoding: 'utf8',
+    timeout: subprocessTimeout('cli'),
+  })
+  return JSON.parse(out).hookSpecificOutput.additionalContext.split(prdtHome).join('<PRDT_HOME>')
+}
+
+test('the package ships the PO one-hand-off-per-turn line first, as this machine holds it', () => {
+  expect(fs.readFileSync(path.join(DEFAULTS, 'po.md'), 'utf8')).toBe(TODAY_PO_MD)
+  const [, lines] = call(scratchHome(), `parse_override_defaults(Path(${JSON.stringify(path.join(DEFAULTS, 'po.md'))}))`)
+  expect(lines[0]).toBe(PO_LINE)
+})
+
+test('fresh: absent file → created with header + default line (today\'s bytes); record says added', () => {
+  const home = scratchHome()
+  expect(apply(home)).toEqual(['override: added 1 package-default line(s) to po.md'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+  expect(record(home)).toEqual({ lines: { po: [{ line: PO_LINE, added: true }] } })
+  // no other persona file is created — only personas the package ships defaults for
+  expect(fs.readdirSync(path.join(home, 'overrides'))).toEqual(['po.md'])
+})
+
+test('re-apply is idempotent: nothing printed, file and record byte-identical', () => {
+  const home = scratchHome()
+  apply(home)
+  const before = [fs.readFileSync(poFile(home), 'utf8'), fs.readFileSync(path.join(home, 'override-defaults.json'), 'utf8')]
+  expect(apply(home)).toEqual([])
+  expect([fs.readFileSync(poFile(home), 'utf8'), fs.readFileSync(path.join(home, 'override-defaults.json'), 'utf8')]).toEqual(before)
+})
+
+test('user-edited file kept: user bytes stay as written (no trailing newline too), default appended after them', () => {
+  const user = '# my PO notes\n- Always answer in Korean when the user writes Korean.\n\n- Another rule of mine, kept in place'
+  const home = scratchHome(user)
+  apply(home)
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(`${user}\n${PO_LINE}\n`)
+})
+
+test('a file that already holds the rule (this machine) → not duplicated; recorded as the user\'s line', () => {
+  const home = scratchHome(TODAY_PO_MD)
+  expect(apply(home)).toEqual(['override: po.md already holds 1 package-default line(s); left as written, recorded only'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+  expect(record(home).lines.po).toEqual([{ line: PO_LINE, added: false }])
+})
+
+test('user-removed default is not re-added on the next install', () => {
+  const home = scratchHome()
+  apply(home)
+  fs.writeFileSync(poFile(home), '# PO overrides — this machine.\n- My own line instead.\n')
+  expect(apply(home)).toEqual([])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe('# PO overrides — this machine.\n- My own line instead.\n')
+  // and with the file deleted outright, still not re-created
+  fs.rmSync(poFile(home))
+  expect(apply(home)).toEqual([])
+  expect(fs.existsSync(poFile(home))).toBe(false)
+})
+
+test('a file at the 20-line cap gets no line and no record entry (offered again once there is room)', () => {
+  const full = Array.from({ length: 20 }, (_, i) => `- user rule number ${i + 1} of this machine`).join('\n') + '\n'
+  const home = scratchHome(full)
+  expect(apply(home)).toEqual(['override: po.md is at its 20-line cap, so 1 package-default line(s) were not added. Curate it down, then re-install to add them'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(full)
+  expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+})
+
+test('doctor names default vs user lines; the 20-line cap counts both', () => {
+  const home = scratchHome()
+  apply(home)
+  fs.appendFileSync(poFile(home), '- A rule the user wrote after install.\n')
+  expect(call(home, 'override_origin_lines()')).toEqual([
+    'override: machine po.md: lines from the package default L2 · lines the user wrote L3',
+  ])
+  // pre-existing identical line → the user's, nothing from the default
+  const mine = scratchHome(TODAY_PO_MD)
+  apply(mine)
+  expect(call(mine, 'override_origin_lines()')).toEqual([
+    'override: machine po.md: lines from the package default none · lines the user wrote L2',
+  ])
+  // cap: header + default + 19 user lines = 21 lines → the cap warning fires (default line counted)
+  fs.appendFileSync(poFile(home), Array.from({ length: 18 }, (_, i) => `- more user rule ${i + 1} here`).join('\n') + '\n')
+  const capWarn = (call(home, `override_warnings(Path(${JSON.stringify(home)}))`) as string[]).filter((w) => w.includes('po.md is'))
+  expect(capWarn).toEqual(['override: machine po.md is 21 lines (cap 20) — curate down'])
+})
+
+test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-install idempotent; user edit kept; removed default not re-added', () => {
+  const sb = makeSandbox('core-install-t1736-')
+  sb.env.PRDT_INSTALL_ALLOW_UNCOMMITTED = '1'
+  runInstall(sb)
+  expect(fs.readFileSync(poFile(sb.prdtHome), 'utf8')).toBe(TODAY_PO_MD)
+  expect(fs.existsSync(path.join(sb.prdtHome, 'override-defaults.json'))).toBe(true)
+
+  // the rendered machine-override block equals the one today's file renders, and its body is pinned
+  const today = scratchHome(TODAY_PO_MD)
+  fs.cpSync(path.join(sb.prdtHome, 'discipline'), path.join(today, 'discipline'), { recursive: true })
+  const block = renderPoBlock(sb.prdtHome)
+  expect(block).toBe(renderPoBlock(today))
+  expect(block.endsWith([
+    '----- BEGIN overrides (<PRDT_HOME>/overrides/po.md) -----',
+    '| # PO overrides — this machine.',
+    `| ${PO_LINE}`,
+    '----- END overrides -----',
+  ].join('\n'))).toBe(true)
+
+  const snap = () => [fs.readFileSync(poFile(sb.prdtHome), 'utf8'), fs.readFileSync(path.join(sb.prdtHome, 'override-defaults.json'), 'utf8')]
+  const first = snap()
+  runInstall(sb)
+  expect(snap()).toEqual(first)
+
+  const edited = '# PO overrides — this machine.\n- The user replaced the default with this.\n'
+  fs.writeFileSync(poFile(sb.prdtHome), edited)
+  runInstall(sb)
+  expect(fs.readFileSync(poFile(sb.prdtHome), 'utf8')).toBe(edited)
+}, INSTALL_RUNS_TIMEOUT_MS)

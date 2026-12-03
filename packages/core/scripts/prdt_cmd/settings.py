@@ -528,6 +528,144 @@ def override_warnings(root):
     return warns
 
 
+# ── package-default override lines (T-1736) ───────────────────────────────────
+# T-1462 replay (2026-12-03): a rule held only while it sat in the machine-override layer and
+# regressed in every canonical placement — so the package ships it AS an override line.
+# Source: `packages/core/override-defaults/<persona>.md` (beside discipline/, never inside it):
+# its first `# ` line is the header a NEW file opens with, every `- ` line is one default line.
+# Writer: install.sh and the GUI bootstrap, both through `prdt _override-defaults <dir>` — one
+# implementation, so the two produce the same bytes. A line goes into
+# `$PRDT_HOME/overrides/<persona>.md` once: appended after the user's lines (no user line is
+# rewritten, reordered or deleted), or created with the header when the file is absent. What
+# install handled lives OUTSIDE overrides/, in `$PRDT_HOME/override-defaults.json`
+# (`{"lines": {persona: [{"line", "added"}]}}`); a line in that record is never offered again,
+# so one the user deleted stays deleted. `added: false` = the file already held that rule
+# (normalized) when install met it — the user wrote it; doctor names it so.
+OVERRIDE_DEFAULTS_RECORD = "override-defaults.json"
+
+
+def read_override_defaults_record():
+    data = read_json(prdt_home() / OVERRIDE_DEFAULTS_RECORD)
+    lines = data.get("lines") if isinstance(data, dict) else None
+    out = {}
+    if isinstance(lines, dict):
+        for persona, rows in lines.items():
+            if persona in PERSONAS and isinstance(rows, list):
+                out[persona] = [{"line": r["line"], "added": r.get("added") is True} for r in rows
+                                if isinstance(r, dict) and isinstance(r.get("line"), str)]
+    return out
+
+
+def parse_override_defaults(path):
+    """(header, lines) of one package defaults file: the first `# ` line before any default
+    line is the header; every `- ` line is a default line; anything else is ignored."""
+    header, lines = None, []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("# ") and header is None and not lines:
+            header = raw
+        elif raw.startswith("- "):
+            lines.append(raw.rstrip())
+    return header, lines
+
+
+def _write_new_file(path, text, mode=0o644):
+    import tempfile
+    note_home_write(path)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def apply_override_defaults(src_dir):
+    """Put each package default line not yet handled into this machine's override file.
+    Returns the human notes (catalog lines) of what it did."""
+    mt = load_messages()
+    cap = CAPS["override"]
+    odir = prdt_home() / "overrides"
+    odir.mkdir(parents=True, exist_ok=True)
+    record = read_override_defaults_record()
+    notes, changed = [], False
+    for f in sorted(Path(src_dir).glob("*.md")):
+        persona = f.stem
+        if persona not in PERSONAS:
+            continue
+        header, defaults = parse_override_defaults(f)
+        rows = record.setdefault(persona, [])
+        known = {normalize_rule_line(r["line"]) for r in rows}
+        todo = [ln for ln in defaults if normalize_rule_line(ln) not in known]
+        if not todo:
+            continue
+        target = odir / f"{persona}.md"
+        if os.path.lexists(target) and not target.is_file():
+            notes.append(msg(mt, "override_defaults.not_file", persona=persona))
+            continue
+        if target.is_file():
+            text = target.read_text(encoding="utf-8")
+            existing = text.splitlines()
+        else:
+            text, existing = None, ([header] if header else [])
+        have = {normalize_rule_line(ln) for ln in existing if is_rule_line(ln, normalize_rule_line(ln))}
+        present = [ln for ln in todo if normalize_rule_line(ln) in have]
+        missing = [ln for ln in todo if normalize_rule_line(ln) not in have]
+        room = max(cap - len(existing), 0)
+        fits, over = missing[:room], missing[room:]
+        if fits:
+            body = "".join(ln + "\n" for ln in fits)
+            if text is None:
+                _write_new_file(target, "".join(ln + "\n" for ln in existing) + body)
+            else:
+                note_home_write(target)
+                with open(target, "a", encoding="utf-8") as fh:   # append only: user bytes stay as written
+                    fh.write(("\n" if text and not text.endswith("\n") else "") + body)
+            notes.append(msg(mt, "override_defaults.added", persona=persona, n=len(fits)))
+        if present:
+            notes.append(msg(mt, "override_defaults.present", persona=persona, n=len(present)))
+        if over:
+            notes.append(msg(mt, "override_defaults.cap", persona=persona, n=len(over), cap=cap))
+        rows.extend({"line": ln, "added": False} for ln in present)
+        rows.extend({"line": ln, "added": True} for ln in fits)
+        changed = changed or bool(present or fits)
+    if changed:
+        _write_new_file(prdt_home() / OVERRIDE_DEFAULTS_RECORD,
+                        json.dumps({"lines": {p: record[p] for p in PERSONAS if record.get(p)}},
+                                   ensure_ascii=False, indent=2) + "\n")
+    return notes
+
+
+def cmd_override_defaults(args):
+    """`prdt _override-defaults <dir>` — install.sh's and the GUI bootstrap's one seam (T-1736)."""
+    for line in apply_override_defaults(args.src):
+        print(line)
+
+
+def override_origin_lines():
+    """T-1736: per machine override file that holds a line install handled — which rule lines came
+    from the package default and which the user wrote (L-numbers). Informational, never counted."""
+    mt = load_messages()
+    out = []
+    for persona, rows in read_override_defaults_record().items():
+        f = prdt_home() / "overrides" / f"{persona}.md"
+        if not rows or not f.is_file():
+            continue
+        added = {normalize_rule_line(r["line"]) for r in rows if r["added"]}
+        dflt, user = [], []
+        for n, raw in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            key = normalize_rule_line(raw)
+            if is_rule_line(raw, key):
+                (dflt if key in added else user).append(f"L{n}")
+        none = msg(mt, "doctor.override_origin.none")
+        out.append(msg(mt, "doctor.override_origin", persona=persona,
+                       defaults=", ".join(dflt) or none, user=", ".join(user) or none))
+    return out
+
+
 # ── register (T-586) — the PO's conversational register as an object ─────────
 
 def _register_hook_path():

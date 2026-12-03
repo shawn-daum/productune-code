@@ -253,6 +253,8 @@ def cmd_doctor(_args):
     inst_line = install_origin_line()   # T-608: clean / behind; the warning states print above as ⚠ lines
     if inst_line:
         print(inst_line)
+    for line in override_origin_lines():   # T-1736: which override lines came from the package default
+        print(msg(mt, "doctor.line", line=line))
     iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
     if iph_line:
         print(msg(mt, "doctor.line", line=iph_line))   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines

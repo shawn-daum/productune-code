@@ -380,6 +380,15 @@ test('T-431: runBootstrap leaves the same machine state as install.sh (mirror/ag
     const setB = listRec(path.join(homeB, '.prdt')).filter((f) => f !== 'gui-bootstrap.json')
     expect(setB).toEqual(setA)
 
+    // T-1736: package-default override lines — both writers go through the same installed
+    // `prdt _override-defaults`, so the override files and the record are byte-identical
+    for (const rel of ['overrides/po.md', 'override-defaults.json']) {
+      expect(fs.readFileSync(path.join(homeB, '.prdt', rel), 'utf-8'), rel)
+        .toBe(fs.readFileSync(path.join(homeA, '.prdt', rel), 'utf-8'))
+    }
+    expect(fs.readFileSync(path.join(homeB, '.prdt', 'overrides', 'po.md'), 'utf-8'))
+      .toBe(fs.readFileSync(path.join(PAYLOAD, 'override-defaults', 'po.md'), 'utf-8'))
+
     // install-origin (T-608): same keys and same values except installed_at
     const originKV = (home: string) =>
       Object.fromEntries(
