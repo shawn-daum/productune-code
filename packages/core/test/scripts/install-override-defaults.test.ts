@@ -157,6 +157,49 @@ test.skipIf(asRoot)('an unreadable po.md (mode 000, PermissionError) → skip no
   expect(fs.readFileSync(poFile(home), 'utf8')).toBe('# x\n- my rule\n')
 })
 
+test.skipIf(asRoot)('a po.md that cannot be written (mode 444) → skip note, file byte-identical, no record line', () => {
+  const home = scratchHome('# x\n- my rule\n')
+  fs.chmodSync(poFile(home), 0o444)
+  try {
+    expect(apply(home)).toEqual(['override: po.md could not be written, so no package-default line was added'])
+    expect(fs.readFileSync(poFile(home), 'utf8')).toBe('# x\n- my rule\n')
+    expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+  } finally {
+    fs.chmodSync(poFile(home), 0o644)
+  }
+})
+
+test.skipIf(asRoot)('an overrides/ dir that cannot be searched (mode 000) → skip note, no record line', () => {
+  const home = scratchHome('# x\n- my rule\n')
+  const dir = path.join(home, 'overrides')
+  fs.chmodSync(dir, 0o000)
+  try {
+    expect(apply(home)).toEqual(['override: po.md could not be read, so no package-default line was added'])
+    expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+  } finally {
+    fs.chmodSync(dir, 0o755)
+  }
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe('# x\n- my rule\n')
+})
+
+test.skipIf(asRoot)('the record cannot be written ($PRDT_HOME mode 555) → the line goes in, a note says it was not recorded', () => {
+  const home = scratchHome()
+  fs.chmodSync(home, 0o555)
+  try {
+    expect(apply(home)).toEqual([
+      'override: added 1 package-default line(s) to po.md',
+      'override: override-defaults.json could not be written, so the package-default lines handled this run were not recorded; the next install records them',
+    ])
+    expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+  } finally {
+    fs.chmodSync(home, 0o755)
+  }
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+  // the next run (record path writable again) records the line as already present, adds nothing
+  expect(apply(home)).toEqual(['override: po.md already holds 1 package-default line(s); left as written, recorded only'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+})
+
 test('a file at the 20-line cap gets no line and no record entry (offered again once there is room)', () => {
   const full = Array.from({ length: 20 }, (_, i) => `- user rule number ${i + 1} of this machine`).join('\n') + '\n'
   const home = scratchHome(full)

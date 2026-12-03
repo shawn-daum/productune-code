@@ -583,13 +583,31 @@ def _write_new_file(path, text, mode=0o644):
         raise
 
 
+def _append_whole(path, text):
+    """Append `text` to the user's file, all of it or none: user bytes stay as written (append only),
+    and a write that fails part-way is cut back to the file's size before it (T-1736)."""
+    note_home_write(path)
+    data = text.encode("utf-8")
+    with open(path, "ab", buffering=0) as fh:   # unbuffered: a failed write is seen here, not at close
+        size = os.fstat(fh.fileno()).st_size
+        try:
+            done = 0
+            while done < len(data):
+                done += fh.write(data[done:])
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fh.fileno(), size)
+            raise
+
+
 def apply_override_defaults(src_dir):
     """Put each package default line not yet handled into this machine's override file.
     Returns the human notes (catalog lines) of what it did."""
     mt = load_messages()
     cap = CAPS["override"]
     odir = prdt_home() / "overrides"
-    odir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):   # cannot create it → each file write below fails → its note
+        odir.mkdir(parents=True, exist_ok=True)
     record = read_override_defaults_record()
     notes, changed = [], False
     for f in sorted(Path(src_dir).glob("*.md")):
@@ -603,10 +621,22 @@ def apply_override_defaults(src_dir):
         if not todo:
             continue
         target = odir / f"{persona}.md"
-        if os.path.lexists(target) and not target.is_file():
+        # Every way this machine file can fail (not a regular file, not UTF-8, unreadable, unwritable)
+        # is a note and a skip, never an abort: install.sh and the GUI bootstrap go on (T-1736).
+        try:
+            try:
+                os.lstat(target)
+                present_on_disk = True
+            except FileNotFoundError:
+                present_on_disk = False
+            is_file = present_on_disk and target.is_file()
+        except OSError:   # overrides/ itself not searchable, …
+            notes.append(msg(mt, "override_defaults.not_readable", persona=persona))
+            continue
+        if present_on_disk and not is_file:
             notes.append(msg(mt, "override_defaults.not_file", persona=persona))
             continue
-        if target.is_file():
+        if is_file:
             try:
                 text = target.read_text(encoding="utf-8")
             except UnicodeDecodeError:
@@ -628,12 +658,15 @@ def apply_override_defaults(src_dir):
         fits, over = missing[:room], missing[room:]
         if fits:
             body = "".join(ln + "\n" for ln in fits)
-            if text is None:
-                _write_new_file(target, "".join(ln + "\n" for ln in existing) + body)
-            else:
-                note_home_write(target)
-                with open(target, "a", encoding="utf-8") as fh:   # append only: user bytes stay as written
-                    fh.write(("\n" if text and not text.endswith("\n") else "") + body)
+            try:
+                if text is None:
+                    _write_new_file(target, "".join(ln + "\n" for ln in existing) + body)
+                else:
+                    _append_whole(target, ("\n" if text and not text.endswith("\n") else "") + body)
+            except OSError:
+                # not writable: nothing of this run stays in the file, nothing recorded for this persona
+                notes.append(msg(mt, "override_defaults.not_writable", persona=persona))
+                continue
             notes.append(msg(mt, "override_defaults.added", persona=persona, n=len(fits)))
         if present:
             notes.append(msg(mt, "override_defaults.present", persona=persona, n=len(present)))
@@ -643,9 +676,12 @@ def apply_override_defaults(src_dir):
         rows.extend({"line": ln, "added": True} for ln in fits)
         changed = changed or bool(present or fits)
     if changed:
-        _write_new_file(prdt_home() / OVERRIDE_DEFAULTS_RECORD,
-                        json.dumps({"lines": {p: record[p] for p in PERSONAS if record.get(p)}},
-                                   ensure_ascii=False, indent=2) + "\n")
+        try:
+            _write_new_file(prdt_home() / OVERRIDE_DEFAULTS_RECORD,
+                            json.dumps({"lines": {p: record[p] for p in PERSONAS if record.get(p)}},
+                                       ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            notes.append(msg(mt, "override_defaults.record_not_writable"))
     return notes
 
 

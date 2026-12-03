@@ -124,8 +124,8 @@ function scanRepo(): Record<string, number> {
 
 /** Today's remaining raw sites (T-908). Shrink only. */
 const ALLOW: Record<string, number> = {
-  // T-1736: appends package-default lines to $PRDT_HOME/overrides/<persona>.md (machine home, not .prdt/) — append-only so user bytes are never rewritten
-  'core/scripts/prdt::apply_override_defaults': 1,
+  // T-1736: appends package-default lines to $PRDT_HOME/overrides/<persona>.md (machine home, not .prdt/) — append-only so user bytes are never rewritten; all or none (cut back on a failed write)
+  'core/scripts/prdt::_append_whole': 1,
   // docs / release text the CLI scaffolds or derives (not under .prdt/)
   'core/scripts/prdt::scaffold_releases': 1,
   'core/scripts/prdt::write_menu': 1, // T-1650: menus _index.md swapped via atomic_write_text (temp + os.replace); target is the discipline menu under the install/repo tree, never project .prdt/

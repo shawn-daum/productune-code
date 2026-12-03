@@ -356,6 +356,28 @@ test.skipIf(process.getuid?.() === 0)('T-1736: an unreadable machine po.md (mode
   expect(fs.readFileSync(po, 'utf-8')).toBe('# x\n- my rule\n')
 })
 
+test.skipIf(process.getuid?.() === 0)('T-1736: a machine po.md that cannot be written (mode 444) → ok:true with the skip note, file untouched, no record line', () => {
+  const po = path.join(home, '.prdt', 'overrides', 'po.md')
+  fs.mkdirSync(path.dirname(po), { recursive: true })
+  fs.writeFileSync(po, '# x\n- my rule\n')
+  fs.chmodSync(po, 0o444)
+  try {
+    const res = runBootstrap(paths())
+    expect(res.ok).toBe(true)
+    const catalog = JSON.parse(fs.readFileSync(path.join(PAYLOAD, 'scripts', 'prdt-messages.json'), 'utf-8'))
+    const skip = Object.values(catalog as Record<string, Record<string, string>>)
+      .map((m) => m['override_defaults.not_writable']?.replace('{persona}', 'po'))
+    expect(res.notes).toHaveLength(1)
+    expect(skip).toContain(res.notes![0])
+    expect(fs.readFileSync(po, 'utf-8')).toBe('# x\n- my rule\n')
+    expect(fs.existsSync(path.join(home, '.prdt', 'override-defaults.json'))).toBe(false)
+    expect(fs.existsSync(path.join(home, '.claude', 'settings.json'))).toBe(true)
+    expect(fs.existsSync(guiMarkerPath(home))).toBe(true)
+  } finally {
+    fs.chmodSync(po, 0o644)
+  }
+})
+
 test('T-1736: `prdt _override-defaults` printing more than 1 MiB → still ok:true and provisioned (QA d-v118-t1736-qa2: was ENOBUFS step-failed)', () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-bigout-'))
   try {
