@@ -316,6 +316,24 @@ test('T-431: re-running bootstrap is idempotent — no duplicate hook registrati
   expect(JSON.parse(fs.readFileSync(guiMarkerPath(home), 'utf-8')).app_version).toBe('0.6.0')
 })
 
+test('T-1736: a machine po.md that is not UTF-8 text → ok:true with the skip note, file untouched, no record line', () => {
+  const bytes = Buffer.from('# x\n- caf\xe9 rule\n', 'latin1')
+  fs.mkdirSync(path.join(home, '.prdt', 'overrides'), { recursive: true })
+  fs.writeFileSync(path.join(home, '.prdt', 'overrides', 'po.md'), bytes)
+  const res = runBootstrap(paths())
+  expect(res.ok).toBe(true)
+  const catalog = JSON.parse(fs.readFileSync(path.join(PAYLOAD, 'scripts', 'prdt-messages.json'), 'utf-8'))
+  const skip = Object.values(catalog as Record<string, Record<string, string>>)
+    .map((m) => m['override_defaults.not_text']?.replace('{persona}', 'po'))
+  expect(res.notes).toHaveLength(1)
+  expect(skip).toContain(res.notes![0])
+  expect(fs.readFileSync(path.join(home, '.prdt', 'overrides', 'po.md')).equals(bytes)).toBe(true)
+  expect(fs.existsSync(path.join(home, '.prdt', 'override-defaults.json'))).toBe(false)
+  // the provision ran past the seam: settings.json hooks + marker written
+  expect(fs.existsSync(path.join(home, '.claude', 'settings.json'))).toBe(true)
+  expect(fs.existsSync(guiMarkerPath(home))).toBe(true)
+})
+
 test('T-431: ensurePrdtProvisioned on a repo-managed install performs nothing', () => {
   seedCompleteMirror(home)
   const doctrine = path.join(home, '.prdt', 'doctrine.md')

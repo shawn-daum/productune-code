@@ -19,10 +19,10 @@ import { createRequire } from 'module'
 import { test, expect } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
-import { makeSandbox, runInstall, hasJq, CORE_ROOT } from '../helpers/install-fixture'
+import { makeSandbox, runInstall, hasJq, CORE_ROOT, INSTALL_SH } from '../helpers/install-fixture'
 
-// three real install.sh runs in sequence: three load-scaled test budgets (T-790/T-649 shared module)
-const INSTALL_RUNS_TIMEOUT_MS = 3 * (createRequire(__filename)('../../../../scripts/vitest-timeouts.cjs') as { testTimeoutMs: () => number }).testTimeoutMs()
+// four real install.sh runs in sequence: four load-scaled test budgets (T-790/T-649 shared module)
+const INSTALL_RUNS_TIMEOUT_MS = 4 * (createRequire(__filename)('../../../../scripts/vitest-timeouts.cjs') as { testTimeoutMs: () => number }).testTimeoutMs()
 
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const DEFAULTS = path.join(CORE_ROOT, 'override-defaults')
@@ -122,6 +122,15 @@ test('user-removed default is not re-added on the next install', () => {
   expect(fs.existsSync(poFile(home))).toBe(false)
 })
 
+test('a po.md that is not UTF-8 text → skip note, file byte-identical, no record line for it', () => {
+  const home = scratchHome()
+  const bytes = Buffer.from('# x\n- caf\xe9 rule\n', 'latin1')
+  fs.writeFileSync(poFile(home), bytes)
+  expect(apply(home)).toEqual(['override: po.md is not UTF-8 text, so no package-default line was added'])
+  expect(fs.readFileSync(poFile(home)).equals(bytes)).toBe(true)
+  expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+})
+
 test('a file at the 20-line cap gets no line and no record entry (offered again once there is room)', () => {
   const full = Array.from({ length: 20 }, (_, i) => `- user rule number ${i + 1} of this machine`).join('\n') + '\n'
   const home = scratchHome(full)
@@ -149,7 +158,7 @@ test('doctor names default vs user lines; the 20-line cap counts both', () => {
   expect(capWarn).toEqual(['override: machine po.md is 21 lines (cap 20) — curate down'])
 })
 
-test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-install idempotent; user edit kept; removed default not re-added', () => {
+test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-install idempotent; user edit kept; removed default not re-added; non-UTF-8 po.md skipped, run continues', () => {
   const sb = makeSandbox('core-install-t1736-')
   sb.env.PRDT_INSTALL_ALLOW_UNCOMMITTED = '1'
   runInstall(sb)
@@ -177,4 +186,17 @@ test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-i
   fs.writeFileSync(poFile(sb.prdtHome), edited)
   runInstall(sb)
   expect(fs.readFileSync(poFile(sb.prdtHome), 'utf8')).toBe(edited)
+
+  // a machine po.md that is not UTF-8 text, met before any record (QA d-v118-t1736-qa1): exit 0, the
+  // skip note in the 1d) style, file byte-identical, no record line, and the run reaches settings.json
+  const bytes = Buffer.from('# x\n- caf\xe9 rule\n', 'latin1')
+  fs.writeFileSync(poFile(sb.prdtHome), bytes)
+  fs.rmSync(path.join(sb.prdtHome, 'override-defaults.json'))
+  fs.rmSync(sb.settingsPath)
+  const out = execFileSync('bash', [INSTALL_SH], { env: { ...sb.env, PRDT_LANG: 'en' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  expect(out).toContain('1d) override: po.md is not UTF-8 text, so no package-default line was added')
+  expect(fs.readFileSync(poFile(sb.prdtHome)).equals(bytes)).toBe(true)
+  expect(fs.existsSync(path.join(sb.prdtHome, 'override-defaults.json'))).toBe(false)
+  const hooks = JSON.parse(fs.readFileSync(sb.settingsPath, 'utf8')).hooks
+  expect(Object.keys(hooks ?? {}).length).toBeGreaterThan(0)
 }, INSTALL_RUNS_TIMEOUT_MS)

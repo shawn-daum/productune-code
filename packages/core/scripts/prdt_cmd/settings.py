@@ -607,7 +607,13 @@ def apply_override_defaults(src_dir):
             notes.append(msg(mt, "override_defaults.not_file", persona=persona))
             continue
         if target.is_file():
-            text = target.read_text(encoding="utf-8")
+            try:
+                text = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                # not UTF-8 text: the inject hook withholds such a body with a notice; install leaves
+                # it byte-identical, records nothing for it and goes on — a note, never an abort
+                notes.append(msg(mt, "override_defaults.not_text", persona=persona))
+                continue
             existing = text.splitlines()
         else:
             text, existing = None, ([header] if header else [])

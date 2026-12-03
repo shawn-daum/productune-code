@@ -6,7 +6,7 @@
  * This is the TS equivalent of packages/core/scripts/install.sh:
  *   §1 mirror discipline/doctrine/hooks/bin → ~/.prdt  (+ `prdt menus` regen)
  *   §1b package-default override lines (T-1736) → ~/.prdt/overrides/<persona>.md, through the
- *       same installed `prdt _override-defaults` install.sh calls
+ *       same installed `prdt _override-defaults` install.sh §1d calls
  *   §2 ~/.prdt/prdt.env             (created only when absent — NEVER rewritten:
  *       repointing a repo install's PRDT_REPO at the app bundle would break
  *       `prdt update` on that machine)
@@ -78,6 +78,8 @@ export interface BootstrapResult {
   /** Machine-readable failure class for the renderer/IPC error surface. */
   code?: 'missing-python3' | 'payload-missing' | 'step-failed'
   error?: string
+  /** Lines the provision printed for the user (today: `prdt _override-defaults` notes, T-1736). */
+  notes?: string[]
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -312,15 +314,19 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       timeout: 30_000,
     })
 
-    // §1b T-1736: package-default override lines (install.sh §1b parity — the SAME installed
-    // `prdt _override-defaults`, so both writers produce identical override files and record)
+    // §1b T-1736: package-default override lines (install.sh §1d parity — the SAME installed
+    // `prdt _override-defaults`, so both writers produce identical override files and record).
+    // Its stdout is the same notes install.sh prints (a skipped file included) → result.notes.
+    const notes: string[] = []
     const overrideDefaults = path.join(payloadRoot, 'override-defaults')
     if (fs.existsSync(overrideDefaults)) {
-      execFileSync(binPrdt, ['_override-defaults', overrideDefaults], {
+      const out = execFileSync(binPrdt, ['_override-defaults', overrideDefaults], {
         env: { ...process.env, PRDT_HOME: prdtHome },
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf-8',
         timeout: 30_000,
       })
+      notes.push(...out.split('\n').filter((l) => l.trim() !== ''))
     }
 
     // §2 prdt.env — created only when absent; an existing env is NEVER rewritten
@@ -388,7 +394,7 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       bootstrapped_at: new Date().toISOString(),
     }, null, 2) + '\n')
 
-    return { ok: true, performed: true, reason: 'provisioned' }
+    return { ok: true, performed: true, reason: 'provisioned', ...(notes.length ? { notes } : {}) }
   } catch (e: any) {
     return {
       ok: false, performed: true, reason: 'step-failed', code: 'step-failed',
