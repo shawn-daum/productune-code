@@ -275,7 +275,7 @@ test.skipIf(asRoot)('record unreadable (mode 000) → no line added, record byte
       timeout: subprocessTimeout('cli'),
     })
     expect(ko.status).toBe(0)
-    expect(ko.stdout.trim()).toBe('override: override-defaults.json 을 읽을 수 없어서 패키지 기본 줄을 하나도 넣지 않았어요. 이 파일을 고친 뒤 다시 설치하면 들어가요')
+    expect(ko.stdout.trim()).toBe('override: override-defaults.json 을 읽을 수 없어서 패키지 기본 규칙을 하나도 넣지 않았어요. 이 파일을 고친 뒤 다시 설치하면 들어가요')
     expect(fs.statSync(recordPath(home)).mode & 0o777).toBe(0)
     // a fresh persona file is not created either (the file the user deleted stays deleted)
     fs.rmSync(poFile(home))
