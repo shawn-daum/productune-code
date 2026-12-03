@@ -131,6 +131,32 @@ test('a po.md that is not UTF-8 text → skip note, file byte-identical, no reco
   expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
 })
 
+// root reads a mode-000 file anyway, so the unreadable rows need a non-root runner
+const asRoot = process.getuid?.() === 0
+
+test.skipIf(asRoot)('an unreadable po.md (mode 000, PermissionError) → skip note, exit 0, file untouched, no record line', () => {
+  const home = scratchHome()
+  fs.writeFileSync(poFile(home), '# x\n- my rule\n')
+  fs.chmodSync(poFile(home), 0o000)
+  try {
+    const note = 'override: po.md could not be read, so no package-default line was added'
+    expect(apply(home)).toEqual([note])
+    // the CLI seam install.sh §1d calls: exit 0 with the note, so the install goes on
+    const r = spawnSync(PRDT_CLI, ['_override-defaults', DEFAULTS], {
+      encoding: 'utf8',
+      env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_BRIDGE_CHECK: '0' },
+      timeout: subprocessTimeout('cli'),
+    })
+    expect(r.status).toBe(0)
+    expect(r.stdout.trim()).toBe(note)
+    expect(fs.statSync(poFile(home)).mode & 0o777).toBe(0)
+    expect(fs.existsSync(path.join(home, 'override-defaults.json'))).toBe(false)
+  } finally {
+    fs.chmodSync(poFile(home), 0o644)
+  }
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe('# x\n- my rule\n')
+})
+
 test('a file at the 20-line cap gets no line and no record entry (offered again once there is room)', () => {
   const full = Array.from({ length: 20 }, (_, i) => `- user rule number ${i + 1} of this machine`).join('\n') + '\n'
   const home = scratchHome(full)

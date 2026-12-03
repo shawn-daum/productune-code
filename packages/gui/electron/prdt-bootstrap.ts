@@ -325,6 +325,9 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
         stdio: ['ignore', 'pipe', 'ignore'],
         encoding: 'utf-8',
         timeout: 30_000,
+        // piped stdout has no size cap, like the 'ignore' it replaced (the default 1 MiB cap would
+        // turn a large output into ENOBUFS → step-failed)
+        maxBuffer: Infinity,
       })
       notes.push(...out.split('\n').filter((l) => l.trim() !== ''))
     }

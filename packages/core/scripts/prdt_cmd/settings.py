@@ -614,6 +614,10 @@ def apply_override_defaults(src_dir):
                 # it byte-identical, records nothing for it and goes on — a note, never an abort
                 notes.append(msg(mt, "override_defaults.not_text", persona=persona))
                 continue
+            except OSError:
+                # unreadable (no read permission, I/O error, …): same skip — untouched, unrecorded, a note
+                notes.append(msg(mt, "override_defaults.not_readable", persona=persona))
+                continue
             existing = text.splitlines()
         else:
             text, existing = None, ([header] if header else [])

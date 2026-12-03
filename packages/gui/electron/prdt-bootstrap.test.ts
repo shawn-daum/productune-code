@@ -334,6 +334,49 @@ test('T-1736: a machine po.md that is not UTF-8 text → ok:true with the skip n
   expect(fs.existsSync(guiMarkerPath(home))).toBe(true)
 })
 
+test.skipIf(process.getuid?.() === 0)('T-1736: an unreadable machine po.md (mode 000) → ok:true with the skip note, file untouched, no record line', () => {
+  const po = path.join(home, '.prdt', 'overrides', 'po.md')
+  fs.mkdirSync(path.dirname(po), { recursive: true })
+  fs.writeFileSync(po, '# x\n- my rule\n')
+  fs.chmodSync(po, 0o000)
+  try {
+    const res = runBootstrap(paths())
+    expect(res.ok).toBe(true)
+    const catalog = JSON.parse(fs.readFileSync(path.join(PAYLOAD, 'scripts', 'prdt-messages.json'), 'utf-8'))
+    const skip = Object.values(catalog as Record<string, Record<string, string>>)
+      .map((m) => m['override_defaults.not_readable']?.replace('{persona}', 'po'))
+    expect(res.notes).toHaveLength(1)
+    expect(skip).toContain(res.notes![0])
+    expect(fs.existsSync(path.join(home, '.prdt', 'override-defaults.json'))).toBe(false)
+    expect(fs.existsSync(path.join(home, '.claude', 'settings.json'))).toBe(true)
+    expect(fs.existsSync(guiMarkerPath(home))).toBe(true)
+  } finally {
+    fs.chmodSync(po, 0o644)
+  }
+  expect(fs.readFileSync(po, 'utf-8')).toBe('# x\n- my rule\n')
+})
+
+test('T-1736: `prdt _override-defaults` printing more than 1 MiB → still ok:true and provisioned (QA d-v118-t1736-qa2: was ENOBUFS step-failed)', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-bigout-'))
+  try {
+    const payload = path.join(fixture, 'payload')
+    fs.cpSync(PAYLOAD, payload, { recursive: true, filter: (s) => !s.includes('node_modules') && !s.endsWith('.git') })
+    // stub bin/prdt: `menus` is a no-op, `_override-defaults` prints ~2.1 MB on stdout
+    fs.writeFileSync(path.join(payload, 'scripts', 'prdt'),
+      '#!/bin/sh\nif [ "$1" = _override-defaults ]; then yes "override: stub note line" | head -c 2200000; fi\nexit 0\n')
+    const h = path.join(fixture, 'h')
+    fs.mkdirSync(h)
+    const res = runBootstrap({ payloadRoot: payload, homeDir: h, appVersion: APP_V, checkPython: () => true })
+    expect(res.error).toBeUndefined()
+    expect(res.ok).toBe(true)
+    expect(res.notes!.length).toBeGreaterThan(1024 * 1024 / 32)
+    expect(fs.existsSync(path.join(h, '.claude', 'settings.json'))).toBe(true)
+    expect(fs.existsSync(guiMarkerPath(h))).toBe(true)
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+}, INSTALL_SH_TEST_TIMEOUT_MS)
+
 test('T-431: ensurePrdtProvisioned on a repo-managed install performs nothing', () => {
   seedCompleteMirror(home)
   const doctrine = path.join(home, '.prdt', 'doctrine.md')
