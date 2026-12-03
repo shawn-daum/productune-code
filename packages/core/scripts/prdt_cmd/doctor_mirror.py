@@ -746,7 +746,7 @@ def _install_origin_read():
 
 
 def _install_origin_judge():
-    """(state, line-args) — state in unrecorded · none · dirty · behind · clean. One reading
+    """(state, line-args) — state in unrecorded · none · dirty · dirty_ahead · behind · clean. One reading
     shared by the roster check (warnings) and the clean line, so the two cannot disagree."""
     rec = _install_origin_read()
     if rec is None or not rec.get("commit"):  # `commit=` empty is no record (T-921 QA G3)
@@ -757,6 +757,11 @@ def _install_origin_judge():
         return "none", {"repo": prdt_repo_from_env() or "?"}
     short, tag = commit[:8], (f" ({rec['tag']})" if rec.get("tag") else "")
     if rec.get("dirty") == "true":
+        # T-1731: dirty on a build past its tag names the distance too; 0 · no key · no tag → plain dirty
+        d_ahead = (rec.get("ahead") or "").strip()
+        if rec.get("tag") and d_ahead.isdigit() and int(d_ahead) > 0:
+            return "dirty_ahead", {"commit": short, "n": rec.get("changed_files", "?"),
+                                   "tag": rec["tag"], "ahead": d_ahead}
         return "dirty", {"commit": short, "n": rec.get("changed_files", "?")}
     head = None
     repo = prdt_repo_from_env()
@@ -767,9 +772,13 @@ def _install_origin_judge():
             head = r.stdout.strip() if r.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             head = None
+    # T-1731: a build past its tag names the distance (`ahead=` from install.sh §7); 0 or no key → nothing
+    ahead = (rec.get("ahead") or "").strip()
+    since = (msg(load_messages(), "doctor.install.since", tag=rec["tag"], ahead=ahead)
+             if rec.get("tag") and ahead.isdigit() and int(ahead) > 0 else "")
     if head and head != commit:
-        return "behind", {"commit": short, "tag": tag, "head": head[:8]}
-    return "clean", {"commit": short, "tag": tag}
+        return "behind", {"commit": short, "tag": tag, "head": head[:8], "since": since}
+    return "clean", {"commit": short, "tag": tag, "since": since}
 
 
 def install_origin_warnings():
@@ -819,6 +828,13 @@ def install_build_line(version):
     tag = (rec.get("tag") or "") if state != "unrecorded" else ""
     if state == "clean" and not tag:
         state = "untagged"
+    # T-1731: `ahead` = commits from `tag` to the installed commit (install.sh §7). Above 0 the line says
+    # so, so a build after a release tag is never read as that release; 0 or no key → the plain line.
+    ahead = (rec.get("ahead") or "").strip()
+    if state == "clean" and ahead.isdigit() and int(ahead) > 0:
+        state = "ahead"
+    if state == "dirty_ahead":  # the judge's args carry the raw tag
+        tag = a["tag"]
     v = install_build_version(version) or "?"
     return msg(load_messages(), f"cli.version.{state}", version=v, tag=tag, commit=a.get("commit", ""),
-               n=a.get("n", ""))
+               n=a.get("n", ""), ahead=ahead)

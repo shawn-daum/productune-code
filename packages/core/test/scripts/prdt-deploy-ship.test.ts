@@ -1061,7 +1061,7 @@ describe('prdt deploy: no public release in the middle of a version (T-1720)', (
     const before = remoteRefs(p)
     for (const act of ['merge', 'push']) {
       const r = cli(p, ['deploy', act, 'T-1532'], { PRDT_LANG: 'ko' })
-      expect(refusedKo(r, 'v1.17')).toContain('dev 커밋 1 개')
+      expect(refusedKo(r, 'v1.17')).toContain('dev 커밋 1개')
       expect(remoteRefs(p)).toBe(before)
     }
     expect(fs.readFileSync(p.ghLog, 'utf8')).not.toContain('pr merge')
@@ -1222,7 +1222,7 @@ describe('prdt deploy: no public release in the middle of a version (T-1720)', (
       const r = cli(p, ['deploy', 'push', 'T-9', ...extra], { PRDT_LANG: 'ko' })
       const fact = refusedKo(r, 'v1.17')
       expect(fact).toContain(fix.slice(0, 8))
-      expect(fact).toContain('main 에서 먼저 배포한 뒤 dev 로 합쳐요')
+      expect(fact).toContain('main 에서 먼저 공개 배포한 뒤 dev 로 merge 해요')
       expect(remoteRefs(p)).toBe(before)
     }
   }, T)
