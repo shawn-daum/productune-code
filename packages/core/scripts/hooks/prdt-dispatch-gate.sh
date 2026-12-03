@@ -92,7 +92,8 @@
 #         `Workflow` + SubagentStart `workflow-subagent`, no PreToolUse `Agent`).
 #   M5    (T-1555, T-1207 M5) the `dispatch` / `rule-text` moment backstops —
 #         every one OFF until its moment file is installed under
-#         `$PRDT_HOME/discipline/moments/`; see "T-1555" below.
+#         `$PRDT_HOME/discipline/moments/`; see "T-1555" below. D (T-1712):
+#         a rule-text dispatch whose acceptance names no case-ledger id.
 #   NOT HERE — the return/envelope side (slice 3), and the three binary
 #         candidates held under doctrine #5 for zero observed violations
 #         (AskUserQuestion in a worker · worker↔worker calls · discipline-path
@@ -968,6 +969,34 @@ fi
 #      playbook). Untouched: no model (the tier is not visible here) · the
 #      session's last user `/model` (`<local-command-stdout>Set model to …`
 #      in the transcript) naming the requested model — the user's pick wins.
+#   D  (T-1712, `rule-text` installed) a `prdt-designer` / `prdt-developer` /
+#      `prdt-qa` dispatch for a ticket that changes hook-injected text or moves
+#      a rule into a hook is DENIED unless its acceptance names a case-ledger id
+#      (`C-NNN`, existing or new — the moment's Think line: "`acceptance` names
+#      each case it must flip: its case-ledger id … else a new case").
+#      "Its acceptance" = the ticket's `## acceptance` OR `[ctx].acceptance`:
+#      a follow-up dispatch (fix row, merge) need not repeat the ticket's ids.
+#      Rule-text = any of
+#        ① `[ctx].change_meta.files` names injected text: `discipline/` ·
+#          `overrides/` · `override-defaults/` (shipped override lines) ·
+#          `agents/<x>.md` — the files the session-start / moment / override
+#          hooks print into a model's context;
+#        ② the ticket's frontmatter `feature:` holds `discipline`;
+#        ③ a rule moved INTO a hook: `change_meta.files` names
+#          `scripts/hooks/<x>.sh` AND a rule source is named — `discipline/` ·
+#          `overrides/` · `override-defaults/` or an override line address
+#          (`po.md:3`) — in `[ctx].goal` / `[ctx].acceptance` or the ticket.
+#      BASIS (measured 2026-12-03 over the 44 open v1.18 tickets and the 93
+#      v1.18 prdt dispatches recovered from the session transcript): a hook
+#      script alone is NOT rule text — with ③'s rule-source condition dropped,
+#      T-608 qa1 (doctor/install, lists prdt-worktree-guard.sh) and T-1734 qa2
+#      (lane picker, lists this gate) would be denied, and open T-1733 (a guard
+#      false-deny fix) would be at its first dispatch; none touches injected
+#      text. A ticket body merely naming `overrides/` is NOT ① either (open
+#      T-719 byte budget, T-1527 change record, T-632 would be denied). With
+#      ①–③: 0 false positives over both sets. Known miss: a hook change that
+#      adds printed text without naming a rule source (T-1639 dev3 shape) —
+#      a dispatch-time signal cannot see a diff.
 # FAIL OPEN, all of it (T-1552 lesson): no moment file → none of this runs and
 # every decision is the pre-T-1555 one; any unreadable input or failed step →
 # no deny, no raise.
@@ -1006,6 +1035,20 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
             (if (($cm.files // null) | type) == "array"
                 and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides)/|(^|/)agents/[^/]+\\.md$|(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
              then "1" else "" end),
+            # T-1712 D: ① injected-text file · ③ hook script · ③ rule source in goal/acceptance · case id in acceptance
+            (if (($cm.files // null) | type) == "array"
+                and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides|override-defaults)/|(^|/)agents/[^/]+\\.md$"))] | length) > 0
+             then "1" else "" end),
+            (if (($cm.files // null) | type) == "array"
+                and ([$cm.files[] | strings | select(test("(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
+             then "1" else "" end),
+            (if ($c | type) == "object"
+                and ((($c.goal // "") | tostring) + "\n" + (($c.acceptance // "") | tostring)
+                     | test("(discipline|overrides|override-defaults)/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]"))
+             then "1" else "" end),
+            (if ($c | type) == "object"
+                and (($c.acceptance // "") | tostring | test("(^|[^A-Za-z0-9_-])C-[0-9]{3,}($|[^A-Za-z0-9_])"))
+             then "1" else "" end),
             ((.transcript_path // "") | if type == "string" then gsub("[\u0000-\u001f\u007f]"; "") else "" end)
           ] | join("\t")
       end' 2>/dev/null)"
@@ -1014,7 +1057,11 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
     M5_P="${M5_RAW%%$'\t'*}"; M5_R="${M5_RAW#*$'\t'}"
     M5_MODEL="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
     M5_RISK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
-    M5_FRULE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
+    M5_FRULE="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_FINJ="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_FHOOK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_CSRC="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_CCASE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
     M5_CLI=""
     M5_HD="${BASH_SOURCE[0]%/*}"; [ "$M5_HD" = "${BASH_SOURCE[0]}" ] && M5_HD="."
     if [ -f "$M5_HD/../bin/prdt" ]; then M5_CLI="$M5_HD/../bin/prdt"; elif [ -f "$M5_HD/../prdt" ]; then M5_CLI="$M5_HD/../prdt"; fi
@@ -1111,6 +1158,45 @@ sys.stdout.write(text)
         permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
           + " changes rule text (`feature: discipline`, or it names `discipline/` · `overrides/` · `agents/*.md` · `scripts/hooks/*.sh`) but has no user quote under `### 확인` in `## problem`."
           + "\nNext: show the user the As-Is · To-Be lines, end your turn; quote their reply under `### 확인` (*\"…\"* · “…” · 「…」), then re-dispatch.")}}' 2>/dev/null && exit 0
+    fi
+
+    # D (T-1712) — a rule-text dispatch's acceptance names a case-ledger id.
+    if [ -n "$M5_ON_R" ] && [ -z "$M5_CCASE" ] && [ -n "$M5_FINJ$M5_FHOOK$M5_TICKET" ]; then
+      # "<feature-discipline 0|1> <rule-source named 0|1> <case id in ## acceptance 0|1>"; no ticket → "0 0 0"
+      M5_TD="0 0 0"
+      if [ -n "$M5_TICKET" ]; then
+        M5_TD="$(awk '
+          BEGIN { fm = 0; fence = 0; inacc = 0; feat = 0; src = 0; cs = 0 }
+          NR == 1 && /^---[ \t]*$/ { fm = 1; next }
+          fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
+                    if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) feat = 1 }
+          { if ($0 ~ /(discipline|overrides|override-defaults)\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\.md:[0-9]/) src = 1 }
+          fm == 1 { next }
+          /^[ \t]*(```|~~~)/ { fence = !fence; next }
+          fence { next }
+          /^##[ \t]/ { inacc = (tolower($0) ~ /^##[ \t]+acceptance[ \t]*$/); next }
+          inacc && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
+          END { print feat " " src " " cs }
+        ' "$M5_TICKET" 2>/dev/null)"
+      fi
+      case "$M5_TD" in
+        [01]" "[01]" "[01]) ;;
+        *) M5_TD="" ;;   # unreadable ticket → fail open
+      esac
+      if [ -n "$M5_TD" ] && [ "${M5_TD##* }" = "0" ]; then
+        M5_TSRC="${M5_TD#* }"; M5_TSRC="${M5_TSRC%% *}"
+        if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && { [ -n "$M5_CSRC" ] || [ "$M5_TSRC" = "1" ]; }; }; then
+          M5_ID="this dispatch"
+          if [ -n "$M5_TICKET" ]; then
+            M5_ID="${M5_TICKET##*/}"; M5_ID="${M5_ID%.md}"
+            [[ "$M5_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || M5_ID="this ticket"
+          fi
+          jq -nc --arg id "$M5_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+            permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
+              + " changes hook-injected text or moves a rule into a hook (`change_meta.files` names `discipline/` · `overrides/` · `override-defaults/` · `agents/*.md`, `feature: discipline`, or a hook script plus the rule source it takes in), but neither the ticket `## acceptance` nor `[ctx].acceptance` names a case-ledger id."
+              + "\nNext: add an acceptance line naming each case the change must flip — its `C-NNN` row in `docs/<product>/cases/ledger.md`; none fits → a new row at the next free `C-NNN` with `C-NNN/request.txt` (request sentence) · `C-NNN/grading.md` (grading rule), fixed before any run — then re-dispatch.")}}' 2>/dev/null && exit 0
+        fi
+      fi
     fi
 
     # C — raise an explicit model below the menu floor.
