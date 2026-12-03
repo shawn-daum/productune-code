@@ -912,7 +912,9 @@ mv "$ORIGIN_TMP" "$ORIGIN_FILE"
 if [ "$ORIGIN_DIRTY" = true ]; then
   say "7) install-origin: ${ORIGIN_COMMIT:0:8} + $ORIGIN_CHANGED uncommitted file(s) (--allow-uncommitted) — recorded dirty=true"
 elif [ -n "$ORIGIN_COMMIT" ]; then
-  say "7) install-origin: ${ORIGIN_COMMIT:0:8}${ORIGIN_TAG:+ ($ORIGIN_TAG)} — clean tree"
+  ORIGIN_WHERE="${ORIGIN_TAG:+ ($ORIGIN_TAG)}"
+  case "$ORIGIN_AHEAD" in ''|0|*[!0-9]*) ;; *) ORIGIN_WHERE=" ($ORIGIN_AHEAD commit(s) after $ORIGIN_TAG)" ;; esac
+  say "7) install-origin: ${ORIGIN_COMMIT:0:8}$ORIGIN_WHERE — clean tree"
 else
   say "7) install-origin: none — $ROOT is not a git checkout"
 fi

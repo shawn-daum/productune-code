@@ -767,9 +767,13 @@ def _install_origin_judge():
             head = r.stdout.strip() if r.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             head = None
+    # T-1731: a build past its tag names the distance (`ahead=` from install.sh §7); 0 or no key → nothing
+    ahead = (rec.get("ahead") or "").strip()
+    since = (msg(load_messages(), "doctor.install.since", tag=rec["tag"], ahead=ahead)
+             if rec.get("tag") and ahead.isdigit() and int(ahead) > 0 else "")
     if head and head != commit:
-        return "behind", {"commit": short, "tag": tag, "head": head[:8]}
-    return "clean", {"commit": short, "tag": tag}
+        return "behind", {"commit": short, "tag": tag, "head": head[:8], "since": since}
+    return "clean", {"commit": short, "tag": tag, "since": since}
 
 
 def install_origin_warnings():

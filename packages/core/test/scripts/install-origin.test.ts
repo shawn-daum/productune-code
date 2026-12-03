@@ -74,12 +74,14 @@ describe.skipIf(!hasJq())('T-608 install.sh records its origin commit', () => {
     const r0 = install(onTag)
     expect(r0.status, r0.stderr).toBe(0)
     expect(origin(onTag)).toMatchObject({ tag: 'v9.0', ahead: '0' })
+    expect(r0.stdout).toContain(`7) install-origin: ${head(onTag).slice(0, 8)} (v9.0) — clean tree`)
     const after = sandbox()   // a fresh payload: an install leaves untracked files in the one it ran from
     execFileSync('git', ['-C', after.payload, ...GIT, 'tag', 'v9.0'])
     for (const i of [1, 2]) execFileSync('git', ['-C', after.payload, ...GIT, 'commit', '-q', '--allow-empty', '-m', `c${i}`])
     const r = install(after)
     expect(r.status, r.stderr).toBe(0)
     expect(origin(after)).toMatchObject({ commit: head(after), tag: 'v9.0', ahead: '2', dirty: 'false' })
+    expect(r.stdout).toContain(`7) install-origin: ${head(after).slice(0, 8)} (2 commit(s) after v9.0) — clean tree`)
   })
 
   test('uncommitted tree: refused before anything is written (the accident case)', () => {
@@ -155,6 +157,24 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const r = doctorCall(home(`commit=${sha}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), dir)
     expect(r.warnings).toEqual([])
     expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} 에서 왔고 저장소와 같아요`)
+  })
+
+  // T-1731: a build past its tag names the distance; ahead=0 or no key keeps the plain line
+  test('clean, ahead of its tag: the line names the tag and the commit count; ahead=0 does not', () => {
+    const { dir, sha } = repoAt()
+    const c = sha.slice(0, 8)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=30\ndirty=false\nchanged_files=0\n`), dir).line)
+      .toBe(`doctor: install: 설치본은 커밋 ${c} (v1.17 뒤 커밋 30개) 에서 왔고 저장소와 같아요`)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=0\ndirty=false\nchanged_files=0\n`), dir).line)
+      .toBe(`doctor: install: 설치본은 커밋 ${c} 에서 왔고 저장소와 같아요`)
+  })
+
+  test('behind, ahead of its tag: the distance sits beside the installed commit', () => {
+    const { dir, sha } = repoAt()
+    execFileSync('git', ['-C', dir, ...GIT, 'commit', '-q', '--allow-empty', '-m', 'd'])
+    const r = doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=30\ndirty=false\nchanged_files=0\n`), dir)
+    expect(r.warnings).toEqual([])
+    expect(r.line).toMatch(new RegExp(`커밋 ${sha.slice(0, 8)} \\(v1\\.17 뒤 커밋 30개\\) 에서 왔고 저장소는 [0-9a-f]{8} 예요`))
   })
 
   test('clean but the repo moved on: info line naming both, still no warning', () => {
