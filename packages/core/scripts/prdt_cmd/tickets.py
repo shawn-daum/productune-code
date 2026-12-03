@@ -286,10 +286,12 @@ def _deploy_decision_fill(root, line, version):
 
 def _tickets_new_lane(root, mt, args, line, version, ttype):
     """T-1734: the lane record a new ticket joins → its id, or None (nothing to write). In a version
-    with two or more `lane:` records (자투리 included) a work ticket names one with `--lane <record id |
+    where `prdt schedule` would name a ticket in no lane 레인 미배정 (a gate lane exists: one `lane:`
+    record that is not 자투리 is enough) a work ticket names a `lane:` record with `--lane <record id |
     lane name | 자투리>` or nothing is written, the choices listed; the suggestion is the one lane
     its `--deps` / `--decision` ids sit in (`lane_pick`). A decision ticket needs none: it follows the
-    lane of the work ticket waiting on it (T-1662). 0-1 records and backlog: unchanged."""
+    lane of the work ticket waiting on it (T-1662). No gate lane (none, or 자투리 only) and backlog:
+    unchanged."""
     lane_arg = (getattr(args, "lane", None) or "").strip() or None
     if split_line_id(version)[1] == "backlog":
         if lane_arg:
@@ -300,7 +302,7 @@ def _tickets_new_lane(root, mt, args, line, version, ttype):
     tickets = _schedule_tickets(root)
     st = read_json(Path(root) / ".prdt" / "po-state.json") or {}
     hints = list(getattr(args, "deps", None) or []) + [d for d in [getattr(args, "decision", None)] if d]
-    choices, suggested = lane_pick(root, tickets, st, line, version, hints)
+    choices, suggested, required = lane_pick(root, tickets, st, line, version, hints)
     listed = ", ".join(f"{t} ({safe_label(n)})" for t, n in choices) or msg(mt, "tickets.new.lane_none")
     if lane_arg:
         hit = [t for t, n in choices if lane_arg in (t, n)]
@@ -308,7 +310,7 @@ def _tickets_new_lane(root, mt, args, line, version, ttype):
             sys.exit(msg(mt, "tickets.new.error.lane_unknown", lane=safe_label(lane_arg),
                          version=safe_label(version), listed=listed))
         return hit[0]
-    if len(choices) < 2:
+    if not required:
         return None
     hint = msg(mt, "tickets.new.hint.lane_suggest", rec=suggested) if suggested else ""
     sys.exit(msg(mt, "tickets.new.error.lane_required", version=safe_label(version), n=len(choices),

@@ -1,5 +1,6 @@
 /**
  * tickets-new-lane.test.ts — T-1734: in a version with 2+ `lane:` records (자투리 included),
+ * — and, PO 2026-12-03, in any version with a gate lane (the 레인 미배정 condition) —
  * `prdt tickets new` makes a work ticket name its lane (`--lane <record id | name | 자투리>`) or writes
  * nothing; with one it appends the new id to that record's `deps`, so no 「레인 미배정」 is born.
  * `lane_pick` (the suggestion) is called directly; the CLI is spawned for exit code · writes.
@@ -46,15 +47,15 @@ const exists = (id: string) => fs.existsSync(path.join(DIR(), `${id}.md`))
 const unassigned = () => JSON.parse(run(['schedule', '--json']).out).unassigned
 
 /** `lane_pick` over the fixture, loaded the way prdt loads it (SourceFileLoader). */
-function lanePick(hints: string[]): { choices: [string, string][]; suggested: string | null } {
+function lanePick(hints: string[]): { choices: [string, string][]; suggested: string | null; required: boolean } {
   const py = [
     'import sys, json',
     `sys.path.insert(0, ${JSON.stringify(SCRIPTS)})`,
     'from importlib.machinery import SourceFileLoader',
     `m = SourceFileLoader('prdt_lanes', ${JSON.stringify(path.join(SCRIPTS, 'prdt_lanes.py'))}).load_module()`,
     `root = ${JSON.stringify(root)}`,
-    'c, s = m.lane_pick(root, m._schedule_tickets(root), {}, None, "v0.1", json.loads(sys.argv[1]))',
-    'print(json.dumps({"choices": c, "suggested": s}))',
+    'c, s, q = m.lane_pick(root, m._schedule_tickets(root), {}, None, "v0.1", json.loads(sys.argv[1]))',
+    'print(json.dumps({"choices": c, "suggested": s, "required": q}))',
   ].join('\n')
   return JSON.parse(execFileSync('python3', ['-c', py, JSON.stringify(hints)], { encoding: 'utf8', timeout: subprocessTimeout('cli') }))
 }
@@ -142,10 +143,29 @@ describe.skipIf(!PYTHON3)('T-1734 tickets new picks a lane', () => {
     expect(unassigned()).toBeUndefined()
   })
 
-  test('0-1 lane records: unchanged, no prompt, no write', () => {
+  test('1 gate lane record, no 자투리: schedule names a lane-less ticket 레인 미배정, so --lane is required', () => {
     ticket('T-001'); bundle('T-002', 'Alpha', '[T-001]')
+    ticket('T-003')
+    expect(unassigned()).toEqual(['T-003'])
+    fs.rmSync(path.join(DIR(), 'T-003.md'))
+    expect(lanePick([]).required).toBe(true)
+    const r = run(['tickets', 'new', '--type', 'impl', '--slug', 'a'])
+    expect(r.status).not.toBe(0)
+    expect(r.out).toContain('T-002 (Alpha)')
+    expect(exists('T-003')).toBe(false)
+    expect(run(['tickets', 'new', '--type', 'impl', '--slug', 'a', '--lane', 'Alpha']).status).toBe(0)
+    expect(depsOf('T-002')).toBe('[T-001, T-003]')
+    expect(unassigned()).toBeUndefined()
+  })
+
+  test('no gate lane (no record, or a 자투리 record only): unchanged, no prompt, no write', () => {
+    ticket('T-001')
     expect(run(['tickets', 'new', '--type', 'impl', '--slug', 'a']).status).toBe(0)
-    expect(exists('T-003')).toBe(true)
-    expect(depsOf('T-002')).toBe('[T-001]')
+    jatturi('T-003', '[T-001]')
+    expect(lanePick([]).required).toBe(false)
+    expect(run(['tickets', 'new', '--type', 'impl', '--slug', 'b']).status).toBe(0)
+    expect(exists('T-004')).toBe(true)
+    expect(depsOf('T-003')).toBe('[T-001]')
+    expect(unassigned()).toBeUndefined()
   })
 })

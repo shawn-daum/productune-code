@@ -1619,7 +1619,9 @@ def unassigned_tickets(tickets, version, lanes):
 
 
 def lane_pick(root, tickets, st, line, version, hint_ids=()):
-    """T-1734: what `prdt tickets new` offers for a new ticket of `version` → (choices, suggested).
+    """T-1734: what `prdt tickets new` offers for a new ticket of `version` → (choices, suggested,
+    required). required = the version has a gate lane — the same condition under which
+    `unassigned_tickets` names a ticket in no lane 레인 미배정 — and a record to write into.
     choices = [(record id, name)] — this version's `lane:` records (`_lane_records`, ticket-number
     order), 자투리 records named 자투리; a new id written into one record's `deps` is that lane's member
     (the same deps closure `compute_lanes` reads, no second record). suggested = the record id of the
@@ -1628,16 +1630,17 @@ def lane_pick(root, tickets, st, line, version, hint_ids=()):
     records = _lane_records(tickets, version)
     choices = [(t, n) for n, _g, t in records]
     if not choices:
-        return choices, None
+        return choices, None, False
     jat = [t for _n, _g, t in records if is_jatturi_record(tickets[t][0])]
     held = {}
-    for ln in compute_lanes(root, tickets, st, line, version, {}):
+    lanes = compute_lanes(root, tickets, st, line, version, {})
+    for ln in lanes:
         rec = ln.get("gate_ticket") or (jat[0] if ln.get("besteffort") and not ln.get("default") and jat else None)
         if rec:
             for t in ln["tickets"]:
                 held.setdefault(t, rec)
     hits = {held[t] for t in hint_ids or () if t in held}
-    return choices, (hits.pop() if len(hits) == 1 else None)
+    return choices, (hits.pop() if len(hits) == 1 else None), any(not x.get("besteffort") for x in lanes)
 
 
 def lane_check_name(sched, lane, multi):
@@ -1849,7 +1852,8 @@ READBACK_TICKET_TYPES = ("design", "impl")
 
 def ticket_body_waits_on_readback(text):
     """True when `## problem` holds a `*"…"*` / “…” user quote outside its `### 확인` / `### confirm` slice
-    and no user quote (「…」 too) inside it."""
+    and no user quote (「…」 too) under any `### 확인` / `### confirm` slice of the body (T-1734: one
+    moved under `## options`, as T-1460's was, still answers)."""
     if text.startswith("---\n"):
         end = text.find("\n---", 4)
         text = text[end + 4:] if end >= 0 else text
@@ -1868,8 +1872,8 @@ def ticket_body_waits_on_readback(text):
         if re.match(r"^###[ \t]", ln):
             in_confirm = bool(_CONFIRM_H3_RE.match(ln))
             continue
-        if in_problem and in_confirm and _line_holds_user_quote(ln):
-            answered = True
+        if in_confirm and _line_holds_user_quote(ln):
+            answered = True   # T-1734 (T-1460): a `### 확인` slice under any H2 answers the read-back
         elif in_problem and not in_confirm and _line_holds_user_started_quote(ln):
             asked = True
     return asked and not answered
