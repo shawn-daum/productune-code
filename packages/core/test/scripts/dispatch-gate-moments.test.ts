@@ -422,9 +422,36 @@ describe('T-1712 D: a rule-text dispatch needs a case-ledger id in its acceptanc
   test('a hook script moving a named rule source in → judged; a hook script alone (bugfix shape) → not', () => {
     const HOOK = ['packages/core/scripts/hooks/prdt-question-check.sh']
     expect(judge(homeR, tk({ title: 'po.md:3 을 prdt-question-check.sh 로 옮긴다' }), { files: HOOK }).permissionDecision).toBe('deny')
-    expect(judge(homeR, tk(), { files: HOOK, goal: 'move the line out of ~/.prdt/overrides/po.md into the hook' }).permissionDecision).toBe('deny')
-    expect(judge(homeR, tk(), { files: HOOK, acc: ['wording only from discipline/tool-notes/bash.md'] }).permissionDecision).toBe('deny')
+    expect(judge(homeR, tk({ problem: '### 목적\n\n- PO: `~/.prdt/overrides/po.md` 줄을 훅으로' }), { files: HOOK }).permissionDecision).toBe('deny')
+    expect(judge(homeR, tk({ acc: '- wording only from discipline/tool-notes/bash.md' }), { files: HOOK }).permissionDecision).toBe('deny')
     expect(judge(homeR, tk({ title: 'worktree guard 가 sed -i 인자를 쓰기 경로로 읽음' }), { files: HOOK }).permissionDecision).toBeUndefined()
+  })
+
+  test('round 2: the rule source is read from the ticket only — never [ctx], log, evidence or fences', () => {
+    const HOOK = ['packages/core/scripts/hooks/prdt-question-check.sh']
+    expect(judge(homeR, tk(), { files: HOOK, goal: 'move the line out of ~/.prdt/overrides/po.md into the hook' }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk(), { files: HOOK, acc: ['wording only from discipline/tool-notes/bash.md'] }).permissionDecision).toBeUndefined()
+    const tail = (extra: string) => tk() + extra
+    expect(judge(homeR, tail('\n## log\n\n- 2026-12-03 PO: overrides/po.md 확인\n'), { files: HOOK }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tail('\n## evidence\n\n- discipline/po/habit.md\n'), { files: HOOK }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk({ problem: '- x\n\n```\ndiscipline/po/habit.md\n```' }), { files: HOOK }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk({ fm: 'feature: viewer\nprd_item: overrides/x' }), { files: HOOK }).permissionDecision).toBeUndefined()
+  })
+
+  test('round 2: `## Acceptance Criteria` · `## acceptance (v2)` hold the case id; CRLF tolerated', () => {
+    const t = tk({ acc: '- replay C-001 holds' })
+    expect(judge(homeR, t.replace('## acceptance', '## Acceptance Criteria'), { files: DISC }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, t.replace('## acceptance', '## acceptance (v2)'), { files: DISC }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, t.replace(/\n/g, '\r\n'), { files: DISC }).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk().replace(/\n/g, '\r\n').replace('feature: viewer', 'feature: discipline'), { files: ['src/a.ts'] }).permissionDecision).toBe('deny')
+    expect(judge(homeR, t.replace('## acceptance', '## acceptances'), { files: DISC }).permissionDecision).toBe('deny')
+  })
+
+  test('round 2: doctrine.md and a bare injected-text dir path are ①', () => {
+    for (const f of ['packages/core/doctrine.md', 'packages/core/discipline', 'override-defaults', '.prdt/overrides']) {
+      expect(judge(homeR, tk(), { files: [f] }).permissionDecision, f).toBe('deny')
+    }
+    expect(judge(homeR, tk(), { files: ['packages/core/disciplines.md'] }).permissionDecision).toBeUndefined()
   })
 
   test('an unrelated impl dispatch, or no rule-text moment file → not judged', () => {

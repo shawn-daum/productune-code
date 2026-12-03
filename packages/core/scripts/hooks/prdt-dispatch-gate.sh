@@ -977,15 +977,26 @@ fi
 #      "Its acceptance" = the ticket's `## acceptance` OR `[ctx].acceptance`:
 #      a follow-up dispatch (fix row, merge) need not repeat the ticket's ids.
 #      Rule-text = any of
-#        ① `[ctx].change_meta.files` names injected text: `discipline/` ·
-#          `overrides/` · `override-defaults/` (shipped override lines) ·
-#          `agents/<x>.md` — the files the session-start / moment / override
-#          hooks print into a model's context;
+#        ① `[ctx].change_meta.files` names injected text: `discipline` ·
+#          `overrides` · `override-defaults` (shipped override lines) — the
+#          dir itself or a path under it — · `agents/<x>.md` · `doctrine.md`:
+#          the files the session-start / moment / override hooks print into a
+#          model's context;
 #        ② the ticket's frontmatter `feature:` holds `discipline`;
 #        ③ a rule moved INTO a hook: `change_meta.files` names
 #          `scripts/hooks/<x>.sh` AND a rule source is named — `discipline/` ·
 #          `overrides/` · `override-defaults/` or an override line address
-#          (`po.md:3`) — in `[ctx].goal` / `[ctx].acceptance` or the ticket.
+#          (`po.md:3`) — in the TICKET's title, `## problem` (with its `###`
+#          subsections) or `## acceptance`, fenced blocks skipped; never the
+#          frontmatter's other keys, `## log` / `## evidence`, nor `[ctx]`
+#          goal/acceptance, so every dispatch of one ticket gets ONE text
+#          verdict (round 2, QA d-v118-t1712-qa1: reading `[ctx]` split T-609
+#          and T-1712 dispatches, and a goal-only mention false-denied).
+#      `## acceptance` = an H2 starting `acceptance` as a word, any case
+#      (`## Acceptance Criteria` · `## acceptance (v2)`); CRLF tolerated.
+#      Known misses, left as is: a C-id inside a negation counts; a generator
+#      file (settings.py · prdt-messages.json) that writes injected text is
+#      not in ①; a lowercase `c-001` is no id.
 #      BASIS (measured 2026-12-03 over the 44 open v1.18 tickets and the 93
 #      v1.18 prdt dispatches recovered from the session transcript): a hook
 #      script alone is NOT rule text — with ③'s rule-source condition dropped,
@@ -1035,16 +1046,12 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
             (if (($cm.files // null) | type) == "array"
                 and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides)/|(^|/)agents/[^/]+\\.md$|(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
              then "1" else "" end),
-            # T-1712 D: ① injected-text file · ③ hook script · ③ rule source in goal/acceptance · case id in acceptance
+            # T-1712 D: ① injected-text file · ③ hook script · case id in [ctx].acceptance
             (if (($cm.files // null) | type) == "array"
-                and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides|override-defaults)/|(^|/)agents/[^/]+\\.md$"))] | length) > 0
+                and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides|override-defaults)(/|$)|(^|/)agents/[^/]+\\.md$|(^|/)doctrine\\.md$"))] | length) > 0
              then "1" else "" end),
             (if (($cm.files // null) | type) == "array"
                 and ([$cm.files[] | strings | select(test("(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
-             then "1" else "" end),
-            (if ($c | type) == "object"
-                and ((($c.goal // "") | tostring) + "\n" + (($c.acceptance // "") | tostring)
-                     | test("(discipline|overrides|override-defaults)/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]"))
              then "1" else "" end),
             (if ($c | type) == "object"
                 and (($c.acceptance // "") | tostring | test("(^|[^A-Za-z0-9_-])C-[0-9]{3,}($|[^A-Za-z0-9_])"))
@@ -1060,7 +1067,6 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
     M5_FRULE="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
     M5_FINJ="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
     M5_FHOOK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
-    M5_CSRC="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
     M5_CCASE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
     M5_CLI=""
     M5_HD="${BASH_SOURCE[0]%/*}"; [ "$M5_HD" = "${BASH_SOURCE[0]}" ] && M5_HD="."
@@ -1166,15 +1172,20 @@ sys.stdout.write(text)
       M5_TD="0 0 0"
       if [ -n "$M5_TICKET" ]; then
         M5_TD="$(awk '
-          BEGIN { fm = 0; fence = 0; inacc = 0; feat = 0; src = 0; cs = 0 }
+          BEGIN { fm = 0; fence = 0; inacc = 0; inprob = 0; feat = 0; src = 0; cs = 0
+                  SRC = "(discipline|overrides|override-defaults)\\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]" }
+          { sub(/\r$/, "") }
           NR == 1 && /^---[ \t]*$/ { fm = 1; next }
           fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
-                    if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) feat = 1 }
-          { if ($0 ~ /(discipline|overrides|override-defaults)\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\.md:[0-9]/) src = 1 }
-          fm == 1 { next }
+                    if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) feat = 1
+                    if ($0 ~ /^title:/ && $0 ~ SRC) src = 1
+                    next }
           /^[ \t]*(```|~~~)/ { fence = !fence; next }
           fence { next }
-          /^##[ \t]/ { inacc = (tolower($0) ~ /^##[ \t]+acceptance[ \t]*$/); next }
+          /^##[ \t]/ { h = tolower($0)
+                       inacc = (h ~ /^##[ \t]+acceptance([^a-z0-9_]|$)/)
+                       inprob = (h ~ /^##[ \t]+(problem([^a-z0-9_]|$)|문제)/); next }
+          (inacc || inprob) && $0 ~ SRC { src = 1 }
           inacc && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
           END { print feat " " src " " cs }
         ' "$M5_TICKET" 2>/dev/null)"
@@ -1185,7 +1196,7 @@ sys.stdout.write(text)
       esac
       if [ -n "$M5_TD" ] && [ "${M5_TD##* }" = "0" ]; then
         M5_TSRC="${M5_TD#* }"; M5_TSRC="${M5_TSRC%% *}"
-        if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && { [ -n "$M5_CSRC" ] || [ "$M5_TSRC" = "1" ]; }; }; then
+        if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && [ "$M5_TSRC" = "1" ]; }; then
           M5_ID="this dispatch"
           if [ -n "$M5_TICKET" ]; then
             M5_ID="${M5_TICKET##*/}"; M5_ID="${M5_ID%.md}"
