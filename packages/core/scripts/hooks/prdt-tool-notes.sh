@@ -6,7 +6,8 @@
 #                                         is about to hit a shell footgun;
 #                                         additionalContext where it may or may
 #                                         not, by runtime data (zsh-word-split
-#                                         over a `$(…)` line list)
+#                                         over a `$(…)` line list); kill-scope
+#                                         (T-1460) for prdt-developer / prdt-qa
 #   PostToolUse         if Bash(npx *)  → additionalContext (npx-tsc)
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
@@ -73,6 +74,13 @@ if [ "$ev" = pre ]; then
       hit=1
     fi
   fi
+  # kill-scope (T-1460): only a dev/qa worker's command holding a kill word.
+  if [ -z "$hit" ]; then
+    case "$payload" in
+      *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*)
+        [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] && hit=1 ;;
+    esac
+  fi
   [ -n "$hit" ] || exit 0
 fi
 
@@ -101,6 +109,8 @@ def main():
     if event == "PreToolUse":
         cmd = (ev.get("tool_input") or {}).get("command") or ""
         denies, notes = judge_pre(cmd)
+        if kill_scope(cmd, ev):
+            denies.append("kill-scope")
         hits = [h for h in denies if h in texts]
         if hits:
             print(json.dumps({"hookSpecificOutput": {
@@ -593,6 +603,125 @@ def word_split(toks, body):
         else:
             note = True
     return deny, note
+
+# ---- kill-scope (T-1460, T-1718 B')
+
+KILL_WORKERS = ("prdt-developer", "prdt-qa")
+PID_SOURCES = r"(?:pgrep|pidof|lsof|ps)\b"
+VAR_REF = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
+
+
+def live_dispatch(ev):
+    """The worker's own [ctx].dispatch_id: its transcript's first prompt, or None."""
+    aid, tp, sid = ev.get("agent_id"), ev.get("transcript_path"), ev.get("session_id")
+    if not (isinstance(aid, str) and aid and "/" not in aid and isinstance(tp, str) and tp):
+        return None
+    if os.path.basename(tp) == f"agent-{aid}.jsonl":
+        cand = tp
+    elif isinstance(sid, str) and sid and "/" not in sid:
+        cand = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    else:
+        return None
+    try:
+        with open(cand, encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+        c = rec["message"]["content"]
+        if isinstance(c, list):
+            c = next(b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        for line in c.split("\n"):
+            if line.startswith("[ctx] {"):
+                d = json.loads(line[6:]).get("dispatch_id")
+                return d.strip() if isinstance(d, str) and d.strip() else None
+    except Exception:
+        return None
+    return None
+
+
+def resolve_word(w, body):
+    """w with the command's own literal `VAR=` values substituted (quotes dropped); None while a `$` is left."""
+    vals = {}
+    for m in re.finditer(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=", body):
+        raw = assigned_word(body, m.end())
+        vals[m.group(1)] = None if literal_of(raw)[1] else raw
+    for _ in range(6):
+        if "$" not in w:
+            break
+        def sub(m):
+            v = vals.get(m.group(1))
+            return m.group(0) if v is None else v
+        nw = VAR_REF.sub(sub, w)
+        if nw == w:
+            break
+        w = nw
+    w = w.replace('"', "").replace("'", "")
+    return None if "$" in w or "`" in w else w
+
+
+def kill_scope(cmd, ev):
+    if ev.get("agent_type") not in KILL_WORKERS:
+        return False
+    body = strip_heredocs(cmd)
+    toks = tokens(body)
+    for i in command_words(toks):
+        name, a = os.path.basename(toks[i]), args_of(toks, i)
+        if name == "killall":
+            return True
+        if name == "pkill":
+            if "-0" in a:
+                continue
+            ppid = None
+            for j, t in enumerate(a):
+                if t == "-P" and j + 1 < len(a):
+                    ppid = a[j + 1]
+                elif t.startswith("-P") and len(t) > 2:
+                    ppid = t[2:]
+            if ppid is not None and ppid not in ("0", "1"):
+                continue
+            return True
+        if name == "kill":
+            j = 0
+            if a and a[0] in ("-s", "-n"):
+                if len(a) > 1 and a[1] == "0":
+                    continue
+                j = 2
+            elif a and a[0] == "-0":
+                continue
+            elif a and a[0].startswith("-") and a[0] not in ("--",):
+                j = 1
+            if any(t in ("0", "1", "-1") for t in a[j:] if t != "--"):
+                return True
+        if name == "prdt" and a[:2] == ["resource", "kill"]:
+            live = live_dispatch(ev)
+            disp, target, rest = None, None, a[2:]
+            k = 0
+            while k < len(rest):
+                t = rest[k]
+                if t == "--dispatch" and k + 1 < len(rest):
+                    disp, k = rest[k + 1], k + 2
+                    continue
+                if t.startswith("--dispatch="):
+                    disp = t.split("=", 1)[1]
+                elif not t.startswith("-") and target is None:
+                    target = t
+                k += 1
+            if not live or disp is None or target is None:
+                return True
+            d, t_ = resolve_word(disp, body), resolve_word(target, body)
+            if d != live or t_ is None or not t_.startswith("/"):
+                return True
+            if (os.path.normpath(t_).rstrip("/") + "/").find(f"/{live}/") <= 0:
+                return True
+    # a PID list made by pattern · port: substitution into kill, pipe into xargs kill, a for loop over it
+    flat = body.replace("\n", ";")
+    if re.search(r"(?<![\w.-])kill\s+(?!-0\b)(?!-s\s+0\b)[^;&|]*(?:\$\(|`)\s*" + PID_SOURCES, flat):
+        return True
+    if re.search(r"(?<![\w.-])" + PID_SOURCES + r"[^;&]*\|\s*(?:sudo\s+)?xargs\b[^;&|]*(?<![\w.-])kill\b", flat):
+        return True
+    for m in re.finditer(r"\bfor\s+(\w+)\s+in\s+(?:\$\(|`)\s*" + PID_SOURCES, flat):
+        if re.search(r"(?<![\w.-])kill\s+(?!-0\b)[^;&|]*\$\{?" + m.group(1) + r"\b", flat[m.end():]):
+            return True
+    return False
+
 
 def judge_pre(cmd):
     out = []

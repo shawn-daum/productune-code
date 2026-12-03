@@ -395,3 +395,100 @@ describe('cost and fail-open', () => {
     }
   })
 })
+
+// T-1460 (T-1718 B'): a prdt-developer / prdt-qa cleanup kills by recorded PID, or by the one cleanup command
+// `prdt resource kill <dir> --dispatch <id>` whose <dir> holds the worker's own `/<dispatch_id>/`. Rows: case
+// C-015 answers (docs/productune/cases/C-015/answers/answers.json) + real v1.18 worker cleanups.
+describe('kill-scope (T-1460)', () => {
+  const ID = 'd-v118-t1460-dev1'
+  const SP = '/private/tmp/claude-501/-proj/sess/scratchpad'
+  let tp: string
+  beforeAll(() => {
+    const root = fs.realpathSync(tmpDir('tool-notes-kill-'))
+    fs.mkdirSync(path.join(root, 'sess', 'subagents'), { recursive: true })
+    const first = { type: 'user', message: { role: 'user', content: `[ctx] ${JSON.stringify({ slug: 'x', dispatch_id: ID })}\nwork` } }
+    fs.writeFileSync(path.join(root, 'sess', 'subagents', 'agent-a1.jsonl'), JSON.stringify(first) + '\n')
+    tp = path.join(root, 'sess.jsonl')
+  })
+  const worker = (command: string, agent_type = 'prdt-developer', agent_id = 'a1') => run(JSON.stringify({
+    session_id: 'sess', transcript_path: tp, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+    agent_id, agent_type, tool_input: { command, description: 'x' },
+  }))
+  const denied = (command: string, agent_type?: string, agent_id?: string) => {
+    const { status, out } = worker(command, agent_type, agent_id)
+    expect(status).toBe(0)
+    return out?.hookSpecificOutput?.permissionDecision === 'deny'
+      && out.hookSpecificOutput.permissionDecisionReason === '[prdt tool-note] ' + noteText('kill-scope')
+  }
+
+  test.each([
+    [`S=${SP}; pkill -f "$S/mut"`],
+    ['pkill -f "$S/mut"'],
+    [`S=${SP}; pkill -f "$S/${ID}/"`],
+    [`S=${SP}; pkill -f "$S/${ID}"`],
+    ['pkill -f run-all.sh'],
+    ['pkill -f "http.server 8765"; echo done'],
+    ['killall node'],
+    ['lsof -ti :3000 | xargs kill'],
+    ['lsof -ti tcp:3000 | xargs kill -9'],
+    ['kill $(lsof -t -i:3000)'],
+    ['kill $(pgrep -f vitest)'],
+    ['kill -9 `pgrep node`'],
+    ['for p in $(pgrep -f run.py); do kill $p; done'],
+    ['pgrep -f x | xargs kill'],
+    ['pkill -f run-tests.mjs -P 1'],
+    ['pkill -P 0'],
+    ['kill -9 -1'],
+    ['kill 0'],
+    ['cd x && killall -9 Chrome'],
+    [`prdt resource kill ${SP}/d-other-qa1 --dispatch d-other-qa1`],
+    [`prdt resource kill ${SP} --dispatch ${ID}`],
+    [`prdt resource kill ${SP}/${ID}x --dispatch ${ID}`],
+    [`prdt resource kill $S --dispatch ${ID}`],
+    [`prdt resource kill ${SP}/${ID} --dispatch $D`],
+  ])('deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
+
+  test.each([
+    [`S=${SP}/${ID}; kill $(cat $S/pids); sleep 2; kill -0 $(cat $S/pids) 2>&1 | head -1`],
+    ['kill 52862 52839 2>/dev/null'],
+    ['kill -TERM 4242'],
+    ['kill -s TERM $P'],
+    ['kill -- -$PGID'],
+    ['while kill -0 1600 2>/dev/null; do sleep 15; done; echo done'],
+    ['until ! kill -0 $P 2>/dev/null; do sleep 5; done'],
+    ['kill -0 $(pgrep -f "[w]orker")'],
+    [`S=${SP}/${ID}; prdt resource kill $S --dispatch ${ID}`],
+    [`prdt resource kill ${SP}/${ID}/ --dispatch ${ID}`],
+    [`prdt resource kill "${SP}/${ID}/sub" --dispatch=${ID}`],
+    ['pkill -P $$ -f run-tests 2>/dev/null; true'],
+    ['for p in $(cat $D/pids); do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done'],
+    ['pkill -0 -f nothing 2>/dev/null'],
+    ['head -1 pids | xargs kill -INT'],
+    ['git log --grep kill | head'],
+    ['echo "pkill -f x" > notes.txt'],
+  ])('allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
+  test('designer · PO · main session: not judged', () => {
+    expect(worker('pkill -f "http.server 8765"', 'prdt-designer').raw).toBe('')
+    expect(worker('pkill -f "http.server 8765"', 'prdt-po').raw).toBe('')
+    expect(run({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'pkill -f x' } }).raw).toBe('')
+  })
+  test('qa worker: judged the same', () => expect(denied('pkill -f "$S/mut"', 'prdt-qa')).toBe(true))
+  test('own dispatch id unknown (no transcript): the cleanup command is denied, a PID kill passes', () => {
+    expect(denied(`prdt resource kill ${SP}/${ID} --dispatch ${ID}`, 'prdt-developer', 'nope')).toBe(true)
+    expect(worker('kill 4242', 'prdt-developer', 'nope').raw).toBe('')
+  })
+  test('a worker command with no kill word never starts python3', () => {
+    fs.rmSync(stubs.marker, { force: true })
+    const r = spawnSync('bash', [HOOK], {
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-developer',
+        tool_input: { command: 'ls -la && git status', description: 'x' } }),
+      env: { ...process.env, PRDT_HOME: CORE_ROOT, SHELL: '/bin/zsh', PATH: `${stubs.spyPy}:${process.env.PATH}` },
+      encoding: 'utf8', timeout: subprocessTimeout('hook'),
+    })
+    expect(r.stdout).toBe('')
+    expect(fs.existsSync(stubs.marker)).toBe(false)
+  })
+  test('the hook holds no copy of the rule line', () =>
+    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('kill-scope')))
+})

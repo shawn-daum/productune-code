@@ -51,3 +51,8 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 - if: `Bash(npx *)` · PostToolUse + PostToolUseFailure · note
 - when: output holds `This is not the tsc command`
 > No typecheck ran: `npx tsc` reached the decoy `tsc` package — no local typescript (a track worktree has no node_modules). Run `pnpm exec tsc --noEmit` or `./node_modules/.bin/tsc --noEmit -p tsconfig.json` where node_modules exists; report no typecheck result from this output.
+
+## kill-scope
+- if: `Bash(*)` · PreToolUse · deny
+- when: agent is `prdt-developer` or `prdt-qa`; at command position: `killall`; `pkill`, unless signal `-0` or `-P <ppid>` with `<ppid>` not 0 · 1; `kill` with target 0 · 1 · -1; `kill` (not `-0`) fed by `$(…)` / backticks running `pgrep` · `pidof` · `lsof` · `ps`, by `pgrep|pidof|lsof|ps … | xargs kill`, or by a `for v in $(pgrep…)` loop killing `$v`; `prdt resource kill <dir> --dispatch <id>` where `<id>` is not the worker's own `[ctx].dispatch_id` (its transcript's first prompt; unknown → deny), or `<dir>` (the command's literal `VAR=` assignments substituted) keeps a `$` or holds no `/<id>/` once closed with `/`.
+> Cleanup kills only what this dispatch started: by a PID it recorded (`$!` → `<scratchpad>/<dispatch_id>/pids`; `kill $(cat …/pids)`), or by `prdt resource kill <scratchpad>/<dispatch_id> --dispatch <dispatch_id>` (processes whose command line holds that path + `/`, never its own shell). Never by name, port or any other pattern (`pkill`, `killall`, `lsof -t`, `pgrep` into `kill`): it reaches other sessions' runs. Neither fits → leave it running, list it in `unresolved[]`. VM · Docker: `prdt resource` only.

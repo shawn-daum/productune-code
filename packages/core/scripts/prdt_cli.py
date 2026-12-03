@@ -3155,11 +3155,13 @@ def main():
     p.set_defaults(fn=cmd_test)
     p = sub.add_parser("resource", help="agent-started machine resource ownership markers (T-591/T-680): "
                                         "up <name> --dispatch <id> · down <name> --dispatch <id> · "
-                                        "ls [--json] · register-stop <name> <command> · sweep (T-1659: drop dispatch markers whose project root is gone) — up/down record/report; "
+                                        "ls [--json] · register-stop <name> <command> · sweep (T-1659: drop dispatch markers whose project root is gone) · "
+                                        "kill <scratchpad>/<dispatch_id> --dispatch <id> (T-1460: SIGTERM every process whose command line "
+                                        "holds that path + `/`, never its own shell; the path must hold /<id>/) — up/down record/report; "
                                         "the dispatch whose `down` empties a resource's marker count runs that "
                                         "resource's registered stop command itself and reports the result")
-    p.add_argument("action", choices=("up", "down", "ls", "register-stop", "sweep"))
-    p.add_argument("rest", nargs="*", help="up/down: <name> · register-stop: <name> <command>")
+    p.add_argument("action", choices=("up", "down", "ls", "register-stop", "sweep", "kill"))
+    p.add_argument("rest", nargs="*", help="up/down: <name> · register-stop: <name> <command> · kill: <dir>")
     p.add_argument("--dispatch", help="marker id for up/down — required, the PO's [ctx].dispatch_id "
                                       "(contracts §Dispatch: never per session, never this session's own identity); "
                                       "ls/register-stop take none")
