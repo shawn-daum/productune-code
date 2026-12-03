@@ -192,6 +192,17 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     expect(r.warnings).toEqual([`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${sha.slice(0, 8)} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
   })
 
+  // T-1731: dirty + past its tag names the distance; ahead=0 · no key · no tag keep the plain dirty line
+  test('dirty, ahead of its tag: the warning names tag distance; ahead=0, no key, no tag stay plain', () => {
+    const { dir, sha } = repoAt()
+    const c = sha.slice(0, 8)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=4\ndirty=true\nchanged_files=3\n`), dir).warnings)
+      .toEqual([`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${c}, v1.17 뒤 커밋 4개 + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
+    const plain = [`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${c} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`]
+    for (const rec of [`tag=v1.17\nahead=0\n`, `tag=v1.17\n`, `tag=\nahead=4\n`])
+      expect(doctorCall(home(`commit=${sha}\n${rec}dirty=true\nchanged_files=3\n`), dir).warnings).toEqual(plain)
+  })
+
   test('commit=none is a counted warning; a missing record is an advisory line (printed, 0 violations) — never silent', () => {
     expect(doctorCall(home('commit=none\n'), null).warnings[0]).toMatch(/git 저장소가 아닌 트리/)
     expect(doctorCall(home(null), null).warnings[0]).toMatch(/출처 기록\(install-origin\)이 없어요/)

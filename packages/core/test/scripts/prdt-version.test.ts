@@ -106,4 +106,26 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
       expect(r.stderr).toContain('version unknown')
     }
   })
+
+  // T-1731: dirty on a build past its tag names the distance; ahead=0 · no key · no tag keep the dirty line
+  const dirtyCases: [string, string, string, string][] = [
+    ['dirty ahead', `commit=${C}\ntag=v1.16\nahead=3\ndirty=true\nchanged_files=2\n`,
+      'prdt v1.16 · 설치본 커밋 0b7ee6f1 (v1.16 뒤 커밋 3개) + 미커밋 파일 2개',
+      'prdt v1.16 · installed build commit 0b7ee6f1 (3 commit(s) after v1.16) + 2 uncommitted file(s)'],
+    ['dirty ahead=0', `commit=${C}\ntag=v1.16\nahead=0\ndirty=true\nchanged_files=2\n`,
+      'prdt v1.16 · 설치본 커밋 0b7ee6f1 + 미커밋 파일 2개',
+      'prdt v1.16 · installed build commit 0b7ee6f1 + 2 uncommitted file(s)'],
+    ['dirty no ahead key', `commit=${C}\ntag=v1.16\ndirty=true\nchanged_files=2\n`,
+      'prdt v1.16 · 설치본 커밋 0b7ee6f1 + 미커밋 파일 2개',
+      'prdt v1.16 · installed build commit 0b7ee6f1 + 2 uncommitted file(s)'],
+  ]
+  test.each(dirtyCases)('install-origin %s: --version ko and en', (name, record, ko, en) => {
+    const home = path.join(sandbox, `drt-${name.replace(/\W+/g, '-')}`)
+    fs.mkdirSync(path.join(home, 'bin'), { recursive: true })
+    const copy = path.join(home, 'bin', 'prdt')
+    copyPrdtCli(PRDT_CLI, copy)
+    fs.writeFileSync(path.join(home, 'install-origin'), record)
+    expect(run(copy, { PRDT_HOME: home, PRDT_LANG: 'ko' }).stdout.trim()).toBe(ko)
+    expect(run(copy, { PRDT_HOME: home, PRDT_LANG: 'en' }).stdout.trim()).toBe(en)
+  })
 })

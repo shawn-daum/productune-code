@@ -746,7 +746,7 @@ def _install_origin_read():
 
 
 def _install_origin_judge():
-    """(state, line-args) — state in unrecorded · none · dirty · behind · clean. One reading
+    """(state, line-args) — state in unrecorded · none · dirty · dirty_ahead · behind · clean. One reading
     shared by the roster check (warnings) and the clean line, so the two cannot disagree."""
     rec = _install_origin_read()
     if rec is None or not rec.get("commit"):  # `commit=` empty is no record (T-921 QA G3)
@@ -757,6 +757,11 @@ def _install_origin_judge():
         return "none", {"repo": prdt_repo_from_env() or "?"}
     short, tag = commit[:8], (f" ({rec['tag']})" if rec.get("tag") else "")
     if rec.get("dirty") == "true":
+        # T-1731: dirty on a build past its tag names the distance too; 0 · no key · no tag → plain dirty
+        d_ahead = (rec.get("ahead") or "").strip()
+        if rec.get("tag") and d_ahead.isdigit() and int(d_ahead) > 0:
+            return "dirty_ahead", {"commit": short, "n": rec.get("changed_files", "?"),
+                                   "tag": rec["tag"], "ahead": d_ahead}
         return "dirty", {"commit": short, "n": rec.get("changed_files", "?")}
     head = None
     repo = prdt_repo_from_env()
@@ -828,6 +833,8 @@ def install_build_line(version):
     ahead = (rec.get("ahead") or "").strip()
     if state == "clean" and ahead.isdigit() and int(ahead) > 0:
         state = "ahead"
+    if state == "dirty_ahead":  # the judge's args carry the raw tag
+        tag = a["tag"]
     v = install_build_version(version) or "?"
     return msg(load_messages(), f"cli.version.{state}", version=v, tag=tag, commit=a.get("commit", ""),
                n=a.get("n", ""), ahead=ahead)
