@@ -2789,7 +2789,7 @@ def main():
     p.set_defaults(fn=cmd_attest)
     p = sub.add_parser("wiki", help="search (both stores; machine hits prefixed `machine:`) | "
                                     "refs <change_meta JSON> (wiki_refs candidates) | reindex | lint | "
-                                    "promote <page> [--section H] [--as NAME] --yes (project → machine move)")
+                                    "promote <page>[/<chunk>] [--section H] [--as NAME] --yes (project → machine move)")
     p.add_argument("action", choices=["search", "refs", "reindex", "lint", "promote"])
     p.add_argument("query", nargs="*")
     p.add_argument("--section", help="promote: move only the section with this heading text")

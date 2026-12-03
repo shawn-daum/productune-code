@@ -102,7 +102,7 @@ test('traversal <page> is refused before any read or write', () => {
   fs.mkdirSync(victim, { recursive: true })
   const outside = path.join(victim, 'outside.md')
   fs.writeFileSync(outside, 'secret outside text\n')
-  for (const bad of ['../../../victim/outside', '../../victim/outside', 'sub/page', '.hidden']) {
+  for (const bad of ['../../../victim/outside', '../../victim/outside', 'a/b/c', '.hidden', '/abs/outside', 'sub/..', '../x']) {
     const r = run(proj, ['wiki', 'promote', bad, '--as', 'fact--stolen', '--yes'])
     expect(r.code).not.toBe(0)
     expect(r.out).toContain('not a usable page name')
@@ -197,4 +197,73 @@ test('empty, case-folded reserved and over-long <page> are refused with one line
   expect(long.out).toContain('not a usable page name')
   const longAs = run(proj, ['wiki', 'promote', 'fact--apfs', '--as', 'b'.repeat(300), '--yes'])
   expect(longAs.code).not.toBe(0); expect(longAs.out).not.toContain('Traceback')
+})
+
+// T-1723 — a split page is a chunk directory; promote moves ONE chunk under the same address.
+const CHUNK = (title: string, body: string, links = '[]') =>
+  `---\ntitle: ${title}\nstatus: live\nversion: v1.1\nlinks: ${links}\n---\n\n${body}\n`
+const pc = (page: string, chunk: string) => path.join(proj, 'docs', 'wiki', page, `${chunk}.md`)
+const mc = (page: string, chunk: string) => path.join(home, '.prdt', 'wiki', page, `${chunk}.md`)
+function seedChunks() {
+  fs.mkdirSync(path.join(proj, 'docs', 'wiki', 'fact--hooks'), { recursive: true })
+  fs.writeFileSync(pc('fact--hooks', 'truncation'), CHUNK('잘림은 hook 명령마다', 'trunc body [[fact--hooks/order]]'))
+  fs.writeFileSync(pc('fact--hooks', 'order'), CHUNK('순서는 등록순', 'order body [[fact--hooks/truncation]]'))
+  // another page links the chunk that moves — it must not go dead
+  fs.writeFileSync(pw('fact--apfs'), PAGE.replace('links: []', 'links: [fact--hooks/truncation]'))
+}
+
+test('chunk moves to the same machine address; siblings stay; both stores lint clean', () => {
+  seedChunks()
+  const before = read(pc('fact--hooks', 'truncation'))
+  const r = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--yes'])
+  expect(r.code).toBe(0)
+  expect(r.out).toContain('sibling chunks stay')
+  expect(read(mc('fact--hooks', 'truncation'))).toBe(before)                 // moved verbatim
+  expect(read(pc('fact--hooks', 'order'))).toContain('order body')          // sibling untouched
+  expect(fs.existsSync(mc('fact--hooks', 'order'))).toBe(false)
+  const ptr = read(pc('fact--hooks', 'truncation'))
+  expect(ptr).not.toContain('trunc body')
+  expect(ptr).toContain('[[machine:fact--hooks/truncation]]')
+  expect(ptr).toContain('promoted_to: machine:fact--hooks/truncation')
+  expect(read(home, '.prdt', 'wiki', 'index.md')).toContain('truncation')
+  const lint = run(proj, ['wiki', 'lint']).out
+  expect(lint).not.toContain('does not exist')
+  expect(lint).not.toContain('orphan')
+  expect(lint).not.toContain('two shapes')
+  expect(run(other, ['wiki', 'search', 'trunc']).out).toContain('machine:fact--hooks/truncation')
+  const again = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--as', 'fact--hooks/t2', '--yes'])
+  expect(again.code).not.toBe(0); expect(again.out).toContain('already a pointer')
+})
+
+test('chunk promote refusals: --section, shape-mismatched --as, existing target, machine single file, missing chunk', () => {
+  seedChunks()
+  const before = read(pc('fact--hooks', 'truncation'))
+  const sec = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--section', 'x', '--yes'])
+  expect(sec.code).not.toBe(0); expect(sec.out).toContain('--section')
+  const asPage = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--as', 'fact--flat', '--yes'])
+  expect(asPage.code).not.toBe(0); expect(asPage.out).toContain('chunk address')
+  const pageAsChunk = run(proj, ['wiki', 'promote', 'fact--apfs', '--as', 'fact--apfs/one', '--yes'])
+  expect(pageAsChunk.code).not.toBe(0); expect(pageAsChunk.out).toContain('chunk address')
+  fs.mkdirSync(path.join(home, '.prdt', 'wiki', 'fact--hooks'), { recursive: true })
+  fs.writeFileSync(mc('fact--hooks', 'truncation'), 'machine old\n')
+  const exists = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--yes'])
+  expect(exists.code).not.toBe(0); expect(exists.out).toContain('refused')
+  expect(read(mc('fact--hooks', 'truncation'))).toBe('machine old\n')
+  fs.writeFileSync(mach('fact--hooks2'), '---\ntitle: x\n---\n\nflat\n')
+  const twoShapes = run(proj, ['wiki', 'promote', 'fact--hooks/truncation', '--as', 'fact--hooks2/truncation', '--yes'])
+  expect(twoShapes.code).not.toBe(0); expect(twoShapes.out).toContain('two shapes')
+  expect(fs.existsSync(path.join(home, '.prdt', 'wiki', 'fact--hooks2'))).toBe(false)
+  const missing = run(proj, ['wiki', 'promote', 'fact--hooks/nope', '--yes'])
+  expect(missing.code).not.toBe(0); expect(missing.out).toContain('no project wiki page')
+  expect(read(pc('fact--hooks', 'truncation'))).toBe(before)
+})
+
+test('symlinked project chunk directory is refused; its target is never read', () => {
+  const victim = path.join(sandbox, 'victim')
+  fs.mkdirSync(victim, { recursive: true })
+  fs.writeFileSync(path.join(victim, 'c.md'), PAGE)
+  fs.symlinkSync(victim, path.join(proj, 'docs', 'wiki', 'fact--linkdir'))
+  const r = run(proj, ['wiki', 'promote', 'fact--linkdir/c', '--yes'])
+  expect(r.code).not.toBe(0); expect(r.out).toContain('symlink'); expect(r.out).not.toContain('promote plan')
+  expect(fs.existsSync(mc('fact--linkdir', 'c'))).toBe(false)
 })
