@@ -22,7 +22,7 @@ Three openings, one machine. The first two assume the version shipped and Retro 
 - A fix wanted for an OLDER closed version is absorbed into the ACTIVE line — never a patch line branched off the closed tag (the updater delivers branch tips, not tags, so such a tag reaches nobody). If it cannot wait for the active line, take the hotfix path below.
 
 ## Open version's work, wanted early (stage `define` · `build`) — not an opening
-Never a patch: `prdt deploy` refuses a public deploy while a version is at `define` · `build`, hotfix below excepted. The user tries it on one of three private paths — this-machine install · dev local test · staging push — recorded as a `try:` ticket (`contracts/tickets.md`).
+Never a patch: `moments/stage.md` §Answer.
 
 ## In-build regression patch (stage `build`, worktree parallel)
 Only when a regression fires while `po-state.stage` is `build` — not the in-ship patch loop (title paragraph above) and not the idle-only Post-close patch. The pair clause still bars every other mid-round discovery; this opening exists because a regression is unpaid scope already billed, not new scope. Both trigger questions must be YES, or it's backlog, full stop:
