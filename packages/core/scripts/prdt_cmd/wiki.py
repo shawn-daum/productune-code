@@ -535,11 +535,19 @@ def cmd_inbox(args):
                 sys.exit(f"refused: the same line to {to} exists — {to} {why} ({rid}); not sent again")
             waiting = [r for r in rows if r["to"] == to and r["state"] == "open"]
             if len(waiting) >= INBOX_OPEN_PER_ADDRESSEE:
+                # T-1716: name the blocking ids (at most 10, then a count) so the sender can point at them
+                shown = " · ".join(r["id"] for r in waiting[:INBOX_OPEN_PER_ADDRESSEE])
+                more = len(waiting) - INBOX_OPEN_PER_ADDRESSEE
+                if more > 0:
+                    shown += f" (+{more} more)"
                 sys.exit(f"refused: {to} already has {len(waiting)} open recommendations "
-                         f"(cap {INBOX_OPEN_PER_ADDRESSEE}) — not sent until {to} decides some")
-            if sum(1 for r in waiting if r["from"] == me) >= INBOX_OPEN_PER_PAIR:
+                         f"(cap {INBOX_OPEN_PER_ADDRESSEE}): {shown} "
+                         f"— not sent until {to} decides some")
+            mine = [r["id"] for r in waiting if r["from"] == me]
+            if len(mine) >= INBOX_OPEN_PER_PAIR:
                 sys.exit(f"refused: {to} already has {INBOX_OPEN_PER_PAIR} open recommendations from {me} "
-                         f"(cap {INBOX_OPEN_PER_PAIR}) — not sent until {to} decides one")
+                         f"(cap {INBOX_OPEN_PER_PAIR}): {' · '.join(mine)} — not sent until {to} decides one; "
+                         f"ask the user to pass this line to {to}'s PO")
             rows.append({"id": rid, "to": to, "from": me, "sent": today.isoformat(),
                          "state": "open", "decided": "", "text": text})
             _inbox_write(rows)

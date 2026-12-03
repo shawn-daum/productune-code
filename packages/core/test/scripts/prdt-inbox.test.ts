@@ -249,11 +249,20 @@ describe('T-479 QA grill fixes', () => {
   })
 
   test('open lines are capped: 3 per sender→addressee, 10 per addressee, each refusal one line', () => {
-    for (let i = 0; i < 3; i++) expect(cli(projA, 'send', 'beta', `a${i}`).code).toBe(0)
+    const pairIds = [0, 1, 2].map((i) => {
+      const r = cli(projA, 'send', 'beta', `a${i}`)
+      expect(r.code).toBe(0)
+      return idOf(r.out)
+    })
+    const before = fs.readFileSync(store(), 'utf8')
     const pair = cli(projA, 'send', 'beta', 'a3')
     expect(pair.code).not.toBe(0)
     expect(pair.err.trim().split('\n')).toHaveLength(1)
     expect(pair.err).toContain('cap 3')
+    // T-1716: the refusal names the blocking ids and the way out
+    expect(pair.err).toContain(`(cap 3): ${pairIds.join(' · ')} — `)
+    expect(pair.err).toContain("ask the user to pass this line to beta's PO")
+    expect(fs.readFileSync(store(), 'utf8')).toBe(before)
     const senders = ['s1', 's2', 's3'].map((s) => makeProject(s))
     let sent = 3
     for (const p of senders) for (let i = 0; i < 3 && sent < 10; i++, sent++) {
@@ -263,11 +272,30 @@ describe('T-479 QA grill fixes', () => {
     expect(full.code).not.toBe(0)
     expect(full.err.trim().split('\n')).toHaveLength(1)
     expect(full.err).toContain('cap 10')
+    // T-1716: the 10 waiting ids are listed, no overflow count at exactly the cap
+    const waitingIds = cli(projB, 'list').out.trim().split('\n').map((l) => l.split(' · ')[0])
+    expect(waitingIds).toHaveLength(10)
+    expect(full.err).toContain(`(cap 10): ${waitingIds.join(' · ')} — not sent until beta decides some`)
+    expect(full.err).not.toContain('more)')
     // other addressees are unaffected; deciding one frees a slot
     expect(cli(projC, 'send', 'alpha', 'to alpha').code).toBe(0)
     const first = idOf(cli(projB, 'list').out)
     expect(cli(projB, 'decline', first).code).toBe(0)
     expect(cli(projC, 'send', 'beta', 'eleventh').code).toBe(0)
+  })
+
+  test('an over-full addressee (a store with 12 open lines) lists the first 10 ids, then a count', () => {
+    const lines = Array.from({ length: 12 }, (_, i) =>
+      `- r-${i.toString(16).padStart(8, '0')} · to: beta · from: s${i} · sent: ${day(0)} · open · line ${i}`)
+    fs.writeFileSync(store(), STORE_HEAD + lines.join('\n') + '\n')
+    const before = fs.readFileSync(store(), 'utf8')
+    const r = cli(projC, 'send', 'beta', 'thirteenth')
+    expect(r.code).not.toBe(0)
+    expect(r.err.trim().split('\n')).toHaveLength(1)
+    const ten = Array.from({ length: 10 }, (_, i) => `r-${i.toString(16).padStart(8, '0')}`).join(' · ')
+    expect(r.err).toContain(`refused: beta already has 12 open recommendations (cap 10): ${ten} (+2 more) — not sent until beta decides some`)
+    expect(r.err).not.toContain('r-0000000a')
+    expect(fs.readFileSync(store(), 'utf8')).toBe(before)
   })
 
   test('worst case: the hook renders at most 10 lines and stays under 10,000 chars', () => {
