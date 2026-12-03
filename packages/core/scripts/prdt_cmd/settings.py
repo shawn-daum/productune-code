@@ -538,8 +538,9 @@ def override_warnings(root):
 #   provenance label  the line opens with Source/Origin/Precedent/History/Symptom/
 #                     Incident/Background/Provenance or 출처/선례/증상/유래/경위/배경
 #                     and a colon: the label itself declares the line as history.
-#   ticket id         `T-<digits>`: an id names the case a rule was learned from;
-#                     the act it asks for is the same with the id removed.
+#   ticket id         `T-<digits>` or a prefixed `T-PATCH-003` · `T-ARC-001` (the
+#                     ticket id grammar of TICKET_ID_RE): an id names the case a rule
+#                     was learned from; the act it asks for is the same with it removed.
 #   date              `YYYY-MM-DD`: when a rule was learned, not what to do.
 #   precedent count   "seen/observed/happened/recurred N times", "N건째 · N회 관측":
 #                     a tally of past cases.
@@ -558,7 +559,7 @@ HISTORY_LINE_RULES = (
     ("provenance label", re.compile(
         r"^(?:[-*+]|\d+[.)])?\s*[*_]*\s*(?:source|origin|precedents?|history|symptoms?|incidents?|"
         r"background|provenance|출처|선례|증상|유래|경위|배경)\s*[*_]*\s*[:：]", re.I)),
-    ("ticket id", re.compile(r"(?<![\w-])T-\d{1,5}(?![\w-])")),
+    ("ticket id", re.compile(r"(?<![\w-])T-(?:[A-Z][A-Z0-9]*-)?\d{1,5}(?![\w-])")),
     ("date", re.compile(r"(?<!\d)20\d\d-[01]\d-[0-3]\d(?!\d)")),
     ("precedent count", re.compile(
         r"\b(?:seen|observed|happened|occurred|recurred|recorded)\s+(?:\d+|once|twice|thrice|"
@@ -643,29 +644,71 @@ _HOT_DISCIPLINE_RE = re.compile(
 _HISTORY_HOOK_MAX = 5
 
 
-def _history_added_lines(ev):
-    """Lines this Write/Edit/MultiEdit put into the file: an edit's new lines minus the
-    lines it replaced; a Write's `+` lines from its patch, else its whole content."""
+def _history_patch_plus(patch):
+    """[(new_line_no, text)] for the `+` lines of a structuredPatch, numbered from each
+    hunk's newStart (context lines advance the count, `-` lines do not)."""
+    out = []
+    for h in patch:
+        if not isinstance(h, dict):
+            continue
+        n = h.get("newStart") if isinstance(h.get("newStart"), int) else None
+        for l in h.get("lines") or []:
+            if not isinstance(l, str) or l.startswith(("-", "\\")):
+                continue
+            if l.startswith("+"):
+                out.append((n, l[1:]))
+            if n is not None:
+                n += 1
+    return out
+
+
+def _history_added_lines(ev, text):
+    """[(line_no | None, judged, shown)] for the history lines this Write/Edit/MultiEdit
+    put into the file. `text` = the file after the write (line-number fallback).
+    Write: the `+` lines of its patch; an empty patch on an update is a no-op rewrite
+    (nothing added); no patch, or a create, judges the whole content.
+    Edit · MultiEdit: an edit's new lines minus the lines it replaced (a fragment when
+    the edit is mid-line), placed on the patch `+` line holding it, else on the file
+    line where its new_string sits — never on the first line that merely equals it."""
     ti = ev.get("tool_input") or {}
     tool = ev.get("tool_name")
+    tr = ev.get("tool_response") if isinstance(ev.get("tool_response"), dict) else {}
+    patch = tr.get("structuredPatch")
+    plus = _history_patch_plus(patch) if isinstance(patch, list) else None
+    if tool == "Write":
+        if plus:
+            return [(n, l, l) for n, l in plus if history_line_reasons(l)]
+        if plus is not None and tr.get("type") != "create":
+            return []
+        return [(n, l, l) for n, l in enumerate((ti.get("content") or "").splitlines(), 1)
+                if history_line_reasons(l)]
     if tool == "Edit":
         pairs = [(ti.get("old_string") or "", ti.get("new_string") or "")]
     elif tool == "MultiEdit":
         pairs = [(e.get("old_string") or "", e.get("new_string") or "") for e in ti.get("edits") or []
                  if isinstance(e, dict)]
-    elif tool == "Write":
-        patch = (ev.get("tool_response") or {}).get("structuredPatch") if isinstance(ev.get("tool_response"), dict) else None
-        if isinstance(patch, list) and patch:
-            return [l[1:] for h in patch if isinstance(h, dict) for l in h.get("lines") or []
-                    if isinstance(l, str) and l.startswith("+")]
-        return (ti.get("content") or "").splitlines()
     else:
         return []
-    added = []
+    file_lines = text.splitlines()
+    used = set()
+    out = []
     for old, new in pairs:
-        before = set(str(old).splitlines())
-        added += [l for l in str(new).splitlines() if l not in before]
-    return added
+        old, new = str(old), str(new)
+        before = set(old.splitlines())
+        for k, frag in enumerate(new.splitlines()):
+            if frag in before or not history_line_reasons(frag):
+                continue
+            n = None
+            for i, (pn, pl) in enumerate(plus or []):
+                if i not in used and frag in pl:
+                    used.add(i)
+                    n = pn
+                    break
+            if n is None and new and new in text:
+                n = text.count("\n", 0, text.index(new)) + 1 + k
+            shown = file_lines[n - 1] if isinstance(n, int) and 0 < n <= len(file_lines) else frag
+            out.append((n, frag, shown))
+    return out
 
 
 def history_line_notice(ev):
@@ -680,13 +723,13 @@ def history_line_notice(ev):
     posix = f.as_posix()
     if not (_HOT_OVERRIDE_RE.search(posix) or _HOT_DISCIPLINE_RE.search(posix)):
         return None
-    added = [l for l in _history_added_lines(ev) if history_line_reasons(l)]
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    added = _history_added_lines(ev, text)
     if not added:
         return None
-    try:
-        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        lines = []
     shown = posix
     for base in (str(ev.get("cwd") or ""), str(Path.home())):
         if base and posix.startswith(base.rstrip("/") + "/"):
@@ -694,9 +737,9 @@ def history_line_notice(ev):
             break
     out = [f"[prdt history-line] {one_line(shown)} is injected; {len(added)} added line(s) are history. "
            f"This turn: keep the rule, move the provenance to the ticket or the wiki log."]
-    for raw in added[:_HISTORY_HOOK_MAX]:
-        n = next((i for i, l in enumerate(lines, 1) if l == raw), "?")
-        out.append(f"- L{n} ({' · '.join(history_line_reasons(raw))}): \"{one_line(raw.strip())[:80]}\"")
+    for n, judged, line in added[:_HISTORY_HOOK_MAX]:
+        out.append(f"- L{n if n is not None else '?'} ({' · '.join(history_line_reasons(judged))}): "
+                   f"\"{one_line(line.strip())[:80]}\"")
     if len(added) > _HISTORY_HOOK_MAX:
         out.append(f"- {len(added) - _HISTORY_HOOK_MAX} more: prdt doctor")
     return "\n".join(out)
