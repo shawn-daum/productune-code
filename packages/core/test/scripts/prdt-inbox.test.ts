@@ -281,9 +281,9 @@ describe('T-479 QA grill fixes', () => {
     fs.writeFileSync(store(), STORE_HEAD + lines.join('\n') + '\n')
     const ctx = ctxOf(hook(recv))
     expect(ctx.split('\n').filter((l) => l.startsWith('| '))).toHaveLength(10)
-    // computed maximum, in UTF-16 units: header + preamble 818, then 10 rows of
-    // `| r-xxxxxxxx · from <64> · <date> · <300 astral chars = 600 units>` = 700 each → 7,818
-    expect(ctx.length).toBe(7818)
+    // computed maximum, in UTF-16 units: header + preamble 954, then 10 rows of
+    // `| r-xxxxxxxx · from <64> · <date> · <300 astral chars = 600 units>` = 700 each → 7,954
+    expect(ctx.length).toBe(7954)
     expect(ctx.length).toBeLessThan(10000)
   })
 
