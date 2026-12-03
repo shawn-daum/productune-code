@@ -148,9 +148,13 @@ describe('prdt doctor — hot discipline history lines (T-609)', () => {
     expect(prdtCall(projectDir, 'discipline_history_warnings(droot)', env())).toEqual([])
     const copy = path.join(sandbox, 'pkg', 'discipline')
     fs.cpSync(REPO_DISCIPLINE, copy, { recursive: true })
-    fs.appendFileSync(path.join(copy, 'developer', 'habit.md'), '- Learned 2026-09-10 the hard way.\n')
+    const habitCopy = path.join(copy, 'developer', 'habit.md')
+    const addedAt = fs.readFileSync(habitCopy, 'utf8').split('\n').length
+    fs.appendFileSync(habitCopy, '- Learned 2026-09-10 the hard way.\n')
     const out = prdtCall(projectDir, 'discipline_history_warnings(droot)', { ...env(), PRDT_DISCIPLINE: copy })
-    expect(out.join('\n')).toMatch(/discipline: developer\/habit\.md L\d+ history line \(date\)/)
+    expect(out).toEqual([
+      `discipline: developer/habit.md L${addedAt} history line (date): "- Learned 2026-09-10 the hard way."${TAIL}`,
+    ])
   })
 })
 
