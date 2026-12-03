@@ -7,7 +7,8 @@
 #                                         additionalContext where it may or may
 #                                         not, by runtime data (zsh-word-split
 #                                         over a `$(…)` line list); kill-scope
-#                                         (T-1460) for prdt-developer / prdt-qa
+#                                         (T-1460) for prdt-developer / prdt-qa;
+#                                         note bg-pid on a background start
 #   PostToolUse         if Bash(npx *)  → additionalContext (npx-tsc)
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
@@ -78,7 +79,10 @@ if [ "$ev" = pre ]; then
   if [ -z "$hit" ]; then
     case "$payload" in
       *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*)
-        [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] && hit=1 ;;
+        # kill-scope · bg-pid: a kill word, or a `&` not next to `&` · `>` · `|` (T-1460)
+        if [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] || [[ $c =~ (^|[^\&>|])\&([^\&>]|$) ]]; then
+          hit=1
+        fi ;;
     esac
   fi
   [ -n "$hit" ] || exit 0
@@ -111,6 +115,8 @@ def main():
         denies, notes = judge_pre(cmd)
         if kill_scope(cmd, ev):
             denies.append("kill-scope")
+        if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
+            notes.append("bg-pid")
         hits = [h for h in denies if h in texts]
         if hits:
             print(json.dumps({"hookSpecificOutput": {
@@ -720,6 +726,24 @@ def kill_scope(cmd, ev):
     for m in re.finditer(r"\bfor\s+(\w+)\s+in\s+(?:\$\(|`)\s*" + PID_SOURCES, flat):
         if re.search(r"(?<![\w.-])kill\s+(?!-0\b)[^;&|]*\$\{?" + m.group(1) + r"\b", flat[m.end():]):
             return True
+    return False
+
+
+def bg_start(cmd):
+    """bg-pid (T-1460): a lone `&` token ends a command (never `&&` · `|&` · `>&` · `&>`, quotes or a heredoc
+    body) and the command holds no `$!`."""
+    body = strip_heredocs(cmd)
+    if "$!" in body:
+        return False
+    toks = tokens(body)
+    for i, t in enumerate(toks):
+        if t != "&":
+            continue
+        prev = toks[i - 1] if i else ""
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if prev.endswith(">") or nxt.startswith(">"):
+            continue
+        return True
     return False
 
 

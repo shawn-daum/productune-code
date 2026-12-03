@@ -492,3 +492,38 @@ describe('kill-scope (T-1460)', () => {
   test('the hook holds no copy of the rule line', () =>
     expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('kill-scope')))
 })
+
+// T-1460 bg-pid: a dev/qa background start without `$!` gets a note (additionalContext), never a deny.
+describe('bg-pid (T-1460)', () => {
+  const bg = (command: string, agent_type = 'prdt-developer') => run(JSON.stringify({
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type,
+    tool_input: { command, description: 'x' },
+  }))
+  test.each([
+    ['nohup x > log 2>&1 &'],
+    ['python3 -m http.server 8765 &'],
+    ['cd d && node server.js & sleep 2; curl -s localhost:3000'],
+  ])('note: %s', (cmd) => expect(bg(cmd).out?.hookSpecificOutput).toEqual({
+    hookEventName: 'PreToolUse', additionalContext: '[prdt tool-note] ' + noteText('bg-pid'),
+  }))
+  test.each([
+    ['a && b'],
+    ['cmd 2>&1 | tail -3'],
+    ['cmd &> log'],
+    ['cmd |& tee log'],
+    ['x & echo $! >> $S/pids'],
+    ['echo "a & b"'],
+    ["cat > f <<'EOF'\nx &\nEOF"],
+  ])('silent: %s', (cmd) => expect(bg(cmd).raw).toBe(''))
+  test('run_in_background only (no &): silent', () =>
+    expect(run(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-qa',
+      tool_input: { command: 'npx vitest run', description: 'x', run_in_background: true } })).raw).toBe(''))
+  test('designer · po: silent', () => {
+    expect(bg('python3 -m http.server 8765 &', 'prdt-designer').raw).toBe('')
+    expect(bg('python3 -m http.server 8765 &', 'prdt-po').raw).toBe('')
+  })
+  test('a deny on the same command wins', () =>
+    expect(bg('pkill -f run-all.sh & sleep 1').out?.hookSpecificOutput?.permissionDecision).toBe('deny'))
+  test('the hook holds no copy of the note', () =>
+    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('bg-pid')))
+})
