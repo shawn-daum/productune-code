@@ -227,6 +227,34 @@ describe.skipIf(!PYTHON3)('prdt wiki refs — chunks (T-1723 / T-1703)', () => {
     expect(got).not.toContain('decision--gate/old-rule')
   })
 
+  test('rarity counts pages, not chunks: a split page does not make common words rare (T-1723 slice 5)', () => {
+    // slice 4 replay: rows 162 → 521 after the split, so 'the' · 'not' fell under the
+    // 30% cap and dragged a 40.9 KB unsplit page into T-608's candidates.
+    const wiki = path.join(proj, 'docs', 'wiki')
+    for (const n of ['fact--a', 'fact--b', 'fact--c', 'fact--d']) projectPage(n, n, 'the hook does not fire here')
+    const hit = chunk(wiki, 'fact--big', 'c00', 'widget gizmo', 'widget gizmo caps at nine.')
+    for (let i = 1; i < 20; i++) chunk(wiki, 'fact--big', `c${String(i).padStart(2, '0')}`, `part ${i}`, `filler ${i}`)
+    const got = refs({ slug: 'the-not-widget-gizmo', change_meta: { files: [] } })
+    expect(got).toEqual(['fact--big/c00'])
+    expect(fs.existsSync(hit)).toBe(true)
+  })
+
+  test('pages are ranked on their chunks together; a ranked split page hands over only its matching chunks (slice 5)', () => {
+    // slice 4 replay, T-608: ranked chunk by chunk, the split spread a page's evidence
+    // over chunks and the freed slot went to a 40.9 KB unsplit page.
+    const wiki = path.join(proj, 'docs', 'wiki')
+    chunk(wiki, 'fact--split', 'c1', 'one', 'alpha here')
+    chunk(wiki, 'fact--split', 'c2', 'two', 'bravo here')
+    chunk(wiki, 'fact--split', 'c3', 'three', 'charlie here')
+    chunk(wiki, 'fact--split', 'c4', 'four', 'nothing related')
+    projectPage('fact--whole', 'whole', 'alpha and bravo')
+    for (let i = 0; i < 10; i++) projectPage(`fact--f${i}`, `f${i}`, 'unrelated text')
+    const got = refs({ slug: 'alpha-bravo-charlie', change_meta: { files: [] } })
+    expect(got.slice(0, 3).sort()).toEqual(['fact--split/c1', 'fact--split/c2', 'fact--split/c3'])
+    expect(got).not.toContain('fact--split/c4')
+    expect(got[3]).toBe('fact--whole')
+  })
+
   test('a wiki store directory in files yields no match term (T-1703: docs/_shared/wiki hit a runbook)', () => {
     for (const store of ['docs/_shared/wiki', 'docs/_shared/wiki/', 'docs/productune/wiki', 'docs/wiki', '~/.prdt/wiki'])
       expect(Object.keys(refsTerms({ files: [store] }))).toEqual([])
