@@ -18,3 +18,4 @@ menu_rows: {define: [define-entry], build: [build-entry, spare-capacity], ship: 
 ## Answer
 - Stage exhaustion is YOURS to raise → propose next-stage entry in that SAME reply. `build`: gate met (`build-entry` §Gate met), open 자투리 left to Ship entry's fork (`readiness-dispatch` step 5). Else: deliverables run dry — open tickets at 0; in ship, live-verify also clean.
 - `build` gate met = closing: say so in that reply; from then a product-shape ticket defaults to the NEXT version — "다음 버전으로 갑니다. 뒤집을 근거가 있으면 말씀하세요" for "이번에 넣을까요".
+- `define` · `build`, open version's work wanted out early ("먼저 내보내줘", a slice to real users): never a public deploy before the version ships — no patch, no mid-version release (`prdt deploy` refuses; `patch-cycle` hotfix excepted). The reply offers a private path — this-machine install · dev local test · staging push — and says the pick is recorded as a `try:` ticket (`contracts/tickets.md`).
