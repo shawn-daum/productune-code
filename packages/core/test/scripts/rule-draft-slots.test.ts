@@ -228,10 +228,29 @@ describe('clean path — not a rule draft', () => {
   })
 
   test('a payload with no rule path and no docs path exits before python (fork-0 filter in the hook)', () => {
-    const src = fs.readFileSync(HOOK_SRC, 'utf-8')
-    const filter = src.slice(src.indexOf('payload="$(cat'), src.indexOf('here="$('))
-    expect(filter).toContain("*'/discipline/'*|*'/scripts/hooks/'*|*'/.prdt/hooks/'*")
-    expect(filter).toMatch(/\*\) exit 0 ;;\nesac/)
+    // A python3 shim first on PATH counts starts; the hook must start none for a
+    // payload that names no rule path, no docs path and no override file_path.
+    const shimDir = path.join(sandbox, 'shim')
+    const counter = path.join(sandbox, 'python-starts')
+    fs.mkdirSync(shimDir, { recursive: true })
+    const shim = path.join(shimDir, 'python3')
+    fs.writeFileSync(shim, `#!/bin/sh\necho start >> '${counter}'\ncat >/dev/null\nexit 0\n`)
+    fs.chmodSync(shim, 0o755)
+    const starts = (pl: object): number => {
+      fs.rmSync(counter, { force: true })
+      const r = spawnSync('bash', [hookPath], {
+        cwd: project, env: { ...env(), PATH: `${shimDir}:${process.env.PATH}` },
+        input: JSON.stringify(pl), encoding: 'utf-8', timeout: subprocessTimeout('hook'),
+      })
+      expect(r.status).toBe(0)
+      return fs.existsSync(counter) ? fs.readFileSync(counter, 'utf-8').split('\n').filter(Boolean).length : 0
+    }
+    // control: a rule path does start python3 (proves the shim sees starts)
+    expect(starts(payload(path.join(project, 'packages', 'core', 'discipline', 'x.md')))).toBe(1)
+    // no rule path, no docs path
+    expect(starts(payload(path.join(project, 'src', 'a.ts')))).toBe(0)
+    // an override path named only in content, not in file_path
+    expect(starts(payload(path.join(project, 'src', 'a.ts'), {}, 'Write', { content: 'see /.prdt/overrides/developer.md' }))).toBe(0)
   })
 })
 
