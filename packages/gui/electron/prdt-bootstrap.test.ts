@@ -378,6 +378,30 @@ test.skipIf(process.getuid?.() === 0)('T-1736: a machine po.md that cannot be wr
   }
 })
 
+test.skipIf(process.getuid?.() === 0)('T-1736: an unreadable record (mode 000) after the user removed the default → ok:true with the record note, nothing re-added, record kept (QA d-v118-t1736-qa3)', () => {
+  expect(runBootstrap(paths()).ok).toBe(true)
+  const po = path.join(home, '.prdt', 'overrides', 'po.md')
+  const rec = path.join(home, '.prdt', 'override-defaults.json')
+  const user = '# PO overrides — this machine.\n- My own line instead.\n'
+  fs.writeFileSync(po, user)
+  const recBytes = fs.readFileSync(rec)
+  fs.chmodSync(rec, 0o000)
+  try {
+    const res = runBootstrap(paths())
+    expect(res.ok).toBe(true)
+    const catalog = JSON.parse(fs.readFileSync(path.join(PAYLOAD, 'scripts', 'prdt-messages.json'), 'utf-8'))
+    const note = Object.values(catalog as Record<string, Record<string, string>>)
+      .map((m) => m['override_defaults.record_not_readable'])
+    expect(res.notes).toHaveLength(1)
+    expect(note).toContain(res.notes![0])
+    expect(fs.statSync(rec).mode & 0o777).toBe(0)
+  } finally {
+    fs.chmodSync(rec, 0o644)
+  }
+  expect(fs.readFileSync(rec).equals(recBytes)).toBe(true)
+  expect(fs.readFileSync(po, 'utf-8')).toBe(user)
+})
+
 test('T-1736: `prdt _override-defaults` printing more than 1 MiB → still ok:true and provisioned (QA d-v118-t1736-qa2: was ENOBUFS step-failed)', () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-bigout-'))
   try {

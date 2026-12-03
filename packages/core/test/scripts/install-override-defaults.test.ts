@@ -21,8 +21,8 @@ import { tmpDir } from '../helpers/tmp-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { makeSandbox, runInstall, hasJq, CORE_ROOT, INSTALL_SH } from '../helpers/install-fixture'
 
-// four real install.sh runs in sequence: four load-scaled test budgets (T-790/T-649 shared module)
-const INSTALL_RUNS_TIMEOUT_MS = 4 * (createRequire(__filename)('../../../../scripts/vitest-timeouts.cjs') as { testTimeoutMs: () => number }).testTimeoutMs()
+// five real install.sh runs in sequence: five load-scaled test budgets (T-790/T-649 shared module)
+const INSTALL_RUNS_TIMEOUT_MS = 5 * (createRequire(__filename)('../../../../scripts/vitest-timeouts.cjs') as { testTimeoutMs: () => number }).testTimeoutMs()
 
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const DEFAULTS = path.join(CORE_ROOT, 'override-defaults')
@@ -200,6 +200,121 @@ test.skipIf(asRoot)('the record cannot be written ($PRDT_HOME mode 555) → the 
   expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
 })
 
+// ── the record exists but cannot be used (QA d-v118-t1736-qa3; user's call A, 2026-12-03) ───────
+// The record is the only thing that knows which default the user removed: when it is there but
+// unusable, no line goes into any persona file, the record keeps its bytes and mode, one note.
+const RECORD_NOTE = 'override: override-defaults.json could not be read, so no package-default line was added. Fix that file, then re-install to add them'
+const recordPath = (home: string) => path.join(home, 'override-defaults.json')
+const USER_PO = '# PO overrides — this machine.\n- My own line instead.\n'
+
+/** A home where install added the default and the user then removed it. */
+function removedDefaultHome(): string {
+  const home = scratchHome()
+  apply(home)
+  fs.writeFileSync(poFile(home), USER_PO)
+  return home
+}
+
+const BROKEN_RECORDS: Array<[string, string | Buffer]> = [
+  ['not UTF-8', Buffer.from('{"lines": {"po": [{"line": "caf\xe9"}]}}', 'latin1')],
+  ['not valid JSON', '{"lines": {"po": ['],
+  ['a JSON list, not {lines:{...}}', '[]'],
+  ['lines is not an object', '{"lines": []}'],
+  ['a persona entry is not a list', '{"lines": {"po": "x"}}'],
+  ['a row without a line string', '{"lines": {"po": [{"added": true}]}}'],
+  ['empty file', ''],
+]
+
+for (const [what, bytes] of BROKEN_RECORDS) {
+  test(`record ${what} → no line added, record byte-identical, one note`, () => {
+    const home = removedDefaultHome()
+    fs.writeFileSync(recordPath(home), bytes)
+    const before = fs.readFileSync(recordPath(home))
+    expect(apply(home)).toEqual([RECORD_NOTE])
+    expect(fs.readFileSync(poFile(home), 'utf8')).toBe(USER_PO)
+    expect(fs.readFileSync(recordPath(home)).equals(before)).toBe(true)
+  })
+}
+
+test('record is a directory → no line added, still a directory, one note', () => {
+  const home = removedDefaultHome()
+  fs.rmSync(recordPath(home))
+  fs.mkdirSync(recordPath(home))
+  expect(apply(home)).toEqual([RECORD_NOTE])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(USER_PO)
+  expect(fs.statSync(recordPath(home)).isDirectory()).toBe(true)
+})
+
+test('record nested past the JSON parser (RecursionError) → CLI exit 0 with the note, nothing added', () => {
+  const home = removedDefaultHome()
+  fs.writeFileSync(recordPath(home), '['.repeat(200000) + ']'.repeat(200000))
+  const before = fs.readFileSync(recordPath(home))
+  const r = spawnSync(PRDT_CLI, ['_override-defaults', DEFAULTS], {
+    encoding: 'utf8',
+    env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'en', PRDT_BRIDGE_CHECK: '0' },
+    timeout: subprocessTimeout('cli'),
+  })
+  expect(r.stderr).toBe('')
+  expect(r.status).toBe(0)
+  expect(r.stdout.trim()).toBe(RECORD_NOTE)
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(USER_PO)
+  expect(fs.readFileSync(recordPath(home)).equals(before)).toBe(true)
+  // doctor's origin lines read the same record: no crash, nothing to name
+  expect(call(home, 'override_origin_lines()')).toEqual([])
+})
+
+test.skipIf(asRoot)('record unreadable (mode 000) → no line added, record bytes and mode unchanged, one note (ko too)', () => {
+  const home = removedDefaultHome()
+  const before = fs.readFileSync(recordPath(home))
+  fs.chmodSync(recordPath(home), 0o000)
+  try {
+    expect(apply(home)).toEqual([RECORD_NOTE])
+    const ko = spawnSync(PRDT_CLI, ['_override-defaults', DEFAULTS], {
+      encoding: 'utf8',
+      env: { ...process.env, PRDT_HOME: home, PRDT_LANG: 'ko', PRDT_BRIDGE_CHECK: '0' },
+      timeout: subprocessTimeout('cli'),
+    })
+    expect(ko.status).toBe(0)
+    expect(ko.stdout.trim()).toBe('override: override-defaults.json 을 읽을 수 없어서 패키지 기본 줄을 하나도 넣지 않았어요. 이 파일을 고친 뒤 다시 설치하면 들어가요')
+    expect(fs.statSync(recordPath(home)).mode & 0o777).toBe(0)
+    // a fresh persona file is not created either (the file the user deleted stays deleted)
+    fs.rmSync(poFile(home))
+    expect(apply(home)).toEqual([RECORD_NOTE])
+    expect(fs.existsSync(poFile(home))).toBe(false)
+  } finally {
+    fs.chmodSync(recordPath(home), 0o644)
+  }
+  expect(fs.readFileSync(recordPath(home)).equals(before)).toBe(true)
+})
+
+test.skipIf(asRoot)('record cannot be written and the file already holds the rule → one message, no "recorded only"', () => {
+  const home = scratchHome(TODAY_PO_MD)
+  fs.chmodSync(home, 0o555)
+  try {
+    expect(apply(home)).toEqual([
+      'override: override-defaults.json could not be written, so the package-default lines handled this run were not recorded; the next install records them',
+    ])
+  } finally {
+    fs.chmodSync(home, 0o755)
+  }
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+})
+
+test('a symlinked po.md → skip note, link and its target untouched, no record line', () => {
+  const home = scratchHome()
+  const target = path.join(tmpDir('t1736-target-'), 'elsewhere.md')
+  fs.writeFileSync(target, '# somewhere else\n- not an override\n')
+  fs.symlinkSync(target, poFile(home))
+  expect(apply(home)).toEqual(['override: po.md is a symbolic link, so no package-default line was added'])
+  expect(fs.readFileSync(target, 'utf8')).toBe('# somewhere else\n- not an override\n')
+  expect(fs.lstatSync(poFile(home)).isSymbolicLink()).toBe(true)
+  expect(fs.existsSync(recordPath(home))).toBe(false)
+  // the append primitive itself refuses a leaf link (a link put there after the check): target untouched
+  const tryAppend = `(lambda g: (exec("try:\\n    _append_whole(P, '- x\\\\n'); r = 'wrote'\\nexcept OSError as e:\\n    r = 'refused'", g), g['r'])[1])(dict(globals(), P=Path(${JSON.stringify(poFile(home))})))`
+  expect(call(home, tryAppend)).toBe('refused')
+  expect(fs.readFileSync(target, 'utf8')).toBe('# somewhere else\n- not an override\n')
+})
+
 test('a file at the 20-line cap gets no line and no record entry (offered again once there is room)', () => {
   const full = Array.from({ length: 20 }, (_, i) => `- user rule number ${i + 1} of this machine`).join('\n') + '\n'
   const home = scratchHome(full)
@@ -227,7 +342,7 @@ test('doctor names default vs user lines; the 20-line cap counts both', () => {
   expect(capWarn).toEqual(['override: machine po.md is 21 lines (cap 20) — curate down'])
 })
 
-test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-install idempotent; user edit kept; removed default not re-added; non-UTF-8 po.md skipped, run continues', () => {
+test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-install idempotent; user edit kept; removed default not re-added; unreadable record adds nothing; non-UTF-8 po.md skipped, run continues', () => {
   const sb = makeSandbox('core-install-t1736-')
   sb.env.PRDT_INSTALL_ALLOW_UNCOMMITTED = '1'
   runInstall(sb)
@@ -255,6 +370,25 @@ test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-i
   fs.writeFileSync(poFile(sb.prdtHome), edited)
   runInstall(sb)
   expect(fs.readFileSync(poFile(sb.prdtHome), 'utf8')).toBe(edited)
+
+  // the record unreadable after the user removed the default (QA d-v118-t1736-qa3): exit 0, the
+  // record note, the removed line not back, the record's bytes and mode kept, the run reaches settings.json
+  if (!asRoot) {
+    const rec = path.join(sb.prdtHome, 'override-defaults.json')
+    const recBytes = fs.readFileSync(rec)
+    fs.chmodSync(rec, 0o000)
+    fs.rmSync(sb.settingsPath)
+    try {
+      const o = execFileSync('bash', [INSTALL_SH], { env: { ...sb.env, PRDT_LANG: 'en' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      expect(o).toContain(`1d) ${RECORD_NOTE}`)
+      expect(fs.statSync(rec).mode & 0o777).toBe(0)
+    } finally {
+      fs.chmodSync(rec, 0o644)
+    }
+    expect(fs.readFileSync(rec).equals(recBytes)).toBe(true)
+    expect(fs.readFileSync(poFile(sb.prdtHome), 'utf8')).toBe(edited)
+    expect(Object.keys(JSON.parse(fs.readFileSync(sb.settingsPath, 'utf8')).hooks ?? {}).length).toBeGreaterThan(0)
+  }
 
   // a machine po.md that is not UTF-8 text, met before any record (QA d-v118-t1736-qa1): exit 0, the
   // skip note in the 1d) style, file byte-identical, no record line, and the run reaches settings.json

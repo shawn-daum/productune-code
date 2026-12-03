@@ -545,14 +545,27 @@ OVERRIDE_DEFAULTS_RECORD = "override-defaults.json"
 
 
 def read_override_defaults_record():
-    data = read_json(prdt_home() / OVERRIDE_DEFAULTS_RECORD)
+    """{persona: [{"line", "added"}]} from the record; {} when the record is absent; None when it is
+    there but cannot be used (unreadable, a directory, not UTF-8, not JSON, nested past the parser,
+    not the {"lines": {persona: [{"line": str}]}} shape). None means "what the user removed is not
+    known": the caller adds no line, so a removed default never comes back (T-1736, user's call A)."""
+    path = prdt_home() / OVERRIDE_DEFAULTS_RECORD
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):   # UnicodeDecodeError is a ValueError
+        return None
     lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, dict):
+        return None
     out = {}
-    if isinstance(lines, dict):
-        for persona, rows in lines.items():
-            if persona in PERSONAS and isinstance(rows, list):
-                out[persona] = [{"line": r["line"], "added": r.get("added") is True} for r in rows
-                                if isinstance(r, dict) and isinstance(r.get("line"), str)]
+    for persona, rows in lines.items():
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("line"), str)
+                                                 for r in rows):
+            return None
+        if persona in PERSONAS:
+            out[persona] = [{"line": r["line"], "added": r.get("added") is True} for r in rows]
     return out
 
 
@@ -588,7 +601,9 @@ def _append_whole(path, text):
     and a write that fails part-way is cut back to the file's size before it (T-1736)."""
     note_home_write(path)
     data = text.encode("utf-8")
-    with open(path, "ab", buffering=0) as fh:   # unbuffered: a failed write is seen here, not at close
+    # O_NOFOLLOW: a link put at the leaf after the caller's lstat fails here (ELOOP), its target untouched
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    with os.fdopen(fd, "ab", buffering=0) as fh:   # unbuffered: a failed write is seen here, not at close
         size = os.fstat(fh.fileno()).st_size
         try:
             done = 0
@@ -609,7 +624,11 @@ def apply_override_defaults(src_dir):
     with contextlib.suppress(OSError):   # cannot create it → each file write below fails → its note
         odir.mkdir(parents=True, exist_ok=True)
     record = read_override_defaults_record()
-    notes, changed = [], False
+    if record is None:
+        # the record is the only thing that knows which defaults the user removed: add nothing,
+        # leave it byte-identical, one note (T-1736)
+        return [msg(mt, "override_defaults.record_not_readable")]
+    notes, present_notes, changed = [], [], False
     for f in sorted(Path(src_dir).glob("*.md")):
         persona = f.stem
         if persona not in PERSONAS:
@@ -632,6 +651,10 @@ def apply_override_defaults(src_dir):
             is_file = present_on_disk and target.is_file()
         except OSError:   # overrides/ itself not searchable, …
             notes.append(msg(mt, "override_defaults.not_readable", persona=persona))
+            continue
+        if present_on_disk and target.is_symlink():
+            # a link: never written through to whatever it points at
+            notes.append(msg(mt, "override_defaults.symlink", persona=persona))
             continue
         if present_on_disk and not is_file:
             notes.append(msg(mt, "override_defaults.not_file", persona=persona))
@@ -668,8 +691,8 @@ def apply_override_defaults(src_dir):
                 notes.append(msg(mt, "override_defaults.not_writable", persona=persona))
                 continue
             notes.append(msg(mt, "override_defaults.added", persona=persona, n=len(fits)))
-        if present:
-            notes.append(msg(mt, "override_defaults.present", persona=persona, n=len(present)))
+        if present:   # printed only once the record holds them (below): "recorded only" must be true
+            present_notes.append(msg(mt, "override_defaults.present", persona=persona, n=len(present)))
         if over:
             notes.append(msg(mt, "override_defaults.cap", persona=persona, n=len(over), cap=cap))
         rows.extend({"line": ln, "added": False} for ln in present)
@@ -682,7 +705,8 @@ def apply_override_defaults(src_dir):
                                        ensure_ascii=False, indent=2) + "\n")
         except OSError:
             notes.append(msg(mt, "override_defaults.record_not_writable"))
-    return notes
+            return notes
+    return notes + present_notes
 
 
 def cmd_override_defaults(args):
@@ -696,7 +720,7 @@ def override_origin_lines():
     from the package default and which the user wrote (L-numbers). Informational, never counted."""
     mt = load_messages()
     out = []
-    for persona, rows in read_override_defaults_record().items():
+    for persona, rows in (read_override_defaults_record() or {}).items():
         f = prdt_home() / "overrides" / f"{persona}.md"
         if not rows or not f.is_file():
             continue
