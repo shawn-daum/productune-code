@@ -225,7 +225,7 @@ test('chunk moves to the same machine address; siblings stay; both stores lint c
   expect(ptr).not.toContain('trunc body')
   expect(ptr).toContain('[[machine:fact--hooks/truncation]]')
   expect(ptr).toContain('promoted_to: machine:fact--hooks/truncation')
-  expect(read(home, '.prdt', 'wiki', 'index.md')).toContain('truncation')
+  expect(read(home, '.prdt', 'wiki', 'index.md')).toContain('- [[machine:fact--hooks]] fact · v1.1 · 1 chunk\n')   // slice 5: one line per page, chunks via refs
   const lint = run(proj, ['wiki', 'lint']).out
   expect(lint).not.toContain('does not exist')
   expect(lint).not.toContain('orphan')

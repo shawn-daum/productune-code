@@ -7,7 +7,8 @@
  *   collision = error line; a directory inside a chunk directory is reported;
  *   a chunk over 4 KB warns.
  * - `render_wiki_index`: an unsplit store renders exactly as before; a chunk
- *   directory is one page line with its chunks indented under it.
+ *   directory is one page line carrying its chunk count, chunks not listed
+ *   (slice 5: index.md is read every PO turn; chunks are reached via `wiki refs`).
  * - `wiki_single_site_warnings` · the `edges` table: chunk rows are seen.
  *
  * Checks are called as functions (SourceFileLoader); the CLI is spawned once,
@@ -121,6 +122,15 @@ describe.skipIf(!CAN_RUN)('wiki lint — chunk directories (T-1723)', () => {
 })
 
 describe.skipIf(!CAN_RUN)('wiki index — chunk lines grouped under their page (T-1723)', () => {
+  test('a chunk directory line: shared version kept, superseded only when every chunk is', () => {
+    const out = probe(`
+c = lambda n, v, st: {"name": n, "type": "fact", "version": v, "status": st, "title": "t " + n}
+pages = [c("fact--p/a", "v1.2", "superseded"), c("fact--p/b", "v1.2", "superseded"),
+         c("fact--q/a", "v1.2", "live"), c("fact--q/b", None, "superseded")]
+print(json.dumps(m.render_wiki_index(pages, "H")))`)
+    expect(out).toBe('H\n\n- [[fact--p]] fact · v1.2 ⚠superseded · 2 chunks\n- [[fact--q]] fact · 2 chunks\n')
+  })
+
   test('unsplit pages render the pre-chunk line, byte for byte', () => {
     const out = probe(`
 pages = [{"name": "fact--a", "type": "fact", "version": "v1.2", "status": "live", "title": "A"},
@@ -129,7 +139,7 @@ print(json.dumps(m.render_wiki_index(pages, "H")))`)
     expect(out).toBe('H\n\n- [[fact--a]] fact · v1.2 — A\n- [[decision--b]] decision ⚠superseded — B\n')
   })
 
-  test('`prdt wiki reindex` writes one page line per chunk directory, chunks indented under it', () => {
+  test('`prdt wiki reindex` writes one line per chunk directory with its chunk count, no chunk lines (slice 5)', () => {
     page(wiki(), 'fact--hooks/truncation', 'cut per hook', '', ['version: v1.18'])
     fs.mkdirSync(path.join(wiki(), 'fact--hooks'), { recursive: true })
     fs.writeFileSync(path.join(wiki(), 'fact--hooks', 'order.md'), '---\ntitle: hooks run in order\nstatus: superseded\n---\n')
@@ -139,8 +149,6 @@ print(json.dumps(m.render_wiki_index(pages, "H")))`)
     const idx = fs.readFileSync(path.join(wiki(), 'index.md'), 'utf8').split('\n').slice(2).join('\n')
     expect(idx).toBe([
       '- [[fact--hooks]] fact · 2 chunks',
-      '  - order ⚠superseded — hooks run in order',
-      '  - truncation · v1.18 — cut per hook',
       '- [[term--x]] term — X term',
       '',
     ].join('\n'))

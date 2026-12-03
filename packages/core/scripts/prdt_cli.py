@@ -1114,24 +1114,27 @@ def scan_machine_wiki():
 
 def render_wiki_index(pages, header):
     """Derived index — 1 line per page (§11), identical rule for both stores.
-    T-1703: a chunk directory is one page line (`[[<page>]] <type> · N chunks`)
-    with one indented line per chunk under it — chunk name, version, mark,
-    title; the page name and type are not repeated per chunk."""
+    T-1723 slice 5: a chunk directory is ONE line, `[[<page>]] <type> · N chunks`
+    (version when every chunk shares it, ⚠superseded when every chunk is) — no
+    chunk lines. The PO reads index.md every turn; listing chunks grew it 5.4×
+    (12,937 → 69,752 B), and a chunk is reached through `prdt wiki refs`."""
     lines = [header, ""]
     groups = {}
     for pg in pages:
         groups.setdefault(wiki_page_key(pg["name"]), []).append(pg)
     for key, rows in groups.items():
         for pg in rows:
+            if "/" in pg["name"]:
+                continue
             mark = " ⚠superseded" if pg["status"] == "superseded" else ""
             ver = f" · {pg['version']}" if pg["version"] else ""
-            if "/" not in pg["name"]:
-                lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
-                continue
-            if pg is next(r for r in rows if "/" in r["name"]):
-                n = sum(1 for r in rows if "/" in r["name"])
-                lines.append(f"- [[{key}]] {pg['type']} · {n} chunks")
-            lines.append(f"  - {pg['name'].split('/', 1)[1]}{ver}{mark} — {pg['title']}")
+            lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
+        chunks = [r for r in rows if "/" in r["name"]]
+        if chunks:
+            vers = {c["version"] for c in chunks}
+            ver = f" · {chunks[0]['version']}" if len(vers) == 1 and chunks[0]["version"] else ""
+            mark = " ⚠superseded" if all(c["status"] == "superseded" for c in chunks) else ""
+            lines.append(f"- [[{key}]] {chunks[0]['type']}{ver}{mark} · {len(chunks)} chunk{'s' if len(chunks) > 1 else ''}")
     return "\n".join(lines) + "\n"
 
 
