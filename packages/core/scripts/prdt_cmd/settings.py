@@ -528,6 +528,181 @@ def override_warnings(root):
     return warns
 
 
+# ── T-609: history lines in injected text ─────────────────────────────────────
+# The override cap counts lines; this judges what a line IS. A line injected into
+# every session (override files, the session-start discipline set) has to change
+# what the reader does. A line that only says where a rule came from — a source
+# label, a ticket id, a date, a count of past occurrences — changes nothing and
+# costs its bytes on every session (2026-09-11: an override written at 778 B held
+# 471 B of `Source:` · `Precedent:` · `Symptom:`). Judgment basis, per class:
+#   provenance label  the line opens with Source/Origin/Precedent/History/Symptom/
+#                     Incident/Background/Provenance or 출처/선례/증상/유래/경위/배경
+#                     and a colon: the label itself declares the line as history.
+#   ticket id         `T-<digits>`: an id names the case a rule was learned from;
+#                     the act it asks for is the same with the id removed.
+#   date              `YYYY-MM-DD`: when a rule was learned, not what to do.
+#   precedent count   "seen/observed/happened/recurred N times", "N건째 · N회 관측":
+#                     a tally of past cases.
+# Not history (masked before matching): a wiki citation `machine:fact--…` /
+# `fact--…` slug — the overrides contract lets a line point at the page that
+# holds its details, and the page is read only when needed — and a URL.
+# False-positive allowance: a ticket id or date used as a live target ("until
+# T-123 lands, …", "after 2027-01-01, …") is flagged too. Accepted: such a line
+# expires, and its expiry is the history the reader cannot act on; the notice is
+# advisory at write time and one doctor line, never a block or an undo. Measured
+# 2026-12-03 over every installed override and the hot discipline set of all
+# four personas: 0 hits, so 0 false positives; the bar for widening a class is
+# that it stays at ≤ 1 false positive per 50 injected lines on that same set.
+_HISTORY_MASK_RE = re.compile(r"\b(?:machine:|project:)?[\w.]+(?:-[\w.]+)*--[\w.-]+|\bhttps?://\S+")
+HISTORY_LINE_RULES = (
+    ("provenance label", re.compile(
+        r"^(?:[-*+]|\d+[.)])?\s*[*_]*\s*(?:source|origin|precedents?|history|symptoms?|incidents?|"
+        r"background|provenance|출처|선례|증상|유래|경위|배경)\s*[*_]*\s*[:：]", re.I)),
+    ("ticket id", re.compile(r"(?<![\w-])T-\d{1,5}(?![\w-])")),
+    ("date", re.compile(r"(?<!\d)20\d\d-[01]\d-[0-3]\d(?!\d)")),
+    ("precedent count", re.compile(
+        r"\b(?:seen|observed|happened|occurred|recurred|recorded)\s+(?:\d+|once|twice|thrice|"
+        r"three|four|five|several|many)\b(?:\s+times)?|\d+\s*(?:건|회|번)\s*(?:째|관측|발생|재발)", re.I)),
+)
+
+
+def history_line_reasons(line):
+    """Classes of HISTORY_LINE_RULES the line matches (empty = a behavior line)."""
+    s = _HISTORY_MASK_RE.sub(" ", unicodedata.normalize("NFKC", line)).strip()
+    if not s:
+        return []
+    return [name for name, rx in HISTORY_LINE_RULES if rx.search(s)]
+
+
+def history_line_hits(text):
+    """[(line_no, reasons, line)] for every history line in `text`."""
+    out = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        r = history_line_reasons(raw)
+        if r:
+            out.append((n, r, raw.strip()))
+    return out
+
+
+def _history_doctor_line(label, n, reasons, raw):
+    return (f"{label} L{n} is a history line ({' · '.join(reasons)}): \"{one_line(raw)[:80]}\" "
+            f"— injected text carries behavior; move the provenance to the ticket or the wiki log")
+
+
+def override_history_warnings(root):
+    """T-609: history lines in either override layer and the playbook-scoped store —
+    beside the line cap (`override_warnings`): that one counts, this one reads."""
+    files = []
+    for persona in PERSONAS:
+        files.append((f"override: machine {persona}.md", prdt_home() / "overrides" / f"{persona}.md"))
+        files.append((f"override: project {persona}.md", Path(root) / ".prdt" / "overrides" / f"{persona}.md"))
+    store = prdt_home() / "overrides" / "playbooks"
+    if store.is_dir():
+        files += [(f"override: machine playbooks/{f.name}", f) for f in sorted(store.glob("*.md"))]
+    warns = []
+    for label, f in files:
+        if f.is_file():
+            for n, reasons, raw in history_line_hits(f.read_text(encoding="utf-8", errors="replace")):
+                warns.append(_history_doctor_line(label, n, reasons, raw))
+    return warns
+
+
+def hot_discipline_files(droot):
+    """The session-start discipline set as files: doctrine · contracts · each persona's
+    habit · every moment file (a moment's sections ride session start or the moment
+    itself — injected either way). Menus are generated from playbook frontmatter."""
+    if not droot:
+        return []
+    out = []
+    for cand in (droot.parent / "doctrine.md", droot / "doctrine.md"):
+        if cand.is_file():
+            out.append(("doctrine.md", cand))
+            break
+    out.append(("contracts.md", droot / "contracts.md"))
+    out += [(f"{p}/habit.md", droot / p / "habit.md") for p in PERSONAS]
+    mdir = droot / "moments"
+    if mdir.is_dir():
+        out += [(f"moments/{f.name}", f) for f in sorted(mdir.glob("*.md"))]
+    return [(label, f) for label, f in out if f.is_file()]
+
+
+def discipline_history_warnings(droot):
+    """T-609: history lines in the hot discipline set — beside the line and byte caps."""
+    if not droot:
+        return Skipped("no discipline root — see `discipline menus`")
+    warns = []
+    for label, f in hot_discipline_files(droot):
+        for n, reasons, raw in history_line_hits(f.read_text(encoding="utf-8", errors="replace")):
+            warns.append(_history_doctor_line(f"discipline: {label}", n, reasons, raw))
+    return warns
+
+
+_HOT_OVERRIDE_RE = re.compile(r"/\.prdt/overrides/(?:playbooks/)?[^/]+\.md$")
+_HOT_DISCIPLINE_RE = re.compile(
+    r"/discipline/(?:contracts\.md|(?:po|designer|developer|qa)/habit\.md|moments/[^/]+\.md)$|/doctrine\.md$")
+_HISTORY_HOOK_MAX = 5
+
+
+def _history_added_lines(ev):
+    """Lines this Write/Edit/MultiEdit put into the file: an edit's new lines minus the
+    lines it replaced; a Write's `+` lines from its patch, else its whole content."""
+    ti = ev.get("tool_input") or {}
+    tool = ev.get("tool_name")
+    if tool == "Edit":
+        pairs = [(ti.get("old_string") or "", ti.get("new_string") or "")]
+    elif tool == "MultiEdit":
+        pairs = [(e.get("old_string") or "", e.get("new_string") or "") for e in ti.get("edits") or []
+                 if isinstance(e, dict)]
+    elif tool == "Write":
+        patch = (ev.get("tool_response") or {}).get("structuredPatch") if isinstance(ev.get("tool_response"), dict) else None
+        if isinstance(patch, list) and patch:
+            return [l[1:] for h in patch if isinstance(h, dict) for l in h.get("lines") or []
+                    if isinstance(l, str) and l.startswith("+")]
+        return (ti.get("content") or "").splitlines()
+    else:
+        return []
+    added = []
+    for old, new in pairs:
+        before = set(str(old).splitlines())
+        added += [l for l in str(new).splitlines() if l not in before]
+    return added
+
+
+def history_line_notice(ev):
+    """PostToolUse additionalContext for a write that adds a history line to an
+    injected file (override · hot discipline), or None. Rides prdt-wordlist-check.sh."""
+    if ev.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
+        return None
+    fp = (ev.get("tool_input") or {}).get("file_path") or ""
+    if not isinstance(fp, str) or not fp:
+        return None
+    f = Path(fp) if Path(fp).is_absolute() else Path(ev.get("cwd") or ".") / fp
+    posix = f.as_posix()
+    if not (_HOT_OVERRIDE_RE.search(posix) or _HOT_DISCIPLINE_RE.search(posix)):
+        return None
+    added = [l for l in _history_added_lines(ev) if history_line_reasons(l)]
+    if not added:
+        return None
+    try:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    shown = posix
+    for base in (str(ev.get("cwd") or ""), str(Path.home())):
+        if base and posix.startswith(base.rstrip("/") + "/"):
+            shown = ("~" if base == str(Path.home()) else "") + posix[len(base.rstrip("/")) + (0 if base == str(Path.home()) else 1):]
+            break
+    out = [f"[prdt history-line] {one_line(shown)} is injected into sessions; "
+           f"{len(added)} added line(s) say where a rule came from, not what to do. "
+           f"Edit it this turn: keep the act, move the provenance to the ticket or the wiki log."]
+    for raw in added[:_HISTORY_HOOK_MAX]:
+        n = next((i for i, l in enumerate(lines, 1) if l == raw), "?")
+        out.append(f"- line {n} ({' · '.join(history_line_reasons(raw))}): \"{one_line(raw.strip())[:80]}\"")
+    if len(added) > _HISTORY_HOOK_MAX:
+        out.append(f"- {len(added) - _HISTORY_HOOK_MAX} more: prdt doctor")
+    return "\n".join(out)
+
+
 # ── register (T-586) — the PO's conversational register as an object ─────────
 
 def _register_hook_path():

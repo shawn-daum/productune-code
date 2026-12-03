@@ -19,9 +19,14 @@
 # (repo or installed mirror) or to a rule ticket's `## options` table whose
 # ticket lacks 목적 연결 · 장치 후보 · 자리 · 사례 결과 gets ONE PostToolUse
 # block naming only the missing slots. Those paths pass the fork-0 filter below.
+#
+# T-609: a write that adds a history line (source label · ticket id · date ·
+# tally) to an injected file — `.prdt/overrides/**` (either layer) or the hot
+# discipline set — gets additionalContext naming the line (`history_line_notice`
+# in scripts/prdt). `/.prdt/overrides/` joins the fork-0 filter for it.
 payload="$(cat 2>/dev/null)" || exit 0
 case "$payload" in
-  *'/discipline/'*|*'/scripts/hooks/'*|*'/.prdt/hooks/'*|*'/doctrine.md"'*) ;;
+  *'/discipline/'*|*'/scripts/hooks/'*|*'/.prdt/hooks/'*|*'/doctrine.md"'*|*'/.prdt/overrides/'*) ;;
   *'/docs/'*)
     case "$payload" in
       *'.md"'*|*'.html"'*|*'.htm"'*) ;;
