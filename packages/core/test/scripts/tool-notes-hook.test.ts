@@ -437,6 +437,9 @@ describe('kill-scope (T-1460)', () => {
     ['kill $(pgrep -f vitest)'],
     ['kill -9 `pgrep node`'],
     ['for p in $(pgrep -f run.py); do kill $p; done'],
+    ['for p in $(pgrep -f run.py); do kill "$p"; done'],
+    ['kill "$(pgrep -f vitest)"'],
+    ["pgrep -f 'x y' | xargs kill"],
     ['pgrep -f x | xargs kill'],
     ['pkill -f run-tests.mjs -P 1'],
     ['pkill -P 0'],
@@ -462,6 +465,15 @@ describe('kill-scope (T-1460)', () => {
     ['pkill -P $(cat $D/pids | head -1)'],
     ['for p in $(cat $D/pids); do pkill -P $q; done'],
     ['for p in $(cat $D/pids); do :; done; pkill -P $PPID'],
+    // -P: every value is checked, not only the last (QA qa2; BSD pkill joins repeated -P)
+    ['pkill -P 1 -P 4242'],
+    ['pkill -P1 -P 4242'],
+    ['pkill -P 1 -f vitest -P 4242'],
+    ['pkill -P $PPID -P 4242'],
+    ['pkill -P $(cat /x/pids) -P 1 -f vitest'],
+    ['pkill --parent 1 -P 4242'],
+    ['pkill -P 4242 --parent=1'],
+    ['pkill -P'],
   ])('deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
 
   test.each([
@@ -488,6 +500,15 @@ describe('kill-scope (T-1460)', () => {
     ['head -1 pids | xargs kill -INT'],
     ['git log --grep kill | head'],
     ['echo "pkill -f x" > notes.txt'],
+    ['pkill -P 4242 -P 4243'],
+    ['pkill -P $(cat $D/pids) -P $$'],
+    // quoted text is data, never a kill (QA qa2); `bash -c '…'` stays a known miss
+    [`printf '%s' '{"command":"pgrep -f x | xargs kill"}' | bash prdt-tool-notes.sh`],
+    ["grep -n 'pgrep -f x | xargs kill' file.ts"],
+    ["git commit -m 'never kill $(pgrep x) here'"],
+    ["echo 'for p in $(pgrep -f x); do kill $p; done'"],
+    ['echo "for p in $(pgrep -f x); do kill $p; done"'],
+    ["bash -c 'pgrep -f x | xargs kill'"],
   ])('allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
   test('designer · PO · main session: not judged', () => {
@@ -545,6 +566,8 @@ describe('bg-pid (T-1460)', () => {
     ['echo $((1 & 3))'],
     ['x=$(( (a & 3) + 1 )); echo $x'],
     ['cmd >&\necho hi'],
+    ['(( x = 1 & 3 ))'],
+    ['echo $[1 & 3]'],
   ])('silent: %s', (cmd) => expect(bg(cmd).raw).toBe(''))
   test('run_in_background only (no &): silent', () =>
     expect(run(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-qa',

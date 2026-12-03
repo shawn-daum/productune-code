@@ -674,35 +674,113 @@ def literal_ppids_ok(v):
 PIDS_CAT = r"\s*cat\s+[\"']?[^\s;&|()`]*/pids[\"']?\s*"
 
 
-def ppid_from_pids(body):
-    """Every non-literal `pkill -P` value in `body` comes from the dispatch's own pids file: `$(cat …/pids)` ·
-    backticks, or `$v` of a `for v in $(cat …/pids)` loop; or is `$$`, the command's own shell. Read on the raw
-    text: shlex splits `$(`."""
-    flat = body.replace("\n", ";")
-    loop_vars = {m.group(1) for m in re.finditer(
-        r"\bfor\s+(\w+)\s+in\s+(?:\$\(" + PIDS_CAT + r"\)|`" + PIDS_CAT + r"`)\s*[;\n]", flat)}
-    seen = False
-    for m in re.finditer(r"(?<![\w.-])pkill\b[^;&|]*?-P\s*", flat):
-        rest = flat[m.end():]
-        if rest[:1] == '"':
-            rest = rest[1:]
-        if rest[:1] not in ("$", "`"):
-            continue   # literal: judged on the tokens
-        seen = True
-        if rest.startswith("$(") and not rest.startswith("$(("):
-            e = _close_paren(rest, 2)
-            if not re.fullmatch(PIDS_CAT, rest[2:e - 1]):
-                return False
-        elif rest.startswith("`"):
-            e = rest.find("`", 1)
-            if e < 0 or not re.fullmatch(PIDS_CAT, rest[1:e]):
-                return False
-        elif rest.startswith("$$"):
-            continue   # the command's own shell: its children are what this same call started (C-015 l5)
+def blank_quotes(s):
+    """s, same length, with quoted text blanked: a '…' span whole, a "…" span but its `$…` expansions and
+    backticks. Quoted text is data for the program it reaches, never a kill of the Bash tool's own shell."""
+    out, i, n = list(s), 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+        elif ch == "'":
+            e = s.find("'", i + 1)
+            e = n if e < 0 else e
+            out[i + 1:e] = " " * (e - i - 1)
+            i = e + 1
+        elif ch == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\":
+                    out[i:i + 2] = "  "[:len(out[i:i + 2])]
+                    i += 2
+                elif s.startswith("$(", i):
+                    i = _close_paren(s, i + 2)
+                elif s[i] == "\x60":
+                    e = s.find("\x60", i + 1)
+                    i = n if e < 0 else e + 1
+                elif s[i] == "$":
+                    m = re.match(r"\$(\{[^}]*\}|\w+|.)", s[i:])
+                    i += len(m.group(0))
+                else:
+                    out[i] = " "
+                    i += 1
+            i += 1
         else:
-            v = re.match(r"\$\{?([A-Za-z_]\w*)\}?", rest)
-            if not v or v.group(1) not in loop_vars:
-                return False
+            i += 1
+    return "".join(out)
+
+
+def pkill_words(flat, i):
+    """The words of the pkill call starting at flat[i], raw (quotes kept), redirections skipped."""
+    words, n = [], len(flat)
+    while i < n:
+        while i < n and flat[i] in " \t":
+            i += 1
+        if i >= n or flat[i] in ";&|)":
+            break
+        if flat[i] in "<>":
+            while i < n and flat[i] in "<>&|":
+                i += 1
+            while i < n and flat[i] in " \t":
+                i += 1
+            i += max(1, len(assigned_word(flat, i)))
+            continue
+        w = assigned_word(flat, i)
+        if not w:
+            break
+        if flat[i + len(w):i + len(w) + 1] in ("<", ">") and w.isdigit():
+            i += len(w)
+            continue
+        words.append(w)
+        i += len(w)
+    return words
+
+
+def ppid_ok(w, loop_vars):
+    """One `pkill -P` value: a literal PID list without 0 · 1, `$(cat …/pids)` or its backtick form, `$$` (the
+    command's own shell, C-015 l5), or `$v` of a `for v in $(cat …/pids)` loop."""
+    if len(w) > 1 and w[0] == w[-1] == '"':
+        w = w[1:-1]
+    if "$" not in w and "\x60" not in w:
+        return literal_ppids_ok(w.replace('"', "").replace("'", ""))
+    if w == "$$":
+        return True
+    if w.startswith("$(") and not w.startswith("$((") and w.endswith(")"):
+        return bool(re.fullmatch(PIDS_CAT, w[2:-1]))
+    if w.startswith("\x60") and w.endswith("\x60") and len(w) > 1:
+        return bool(re.fullmatch(PIDS_CAT, w[1:-1]))
+    v = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", w)
+    return bool(v) and v.group(1) in loop_vars
+
+
+def pkill_scoped(body):
+    """Every pkill call in `body` (outside quotes, not `-0`) has `-P` and EVERY `-P` · `--parent` value passes
+    ppid_ok: BSD pkill joins repeated -P (QA qa2). Read on the raw text: shlex splits `$(`."""
+    flat = body.replace("\n", ";")
+    shown = blank_quotes(flat)
+    loop_vars = {m.group(1) for m in re.finditer(
+        r"\bfor\s+(\w+)\s+in\s+(?:\$\(" + PIDS_CAT + r"\)|\x60" + PIDS_CAT + r"\x60)\s*;", flat)}
+    seen = False
+    for m in re.finditer(r"(?<![\w.$/-])pkill(?=[ \t])", shown):
+        before = shown[:m.start()].rstrip()
+        last = re.split(r"[ \t]", before)[-1] if before else ""
+        if before and before[-1] not in ";&|(\x60" and last not in KEYWORDS | PREFIX | {"xargs", "env"} \
+                and not ASSIGN.match(last):
+            continue
+        a = pkill_words(flat, m.end())
+        if "-0" in a:
+            continue
+        seen = True
+        vals = []
+        for j, t in enumerate(a):
+            if t in ("-P", "--parent"):
+                vals.append(a[j + 1] if j + 1 < len(a) else "")
+            elif t.startswith("--parent="):
+                vals.append(t[9:])
+            elif t.startswith("-P") and len(t) > 2:
+                vals.append(t[2:])
+        if not vals or not all(ppid_ok(v, loop_vars) for v in vals):
+            return False
     return seen
 
 
@@ -720,21 +798,7 @@ def kill_scope(cmd, ev):
         if name == "killall":
             return True
         if name == "pkill":
-            if "-0" in a:
-                continue
-            ppid = None
-            for j, t in enumerate(a):
-                if t == "-P" and j + 1 < len(a):
-                    ppid = a[j + 1]
-                elif t.startswith("-P") and len(t) > 2:
-                    ppid = t[2:]
-            if ppid is None:
-                return True
-            if "$" in ppid or "`" in ppid:
-                if not ppid_from_pids(body):
-                    return True
-                continue
-            if not literal_ppids_ok(ppid):
+            if "-0" not in a and not pkill_scoped(body):
                 return True
             continue
         if name == "kill":
@@ -771,7 +835,7 @@ def kill_scope(cmd, ev):
             if (os.path.normpath(t_).rstrip("/") + "/").find(f"/{live}/") <= 0:
                 return True
     # a PID list made by pattern · port: substitution into kill, pipe into xargs kill, a for loop over it
-    flat = body.replace("\n", ";")
+    flat = blank_quotes(body.replace("\n", ";"))
     if re.search(r"(?<![\w.-])kill\s+(?!-0\b)(?!-s\s+0\b)[^;&|]*(?:\$\(|`)\s*" + PID_SOURCES, flat):
         return True
     if re.search(r"(?<![\w.-])" + PID_SOURCES + r"[^;&]*\|\s*(?:sudo\s+)?xargs\b[^;&|]*(?<![\w.-])kill\b", flat):
@@ -783,14 +847,20 @@ def kill_scope(cmd, ev):
 
 
 def blank_arith(s):
-    """s with every `$((…))` span blanked: an `&` there is bitwise and, never a background start."""
+    """s with every `$((…))` · `((…))` · `$[…]` span blanked: an `&` there is bitwise and, never a background
+    start."""
     out, i = [], 0
     while True:
-        k = s.find("$((", i)
-        if k < 0:
+        m = re.compile(r"\$?\(\(|\$\[").search(s, i)
+        if not m:
             out.append(s[i:])
             return "".join(out)
-        e = _close_paren(s, k + 2)
+        k = m.start()
+        if m.group(0) == "$[":
+            e = s.find("]", k)
+            e = len(s) if e < 0 else e + 1
+        else:
+            e = _close_paren(s, m.end() - 1)
         out.append(s[i:k])
         out.append(" " * (e - k))
         i = e
