@@ -90,6 +90,7 @@ from prdt_lanes import (
     _ticket_num_key,
     _version_id_canon,
     compute_lanes,
+    lane_pick,
     compute_schedule,
     FIRST_TRY_PATHS,
     early_lane_cell,
@@ -2793,6 +2794,9 @@ def main():
                    help="new: an added product (.prdt/config.json `products`) — the ticket "
                         "lands in that product's tickets/<its version>/; default the first product")
     p.add_argument("--deps", nargs="+", metavar="ID", help="new: `deps` ticket ids")
+    p.add_argument("--lane", metavar="LANE",
+                   help="new: the lane record (id, `lane:` name, or 자투리) whose `deps` the new ticket joins; "
+                        "required for a work ticket in a version with 2+ lane records (T-1734)")
     p.add_argument("--check", action="store_true",
                    help="fmt: report violations and exit non-zero instead of writing")
     p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")

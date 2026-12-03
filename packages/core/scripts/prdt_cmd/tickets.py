@@ -284,6 +284,49 @@ def _deploy_decision_fill(root, line, version):
     return oid, table
 
 
+def _tickets_new_lane(root, mt, args, line, version, ttype):
+    """T-1734: the lane record a new ticket joins → its id, or None (nothing to write). In a version
+    with two or more `lane:` records (자투리 included) a work ticket names one with `--lane <record id |
+    lane name | 자투리>` or nothing is written, the choices listed; the suggestion is the one lane
+    its `--deps` / `--decision` ids sit in (`lane_pick`). A decision ticket needs none: it follows the
+    lane of the work ticket waiting on it (T-1662). 0-1 records and backlog: unchanged."""
+    lane_arg = (getattr(args, "lane", None) or "").strip() or None
+    if split_line_id(version)[1] == "backlog":
+        if lane_arg:
+            sys.exit(msg(mt, "tickets.new.error.lane_backlog"))
+        return None
+    if ttype == "decision" and not lane_arg:
+        return None
+    tickets = _schedule_tickets(root)
+    st = read_json(Path(root) / ".prdt" / "po-state.json") or {}
+    hints = list(getattr(args, "deps", None) or []) + [d for d in [getattr(args, "decision", None)] if d]
+    choices, suggested = lane_pick(root, tickets, st, line, version, hints)
+    listed = ", ".join(f"{t} ({safe_label(n)})" for t, n in choices) or msg(mt, "tickets.new.lane_none")
+    if lane_arg:
+        hit = [t for t, n in choices if lane_arg in (t, n)]
+        if not hit:
+            sys.exit(msg(mt, "tickets.new.error.lane_unknown", lane=safe_label(lane_arg),
+                         version=safe_label(version), listed=listed))
+        return hit[0]
+    if len(choices) < 2:
+        return None
+    hint = msg(mt, "tickets.new.hint.lane_suggest", rec=suggested) if suggested else ""
+    sys.exit(msg(mt, "tickets.new.error.lane_required", version=safe_label(version), n=len(choices),
+                 listed=listed, hint=hint))
+
+
+def _tickets_new_join_lane(root, mt, tid, rec):
+    """T-1734: `tid` appended to lane record `rec`'s `deps` (existing ids kept, order kept)."""
+    rpath = _schedule_tickets(root)[rec][1]
+    text = rpath.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    deps = parse_frontmatter_text(text)[0].get("deps") or []
+    deps = [deps] if isinstance(deps, str) else list(deps)
+    if tid not in deps:
+        state_write(root, rpath, _fm_set_list(header, "deps", deps + [tid]) + body, create_dirs=False)
+    print(msg(mt, "tickets.new.lane_joined", id=tid, rec=rec), file=sys.stderr)
+
+
 def cmd_tickets_new(args, root):
     """`prdt tickets new` — scaffold a frame ticket (T-685): the next global id,
     full frontmatter in frame order, and the frame's H2 keys already in place
@@ -357,6 +400,8 @@ def cmd_tickets_new(args, root):
             version = current_version_id(root, line)
         except ValueError as e:
             sys.exit(msg(mt, "tickets.new.error.version", error=e))
+    # T-1734: refused before anything is written when the version needs a lane choice
+    lane_rec = _tickets_new_lane(root, mt, args, line, version, ttype)
     # T-1384 (T-1385 = A): a ticket born in its product's open version records the stage
     # po-state holds now, so the stage counts (statusline · viewer, `ticket_stage`) place it
     # where it was made. Backlog, another version, or a retro · idle stage → no key.
@@ -412,6 +457,8 @@ def cmd_tickets_new(args, root):
     if path.exists():
         sys.exit(msg(mt, "tickets.new.error.collision", path=path))
     atomic_write_text(path, text)
+    if lane_rec:
+        _tickets_new_join_lane(root, mt, tid, lane_rec)
     # T-1014: the derived index learns the new ticket before this command exits —
     # the statusline gates a ticket id's link on its index row, so a stale index
     # left a freshly created id unclickable until some other command reindexed.
