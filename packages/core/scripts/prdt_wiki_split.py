@@ -224,7 +224,7 @@ def cut_page(page, raw, rows):
         links = _links_cell(r["links"])
         if links != _body_links(body):
             problems.append(f"{where}: links cell {links} differs from the span's [[…]] {_body_links(body)}")
-        fm = {"title": r["title"], "status": r["status"]}
+        fm = {"title": r["title"], "status": r["status"], "order": k + 1}
         for key in ("version", "ticket"):
             if r[key] != EMPTY:
                 fm[key] = r[key]
@@ -246,6 +246,8 @@ def cut_page(page, raw, rows):
 
 def render_chunk(fm, body):
     head = ["---", f"title: {fm['title']}"]
+    if "order" in fm:
+        head.append(f"order: {fm['order']}")
     if fm.get("page_title"):
         head.append(f"page_title: {fm['page_title']}")
     head.append(f"status: {fm['status']}")

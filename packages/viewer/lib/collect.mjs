@@ -271,7 +271,7 @@ function listChunkDirs(repoRoot, dir) {
 // One viewer entry per chunk directory — the page as `prdt wiki reindex`
 // lists it: title = a chunk's `page_title:` (else the page name), type = the
 // name's `<type>--` head, superseded only when every chunk is, version when
-// every chunk shares it; body = the chunk spans in file-name order (each
+// every chunk shares it; body = the chunk spans by `order:` (else file-name order; each
 // span opens with its own heading).
 function readChunkPage(repoRoot, absDir) {
   const chunks = listMarkdownFiles(repoRoot, absDir)
@@ -289,7 +289,11 @@ function readChunkPage(repoRoot, absDir) {
     chunks: chunks.length,
   }
   if (versions.size === 1 && [...versions][0]) frontmatter.version = [...versions][0]
-  const body = chunks.map((c) => c.body).join('\n')
+  // reading order = the split map's row order (`order:`); a chunk without it
+  // keeps its file-name place after the numbered ones
+  const ord = (c) => (/^\d+$/.test(String(c.frontmatter.order ?? '').trim()) ? Number(c.frontmatter.order) : Infinity)
+  const ordered = chunks.map((c, i) => [c, i]).sort((a, b) => ord(a[0]) - ord(b[0]) || a[1] - b[1])
+  const body = ordered.map(([c]) => c.body).join('\n')
   return { rel: path.relative(repoRoot, absDir).split(path.sep).join('/'), frontmatter, body }
 }
 

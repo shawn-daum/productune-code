@@ -98,18 +98,18 @@ describe.skipIf(!CAN_RUN)('prdt_wiki_split', () => {
     expect(Object.keys(files)).toEqual(['scope', 'alpha', 'first-note', 'second-note', 'beta'])
     // several ids → a YAML list (doctor E2 reads `T-9, T-10` as one bad id)
     expect(files.alpha).toBe([
-      '---', 'title: 알파 사실', 'status: live', 'version: v1.2', 'ticket: [T-9, T-10]', 'links: [fact--y]', '---',
+      '---', 'title: 알파 사실', 'order: 3', 'status: live', 'version: v1.2', 'ticket: [T-9, T-10]', 'links: [fact--y]', '---',
       '## Alpha', 'alpha body [[fact--y]]', '', '',
     ].join('\n'))
     // `—` writes no key; the first chunk carries the page's title (page_title) and
     // the page frontmatter's links, so the page keeps its index line and its edges
-    expect(files.scope).toBe(['---', 'title: 범위 사실', 'page_title: X', 'status: live', 'version: v1.1',
+    expect(files.scope).toBe(['---', 'title: 범위 사실', 'order: 2', 'page_title: X', 'status: live', 'version: v1.1',
       'links: [fact--y]', '---', 'Intro line about scope.', '', ''].join('\n'))
     expect(files.beta).not.toContain('page_title')
     // the duplicate heading: @1 starts first-note, @2 starts beta
     expect(files['first-note']).toContain('## Notes\n- first note\n')
     expect(files['second-note'].endsWith('---\n- second note\n\n')).toBe(true)
-    expect(files.beta).toContain('status: superseded\nticket: T-3\nlinks: [fact--z]\n---\n## Notes\nbeta body')
+    expect(files.beta).toContain('order: 6\nstatus: superseded\nticket: T-3\nlinks: [fact--z]\n---\n## Notes\nbeta body')
     const bodies = Object.values(files).map((t) => t.slice(t.indexOf('\n---\n', 3) + 5)).join('')
     const head = PAGE.slice(0, PAGE.indexOf('Intro line'))
     expect(head + bodies).toBe(PAGE)
@@ -120,7 +120,7 @@ describe.skipIf(!CAN_RUN)('prdt_wiki_split', () => {
       PAGE.replace('title: X\nlinks: [fact--y]', 'type: fact\nlinks:\n  - fact--w\n  - fact--y'))
     const r = plan(map(ROWS))
     expect(r.ok).toBe(true)
-    expect(r.files!['fact--x'].scope).toMatch(/^---\ntitle: 범위 사실\npage_title: X\nstatus: live\nversion: v1\.1\nlinks: \[fact--w, fact--y\]\n---\n/)
+    expect(r.files!['fact--x'].scope).toMatch(/^---\ntitle: 범위 사실\norder: 2\npage_title: X\nstatus: live\nversion: v1\.1\nlinks: \[fact--w, fact--y\]\n---\n/)
   })
 
   test('a write that fails mid-page leaves the page file as it was and no directory behind', () => {

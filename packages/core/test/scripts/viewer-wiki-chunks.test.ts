@@ -57,3 +57,13 @@ test('a linked directory is not read; a product page shadows the shared page of 
   const docs = await wiki(['docs/p/wiki', 'docs/_shared/wiki'])
   expect(docs.map((d: any) => d.rel)).toEqual(['docs/p/wiki/fact--x.md'])
 })
+
+test('chunk bodies join by `order:` (map row order), not file name; a chunk without it follows the numbered ones in name order', async () => {
+  write('docs/wiki/fact--ord/a-late.md', fm(['title: late', 'order: 3', 'status: live'], '## Third'))
+  write('docs/wiki/fact--ord/b-first.md', fm(['title: first', 'order: 1', 'status: live'], '## First'))
+  write('docs/wiki/fact--ord/c-second.md', fm(['title: second', 'order: 2', 'status: live'], '## Second'))
+  write('docs/wiki/fact--ord/0-legacy.md', fm(['title: legacy', 'status: live'], '## Legacy'))
+  const docs = await wiki(['docs/wiki'])
+  const heads = docs[0].body.split('\n').filter((l: string) => l.startsWith('## '))
+  expect(heads).toEqual(['## First', '## Second', '## Third', '## Legacy'])
+})
