@@ -32,7 +32,7 @@
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { spawn, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 import { tmpDir } from '../helpers/tmp-dir'
@@ -1766,6 +1766,25 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     expect(dispatchOn(proj, SLUG, 'prdt-developer').deny).toBeTruthy()
   })
 
+  // T-1734 (T-1460, QA grill 2026-12-03): the gate and ticket_body_waits_on_readback read one rule —
+  // a 목적 / 확인 slice under ANY H2 counts. T-1460 shape: both slices moved under `## options`.
+  test('T-1460 shape: gate passes and read-back does not wait; control (no slices) gate denies and read-back waits', () => {
+    const t1460 = (slices: boolean) => [
+      '## problem', '', '- 션님 *"a"* (2026-11-06, T-1457 판정 컨펌).', '',
+      '## options', '', '- T-1718', '',
+      ...(slices ? ['### 목적', '', '- 션님: *"정본에 들어갈만한거 또 넣고"*', '', '### 확인', '', '- *"a"* (션님, 2026-11-06)', ''] : []),
+      '## related', '', '## acceptance', '', '- x', '', '## log', ''].join('\n')
+    const readback = (body: string) => JSON.parse(execFileSync('python3', ['-I', '-c',
+      'import sys,json\nsys.path.insert(0,sys.argv[1])\nimport prdt_lanes as m\nprint(json.dumps(m.ticket_body_waits_on_readback(sys.argv[2])))',
+      path.join(CORE_ROOT, 'scripts'), body], { encoding: 'utf8' }))
+    for (const type of ['impl', 'design']) {
+      expect(judge(t1460(true), type), type).toEqual({})
+      expect(judge(t1460(false), type).deny, type).toBeTruthy()
+    }
+    expect(readback(t1460(true))).toBe(false)
+    expect(readback(t1460(false))).toBe(true)
+  })
+
   test('목적 + 확인 each with a quote passes', () => {
     expect(judge(withBoth)).toEqual({})
   })
@@ -1871,10 +1890,10 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
       }
     })
 
-    test('headings outside `## problem` (log, acceptance, related) fill nothing', () => {
+    test('T-1734 (T-1460): 목적 + 확인 slices under another H2 (log, acceptance, related) count, like the read-back rule', () => {
       for (const sec of ['## log', '## acceptance', '## related']) {
         const body = T1179_AT_DISPATCH.replace(sec, `${sec}\n\n${WHY_H}\n\n${WHY_Q}\n\n${CONF_H}\n\n${CONF_Q}\n`)
-        expect(judge(body).deny, sec).toBeTruthy()
+        expect(judge(body), sec).toEqual({})
       }
     })
 

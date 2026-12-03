@@ -894,7 +894,8 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
           {
             l = $0
             if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-            if (!inprob) next
+            # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
+            # user-started (sym) is still read in `## problem` only.
             if (l ~ /^###[ \t]/) {
               h = tolower(l); kind = ""
               if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
@@ -910,7 +911,7 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
             gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
             u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
             w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
-            if (u) sym = 1
+            if (u && inprob) sym = 1
             if (u || w) {
               if (kind == "why") wq = 1
               else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
@@ -1088,7 +1089,7 @@ sys.stdout.write(text)
           if (fence) next
           l = $0
           if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-          if (!inprob) next
+          # T-1734 (T-1460): a 확인 slice under any H2 counts
           if (l ~ /^###[ \t]/) { kind = (tolower(l) ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) ? "c" : ""; next }
           if (kind != "c" || l ~ /^#/) next
           gsub(/`[^`]*`/, " ", l)
