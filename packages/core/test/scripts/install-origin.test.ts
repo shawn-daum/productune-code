@@ -138,7 +138,7 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const { dir, sha } = repoAt()
     const r = doctorCall(home(`commit=${sha}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), dir)
     expect(r.warnings).toEqual([])
-    expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} (v1.17) 에서 왔고 저장소와 같아요`)
+    expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} 에서 왔고 저장소와 같아요`)
   })
 
   test('clean but the repo moved on: info line naming both, still no warning', () => {

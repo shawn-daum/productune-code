@@ -38,10 +38,10 @@ describe('install_build_line', () => {
   const C = '0b7ee6f1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
   test('tag and commit on one line', () => {
     expect(build(home(`commit=${C}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), 'v1.17'))
-      .toBe('prdt v1.17 · installed build commit 0b7ee6f1 · tag v1.17')
+      .toBe('prdt v1.17 · installed build commit 0b7ee6f1')
   })
   test('no tag', () => {
-    expect(build(home(`commit=${C}\ntag=\ndirty=false\nchanged_files=0\n`), 'v1.17')).toContain('commit 0b7ee6f1 · no tag')
+    expect(build(home(`commit=${C}\ntag=\ndirty=false\nchanged_files=0\n`), 'v1.17')).toBe('prdt v1.17 · installed build commit 0b7ee6f1')
   })
   test('dirty shows the changed file count', () => {
     expect(build(home(`commit=${C}\ntag=\ndirty=true\nchanged_files=3\n`), 'v1.17')).toContain('+ 3 uncommitted file(s)')
@@ -71,7 +71,7 @@ describe('install_build_line', () => {
       encoding: 'utf8', timeout: 60_000, env: { ...process.env, PRDT_HOME: h, PRDT_LANG: 'en' },
     })
     expect(r.status).toBe(0)
-    expect(r.stdout).toMatch(/^prdt \S+ · installed build commit 0b7ee6f1 · tag v9\.9\n$/)
+    expect(r.stdout).toMatch(/^prdt \S+ · installed build commit 0b7ee6f1\n$/)
   })
 })
 

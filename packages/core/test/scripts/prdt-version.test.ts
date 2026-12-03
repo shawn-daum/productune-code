@@ -99,7 +99,7 @@ describe.skipIf(!which('python3'))('prdt --version', () => {
     expect(r.stderr).not.toContain('Traceback')
     if (ok) {
       expect(r.status).toBe(0)
-      expect(r.stdout.trim()).toBe('prdt v1.16 · installed build commit 0b7ee6f1 · tag v1.16')
+      expect(r.stdout.trim()).toBe('prdt v1.16 · installed build commit 0b7ee6f1')
     } else {
       expect(r.status).toBe(1)
       expect(r.stdout.trim()).toBe('')
