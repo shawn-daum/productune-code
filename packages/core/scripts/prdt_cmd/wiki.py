@@ -54,19 +54,27 @@ def cmd_wiki(args):
         # taking either verbatim keeps this a copy, never a re-typing.
         cm = payload.get("change_meta") if isinstance(payload.get("change_meta"), dict) else payload
         cands = wiki_refs(scan_wiki(root) + scan_machine_wiki(), cm, payload.get("slug"))
+        # T-1703 output: per chunk its address · title · size, the absolute path a
+        # worker hands straight to Read (one chunk, never the whole page), and why.
         for _score, pg, ev in cands:
-            scope = ("  [machine wiki — this machine, any project on it]"
+            scope = ("   [machine wiki — this machine, any project on it]"
                      if pg["name"].startswith(MACHINE) else "")
-            print(f"{pg['name']} — {pg['title']}{scope}\n    matched: "
+            print(f"{pg['name']} — {pg['title']} · {_refs_kb(pg.get('bytes') or 0)}{scope}\n"
+                  f"    {Path(root, pg['path'])}\n    matched: "
                   + " · ".join(t for t, _ in ev[:5]))   # the reason, at a glance
         if not cands:
-            print("(no candidate — no page in either wiki shares wording with these files/flags/slug)")
+            print("(no candidate — no chunk in either wiki shares wording with these files/flags/slug)")
         print(REFS_NOTE)
     elif args.action == "lint":
         warns = wiki_lint(root)
         for w in warns:
             print(f"⚠ {w}")
         print("wiki lint: clean" if not warns else f"wiki lint: {len(warns)} warning(s)")
+
+
+def _refs_kb(n):
+    """Chunk size as `prdt wiki refs` prints it: KB, one decimal (`0.7 KB`)."""
+    return f"{n / 1024:.1f} KB"
 
 
 # ── wiki promote (T-477) ──────────────────────────────────────────────────────
@@ -81,9 +89,13 @@ PROMOTE_NAME_MAX = 200   # bytes; `<name>.md` and the temp name stay under NAME_
 
 def _promote_name_bad(name):
     """T-1079: one name rule for <page> and --as — non-empty, no separator,
-    space, leading dot or `..`, short enough to be a file name."""
-    return (not name or PROMOTE_NAME_BAD.search(name) is not None
-            or len(name.encode("utf-8")) > PROMOTE_NAME_MAX)
+    space, leading dot or `..`, short enough to be a file name. T-1723: a
+    chunk address `<page>/<chunk>` (exactly one `/`, one level deep) passes
+    when both halves pass that rule; `/abs`, `a/b/c` and `a/` never do."""
+    parts = name.split("/") if name else [""]
+    return len(parts) > 2 or any(
+        not part or PROMOTE_NAME_BAD.search(part) is not None
+        or len(part.encode("utf-8")) > PROMOTE_NAME_MAX for part in parts)
 
 
 def _display_path(p):
@@ -128,13 +140,14 @@ def _promote_read_src(root, page):
     component is a link or not a plain file/directory (a cloned repository
     may plant `docs/wiki/x.md -> ~/elsewhere`)."""
     parts = ["docs", "wiki"] if docs_layout(root) == "legacy" else ["docs", DOCS_SHARED, "wiki"]
-    fd, problem = state_open_dir(root, parts, create=False)
+    chunk_dir, _sep, leaf = page.rpartition("/")   # T-1723: `<page>/<chunk>` opens `<page>/` first
+    fd, problem = state_open_dir(root, parts + ([chunk_dir] if chunk_dir else []), create=False)
     if fd is None:
         where, kind = problem
         if kind == "symlink":
             raise StateLinkError(errno.ELOOP, f"{where} is a symlink — not followed")
         return None
-    name = f"{page}.md"
+    name = f"{leaf}.md"
     try:
         try:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -159,39 +172,51 @@ def _promote_read_src(root, page):
 
 
 def wiki_promote(root, args):
-    """`prdt wiki promote <page> [--section <heading>] [--as <machine-name>] [--yes]`.
+    """`prdt wiki promote <page>[/<chunk>] [--section <heading>] [--as <machine-name>] [--yes]`.
 
-    Moves one project page, or one named section of it, into the machine store
+    Moves one project page, one named section of it, or (T-1723) one chunk
+    `<page>/<chunk>` of a chunk directory into the machine store under the
+    same address — sibling chunks stay —
     and leaves a pointer on the project side. Never silent and never a merge:
     it always prints the plan first, refuses when the machine target exists,
     and writes only after a confirm (`--yes`, or `y` at a terminal prompt).
     One page per call — there is deliberately no batch mode."""
     if len(args.query) != 1:
-        sys.exit("usage: prdt wiki promote <page> [--section <heading>] [--as <machine-name>] [--yes]")
-    page = args.query[0]
+        sys.exit("usage: prdt wiki promote <page>[/<chunk>] [--section <heading>] [--as <machine-name>] [--yes]")
+    page = args.query[0]   # T-1723: or a chunk address `<page>/<chunk>`
     if page.startswith(MACHINE):
         sys.exit(f"prdt wiki promote: {page} is already a machine page — nothing to promote")
     # T-1079: <page> names a file inside docs/wiki/ — the same name rule as
     # --as, checked before anything is read, so `../../x` never leaves it.
     if _promote_name_bad(page):
         shown = page if len(page) <= 60 else page[:60] + "…"
-        sys.exit(f"prdt wiki promote: `{shown}` is not a usable page name (empty, slash, space, "
-                 f"leading dot, `..`, or over {PROMOTE_NAME_MAX} bytes) — nothing was read or written")
+        sys.exit(f"prdt wiki promote: `{shown}` is not a usable page name (empty, more than one slash, "
+                 f"space, leading dot, `..`, or over {PROMOTE_NAME_MAX} bytes) — nothing was read or written")
+    is_chunk = "/" in page
+    if is_chunk and args.section:
+        sys.exit(f"prdt wiki promote: {page} is a chunk — one case already; --section splits an "
+                 "unsplit page only. Nothing was read or written.")
     src = docs_path(root, "wiki") / f"{page}.md"
     try:
         # lower(): on a case-insensitive volume (APFS) `INDEX` opens index.md
-        text = None if page.lower() in ("index", "inbox", "log") else _promote_read_src(root, page)
+        text = (None if page.split("/")[0].lower() in ("index", "inbox", "log")
+                else _promote_read_src(root, page))
     except StateLinkError as e:
         sys.exit(f"refused: {e.strerror} — promote reads and rewrites only a plain file "
                  "inside docs/wiki/. Nothing was read or written.")
     if text is None:
         sys.exit(f"prdt wiki promote: no project wiki page `{page}` (looked for docs/wiki/{page}.md)")
     target = args.as_name or page
-    if _promote_name_bad(target) or target.lower() in ("index", "inbox", "log", *MACHINE_WIKI_RESERVED):
+    if (_promote_name_bad(target)
+            or target.split("/")[0].lower() in ("index", "inbox", "log", *MACHINE_WIKI_RESERVED)):
         shown = target if len(target) <= 60 else target[:60] + "…"
-        sys.exit(f"prdt wiki promote: `{shown}` is not a usable page name (empty, slash, space, "
-                 f"leading dot, `..`, over {PROMOTE_NAME_MAX} bytes; not index/inbox/log/feedback)")
-    dest = machine_wiki_root() / f"{target}.md"
+        sys.exit(f"prdt wiki promote: `{shown}` is not a usable page name (empty, more than one slash, "
+                 f"space, leading dot, `..`, over {PROMOTE_NAME_MAX} bytes; not index/inbox/log/feedback)")
+    if ("/" in target) != is_chunk:   # T-1723: a chunk lands as a chunk, a page as a page
+        sys.exit(f"prdt wiki promote: --as `{target}` — a chunk moves to a chunk address "
+                 "(<page>/<chunk>), a page to a page name. Nothing was written.")
+    mroot = machine_wiki_root()
+    dest = mroot / f"{target}.md"
     fm, body = parse_frontmatter_text(text)
     if fm.get("promoted_to"):
         sys.exit(f"prdt wiki promote: docs/wiki/{page}.md is already a pointer to "
@@ -202,11 +227,22 @@ def wiki_promote(root, args):
                  "Nothing was written — promote never overwrites or merges. Pick another "
                  f"name with `--as <name>`, or reconcile the two by hand and then delete "
                  f"the project copy.")
-    for idx_path, label in ((src.parent / "index.md", "docs/wiki/index.md"),
-                            (dest.parent / "index.md", f"machine wiki index ({_display_path(dest.parent / 'index.md')})")):
+    for idx_path, label in ((docs_path(root, "wiki") / "index.md", "docs/wiki/index.md"),
+                            (mroot / "index.md", f"machine wiki index ({_display_path(mroot / 'index.md')})")):
         if os.path.islink(idx_path):   # T-1079: the rebuild after the move would write through it
             sys.exit(f"refused: {label} is a symlink — promote rewrites both wiki indexes and "
                      "never follows a link. Nothing was written.")
+    if "/" in target:   # T-1723: the machine chunk directory `<page>/`
+        mdir = dest.parent
+        if os.path.islink(mdir) or (mdir.exists() and not mdir.is_dir()):
+            sys.exit(f"refused: machine chunk directory {_display_path(mdir)} is a link or not a "
+                     "directory — promote never writes through it. Nothing was written.")
+        flat = mroot / f"{mdir.name}.md"
+        if flat.exists():
+            sys.exit(f"refused: machine page {MACHINE}{mdir.name} is a single file "
+                     f"({_display_path(flat)}) — a chunk beside it would give "
+                     "one page two shapes. Nothing was written; split that page first or pick "
+                     "another name with `--as <page>/<chunk>`.")
     pointer_line = f"→ {PROMOTE_POINTER_MARK}: [[{ref}]] ({_display_path(dest)})"
     if args.section:
         full_lines, found = _promote_find_section(text, args.section)
@@ -234,7 +270,8 @@ def wiki_promote(root, args):
         ptext = (f"---\ntitle: {title}\ntype: {fm.get('type') or page.split('--')[0]}\n"
                  f"status: live\nversion: {fm.get('version') or ''}\npromoted_to: {ref}\n"
                  f"links: [{ref}]\n---\n\n# {title}\n\n{pointer_line}\n")
-        what = f"whole page docs/wiki/{page}.md ({len(moved)} lines)"
+        what = (f"chunk docs/wiki/{page}.md ({len(moved)} lines; sibling chunks stay)" if is_chunk
+                else f"whole page docs/wiki/{page}.md ({len(moved)} lines)")
     print(f"promote plan — {what}")
     print(f"  from : project wiki  docs/wiki/{page}.md")
     print(f"  to   : machine wiki  {ref}  ({_display_path(dest)})  [new page]")
@@ -249,6 +286,7 @@ def wiki_promote(root, args):
                   "confirmed this move.", file=sys.stderr)
             sys.exit(2)
     warn_live_dispatch("wiki promote")
+    new_dir = not dest.parent.exists()
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(dest, "x", encoding="utf-8") as fh:   # exclusive: a race never overwrites
@@ -259,6 +297,8 @@ def wiki_promote(root, args):
         state_write(root, src, ptext, create_dirs=False)   # T-1079: a link swapped in now is refused
     except OSError as e:
         dest.unlink()
+        if new_dir and dest.parent != mroot:
+            dest.parent.rmdir()
         sys.exit(f"prdt wiki promote: could not rewrite the project page ({e}) — machine "
                  "page rolled back, nothing moved")
     note_docs_write(src, text, ptext)

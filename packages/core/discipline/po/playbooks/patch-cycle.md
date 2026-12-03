@@ -7,7 +7,7 @@ effort: medium
 ---
 # Patch cycle — ship a fix outside the round
 
-Four openings, one machine. The first two assume the version shipped and Retro has run; the in-build and planned-slice ones do NOT — it runs while the round is still open, which is exactly why it goes through a parallel worktree instead of the round's scope. A bug found while stage is still `ship` is NOT this — that is the in-ship patch loop (PO habit lifecycle), which keeps po-state's version and stage; its redeploy still takes the next patch number.
+Three openings, one machine. The first two assume the version shipped and Retro has run; the in-build one does NOT — it runs while the round is still open, which is exactly why it goes through a parallel worktree instead of the round's scope. A bug found while stage is still `ship` is NOT this — that is the in-ship patch loop (PO habit lifecycle), which keeps po-state's version and stage; its redeploy still takes the next patch number.
 
 ## Post-close patch (`idle` → patch)
 1. **Roll the patch, never a minor** — the product's `version` (`po-state.version`, or `products.<product>.version`) `v<N>.<m>[.<p>]` → `v<N>.<m>.<p+1>`; the first patch on a `v<N>.<m>` is `.1`. A scope deliberately split off (kept out so the next minor's gated goal stays clean) opens the SAME cycle — only the opening trigger differs.
@@ -21,12 +21,8 @@ Four openings, one machine. The first two assume the version shipped and Retro h
 - Ballooning past a small scope → call it and open the next minor instead.
 - A fix wanted for an OLDER closed version is absorbed into the ACTIVE line — never a patch line branched off the closed tag (the updater delivers branch tips, not tags, so such a tag reaches nobody). If it cannot wait for the active line, take the hotfix path below.
 
-## Planned slice first (stage `build`)
-A slice of the open version, short to verify, shipped as a patch of the last shipped version before the open one closes.
-1. Record (Define, or when asked): `type: ops` ticket in `docs/<product>/tickets/<last shipped>.<p+1>/`; `deps` = the slice tickets, which stay in the open version's folder and lanes; `acceptance` = what is measured after install · deploy.
-2. Slice tickets merge to `dev` before other lanes' work, so row A's outside count stays 0; impossible → `prdt track open <T-NNN> --base main`.
-3. Ship entry = a `<patch> readiness N/A-skip` line in `wiki/log.md`; po-state stays on the open version.
-4. Deploy: the patch folder's `place: deploy` decision (`contracts/tickets.md`), added to the `ops` ticket's `deps`; on its close `git mv` the slice's `done` tickets into the patch folder, before `prdt deploy record`.
+## Open version's work, wanted early (stage `define` · `build`) — not an opening
+Never a patch: `moments/stage.md` §Answer.
 
 ## In-build regression patch (stage `build`, worktree parallel)
 Only when a regression fires while `po-state.stage` is `build` — not the in-ship patch loop (title paragraph above) and not the idle-only Post-close patch. The pair clause still bars every other mid-round discovery; this opening exists because a regression is unpaid scope already billed, not new scope. Both trigger questions must be YES, or it's backlog, full stop:
@@ -40,7 +36,7 @@ Delivery is its OWN sequence — it does not run the Emergency hotfix steps belo
 
 ## Emergency `main` hotfix
 ONLY when `dev` tip is not deployable and delivery cannot wait — installs on other machines follow `main`.
-1. Cherry-pick the fix from `dev` onto `main`, adding the `## <version>` RELEASES section in that same change; ship it as In-build step 3 (decision `target:` = that commit, `prdt deploy push`).
-2. Merge `main` → `dev` back immediately.
+1. Cherry-pick the fix from `dev` onto `main`, adding the `## <version>` RELEASES section in that same change; ship it as In-build step 3 (decision `target:` = that commit, `prdt deploy push <decision> --hotfix`). Version at `define` · `build`: a target copying `dev` work is refused without `--hotfix`; the flag writes the `wiki/log.md` line.
+2. Merge `main` → `dev` back right after the push, never before it (a target already merged into `dev` is refused).
 - The pre-push hook blocks `main` wherever it is active (`prdt doctor` installs or repairs that hook, and names it when it is inactive — a fresh clone starts with none). The only way through is `prdt deploy push <decision>`: it sets `ALLOW_MAIN_PUSH=1` on its own `main` push and that push's dry run only, after the decision · R1 · ship-entry checks, and drops a caller's. Never type `ALLOW_MAIN_PUSH=1` — the deploy guard refuses that prefix on any command, `prdt deploy` included — never export it or write it into a script or config. It marks intent, never consent: the contracts push gate (explicit user instruction) is satisfied FIRST and separately. A push still rejected (a hook prdt did not write · branch protection) → stop, surface it to the user, never a raw `git push`.
 - Mergeback is a merge, never a rebase: when `dev` already carries the same change as its own commit, keep the duplicate — resolve any conflict in favor of `dev` and let the merge commit stand so `main` stays an ancestor of `dev`; never revert or rewrite either side to "dedupe".

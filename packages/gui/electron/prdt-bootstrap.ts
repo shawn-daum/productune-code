@@ -15,7 +15,7 @@
  *       onboarding.ts installPrdtHooks, whose registration is derived from the
  *       same hook-manifest.json SoT install.sh reduces over (T-414 parity test)
  *   §5 ~/.local/bin/prdt symlink    (best-effort)
- *   §7 ~/.prdt/install-origin       (T-608: commit · tag · dirty · changed files, same file
+ *   §7 ~/.prdt/install-origin       (T-608: commit · tag · ahead · dirty · changed files, same file
  *       format as install.sh; a bundled payload outside git → `commit=none`. Unlike install.sh
  *       there is NO dirty-tree refusal: a packaged app has no working tree to be dirty, and a
  *       dev run from a checkout records dirty=true so `prdt doctor` warns, as for --allow-uncommitted)
@@ -214,9 +214,13 @@ export function installOriginText(payloadRoot: string): string {
   const commit = gitOut(payloadRoot, ['rev-parse', '--git-dir']) !== null ? gitOut(payloadRoot, ['rev-parse', 'HEAD']) : null
   if (commit) {
     const tag = gitOut(payloadRoot, ['describe', '--tags', '--abbrev=0']) ?? ''
+    // T-1731: commits from that tag to HEAD (install.sh §7 `ahead=`), only when a tag exists
+    const ahead = tag ? (gitOut(payloadRoot, ['rev-list', '--count', `${tag}..HEAD`]) ?? '') : ''
     const status = gitOut(payloadRoot, ['status', '--porcelain', '--untracked-files=normal', '--', '.']) ?? ''
     const changed = status ? status.split('\n').length : 0
-    lines.push(`commit=${commit}`, `tag=${tag}`, `dirty=${changed > 0}`, `changed_files=${changed}`)
+    lines.push(`commit=${commit}`, `tag=${tag}`)
+    if (ahead) lines.push(`ahead=${ahead}`)
+    lines.push(`dirty=${changed > 0}`, `changed_files=${changed}`)
   } else {
     lines.push('commit=none')
   }

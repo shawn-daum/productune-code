@@ -19,15 +19,36 @@
 # (repo or installed mirror) or to a rule ticket's `## options` table whose
 # ticket lacks 목적 연결 · 장치 후보 · 자리 · 사례 결과 gets ONE PostToolUse
 # block naming only the missing slots. Those paths pass the fork-0 filter below.
+#
+# T-609: a write that adds a history line (source label · ticket id · date ·
+# tally) to an injected file — `.prdt/overrides/**` (either layer) or the hot
+# discipline set — gets additionalContext naming the line (`history_line_notice`
+# in scripts/prdt). `/.prdt/overrides/` joins the fork-0 filter for it, judged on
+# tool_input.file_path alone: the payload's tool_response carries the file's whole
+# content, and a script that merely names an override path must not start python3.
+# `"file_path"` with the quote right after the `h` is a JSON key, never string
+# content (inside a JSON string a `"` is always escaped).
 payload="$(cat 2>/dev/null)" || exit 0
+fp_re='"file_path"[[:space:]]*:[[:space:]]*"([^"]*)"'
 case "$payload" in
   *'/discipline/'*|*'/scripts/hooks/'*|*'/.prdt/hooks/'*|*'/doctrine.md"'*) ;;
-  *'/docs/'*)
+  *)
+    fp=""
     case "$payload" in
-      *'.md"'*|*'.html"'*|*'.htm"'*) ;;
-      *) exit 0 ;;
+      *'/.prdt/overrides/'*) [[ $payload =~ $fp_re ]] && fp="${BASH_REMATCH[1]}" ;;
+    esac
+    case "$fp" in
+      *'/.prdt/overrides/'*) ;;
+      *)
+        case "$payload" in
+          *'/docs/'*)
+            case "$payload" in
+              *'.md"'*|*'.html"'*|*'.htm"'*) ;;
+              *) exit 0 ;;
+            esac ;;
+          *) exit 0 ;;
+        esac ;;
     esac ;;
-  *) exit 0 ;;
 esac
 here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || exit 0
 prdt=""

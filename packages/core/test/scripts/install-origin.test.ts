@@ -63,7 +63,25 @@ describe.skipIf(!hasJq())('T-608 install.sh records its origin commit', () => {
     const sb = sandbox()
     const r = install(sb)
     expect(r.status, r.stderr).toBe(0)
-    expect(origin(sb)).toMatchObject({ commit: head(sb), dirty: 'false', changed_files: '0' })
+    expect(origin(sb)).toMatchObject({ commit: head(sb), dirty: 'false', changed_files: '0', tag: '' })
+    expect(origin(sb).ahead).toBeUndefined()   // T-1731: no tag → no ahead key
+  })
+
+  // T-1731: the distance from the nearest tag is recorded beside it; no tag → no `ahead` key
+  test('tagged history: records ahead = commits after the nearest tag (0 on the tag itself)', () => {
+    const onTag = sandbox()
+    execFileSync('git', ['-C', onTag.payload, ...GIT, 'tag', 'v9.0'])
+    const r0 = install(onTag)
+    expect(r0.status, r0.stderr).toBe(0)
+    expect(origin(onTag)).toMatchObject({ tag: 'v9.0', ahead: '0' })
+    expect(r0.stdout).toContain(`7) install-origin: ${head(onTag).slice(0, 8)} (v9.0) — clean tree`)
+    const after = sandbox()   // a fresh payload: an install leaves untracked files in the one it ran from
+    execFileSync('git', ['-C', after.payload, ...GIT, 'tag', 'v9.0'])
+    for (const i of [1, 2]) execFileSync('git', ['-C', after.payload, ...GIT, 'commit', '-q', '--allow-empty', '-m', `c${i}`])
+    const r = install(after)
+    expect(r.status, r.stderr).toBe(0)
+    expect(origin(after)).toMatchObject({ commit: head(after), tag: 'v9.0', ahead: '2', dirty: 'false' })
+    expect(r.stdout).toContain(`7) install-origin: ${head(after).slice(0, 8)} (2 commit(s) after v9.0) — clean tree`)
   })
 
   test('uncommitted tree: refused before anything is written (the accident case)', () => {
@@ -138,7 +156,25 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const { dir, sha } = repoAt()
     const r = doctorCall(home(`commit=${sha}\ntag=v1.17\ndirty=false\nchanged_files=0\n`), dir)
     expect(r.warnings).toEqual([])
-    expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} (v1.17) 에서 왔고 저장소와 같아요`)
+    expect(r.line).toBe(`doctor: install: 설치본은 커밋 ${sha.slice(0, 8)} 에서 왔고 저장소와 같아요`)
+  })
+
+  // T-1731: a build past its tag names the distance; ahead=0 or no key keeps the plain line
+  test('clean, ahead of its tag: the line names the tag and the commit count; ahead=0 does not', () => {
+    const { dir, sha } = repoAt()
+    const c = sha.slice(0, 8)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=30\ndirty=false\nchanged_files=0\n`), dir).line)
+      .toBe(`doctor: install: 설치본은 커밋 ${c} (v1.17 뒤 커밋 30개) 에서 왔고 저장소와 같아요`)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=0\ndirty=false\nchanged_files=0\n`), dir).line)
+      .toBe(`doctor: install: 설치본은 커밋 ${c} 에서 왔고 저장소와 같아요`)
+  })
+
+  test('behind, ahead of its tag: the distance sits beside the installed commit', () => {
+    const { dir, sha } = repoAt()
+    execFileSync('git', ['-C', dir, ...GIT, 'commit', '-q', '--allow-empty', '-m', 'd'])
+    const r = doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=30\ndirty=false\nchanged_files=0\n`), dir)
+    expect(r.warnings).toEqual([])
+    expect(r.line).toMatch(new RegExp(`커밋 ${sha.slice(0, 8)} \\(v1\\.17 뒤 커밋 30개\\) 에서 왔고 저장소는 [0-9a-f]{8} 예요`))
   })
 
   test('clean but the repo moved on: info line naming both, still no warning', () => {
@@ -154,6 +190,17 @@ describe('T-608 doctor states the installed copy\'s origin', () => {
     const r = doctorCall(home(`commit=${sha}\ndirty=true\nchanged_files=3\n`), dir)
     expect(r.line).toBeNull()
     expect(r.warnings).toEqual([`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${sha.slice(0, 8)} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
+  })
+
+  // T-1731: dirty + past its tag names the distance; ahead=0 · no key · no tag keep the plain dirty line
+  test('dirty, ahead of its tag: the warning names tag distance; ahead=0, no key, no tag stay plain', () => {
+    const { dir, sha } = repoAt()
+    const c = sha.slice(0, 8)
+    expect(doctorCall(home(`commit=${sha}\ntag=v1.17\nahead=4\ndirty=true\nchanged_files=3\n`), dir).warnings)
+      .toEqual([`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${c}, v1.17 뒤 커밋 4개 + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`])
+    const plain = [`doctor: install: 설치본이 커밋하지 않은 작업 트리에서 왔어요 (기준 커밋 ${c} + 바뀐 파일 3개). 커밋한 뒤 다시 설치하세요.`]
+    for (const rec of [`tag=v1.17\nahead=0\n`, `tag=v1.17\n`, `tag=\nahead=4\n`])
+      expect(doctorCall(home(`commit=${sha}\n${rec}dirty=true\nchanged_files=3\n`), dir).warnings).toEqual(plain)
   })
 
   test('commit=none is a counted warning; a missing record is an advisory line (printed, 0 violations) — never silent', () => {

@@ -80,19 +80,24 @@ function schedText(lang: string): string {
 describe.skipIf(!PYTHON3)('`prdt schedule` prints the 「먼저 써 보기」 line (T-1720 call site)', () => {
   const BEFORE = '먼저 써 보기 이 기기 설치 · T-010 · 써 볼 티켓 1/3 (T-002 완료 · T-003 열림 · T-004 열림) · 써 보기 전'
 
-  test('ko and en: the line and the lane cell appear in the CLI text', () => {
+  test('ko and en: the line and the lane cell appear in the CLI text, each in the CLI language (T-1731)', () => {
     plan()
-    for (const lang of ['ko', 'en']) {
-      const out = schedText(lang)
-      expect(out.split('\n')).toContain(BEFORE)
-      expect(out).toContain('먼저 써 보기 이 기기 설치: T-002 · T-003 · T-004')
-      expect(out).not.toContain('먼저 배포')
-    }
+    const ko = schedText('ko')
+    expect(ko.split('\n')).toContain(BEFORE)
+    expect(ko).toContain('먼저 써 보기 이 기기 설치: T-002 · T-003 · T-004')
+    expect(ko).not.toContain('먼저 배포')
+    const en = schedText('en')
+    expect(en.split('\n')).toContain(
+      'Try first Install on this machine · T-010 · Tickets to try 1/3 (T-002 done · T-003 open · T-004 open) · Not tried yet')
+    expect(en).toContain('Try first Install on this machine: T-002 · T-003 · T-004')
+    expect(en).not.toMatch(/써 보기|설치|완료|열림/)
   })
 
-  test('done record → the tried line', () => {
+  test('done record → the tried line (ko + en)', () => {
     plan(['try: install', 'closed: 2026-12-09'], 'done')
     expect(schedText('ko').split('\n')).toContain('먼저 써 보기 이 기기 설치 · 이 기기에 설치됨 12-09 · T-010 완료 기준 측정 시작')
+    expect(schedText('en').split('\n')).toContain(
+      'Try first Install on this machine · Installed on this machine 12-09 · Measuring T-010 against its acceptance')
   })
 
   test('the old public-patch record (ops in an earlier version folder) prints no 먼저 line', () => {

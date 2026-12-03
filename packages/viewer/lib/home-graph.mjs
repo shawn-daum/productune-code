@@ -302,7 +302,8 @@ export function ticketBodyWaitsOnOptions(body) {
 
 // JS twin of prdt_lanes.ticket_body_waits_on_readback (T-1653): a user-started design|impl ticket (a `*"…"*`
 // or curly user quote in `## problem` outside its `### 확인` slice — 「…」 alone is a PO label) with no user
-// quote (「…」 too) under that slice yet waits on the user's reply to the request read-back.
+// quote (「…」 too) under any `### 확인` slice of the body (T-1734: under `## options` too) yet waits on the
+// user's reply to the request read-back.
 const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
 const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
 
@@ -313,7 +314,7 @@ export function ticketBodyWaitsOnReadback(body) {
     if (inFence) continue
     if (/^##[ \t]/.test(ln)) { inProblem = PROBLEM_H2_RE.test(ln.trimEnd()); inConfirm = false; continue }
     if (/^###[ \t]/.test(ln)) { inConfirm = CONFIRM_H3_RE.test(ln); continue }
-    if (inProblem && inConfirm && lineHoldsUserQuote(ln)) answered = true
+    if (inConfirm && lineHoldsUserQuote(ln)) answered = true   // T-1734 (T-1460): a 확인 slice under any H2 answers
     else if (inProblem && !inConfirm && lineHoldsUserStartedQuote(ln)) asked = true
   }
   return asked && !answered

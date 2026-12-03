@@ -558,6 +558,12 @@ def _wordlist_hook(root_hint):
     if frame:
         text = frame if text is None else text + "\n\n" + frame
     try:
+        hist = history_line_notice(ev)   # T-609
+    except Exception:
+        hist = None   # fail open: today's output
+    if hist:
+        text = hist if text is None else text + "\n\n" + hist
+    try:
         block = rule_draft_block(ev, root_hint)   # T-1493
     except Exception:
         block = None   # fail open: today's output

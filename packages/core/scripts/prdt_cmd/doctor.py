@@ -179,6 +179,9 @@ def cmd_doctor(_args):
         ("discipline machine-page citation", FAMILY_DE, lambda: discipline_machine_citation_warnings(droot)),
         # override caps + cross-layer duplicates (§8b)
         ("override caps", FAMILY_DE, lambda: override_warnings(root)),
+        # T-609: beside the cap that counts lines, the check that reads them — a line that
+        # only says where a rule came from (label · ticket id · date · tally)
+        ("override history lines", FAMILY_DE, lambda: override_history_warnings(root)),
         # register object — file legality as the resolver sees it + body budget (T-586)
         ("register", FAMILY_DE, lambda: register_warnings(droot)),
         # hook roster parity + governor fire evidence (T-445 / T-491)
@@ -232,6 +235,8 @@ def cmd_doctor(_args):
         # exact hole T-577 named (growth folded inside a line passes the line
         # cap unseen) by checking bytes directly, per document and per persona.
         ("discipline byte caps", FAMILY_DE, lambda: discipline_byte_caps(droot)),
+        # T-609: history lines in the session-start discipline set, beside its caps
+        ("discipline history lines", FAMILY_DE, lambda: discipline_history_warnings(droot)),
         # what actually reaches a session: parts needed vs hook slots registered (T-577)
         ("discipline delivery", FAMILY_DE, lambda: discipline_delivery_warnings(droot)),
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
