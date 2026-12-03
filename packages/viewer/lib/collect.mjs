@@ -235,22 +235,66 @@ export function collectTickets(repoRoot, currentVersion, { line = null, listing 
  * dir (`wiki` · `features`) — the product's first, then the shared ones a
  * product file of the same name does not shadow. Legacy = the one dir.
  */
-function collectLayered(repoRoot, layout, kind, skip = () => false) {
+function collectLayered(repoRoot, layout, kind, skip = () => false, chunkDirs = false) {
   const seen = new Set()
   const out = []
   for (const dir of layout.layerDirs(kind)) {
-    for (const f of listMarkdownFiles(repoRoot, dir)) {
-      if (skip(f) || seen.has(f)) continue
-      seen.add(f)
-      out.push(readDoc(repoRoot, path.join(dir, f)))
+    const entries = listMarkdownFiles(repoRoot, dir).map((f) => ({ name: f, page: f.replace(/\.md$/, ''), dir: false }))
+    if (chunkDirs) entries.push(...listChunkDirs(repoRoot, dir).map((d) => ({ name: d, page: d, dir: true })))
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const e of entries) {
+      // a product page shadows the shared page of that name in either shape
+      if ((!e.dir && skip(e.name)) || seen.has(e.page)) continue
+      const doc = e.dir ? readChunkPage(repoRoot, path.join(dir, e.name)) : readDoc(repoRoot, path.join(dir, e.name))
+      if (!doc) continue
+      seen.add(e.page)
+      out.push(doc)
     }
   }
   // one dir keeps its own (sorted) order; two layers interleave by name
   return layout.layout === 'product' ? out.sort((a, b) => (a.rel.split('/').pop() < b.rel.split('/').pop() ? -1 : 1)) : out
 }
 
+// T-1723: a wiki page with several cases is a directory `<page>/` of chunk
+// files `<chunk>.md` (one level). Names of the in-repo, non-link, non-dot
+// directories of `dir` that hold at least one chunk file.
+function listChunkDirs(repoRoot, dir) {
+  if (!containedDir(repoRoot, dir)) return []
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !e.name.startsWith('.') && containedDir(repoRoot, path.join(dir, e.name)))
+    .map((e) => e.name)
+    .filter((d) => listMarkdownFiles(repoRoot, path.join(dir, d)).length > 0)
+    .sort()
+}
+
+// One viewer entry per chunk directory — the page as `prdt wiki reindex`
+// lists it: title = a chunk's `page_title:` (else the page name), type = the
+// name's `<type>--` head, superseded only when every chunk is, version when
+// every chunk shares it; body = the chunk spans in file-name order (each
+// span opens with its own heading).
+function readChunkPage(repoRoot, absDir) {
+  const chunks = listMarkdownFiles(repoRoot, absDir)
+    .map((f) => readDoc(repoRoot, path.join(absDir, f)))
+    .filter(Boolean)
+  if (chunks.length === 0) return null
+  const page = path.basename(absDir)
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '')
+  const title = chunks.map((c) => str(c.frontmatter.page_title)).find(Boolean) || page
+  const versions = new Set(chunks.map((c) => str(c.frontmatter.version)))
+  const frontmatter = {
+    title,
+    type: page.split('--')[0],
+    status: chunks.every((c) => c.frontmatter.status === 'superseded') ? 'superseded' : 'live',
+    chunks: chunks.length,
+  }
+  if (versions.size === 1 && [...versions][0]) frontmatter.version = [...versions][0]
+  const body = chunks.map((c) => c.body).join('\n')
+  return { rel: path.relative(repoRoot, absDir).split(path.sep).join('/'), frontmatter, body }
+}
+
 export function collectWiki(repoRoot, layout = createDocsLayout(repoRoot)) {
-  return collectLayered(repoRoot, layout, 'wiki', (f) => f === 'index.md')
+  return collectLayered(repoRoot, layout, 'wiki', (f) => f === 'index.md', true)
 }
 
 export function collectFeatures(repoRoot, layout = createDocsLayout(repoRoot)) {

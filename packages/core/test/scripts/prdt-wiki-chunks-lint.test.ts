@@ -131,6 +131,21 @@ print(json.dumps(m.render_wiki_index(pages, "H")))`)
     expect(out).toBe('H\n\n- [[fact--p]] fact · v1.2 ⚠superseded · 2 chunks\n- [[fact--q]] fact · 2 chunks\n')
   })
 
+  test('a chunk directory line carries the page title from a chunk\'s page_title (T-1723 grill)', () => {
+    const out = probe(`
+c = lambda n, pt=None: {"name": n, "type": "fact", "version": None, "status": "live", "title": "t " + n, "page_title": pt}
+pages = [c("fact--p/a"), c("fact--p/b", "Hooks — what the harness does"), c("fact--q/a")]
+print(json.dumps(m.render_wiki_index(pages, "H")))`)
+    expect(out).toBe('H\n\n- [[fact--p]] fact · Hooks — what the harness does · 2 chunks\n- [[fact--q]] fact · 1 chunk\n')
+  })
+
+  test('flat pages list in file-path order, as before chunk directories (term--lane-check before term--lane)', () => {
+    page(wiki(), 'term--lane', 'lane')
+    page(wiki(), 'term--lane-check', 'lane check')
+    const names = probe('print(json.dumps([p["name"] for p in m.scan_wiki(root)]))')
+    expect(names).toEqual(['term--lane-check', 'term--lane'])
+  })
+
   test('unsplit pages render the pre-chunk line, byte for byte', () => {
     const out = probe(`
 pages = [{"name": "fact--a", "type": "fact", "version": "v1.2", "status": "live", "title": "A"},
@@ -140,7 +155,7 @@ print(json.dumps(m.render_wiki_index(pages, "H")))`)
   })
 
   test('`prdt wiki reindex` writes one line per chunk directory with its chunk count, no chunk lines (slice 5)', () => {
-    page(wiki(), 'fact--hooks/truncation', 'cut per hook', '', ['version: v1.18'])
+    page(wiki(), 'fact--hooks/truncation', 'cut per hook', '', ['version: v1.18', 'page_title: Claude hooks'])
     fs.mkdirSync(path.join(wiki(), 'fact--hooks'), { recursive: true })
     fs.writeFileSync(path.join(wiki(), 'fact--hooks', 'order.md'), '---\ntitle: hooks run in order\nstatus: superseded\n---\n')
     page(wiki(), 'term--x', 'X term', '', ['type: term'])
@@ -148,7 +163,7 @@ print(json.dumps(m.render_wiki_index(pages, "H")))`)
       { cwd: proj, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli') })
     const idx = fs.readFileSync(path.join(wiki(), 'index.md'), 'utf8').split('\n').slice(2).join('\n')
     expect(idx).toBe([
-      '- [[fact--hooks]] fact · 2 chunks',
+      '- [[fact--hooks]] fact · Claude hooks · 2 chunks',
       '- [[term--x]] term — X term',
       '',
     ].join('\n'))
@@ -176,5 +191,24 @@ import sqlite3
 con = sqlite3.connect(str(root / ".prdt" / "index.db"))
 print(json.dumps(con.execute("SELECT src, rel, dst, resolved FROM edges WHERE rel='ticket'").fetchall()))`)
     expect(rows).toEqual([['fact--hooks/truncation', 'ticket', 'T-999', 0]])
+  })
+
+  test('a chunk\'s ticket: list is one edge per id and E2 checks each id, no shape warning', () => {
+    page(wiki(), 'fact--hooks/truncation', 'cut per hook', '', ['ticket: [T-1, T-999]'])
+    const got = probe(`
+pg = [p for p in m.scan_wiki(root) if p["name"] == "fact--hooks/truncation"][0]
+tickets = {"T-1": {"status": "open"}}
+print(json.dumps({"ticket": pg["ticket"], "problems": pg["problems"],
+                  "e2": m.wiki_ticket_edge_warnings(root, tickets)}))`)
+    expect(got.ticket).toEqual(['T-1', 'T-999'])
+    expect(got.problems).toEqual([])
+    expect(got.e2).toEqual(['wiki: fact--hooks/truncation ticket: T-999 does not exist in the ticket index'])
+    execFileSync('python3', [PRDT_CLI, 'wiki', 'reindex'],
+      { cwd: proj, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: subprocessTimeout('cli') })
+    const rows = probe(`
+import sqlite3
+con = sqlite3.connect(str(root / ".prdt" / "index.db"))
+print(json.dumps(con.execute("SELECT src, rel, dst FROM edges WHERE rel='ticket' ORDER BY dst").fetchall()))`)
+    expect(rows).toEqual([['fact--hooks/truncation', 'ticket', 'T-1'], ['fact--hooks/truncation', 'ticket', 'T-999']])
   })
 })

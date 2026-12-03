@@ -96,13 +96,16 @@ describe.skipIf(!CAN_RUN)('prdt_wiki_split', () => {
     expect(r.ok).toBe(true)
     const files = r.files!['fact--x']
     expect(Object.keys(files)).toEqual(['scope', 'alpha', 'first-note', 'second-note', 'beta'])
+    // several ids → a YAML list (doctor E2 reads `T-9, T-10` as one bad id)
     expect(files.alpha).toBe([
-      '---', 'title: 알파 사실', 'status: live', 'version: v1.2', 'ticket: T-9, T-10', 'links: [fact--y]', '---',
+      '---', 'title: 알파 사실', 'status: live', 'version: v1.2', 'ticket: [T-9, T-10]', 'links: [fact--y]', '---',
       '## Alpha', 'alpha body [[fact--y]]', '', '',
     ].join('\n'))
-    // `—` writes no key; no links → no links key
-    expect(files.scope).toBe(['---', 'title: 범위 사실', 'status: live', 'version: v1.1', '---',
-      'Intro line about scope.', '', ''].join('\n'))
+    // `—` writes no key; the first chunk carries the page's title (page_title) and
+    // the page frontmatter's links, so the page keeps its index line and its edges
+    expect(files.scope).toBe(['---', 'title: 범위 사실', 'page_title: X', 'status: live', 'version: v1.1',
+      'links: [fact--y]', '---', 'Intro line about scope.', '', ''].join('\n'))
+    expect(files.beta).not.toContain('page_title')
     // the duplicate heading: @1 starts first-note, @2 starts beta
     expect(files['first-note']).toContain('## Notes\n- first note\n')
     expect(files['second-note'].endsWith('---\n- second note\n\n')).toBe(true)
@@ -110,6 +113,43 @@ describe.skipIf(!CAN_RUN)('prdt_wiki_split', () => {
     const bodies = Object.values(files).map((t) => t.slice(t.indexOf('\n---\n', 3) + 5)).join('')
     const head = PAGE.slice(0, PAGE.indexOf('Intro line'))
     expect(head + bodies).toBe(PAGE)
+  })
+
+  test('page_title falls back to the first H1 when the page frontmatter has no title; block-list links carry', () => {
+    fs.writeFileSync(path.join(wiki, 'fact--x.md'),
+      PAGE.replace('title: X\nlinks: [fact--y]', 'type: fact\nlinks:\n  - fact--w\n  - fact--y'))
+    const r = plan(map(ROWS))
+    expect(r.ok).toBe(true)
+    expect(r.files!['fact--x'].scope).toMatch(/^---\ntitle: 범위 사실\npage_title: X\nstatus: live\nversion: v1\.1\nlinks: \[fact--w, fact--y\]\n---\n/)
+  })
+
+  test('a write that fails mid-page leaves the page file as it was and no directory behind', () => {
+    fs.writeFileSync(mapFile, map(ROWS))
+    const py = `
+import importlib.util, importlib.machinery, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("split", sys.argv[1])
+spec = importlib.util.spec_from_loader("split", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+planned = m.plan(Path(sys.argv[2]).read_text(), Path(sys.argv[3]))
+real, n = m._write_chunk, [0]
+def flaky(p, t):
+    n[0] += 1
+    if n[0] == 3:
+        raise OSError(28, "No space left on device")
+    real(p, t)
+m._write_chunk = flaky
+try:
+    m.write(Path(sys.argv[3]), planned)
+    print("wrote")
+except OSError as e:
+    print("failed", e.errno)
+`
+    const r = spawnSync('python3', ['-I', '-c', py, SPLIT, mapFile, wiki], { encoding: 'utf8', timeout: subprocessTimeout('quick') })
+    expect(r.stderr).toBe('')
+    expect(r.stdout.trim()).toBe('failed 28')
+    expect(fs.readFileSync(path.join(wiki, 'fact--x.md'), 'utf8')).toBe(PAGE)
+    expect(fs.readdirSync(wiki)).toEqual(['fact--x.md'])   // no chunk dir, no temp dir left
   })
 
   test('refuses an anchor that misses, an anchor that hits twice, a gap between rows, a wrong links cell', () => {
@@ -150,6 +190,8 @@ describe.skipIf(!CAN_RUN)('prdt_wiki_split', () => {
     expect(fs.existsSync(path.join(wiki, 'fact--x.md'))).toBe(false)
     expect(fs.readdirSync(path.join(wiki, 'fact--x')).sort())
       .toEqual(['alpha.md', 'beta.md', 'first-note.md', 'scope.md', 'second-note.md'])
+    expect(fs.readdirSync(wiki)).toEqual(['fact--x'])   // the temp dir was renamed, none left
+    expect(fs.statSync(path.join(wiki, 'fact--x')).mode & 0o777).toBe(0o777 & ~process.umask())
 
     // a second run meets the chunk directory and refuses
     fs.writeFileSync(path.join(wiki, 'fact--x.md'), PAGE)

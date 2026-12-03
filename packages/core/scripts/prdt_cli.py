@@ -1000,7 +1000,10 @@ def _wiki_store_files(wdir, no_links):
         if not stat.S_ISDIR(st.st_mode) and (no_links or not d.is_dir()):
             continue
         out += [(f"{d.name}/{p.stem}", p, d.name.split("--")[0]) for p in d.glob("*.md")]
-    return sorted(out, key=lambda x: x[0])
+    # by path, as the flat-only reader sorted (`sorted(wdir.glob("*.md"))`): by
+    # name, `term--lane` sorts before `term--lane-check`, by path after it, and
+    # index.md of an unsplit wiki moved (T-1723 grill)
+    return sorted(out, key=lambda x: x[1])
 
 
 def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_below=None):
@@ -1040,14 +1043,26 @@ def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_be
         # OTHER write into index.db, on the same rebuild_index the doctor run opens
         # with, and `title: [a, b]` used to kill the run identically.
         problems = []
-        f = _index_fields(fm, WIKI_INDEX_FIELDS, problems)
+        # T-1723: `ticket:` takes one id or a list of ids (a case several tickets
+        # established — `ticket: [T-640, T-645]`); a list of strings is the row's
+        # value as a list, never through the scalar guard. Any other shape still is.
+        tk = fm.get("ticket")
+        tk_list = (isinstance(tk, list) and tk and all(isinstance(x, str) for x in tk))
+        f = _index_fields(fm, tuple(k for k in WIKI_INDEX_FIELDS if not (k == "ticket" and tk_list)),
+                          problems)
+        # T-1723: a chunk directory has no page file, so the page's own title rides
+        # on one chunk as `page_title:` (prdt_wiki_split.py writes it on the first)
+        pt = fm.get("page_title") if dir_type is not None else None
         pages.append({"name": prefix + name, "title": f["title"] or p.stem,
                       "type": dir_type or f["type"] or p.stem.split("--")[0],
                       "status": f["status"] or "live",
-                      "version": f["version"], "ticket": f["ticket"], "links": sorted(links),
+                      "version": f["version"],
+                      "ticket": [x.strip() for x in tk] if tk_list else f["ticket"],
+                      "links": sorted(links),
                       "path": str(p.relative_to(relative_to)) if relative_to else str(p),
                       "bytes": len(text.encode("utf-8")),
-                      "body": body, "problems": problems})
+                      "body": body, "problems": problems,
+                      "page_title": pt.strip() if isinstance(pt, str) and pt.strip() else None})
     return pages
 
 
@@ -1114,8 +1129,9 @@ def scan_machine_wiki():
 
 def render_wiki_index(pages, header):
     """Derived index — 1 line per page (§11), identical rule for both stores.
-    T-1723 slice 5: a chunk directory is ONE line, `[[<page>]] <type> · N chunks`
-    (version when every chunk shares it, ⚠superseded when every chunk is) — no
+    T-1723 slice 5: a chunk directory is ONE line, `[[<page>]] <type> · <page
+    title> · N chunks` (version when every chunk shares it, ⚠superseded when
+    every chunk is; the title from a chunk's `page_title:`) — no
     chunk lines. The PO reads index.md every turn; listing chunks grew it 5.4×
     (12,937 → 69,752 B), and a chunk is reached through `prdt wiki refs`."""
     lines = [header, ""]
@@ -1134,7 +1150,9 @@ def render_wiki_index(pages, header):
             vers = {c["version"] for c in chunks}
             ver = f" · {chunks[0]['version']}" if len(vers) == 1 and chunks[0]["version"] else ""
             mark = " ⚠superseded" if all(c["status"] == "superseded" for c in chunks) else ""
-            lines.append(f"- [[{key}]] {chunks[0]['type']}{ver}{mark} · {len(chunks)} chunk{'s' if len(chunks) > 1 else ''}")
+            # the page title keeps the line saying what the page covers (T-1723 grill)
+            title = next((f" · {c['page_title']}" for c in chunks if c.get("page_title")), "")
+            lines.append(f"- [[{key}]] {chunks[0]['type']}{ver}{mark}{title} · {len(chunks)} chunk{'s' if len(chunks) > 1 else ''}")
     return "\n".join(lines) + "\n"
 
 

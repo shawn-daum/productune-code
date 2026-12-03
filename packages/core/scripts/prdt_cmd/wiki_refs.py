@@ -73,9 +73,13 @@ def wiki_refs(pages, change_meta, slug):
     the T-442 page lives in the machine store, so a project-only derivation would
     reproduce the very miss this exists to stop."""
     # T-1703: the unit handed over is a chunk, and a `superseded` one is never a
-    # candidate — nor counted for rarity, which is over the pages a worker could be sent to.
+    # candidate (wiki-chunk-format §5). It still counts for rarity: a word is
+    # common or rare across the wiki as written, so dropping superseded pages
+    # from the base moved the ranking of unrelated pages (T-1723 grill: T-1714,
+    # T-1723 ctxs shifted against dev).
     texts = [(pg, f"{pg['name'].split(':', 1)[-1]} {pg['title']} {pg['body']}".lower())
-             for pg in pages if pg.get("status") != "superseded"]
+             for pg in pages]
+    live = {pg["name"] for pg in pages if pg.get("status") != "superseded"}
     hits = {}
     # T-1723 slice 5: rarity is counted over PAGES — a chunk directory is one page.
     # Counted over chunks, a split adds rows that each carry few words, so a common
@@ -92,7 +96,8 @@ def wiki_refs(pages, change_meta, slug):
             continue
         weight = math.log(n_pages / df) * mult
         for name in matched:
-            hits.setdefault(name, []).append((term, weight))
+            if name in live:
+                hits.setdefault(name, []).append((term, weight))
     # T-1723 slice 5: PAGES are ranked, on the union of their chunks' evidence — the
     # ranking a split wiki gives is the unsplit wiki's. Ranked chunk by chunk, the
     # split dissolved a page's evidence and the freed slot went to the next whole

@@ -227,6 +227,16 @@ describe.skipIf(!PYTHON3)('prdt wiki refs — chunks (T-1723 / T-1703)', () => {
     expect(got).not.toContain('decision--gate/old-rule')
   })
 
+  test('a superseded page still counts for rarity: it is skipped as a candidate only (T-1723 grill)', () => {
+    // 10 pages, cap 3: 'widget' · 'gizmo' sit on 1 live + 3 superseded pages = 4 > 3 → common.
+    // Dropping the superseded from the base (7 pages, cap 2, df 1) made them rare.
+    projectPage('fact--live', 'live', 'widget gizmo here')
+    for (const n of ['fact--s1', 'fact--s2', 'fact--s3']) chunk(path.join(proj, 'docs', 'wiki'), n, 'only', n, 'widget gizmo old', 'superseded')
+    for (const n of ['fact--a', 'fact--b', 'fact--c', 'fact--d', 'fact--e', 'fact--f']) projectPage(n, n, 'unrelated text')
+    const got = refs({ slug: 'widget-gizmo', change_meta: { files: [] } })
+    expect(got).toEqual([])
+  })
+
   test('rarity counts pages, not chunks: a split page does not make common words rare (T-1723 slice 5)', () => {
     // slice 4 replay: rows 162 → 521 after the split, so 'the' · 'not' fell under the
     // 30% cap and dragged a 40.9 KB unsplit page into T-608's candidates.

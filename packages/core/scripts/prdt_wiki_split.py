@@ -19,9 +19,15 @@ Each anchor must hit exactly one line, rows must run in file order with every
 row's `to` equal to the next row's `from`, and the spans joined must equal the
 page byte for byte. A `(drop)` row is cut out and written nowhere (its title
 says why). Every other row becomes `<wiki>/<page>/<chunk>.md`: frontmatter
-(`title` · `status` · `version` · `ticket` · `links`, a `—` cell writes no key)
-plus the span verbatim; then `<page>.md` is removed (a file and a directory of
-one name in one store is a lint error, T-1703).
+(`title` · `status` · `version` · `ticket` · `links`, a `—` cell writes no key;
+a `ticket` cell of several ids is written as a list) plus the span verbatim.
+The page's own frontmatter does not survive as a file, so the first chunk
+carries what the page said about itself: `page_title:` (the page's `title:`,
+else its first `# ` heading — the line `prdt wiki reindex` writes for the
+page) and the page's `links:` added to its own. A page's chunks are written
+into a hidden temp directory and renamed into place, then `<page>.md` is
+removed (a file and a directory of one name in one store is a lint error,
+T-1703); a failure on the way leaves that page as it was.
 
 `--relink` also applies the map's §「본문 안 링크 — 청크로 바꿀 것」 table: in the
 chunk named under 있는 곳, the code span under 지금 is replaced by the link under
@@ -35,8 +41,11 @@ single byte is written. Exit 0 = written (or would be, with --dry-run), 1 =
 refused, with every problem printed.
 """
 import argparse
+import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 COLUMNS = ["chunk", "title", "from", "to", "KB", "status", "version", "ticket", "links"]
@@ -152,6 +161,33 @@ def _body_links(body):
     return out
 
 
+def page_head(text):
+    """(title or None, [links]) the page says about itself: frontmatter `title:`
+    and `links:` (inline `[a, b]` or a `- a` block), else the first `# ` line."""
+    title, links = None, []
+    lines = text.splitlines()
+    end = 0
+    if lines and lines[0].strip() == "---":
+        for n in range(1, len(lines)):
+            if lines[n].strip() == "---":
+                end = n + 1
+                break
+        key = None
+        for line in lines[1:max(end - 1, 1)]:
+            m = re.match(r"([A-Za-z_][\w-]*):\s*(.*)$", line)
+            if m:
+                key, val = m.group(1), m.group(2).strip()
+                if key == "title" and val:
+                    title = val.strip("'\"")
+                elif key == "links" and val.startswith("[") and val.endswith("]"):
+                    links += [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
+            elif key == "links" and re.match(r"\s*-\s+\S", line):
+                links.append(line.strip()[1:].strip().strip("'\""))
+    if not title:
+        title = next((l[2:].strip() for l in lines[end:] if l.startswith("# ") and l[2:].strip()), None)
+    return title, links
+
+
 def cut_page(page, raw, rows):
     """[(chunk, frontmatter dict, span text)] for one page. Raises Refused."""
     text = raw.decode("utf-8")
@@ -194,6 +230,11 @@ def cut_page(page, raw, rows):
                 fm[key] = r[key]
         fm["links"] = links
         out.append((chunk, fm, body))
+    if out:
+        title, links = page_head(text)
+        if title:
+            out[0][1]["page_title"] = title
+        out[0][1]["page_links"] = links
     if not problems:
         joined = b"".join("".join(lines[i:j]).encode("utf-8") for i, j in spans)
         if joined != raw:
@@ -204,12 +245,19 @@ def cut_page(page, raw, rows):
 
 
 def render_chunk(fm, body):
-    head = ["---", f"title: {fm['title']}", f"status: {fm['status']}"]
-    for key in ("version", "ticket"):
-        if key in fm:
-            head.append(f"{key}: {fm[key]}")
-    if fm["links"]:
-        head.append(f"links: [{', '.join(fm['links'])}]")
+    head = ["---", f"title: {fm['title']}"]
+    if fm.get("page_title"):
+        head.append(f"page_title: {fm['page_title']}")
+    head.append(f"status: {fm['status']}")
+    if "version" in fm:
+        head.append(f"version: {fm['version']}")
+    if "ticket" in fm:
+        ids = _links_cell(fm["ticket"])
+        # several ids → a list: doctor E2 reads `T-1, T-2` as one bad id
+        head.append(f"ticket: [{', '.join(ids)}]" if len(ids) > 1 else f"ticket: {fm['ticket']}")
+    links = fm["links"] + [l for l in fm.get("page_links") or [] if l not in fm["links"]]
+    if links:
+        head.append(f"links: [{', '.join(links)}]")
     return "\n".join(head + ["---", ""]) + body
 
 
@@ -259,13 +307,30 @@ def plan(map_text, wiki, only=(), relink=False):
     return {p: [(c, render_chunk(fm, body)) for c, fm, body in rows] for p, rows in cut.items()}
 
 
+def _write_chunk(path, text):
+    path.write_text(text, encoding="utf-8")
+
+
 def write(wiki, planned):
+    """Page by page: chunks into a hidden temp directory (`.`-names are not read
+    as pages), renamed to `<page>/`, then `<page>.md` removed. Any failure
+    removes what this page's write made and re-raises, the page file untouched."""
     for page, files in planned.items():
-        d = wiki / page
-        d.mkdir()
-        for chunk, text in files:
-            (d / f"{chunk}.md").write_text(text, encoding="utf-8")
-        (wiki / f"{page}.md").unlink()
+        tmp = Path(tempfile.mkdtemp(prefix=f".{page}.split-", dir=wiki))
+        um = os.umask(0)
+        os.umask(um)
+        os.chmod(tmp, 0o777 & ~um)   # mkdtemp's 0700, not a plain mkdir's mode
+        dst = wiki / page
+        moved = False
+        try:
+            for chunk, text in files:
+                _write_chunk(tmp / f"{chunk}.md", text)
+            os.rename(tmp, dst)
+            moved = True
+            (wiki / f"{page}.md").unlink()
+        except BaseException:
+            shutil.rmtree(dst if moved else tmp, ignore_errors=True)
+            raise
 
 
 def main(argv=None):
