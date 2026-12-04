@@ -996,59 +996,143 @@ def prose_before_tool(transcript_path, tool_use_id):
 
 # T-1726: the two hot lines ride a PO tool call only when due — UserPromptSubmit
 # prints both and resets the count; then every HOT_LINES_EVERY-th PostToolUse
-# prints both again (no count file → due: a resumed or compacted session gets them
-# at its first call). A `prdt wordlist check` call is the reply-draft moment: the
-# form=outline line rides it as well. Measured (T-1726, one PO session): 774 calls ×
+# prints both again. A missing or unreadable count file is due. A resumed or
+# compacted session keeps its session id, so its count file stays: the lines come
+# back within HOT_LINES_EVERY calls or at the next prompt, whichever is first. A
+# `prdt wordlist check` call is the reply-draft moment: it prints both lines and
+# resets the count (T-1742). Measured (T-1726, one PO session): 774 calls ×
 # ~590 B → the gate prints the reply line on 174 and the form line on 307.
 HOT_LINES_EVERY = 3
 HOT_LINES_DRAFT_RE = re.compile(r"\bwordlist\s+check\b")
 
 
-def _hot_lines_path():
+def _hot_lines_sid():
     sid = ev.get("session_id")
     if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
         return None
-    return os.path.join(_moment_home(), "run", "hot-lines", sid)
+    return sid
+
+
+def _hot_lines_dir():
+    """fd of $PRDT_HOME/run/hot-lines, created as needed; `run` and `hot-lines`
+    are opened with O_NOFOLLOW, so a symlink at either never leads outside."""
+    fd = os.open(_moment_home(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("run", "hot-lines"):
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _hot_lines_read(dfd, sid):
+    """The stored count, or None: absent, not a regular file (a symlink, FIFO or
+    directory is never opened for reading), unreadable, or outside 0..EVERY-1."""
+    try:
+        if not stat.S_ISREG(os.stat(sid, dir_fd=dfd, follow_symlinks=False).st_mode):
+            return None
+        fd = os.open(sid, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        with os.fdopen(fd, "rb") as f:
+            n = int(f.read(8).decode("ascii", "replace").strip() or "x")
+    except (OSError, ValueError):
+        return None
+    return n if 0 <= n < HOT_LINES_EVERY else None
+
+
+def _hot_lines_write(dfd, sid, n):
+    """Replace the count file: O_EXCL|O_NOFOLLOW temp in the same dir, then rename
+    (as note_chat_lang, T-1693) — whatever sits at the name is replaced, never
+    written through."""
+    tmp = "%s.tmp%d" % (sid, os.getpid())
+    try:
+        os.unlink(tmp, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "w") as f:
+        f.write(str(n))
+    try:
+        os.replace(tmp, sid, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+
+
+def _hot_lines_sweep(dfd):
+    """Remove entries older than SESSION_LANG_KEEP_S (a directory stays)."""
+    now = time.time()
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return
+    for n in names:
+        try:
+            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) and SESSION_LANG_KEEP_S < now - st.st_mtime:
+                os.unlink(n, dir_fd=dfd)
+        except OSError:
+            pass
 
 
 def hot_lines_count(reset=False):
-    """True when this PostToolUse is due for the two hot lines. reset=True (the
-    UserPromptSubmit print) writes 0 and returns False. Any failure → due."""
-    p = _hot_lines_path()
-    if not p:
+    """True when this PostToolUse is due for the two hot lines. reset=True (a print
+    of both lines elsewhere) writes 0, sweeps old entries and returns False. Any
+    failure to read or to store the next count → due, so the lines are never
+    silent for more than HOT_LINES_EVERY calls."""
+    sid = _hot_lines_sid()
+    if not sid:
         return True
-    n = None
-    if not reset:
-        try:
-            with open(p) as f:
-                n = int(f.read(8).strip() or "x") + 1
-        except (OSError, ValueError):
-            n = None
-    due = (not reset) and (n is None or n >= HOT_LINES_EVERY)
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
-            f.write("0" if (reset or due) else str(n))
+        dfd = _hot_lines_dir()
     except OSError:
-        pass
-    return due
+        return not reset
+    try:
+        if reset:
+            _hot_lines_sweep(dfd)
+            due = False
+        else:
+            n = _hot_lines_read(dfd, sid)
+            n = None if n is None else n + 1
+            due = n is None or n >= HOT_LINES_EVERY
+        try:
+            _hot_lines_write(dfd, sid, 0 if (reset or due) else n)
+        except OSError:
+            return not reset
+        return due
+    finally:
+        os.close(dfd)
 
 
 def post_tool_main():
     """T-1025 / T-1072: after a PO tool call, the reply hot line — joined by the
     form=outline hot line in the same additionalContext while form=outline is bound.
-    T-1726: only when hot_lines_count() says due; the form line also after a
-    `prdt wordlist check` call (the reply-draft moment). Nothing to say → no output.
+    T-1726: only when hot_lines_count() says due, and always after a
+    `prdt wordlist check` call (the reply-draft moment, T-1742), which resets the
+    count. Nothing to say → no output.
     T-1307: plus LANG_MIDTURN_NOTICE when the prose right before this tool call is not
     in the session language (nothing drifted → the same bytes as before)."""
     if ev.get("agent_type") != "prdt-po":
         return
-    due = hot_lines_count()
     ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
     cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
     draft = ev.get("tool_name") == "Bash" and bool(HOT_LINES_DRAFT_RE.search(cmd))
+    if draft:
+        hot_lines_count(reset=True)
+        due = True
+    else:
+        due = hot_lines_count()
     parts = [reply_hot_line()] if due else []
-    if (due or draft) and form_outline_bound():
+    if due and form_outline_bound():
         parts.append(FORM_OUTLINE_HOT_LINE)
     try:
         lang = session_lang()

@@ -527,13 +527,16 @@ describe('T-1726: hot-line schedule', () => {
     return log
   }
 
-  test('a `prdt wordlist check` call prints the form=outline line when not due; the reply line stays out', () => {
+  test('a `prdt wordlist check` call prints both lines when not due and resets the count (T-1742)', () => {
     const sb = sandbox('ko')
     bindForm(sb)
     prompt(sb)
+    expect(bash(sb, 'ls')).toBeNull()
     const out = bash(sb, 'prdt wordlist check --lang ko -') as string
-    expect(out).toContain(FORM)
-    expect(out).not.toContain('[prdt reply]')
+    expect(out.startsWith(HOT_KO + '\n' + FORM)).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+    expect(bash(sb, 'ls')).toBeNull()
+    expect(bash(sb, 'ls')).toBeNull()
   })
 
   test('another call that is not due prints nothing and never starts the form resolver', () => {
@@ -562,6 +565,100 @@ describe('T-1726: hot-line schedule', () => {
     expect(bash(sb, 'ls', 'sa')).toBe(HOT_KO)
     expect(bash(sb, 'ls', 'sb')).toBeNull()
     expect(fs.readFileSync(countFile(sb, 'sb'), 'utf8')).toBe('2')
+  })
+
+  test('a FIFO, directory or symlink at the count path is due and never blocks the hook', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    execFileSync('mkfifo', [countFile(sb)])
+    const t0 = Date.now()
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(fs.lstatSync(countFile(sb)).isFile()).toBe(true)
+    fs.rmSync(countFile(sb))
+    fs.mkdirSync(countFile(sb))
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    fs.rmSync(countFile(sb), { recursive: true })
+    const target = path.join(sb.root, 'outside-count')
+    fs.writeFileSync(target, '1')
+    fs.symlinkSync(target, countFile(sb))
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+  })
+
+  test('a symlinked count file is replaced, never written through', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    const victim = path.join(sb.root, 'victim')
+    fs.writeFileSync(victim, 'VICTIM\n')
+    fs.symlinkSync(victim, countFile(sb))
+    prompt(sb)
+    bash(sb, 'ls')
+    expect(fs.readFileSync(victim, 'utf8')).toBe('VICTIM\n')
+    expect(fs.lstatSync(countFile(sb)).isFile()).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('1')
+  })
+
+  test('a symlinked run/hot-lines dir is never written through; the lines print on every call', () => {
+    const sb = sandbox('ko')
+    const outside = path.join(sb.root, 'outside-dir')
+    fs.mkdirSync(outside)
+    fs.mkdirSync(path.join(sb.home, 'run'))
+    fs.symlinkSync(outside, path.join(sb.home, 'run', 'hot-lines'))
+    prompt(sb)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.readdirSync(outside)).toEqual([])
+  })
+
+  test('a read-only count file still comes due within 3 calls', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(countFile(sb), '1')
+    fs.chmodSync(countFile(sb), 0o444)
+    const outs = [bash(sb, 'ls'), bash(sb, 'ls'), bash(sb, 'ls')]
+    expect(outs).toContain(HOT_KO)
+  })
+
+  test('a read-only hot-lines dir prints on every call', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(countFile(sb), '1')
+    fs.chmodSync(dir, 0o555)
+    try {
+      expect(bash(sb, 'ls')).toBe(HOT_KO)
+      expect(bash(sb, 'ls')).toBe(HOT_KO)
+    } finally {
+      fs.chmodSync(dir, 0o755)
+    }
+  })
+
+  test.each(['-5', '-9999999', '99', 'abc', ''])('a stored value %j outside 0..2 is due at once', (v) => {
+    const sb = sandbox('ko')
+    fs.mkdirSync(path.join(sb.home, 'run', 'hot-lines'), { recursive: true })
+    fs.writeFileSync(countFile(sb), v)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+  })
+
+  test('a prompt sweeps count files older than the session-lang keep age', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    const old = path.join(dir, 'old-sid')
+    const fresh = path.join(dir, 'fresh-sid')
+    fs.writeFileSync(old, '1')
+    fs.writeFileSync(fresh, '1')
+    const t = Date.now() / 1000 - 31 * 86400
+    fs.utimesSync(old, t, t)
+    prompt(sb)
+    expect(fs.existsSync(old)).toBe(false)
+    expect(fs.existsSync(fresh)).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
   })
 
   test('an unwritable run/ dir degrades to printing on every call — no silence, no hook error', () => {
