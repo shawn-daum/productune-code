@@ -122,7 +122,11 @@ def main():
         if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
             notes.append("bg-pid")
         copy_rules = {"copy-credential", "copy-unchecked"} & set(texts)
-        files, unchecked = copy_credential(cmd, ev) if copy_rules else ([], [])
+        try:
+            files, unchecked = copy_credential(cmd, ev) if copy_rules else ([], [])
+        except Exception:
+            # A judging error never allows a copy silently: a command naming cp or rsync is denied unchecked.
+            files, unchecked = [], ([("cp / rsync source", "error")] if COPY_CMD_WORD.search(cmd) else [])
         if files:
             denies.append("copy-credential")
         if unchecked:
@@ -974,22 +978,39 @@ COPY_PATTERNS = [
     ("google-api-key", r"AIza[0-9A-Za-z_-]{35}", False),
     ("stripe-live-key", r"(sk|rk)_live_[0-9A-Za-z]{16,}", False),
     ("sk-api-key", r"(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}", False),
-    ("url-password", r"[A-Za-z][A-Za-z0-9+.-]*://[^/@[:space:]:]+:[^/@[:space:]$]{3,}@", False),
-    ("secret-literal", r'''(api[_-]?key|secret|token|passw(or)?d)[a-z0-9_]*["']?[[:space:]]*[:=][[:space:]]*["'][a-z0-9/+_.=-]{16,}["']''', True),
-    ("dotenv-secret", r'''^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*=[^[:space:]$"'#]{8,}''', False),
+    ("url-password", r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/@[:space:]:]+:[^/@[:space:]$]{3,}@", False),
+    ("secret-literal", r'''(api[_-]?key|secret|token|passw(or)?d)[a-z0-9_]{0,31}["']?[[:space:]]*[:=][[:space:]]*["'][a-z0-9/+_.=-]{16,}["']''', True),
+    ("dotenv-secret", r'''^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]{0,63}(KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]{0,63}=[^[:space:]$"'#]{8,}''', False),
 ]
 # The three loose patterns: a grep hit is only a candidate; the value it caught must pass copy_value_secret here
-# (read in this process, never printed). Group 1 = the value; url-password: 1 user, 2 password, 3 host.
+# (read in this process, never printed). Groups (key, value); url-password: (user, password, host). Every repeat is
+# bounded or ends at a character the next part needs, so each regex runs in linear time on any input.
 COPY_REFINE = {
-    "url-password": re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://([^/@\s:]+):([^/@\s$]{3,})@([^/:\s?#]*)"),
-    "secret-literal": re.compile(r'''(?:api[_-]?key|secret|token|passw(?:or)?d)[a-z0-9_]*["']?[ \t]*[:=][ \t]*'''
-                                 r'''["']([a-z0-9/+_.=-]{16,})["']''', re.I),
-    "dotenv-secret": re.compile(r'''^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)'''
-                                r'''[A-Za-z0-9_]*=([^\s$"'#]{8,})''', re.M),
+    "url-password": re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://([^/@\s:]+):([^/@\s$]{3,})@([^/:\s?#]*)"),
+    "secret-literal": re.compile(r'''((?:api[_-]?key|secret|token|passw(?:or)?d)[a-z0-9_]{0,31})["']?[ \t]*[:=]'''
+                                 r'''[ \t]*["']([a-z0-9/+_.=-]{16,})["']''', re.I),
+    "dotenv-secret": re.compile(r'''^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_]{0,63}(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)'''
+                                r'''[A-Za-z0-9_]{0,63})=([^\s$"'#]{8,})''', re.M),
 }
+# A key naming a password or secret — unless a word after that name marks a label, path or name (password_hint,
+# DB_PASSWORD_FILE, secretName) — gives its value no word-list skip and no leading-`/` skip.
+COPY_SECRET_KEY = re.compile(r"secret|passw(?:or)?d|pwd", re.I)
+COPY_LABEL_WORDS = {"hint", "label", "placeholder", "prompt", "text", "title", "message", "msg", "help", "desc",
+                    "description", "error", "errors", "field", "input", "policy", "rule", "rules", "regex", "pattern",
+                    "format", "length", "len", "min", "max", "strength", "path", "file", "dir", "url", "uri", "route",
+                    "link", "name", "ref", "id", "arn", "env", "var"}
+COPY_PATH_EXT = re.compile(r"/[^/]*\.[A-Za-z][A-Za-z0-9]{0,4}$")
+COPY_ROUTE = re.compile(r"(?:/[a-z][a-z0-9_-]*)+/?")
 COPY_PLACEHOLDER = re.compile(r"your|example|changeme|change[_-]me|placeholder|dummy|xxxx|replace[_-]?me|[<>]", re.I)
 COPY_WORDS = re.compile(r"[A-Za-z][A-Za-z0-9]{0,11}(?:[._-][A-Za-z][A-Za-z0-9]{0,11})+")
+# Hosts where a weak or user==password URL is a local default: loopback, docker host, *.localhost, and a one-label
+# name (a compose service such as `db`). `.local` (mDNS, also corporate AD domains) is not among them.
 COPY_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"}
+# Reserved names (RFC 2606 / 6761): never a real host, any password skipped.
+COPY_RESERVED_TLDS = (".test", ".example", ".invalid")
+COPY_RESERVED_HOSTS = {"example.com", "example.org", "example.net"}
+COPY_BRACE_DEPTH = 32
+COPY_CMD_WORD = re.compile(r"(?:^|[\s;&|(`/])(?:cp|rsync)(?=\s)")
 COPY_WEAK_PW = {"password", "pass", "passwd", "secret", "changeme", "root", "admin", "postgres", "mysql", "user",
                 "test", "guest"}
 COPY_GREP = ["grep", "-Ils"]
@@ -1056,9 +1077,12 @@ def copy_operands(name, a):
     return (pos, dest, follow) if pos else None
 
 
-def brace_expand(w):
+def brace_expand(w, level=0):
     """Bash brace expansion of w (`{a,b}` · `{1..3}` · `{a..c}`, nested): a list of words. CopyUnchecked past
-    COPY_BRACE_MAX words. A `{` with no top-level `,` or valid `..` stays literal, as in bash."""
+    COPY_BRACE_MAX words or COPY_BRACE_DEPTH nested levels. A `{` with no top-level `,` or valid `..` stays
+    literal, as in bash."""
+    if level > COPY_BRACE_DEPTH:
+        raise CopyUnchecked("too many names")
     i = 0
     while True:
         s = w.find("{", i)
@@ -1102,7 +1126,7 @@ def brace_expand(w):
                 continue
         out = []
         for p in parts:
-            out.extend(brace_expand(w[:s] + p + w[e + 1:]))
+            out.extend(brace_expand(w[:s] + p + w[e + 1:], level + 1))
             if len(out) > COPY_BRACE_MAX:
                 raise CopyUnchecked("too many names")
         return out
@@ -1226,40 +1250,67 @@ def grep_l(pats, icase, paths, deadline):
     return out
 
 
-def copy_value_secret(v):
-    """A caught value reads as a credential: not a path, URL, placeholder or dotted / dashed word list."""
-    if not v or v[0] in "./~<{%*[" or "://" in v or COPY_PLACEHOLDER.search(v):
+def copy_secret_key(key):
+    """key names a password or secret, and no word after that name marks it a label, path or name."""
+    m = COPY_SECRET_KEY.search(key or "")
+    if not m:
         return False
-    if "/" in v and re.search(r"\.[A-Za-z][A-Za-z0-9]{0,4}$", v):
+    words = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z0-9]+(?![a-z])", key[m.end():])
+    return not any(x.lower() in COPY_LABEL_WORDS for x in words)
+
+
+def copy_value_secret(v, secret_key=False):
+    """A caught value reads as a credential: not a template, URL, placeholder, path or URL route; under a key that
+    is not a password / secret name, also not a value starting `/` `.` `~` nor a dotted / dashed word list."""
+    if not v or v[0] in "<{%*[$" or "://" in v or COPY_PLACEHOLDER.search(v):
+        return False
+    if v.startswith(("./", "../", "~/")) or COPY_PATH_EXT.search(v) or COPY_ROUTE.fullmatch(v):
+        return False
+    if secret_key:
+        return True
+    if v[0] in "./~":
         return False
     return not (COPY_WORDS.fullmatch(v) and sum(ch.isdigit() for ch in v) <= 2)
 
 
-def copy_refined(name, f):
-    """f holds a value the loose pattern name catches that reads as a credential."""
+def copy_local_host(host):
+    return host in COPY_LOCAL_HOSTS or host.startswith("127.") or host.endswith(".localhost") or \
+        (host and "." not in host)
+
+
+def copy_refined(name, f, deadline):
+    """f holds a value the loose pattern name catches that reads as a credential. CopyUnchecked past deadline."""
+    import time
+    if time.time() > deadline:
+        raise CopyUnchecked("timed out")
     try:
         with open(f, "rb") as fh:
             text = fh.read(COPY_FILE_MAX + 1).decode("utf-8", "replace")
     except OSError:
         raise CopyUnchecked("unreadable")
-    for m in COPY_REFINE[name].finditer(text):
+    for n, m in enumerate(COPY_REFINE[name].finditer(text)):
+        if n % 64 == 63 and time.time() > deadline:
+            raise CopyUnchecked("timed out")
         if name != "url-password":
-            if copy_value_secret(m.group(1)):
+            if copy_value_secret(m.group(2), copy_secret_key(m.group(1))):
                 return True
             continue
         user, pw, host = m.group(1), m.group(2), m.group(3).lower()
-        if host in COPY_LOCAL_HOSTS or host.endswith((".local", ".localhost", ".test", ".example", ".invalid")) \
-                or host in ("example.com", "example.org", "example.net"):
+        if host in COPY_RESERVED_HOSTS or host.endswith(COPY_RESERVED_TLDS):
             continue
-        if pw.lower() in COPY_WEAK_PW or pw.lower() == user.lower() or COPY_PLACEHOLDER.search(pw) \
-                or pw[0] in "<{%*":
+        if COPY_PLACEHOLDER.search(pw) or pw[0] in "<{%*":
+            continue
+        if copy_local_host(host) and (pw.lower() in COPY_WEAK_PW or pw.lower() == user.lower()):
             continue
         return True
+    if time.time() > deadline:
+        raise CopyUnchecked("timed out")
     return False
 
 
 def copy_scan(files, deadline):
-    """({file: [pattern names]}, [(file, why)]) for the regular files given."""
+    """({file: [pattern names]}, [(file, why)]) for the regular files given. Any error past the grep start leaves
+    every file not yet a hit unchecked."""
     hits, stage = {}, files
     try:
         plain = [p for _, p, ic in COPY_PATTERNS if not ic]
@@ -1268,10 +1319,12 @@ def copy_scan(files, deadline):
         stage = sorted(cand)
         for name, p, ic in COPY_PATTERNS:
             for f in sorted(grep_l([p], ic, stage, deadline)):
-                if name not in COPY_REFINE or copy_refined(name, f):
+                if name not in COPY_REFINE or copy_refined(name, f, deadline):
                     hits.setdefault(f, []).append(name)
     except CopyUnchecked as e:
         return hits, [(f, str(e)) for f in stage if f not in hits]
+    except Exception:
+        return hits, [(f, "error") for f in stage if f not in hits]
     return hits, []
 
 
@@ -1302,7 +1355,7 @@ def copy_credential(cmd, ev):
             else:
                 try:
                     p = copy_path(words[0], body, base)
-                except CopyUnchecked:
+                except Exception:
                     p = []
                 base = p[0] if len(p) == 1 and os.path.isdir(p[0]) else None
             continue
@@ -1313,16 +1366,21 @@ def copy_credential(cmd, ev):
             continue
         try:
             dest = copy_path(ops[1], body, base)
-        except CopyUnchecked:
+        except Exception:
             dest = []
         dest_top = git_top(dest[0], cache) if len(dest) == 1 else None
         for w in ops[0]:
             try:
                 paths = copy_path(w, body, base)
-            except CopyUnchecked as e:
-                pre = copy_path(w.split("{", 1)[0] or ".", body, base)
-                if pre and foreign(os.path.realpath(pre[0]), dest_top):
-                    unchecked.append((w, str(e)))
+            except Exception as e:
+                why = str(e) if isinstance(e, CopyUnchecked) else "error"
+                label = w if len(w) <= 120 else w[:117] + "..."
+                try:
+                    pre = copy_path(w.split("{", 1)[0] or ".", body, base)
+                    if pre and foreign(os.path.realpath(pre[0]), dest_top):
+                        unchecked.append((label, why))
+                except Exception:
+                    unchecked.append((label, why))
                 continue
             for p in paths:
                 if not os.path.lexists(p):
@@ -1334,8 +1392,8 @@ def copy_credential(cmd, ev):
     try:
         for rp, follow in srcs:
             copy_files(rp, follow, deadline, files, unchecked)
-    except CopyUnchecked as e:
-        unchecked += [(rp, str(e)) for rp, _ in srcs]
+    except Exception as e:
+        unchecked += [(rp, str(e) if isinstance(e, CopyUnchecked) else "error") for rp, _ in srcs]
     files = sorted(set(files))
     hits, more = copy_scan(files, deadline) if files else ({}, [])
     seen, left = set(), []

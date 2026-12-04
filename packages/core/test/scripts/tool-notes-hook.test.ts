@@ -646,6 +646,21 @@ describe('copy-credential (T-1461)', () => {
     ['.env.sample', 'API_KEY=your-api-key-here\n'],
     ['README.md', 'Local: `postgres://postgres:postgres@localhost:5432/app`\n'],
   ]
+  // QA round-2 misses (d-v118-t1461-qa2): values under a password / secret key, and URL passwords on a host that
+  // is not local. [file under other/miss/, text, pattern name].
+  const apple = ['qrst', 'uvwk', 'mnbv', 'cdfg'].join('-')
+  const dice = ['correct', 'horse', 'battery', 'staple'].join('-')
+  const b64 = '/k7MDENG/bPxRfiCY' + 'Zq3Wb9LmTr2Nv'
+  const MISS: [string, string, string][] = [
+    ['apple.env.txt', `APPLE_PASSWORD=${apple}\n`, 'dotenv-secret'],
+    ['apple.ts', `export const applePassword = "${apple}"\n`, 'secret-literal'],
+    ['dice.env.txt', `DB_PASSWORD=${dice}\n`, 'dotenv-secret'],
+    ['dice.py', `password="${dice}"\n`, 'secret-literal'],
+    ['aws-slash.env.txt', `AWS_SECRET_ACCESS_KEY=${b64}\n`, 'dotenv-secret'],
+    ['corp-local.ts', `const u = "mysql://app:${V.urlPw}@db01.corp.local/app"\n`, 'url-password'],
+    ['weak-remote.ts', `const u = "postgres://app:${'ad' + 'min'}@db.prod.example-corp.com/app"\n`, 'url-password'],
+    ['same-remote.ts', `const u = "postgres://deploy:${'dep' + 'loy'}@db.internal.acme.io/app"\n`, 'url-password'],
+  ]
   let root: string
   beforeAll(() => {
     root = fs.realpathSync(tmpDir('tool-notes-copy-'))
@@ -670,6 +685,11 @@ describe('copy-credential (T-1461)', () => {
     w('plain/client.ts', `export const k = "${V.aws}"\n`)
     for (const [f, text] of KINDS) w(`other/kinds/${f}`, text)
     for (const [f, text] of CLEAN) w(`other/clean/${f}`, text)
+    for (const [f, text] of MISS) w(`other/miss/${f}`, text)
+    // Long runs that made a scheme- or key-prefix regex quadratic, each beside a clean value the refine step reads.
+    w('other/long/url-run.txt', 'a+.-'.repeat(50000) + ' postgres://postgres:postgres@localhost/app\n')
+    w('other/long/key-run.ts', 'token'.repeat(40000) + '\nconst tokenFile = "./dist/a/index.js"\n')
+    w('other/long/env-run.txt', 'A_KEY'.repeat(40000) + '=./x/y.js\nSSH_KEY_PATH=deploy/keys/id_ed25519.pub\n')
     // FIFOs: never opened (a read would block until a writer comes).
     for (const d of ['other/fifo', 'other/fifodir']) fs.mkdirSync(path.join(root, d), { recursive: true })
     spawnSync('mkfifo', [path.join(root, 'other/fifo/pipe'), path.join(root, 'other/fifodir/pipe')])
@@ -724,6 +744,16 @@ describe('copy-credential (T-1461)', () => {
   test.each(CLEAN)('clean shape allowed: %s', (f) =>
     expect(copy(`cp ../other/clean/${f} src/`).raw).toBe(''))
   test('the clean shapes as one directory: allowed', () => expect(copy('cp -R ../other/clean ./clean').raw).toBe(''))
+  test.each(MISS)('round-2 miss denies: %s', (f, _text, pat) => {
+    const why = reason(`cp ../other/miss/${f} src/`)
+    expect(why).toContain(`- ${path.join(root, 'other/miss', f)}: ${pat}`)
+    for (const v of [apple, dice, b64]) expect(why).not.toContain(v)
+  })
+  test.each([['url-run.txt'], ['key-run.ts'], ['env-run.txt']])('a 200k-character run: allowed within the budget: %s', (f) => {
+    const t0 = Date.now()
+    expect(copy(`cp ../other/long/${f} src/`).raw).toBe('')
+    expect(Date.now() - t0).toBeLessThan(3000)
+  })
 
   // QA fail 3: a link named on the command line counts as its target's repository.
   test.each([
@@ -768,6 +798,16 @@ describe('copy-credential (T-1461)', () => {
     expect(unchecked('cp ../other/big/data.txt src/')).toContain(`- ${path.join(root, 'other/big/data.txt')}: not checked (too large)`))
   test('braces past the name cap: denied unchecked', () =>
     expect(unchecked('cp ../other/src/{1..5000}.ts src/')).toContain('not checked (too many names)'))
+  test('braces nested 1200 deep: denied unchecked, never a silent allow', () =>
+    expect(unchecked(`cp ../other/src/${'{,'.repeat(1200)}${'}'.repeat(1200)}client.ts src/`)).toContain('not checked (too many names)'))
+  test('the refine step past the deadline: CopyUnchecked timed out', () => {
+    const src = fs.readFileSync(HOOK, 'utf8')
+    const py = src.slice(src.indexOf("<<'PYEOF'\n") + 10, src.indexOf('\ntry:\n    main()'))
+    const f = path.join(root, 'other/long/url-run.txt')
+    const probe = `${py}\nimport time\ntry:\n    copy_refined("url-password", ${JSON.stringify(f)}, time.time() - 1)\n    print("returned")\nexcept CopyUnchecked as e:\n    print("unchecked:", e)\n`
+    const res = spawnSync('python3', ['-c', probe], { encoding: 'utf8', timeout: subprocessTimeout('hook') })
+    expect(res.stdout.trim()).toBe('unchecked: timed out')
+  })
   test('grep past the time budget: denied unchecked', () => {
     const bin = path.join(root, 'slow-bin')
     fs.mkdirSync(bin, { recursive: true })
