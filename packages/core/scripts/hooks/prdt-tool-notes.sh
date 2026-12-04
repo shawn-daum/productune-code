@@ -121,14 +121,19 @@ def main():
             denies.append("kill-scope")
         if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
             notes.append("bg-pid")
-        files = copy_credential(cmd, ev) if "copy-credential" in texts else []
+        copy_rules = {"copy-credential", "copy-unchecked"} & set(texts)
+        files, unchecked = copy_credential(cmd, ev) if copy_rules else ([], [])
         if files:
             denies.append("copy-credential")
+        if unchecked:
+            denies.append("copy-unchecked")
         hits = [h for h in denies if h in texts]
         if hits:
-            lines = [f"- {f}: {', '.join(p)}" for f, p in files[:COPY_LIST_MAX]]
-            if len(files) > COPY_LIST_MAX:
-                lines.append(f"- {len(files) - COPY_LIST_MAX} more")
+            rows = [f"- {f}: {', '.join(p)}" for f, p in files]
+            rows += [f"- {f}: not checked ({why})" for f, why in unchecked]
+            lines = rows[:COPY_LIST_MAX]
+            if len(rows) > COPY_LIST_MAX:
+                lines.append(f"- {len(rows) - COPY_LIST_MAX} more")
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": "[prdt tool-note] " + "\n".join([texts[h] for h in hits] + lines)}}))
@@ -973,9 +978,26 @@ COPY_PATTERNS = [
     ("secret-literal", r'''(api[_-]?key|secret|token|passw(or)?d)[a-z0-9_]*["']?[[:space:]]*[:=][[:space:]]*["'][a-z0-9/+_.=-]{16,}["']''', True),
     ("dotenv-secret", r'''^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*=[^[:space:]$"'#]{8,}''', False),
 ]
-COPY_GREP = ["grep", "-rIls", "--exclude-dir=.git", "--exclude=*.example"]
+# The three loose patterns: a grep hit is only a candidate; the value it caught must pass copy_value_secret here
+# (read in this process, never printed). Group 1 = the value; url-password: 1 user, 2 password, 3 host.
+COPY_REFINE = {
+    "url-password": re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://([^/@\s:]+):([^/@\s$]{3,})@([^/:\s?#]*)"),
+    "secret-literal": re.compile(r'''(?:api[_-]?key|secret|token|passw(?:or)?d)[a-z0-9_]*["']?[ \t]*[:=][ \t]*'''
+                                 r'''["']([a-z0-9/+_.=-]{16,})["']''', re.I),
+    "dotenv-secret": re.compile(r'''^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)'''
+                                r'''[A-Za-z0-9_]*=([^\s$"'#]{8,})''', re.M),
+}
+COPY_PLACEHOLDER = re.compile(r"your|example|changeme|change[_-]me|placeholder|dummy|xxxx|replace[_-]?me|[<>]", re.I)
+COPY_WORDS = re.compile(r"[A-Za-z][A-Za-z0-9]{0,11}(?:[._-][A-Za-z][A-Za-z0-9]{0,11})+")
+COPY_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"}
+COPY_WEAK_PW = {"password", "pass", "passwd", "secret", "changeme", "root", "admin", "postgres", "mysql", "user",
+                "test", "guest"}
+COPY_GREP = ["grep", "-Ils"]
 COPY_LIST_MAX = 8
 COPY_BUDGET = 15.0
+COPY_FILE_MAX = 8 * 1024 * 1024
+COPY_ARGV_MAX = 100000
+COPY_BRACE_MAX = 256
 CP_VALUED = {"-t", "-S"}
 CP_LONG_VALUED = {"--target-directory", "--suffix"}
 RSYNC_VALUED = set("efBMT")
@@ -988,9 +1010,14 @@ RSYNC_LONG_VALUED = {"--rsh", "--rsync-path", "--filter", "--exclude", "--includ
                      "--write-batch", "--only-write-batch", "--read-batch", "--protocol", "--iconv", "--info", "--debug"}
 
 
+class CopyUnchecked(Exception):
+    """A check that cannot finish: the copy is denied as unchecked, never allowed."""
+
+
 def copy_operands(name, a):
-    """(sources, destination) of one cp · rsync call's argument words, or None."""
-    pos, dest, j, opts = [], None, 0, True
+    """(sources, destination, follow) of one cp · rsync call's argument words, or None. follow: links inside a
+    copied directory are copied as their targets (cp -L · rsync -L / --copy-links)."""
+    pos, dest, j, opts, follow = [], None, 0, True, False
     valued = RSYNC_VALUED if name == "rsync" else set(x[1] for x in CP_VALUED)
     long_valued = RSYNC_LONG_VALUED if name == "rsync" else CP_LONG_VALUED
     while j < len(a):
@@ -999,6 +1026,8 @@ def copy_operands(name, a):
             opts = False
         elif opts and t.startswith("--"):
             k = t.split("=", 1)[0]
+            if k == "--copy-links" or (name == "cp" and k == "--dereference"):
+                follow = True
             if "=" not in t and k in long_valued:
                 if k == "--target-directory" and j + 1 < len(a):
                     dest = a[j + 1]
@@ -1007,6 +1036,8 @@ def copy_operands(name, a):
                 dest = t.split("=", 1)[1]
         elif opts and t.startswith("-") and len(t) > 1:
             for n, ch in enumerate(t[1:], 1):
+                if ch == "L":
+                    follow = True
                 if ch in valued:
                     val = t[n + 1:]
                     if not val:
@@ -1022,12 +1053,65 @@ def copy_operands(name, a):
         if len(pos) < 2:
             return None
         pos, dest = pos[:-1], pos[-1]
-    return (pos, dest) if pos else None
+    return (pos, dest, follow) if pos else None
+
+
+def brace_expand(w):
+    """Bash brace expansion of w (`{a,b}` · `{1..3}` · `{a..c}`, nested): a list of words. CopyUnchecked past
+    COPY_BRACE_MAX words. A `{` with no top-level `,` or valid `..` stays literal, as in bash."""
+    i = 0
+    while True:
+        s = w.find("{", i)
+        if s < 0:
+            return [w]
+        depth, commas, e = 0, [], -1
+        for k in range(s, len(w)):
+            c = w[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    e = k
+                    break
+            elif c == "," and depth == 1:
+                commas.append(k)
+        if e < 0:
+            return [w]
+        inner = w[s + 1:e]
+        if commas:
+            parts, prev = [], s + 1
+            for k in commas:
+                parts.append(w[prev:k])
+                prev = k + 1
+            parts.append(w[prev:e])
+        else:
+            m = re.fullmatch(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?", inner)
+            c = re.fullmatch(r"([A-Za-z])\.\.([A-Za-z])", inner)
+            if m:
+                a, b = int(m.group(1)), int(m.group(2))
+                step = abs(int(m.group(3) or 1)) or 1
+                if abs(b - a) // step >= COPY_BRACE_MAX:
+                    raise CopyUnchecked("too many names")
+                parts = [str(x) for x in range(a, b + (1 if b >= a else -1), step if b >= a else -step)]
+            elif c:
+                a, b = ord(c.group(1)), ord(c.group(2))
+                parts = [chr(x) for x in range(a, b + (1 if b >= a else -1), 1 if b >= a else -1)]
+            else:
+                i = s + 1
+                continue
+        out = []
+        for p in parts:
+            out.extend(brace_expand(w[:s] + p + w[e + 1:]))
+            if len(out) > COPY_BRACE_MAX:
+                raise CopyUnchecked("too many names")
+        return out
 
 
 def copy_path(word, body, base):
     """Absolute paths a cp · rsync operand names: quotes dropped, `~` · `$HOME` and the command's own literal
-    `VAR=` values substituted, a glob expanded. [] when it keeps a `$`, is remote (`host:path`) or has no base."""
+    `VAR=` values substituted, braces and a glob expanded. [] when it keeps a `$`, is remote (`host:path`) or has
+    no base. CopyUnchecked when braces expand past COPY_BRACE_MAX."""
     import glob
     home = os.environ.get("HOME", "")
     if word == "~" or word.startswith("~/"):
@@ -1036,14 +1120,15 @@ def copy_path(word, body, base):
     w = resolve_word(word, body) if "$" in word else word.replace('"', "").replace("'", "")
     if not w or (re.match(r"[^/]*:", w) and not w.startswith(("/", "."))):
         return []
-    if not w.startswith("/"):
-        if not base:
-            return []
-        w = os.path.join(base, w)
-    w = os.path.normpath(w)
-    if any(ch in w for ch in "*?["):
-        return sorted(glob.glob(w)) or [w]
-    return [w]
+    out = []
+    for x in brace_expand(w):
+        if not x.startswith("/"):
+            if not base:
+                continue
+            x = os.path.join(base, x)
+        x = os.path.normpath(x)
+        out.extend(sorted(glob.glob(x)) or [x] if any(ch in x for ch in "*?[") else [x])
+    return out
 
 
 def git_top(p, cache):
@@ -1065,28 +1150,149 @@ def git_top(p, cache):
     return cache[d]
 
 
+def copy_files(src, follow, deadline, files, unchecked):
+    """Regular files under src (realpath) a copy would read, into files; what cannot be checked into unchecked as
+    (path, why). Nothing is opened but a regular file over COPY_FILE_MAX, for its first 8 KB (binary test); a FIFO,
+    socket or device is never opened. `.git` and `*.example` skipped; a link inside a directory followed only
+    when the copy follows it."""
+    import stat, time
+
+    def one(p, st):
+        if p.endswith(".example"):
+            return
+        if not stat.S_ISREG(st.st_mode):
+            unchecked.append((p, "not a regular file"))
+        elif not os.access(p, os.R_OK):
+            unchecked.append((p, "unreadable"))
+        elif st.st_size > COPY_FILE_MAX:
+            try:
+                with open(p, "rb") as fh:
+                    if b"\0" in fh.read(8192):
+                        return
+            except OSError:
+                pass
+            unchecked.append((p, "too large"))
+        else:
+            files.append(p)
+
+    try:
+        st = os.stat(src)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        one(src, st)
+        return
+    for d, dirs, names in os.walk(src, followlinks=follow,
+                                  onerror=lambda e: unchecked.append((e.filename or src, "unreadable"))):
+        if time.time() > deadline:
+            raise CopyUnchecked("timed out")
+        dirs[:] = [x for x in dirs if x != ".git"]
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if os.path.islink(p) and not follow:
+                    continue
+                one(p, os.stat(p))
+            except OSError:
+                continue
+
+
 def grep_l(pats, icase, paths, deadline):
-    """File names grep -l finds for any of pats under paths; never a matching line."""
-    left = deadline - __import__("time").time()
-    if left <= 0 or not pats:
-        return set()
+    """File names grep -l finds for any of pats among paths (regular files, no recursion); never a matching
+    line. CopyUnchecked when the budget runs out."""
+    import time
+    out = set()
+    if not pats or not paths:
+        return out
     cmd = COPY_GREP + (["-i"] if icase else []) + ["-E"]
     for p in pats:
         cmd += ["-e", p]
-    r = subprocess.run(cmd + ["--"] + paths, capture_output=True, text=True, timeout=left)
-    return {l for l in r.stdout.split("\n") if l}
+    chunk, size = [], 0
+    for i, p in enumerate(paths):
+        chunk.append(p)
+        size += len(p) + 1
+        if size < COPY_ARGV_MAX and i + 1 < len(paths):
+            continue
+        left = deadline - time.time()
+        if left <= 0:
+            raise CopyUnchecked("timed out")
+        try:
+            r = subprocess.run(cmd + ["--"] + chunk, capture_output=True, text=True, timeout=left,
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise CopyUnchecked("timed out")
+        out |= {l for l in r.stdout.split("\n") if l}
+        chunk, size = [], 0
+    return out
+
+
+def copy_value_secret(v):
+    """A caught value reads as a credential: not a path, URL, placeholder or dotted / dashed word list."""
+    if not v or v[0] in "./~<{%*[" or "://" in v or COPY_PLACEHOLDER.search(v):
+        return False
+    if "/" in v and re.search(r"\.[A-Za-z][A-Za-z0-9]{0,4}$", v):
+        return False
+    return not (COPY_WORDS.fullmatch(v) and sum(ch.isdigit() for ch in v) <= 2)
+
+
+def copy_refined(name, f):
+    """f holds a value the loose pattern name catches that reads as a credential."""
+    try:
+        with open(f, "rb") as fh:
+            text = fh.read(COPY_FILE_MAX + 1).decode("utf-8", "replace")
+    except OSError:
+        raise CopyUnchecked("unreadable")
+    for m in COPY_REFINE[name].finditer(text):
+        if name != "url-password":
+            if copy_value_secret(m.group(1)):
+                return True
+            continue
+        user, pw, host = m.group(1), m.group(2), m.group(3).lower()
+        if host in COPY_LOCAL_HOSTS or host.endswith((".local", ".localhost", ".test", ".example", ".invalid")) \
+                or host in ("example.com", "example.org", "example.net"):
+            continue
+        if pw.lower() in COPY_WEAK_PW or pw.lower() == user.lower() or COPY_PLACEHOLDER.search(pw) \
+                or pw[0] in "<{%*":
+            continue
+        return True
+    return False
+
+
+def copy_scan(files, deadline):
+    """({file: [pattern names]}, [(file, why)]) for the regular files given."""
+    hits, stage = {}, files
+    try:
+        plain = [p for _, p, ic in COPY_PATTERNS if not ic]
+        icase = [p for _, p, ic in COPY_PATTERNS if ic]
+        cand = grep_l(plain, False, files, deadline) | grep_l(icase, True, files, deadline)
+        stage = sorted(cand)
+        for name, p, ic in COPY_PATTERNS:
+            for f in sorted(grep_l([p], ic, stage, deadline)):
+                if name not in COPY_REFINE or copy_refined(name, f):
+                    hits.setdefault(f, []).append(name)
+    except CopyUnchecked as e:
+        return hits, [(f, str(e)) for f in stage if f not in hits]
+    return hits, []
 
 
 def copy_credential(cmd, ev):
-    """[(file, [pattern names])] for every file a cp · rsync call would copy out of another git work tree (toplevel
-    neither the event cwd's nor the destination's) holding a credential pattern. Read like kill-scope: comments
-    blanked, heredoc bodies dropped, quoted text one word (T-1460 scanner)."""
+    """([(file, [pattern names])], [(path, why)]) for what a cp · rsync call would copy out of another git work
+    tree (toplevel neither the event cwd's nor the destination's): files holding a credential pattern, and what
+    could not be checked (the copy is then denied as unchecked, never allowed). A source is judged by its realpath,
+    so a link to another repository's file or directory counts as that repository's. Read like kill-scope:
+    comments blanked, heredoc bodies dropped, quoted text one word (T-1460 scanner)."""
     import time
+    deadline = time.time() + float(os.environ.get("PRDT_COPY_BUDGET") or COPY_BUDGET)
     body = strip_heredocs(blank_comments(cmd))
     toks = tokens(body, comments=False)
     cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd") else os.getcwd()
-    base, cache, srcs = cwd, {}, []
+    base, cache, srcs, unchecked = cwd, {}, [], []
     cwd_top = git_top(cwd, cache)
+
+    def foreign(p, dest_top):
+        top = git_top(p, cache)
+        return top and top != cwd_top and top != dest_top
+
     for i in command_words(toks):
         name, a = os.path.basename(toks[i]), args_of(toks, i)
         if name == "cd":
@@ -1094,7 +1300,10 @@ def copy_credential(cmd, ev):
             if not words:
                 base = os.environ.get("HOME") or base
             else:
-                p = copy_path(words[0], body, base)
+                try:
+                    p = copy_path(words[0], body, base)
+                except CopyUnchecked:
+                    p = []
                 base = p[0] if len(p) == 1 and os.path.isdir(p[0]) else None
             continue
         if name not in ("cp", "rsync"):
@@ -1102,30 +1311,39 @@ def copy_credential(cmd, ev):
         ops = copy_operands(name, a)
         if not ops:
             continue
-        dest = copy_path(ops[1], body, base)
+        try:
+            dest = copy_path(ops[1], body, base)
+        except CopyUnchecked:
+            dest = []
         dest_top = git_top(dest[0], cache) if len(dest) == 1 else None
         for w in ops[0]:
-            for p in copy_path(w, body, base):
-                if not os.path.exists(p):
+            try:
+                paths = copy_path(w, body, base)
+            except CopyUnchecked as e:
+                pre = copy_path(w.split("{", 1)[0] or ".", body, base)
+                if pre and foreign(os.path.realpath(pre[0]), dest_top):
+                    unchecked.append((w, str(e)))
+                continue
+            for p in paths:
+                if not os.path.lexists(p):
                     continue
-                top = git_top(p, cache)
-                if top and top != cwd_top and top != dest_top:
-                    srcs.append(p)
-    if not srcs:
-        return []
-    deadline = time.time() + COPY_BUDGET
-    plain = [p for _, p, ic in COPY_PATTERNS if not ic]
-    icase = [p for _, p, ic in COPY_PATTERNS if ic]
-    hit = grep_l(plain, False, srcs, deadline) | grep_l(icase, True, srcs, deadline)
-    if not hit:
-        return []
-    files = sorted(hit)
-    names = {f: [] for f in files}
-    for name, p, ic in COPY_PATTERNS:
-        for f in grep_l([p], ic, files, deadline):
-            if f in names:
-                names[f].append(name)
-    return [(f, names[f] or ["credential"]) for f in files]
+                rp = os.path.realpath(p)
+                if os.path.exists(rp) and foreign(rp, dest_top):
+                    srcs.append((rp, ops[2]))
+    files = []
+    try:
+        for rp, follow in srcs:
+            copy_files(rp, follow, deadline, files, unchecked)
+    except CopyUnchecked as e:
+        unchecked += [(rp, str(e)) for rp, _ in srcs]
+    files = sorted(set(files))
+    hits, more = copy_scan(files, deadline) if files else ({}, [])
+    seen, left = set(), []
+    for f, why in unchecked + more:
+        if f not in seen and f not in hits:
+            seen.add(f)
+            left.append((f, why))
+    return [(f, hits[f]) for f in sorted(hits)], left
 
 
 def blank_arith(s):

@@ -613,7 +613,39 @@ describe('copy-credential (T-1461)', () => {
     pem: 'MIIBOgIBAAJBAK' + 'j34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu',
     gh: 'ghp_' + 'a'.repeat(36),
     lit: 'Zm9vYmFy' + 'YmF6cXV4MTIzNDU2',
+    gitlab: 'glpat-' + 'x1Y2z3'.repeat(4),
+    slack: 'xoxb-' + '1234567890-abcdefghij',
+    npm: 'npm_' + 'b'.repeat(36),
+    google: 'AIza' + 'S'.repeat(35),
+    stripeLive: 'sk_' + 'live_' + 'c'.repeat(24),
+    sk: 'sk-' + 'proj' + 'd'.repeat(30),
+    urlPw: 'Qz7' + 'xV2mP9k',
   }
+  // One fake per pattern kind: [file under other/kinds/, text, pattern name].
+  const KINDS: [string, string, string][] = [
+    ['pem.txt', '-----BEGIN ' + 'EC PRIVATE KEY-----\n', 'private-key'],
+    ['aws.ts', `const k = "${V.aws}"\n`, 'aws-access-key'],
+    ['gh.ts', `const k = "${V.gh}"\n`, 'github-token'],
+    ['gitlab.ts', `const k = "${V.gitlab}"\n`, 'gitlab-token'],
+    ['slack.ts', `const k = "${V.slack}"\n`, 'slack-token'],
+    ['npmrc.txt', `//registry.npmjs.org/:_authToken=${V.npm}\n`, 'npm-token'],
+    ['google.ts', `const k = "${V.google}"\n`, 'google-api-key'],
+    ['stripe.ts', `const k = "${V.stripeLive}"\n`, 'stripe-live-key'],
+    ['openai.ts', `const k = "${V.sk}"\n`, 'sk-api-key'],
+    ['db.ts', `const url = "postgres://deploy:${V.urlPw}@db.internal.acme.io/app"\n`, 'url-password'],
+    ['conf.ts', `export const conf = { apiKey: "${V.lit}" }\n`, 'secret-literal'],
+    ['dot.env.txt', `STRIPE_SECRET_KEY=${V.stripe}\n`, 'dotenv-secret'],
+  ]
+  // QA's false-deny shapes (d-v118-t1461-qa1): none is a credential.
+  const CLEAN: [string, string][] = [
+    ['package.json', '{ "exports": { "./tokens": "./dist/tokens/index.js" } }\n'],
+    ['routes.ts', 'export const routes = { resetPassword: "/account/reset-password" }\n'],
+    ['en.json', '{ "password_hint": "use-at-least-twelve-characters" }\n'],
+    ['tokens.ts', 'export const TOKEN_STORAGE_KEY = "acme.session.token.v2"\n'],
+    ['Makefile', 'SSH_KEY_PATH=deploy/keys/id_ed25519.pub\n'],
+    ['.env.sample', 'API_KEY=your-api-key-here\n'],
+    ['README.md', 'Local: `postgres://postgres:postgres@localhost:5432/app`\n'],
+  ]
   let root: string
   beforeAll(() => {
     root = fs.realpathSync(tmpDir('tool-notes-copy-'))
@@ -636,6 +668,17 @@ describe('copy-credential (T-1461)', () => {
     w('other/README.md', '# other\n')
     w('proj/src/fake-keys.ts', `export const FAKE = "${V.aws}"\n`)
     w('plain/client.ts', `export const k = "${V.aws}"\n`)
+    for (const [f, text] of KINDS) w(`other/kinds/${f}`, text)
+    for (const [f, text] of CLEAN) w(`other/clean/${f}`, text)
+    // FIFOs: never opened (a read would block until a writer comes).
+    for (const d of ['other/fifo', 'other/fifodir']) fs.mkdirSync(path.join(root, d), { recursive: true })
+    spawnSync('mkfifo', [path.join(root, 'other/fifo/pipe'), path.join(root, 'other/fifodir/pipe')])
+    w('other/fifodir/readme.txt', 'plain\n')
+    // A text file over the 8 MB check cap.
+    w('other/big/data.txt', 'a'.repeat(9 * 1024 * 1024))
+    // Links in this repository to another repository's directory and file.
+    fs.symlinkSync(path.join(root, 'other/src'), path.join(root, 'proj/srclink'))
+    fs.symlinkSync(path.join(root, 'other/src/client.ts'), path.join(root, 'proj/filelink.ts'))
   })
   const copy = (command: string, cwd = path.join(root, 'proj'), agent_type?: string) => run(JSON.stringify({
     hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd, ...(agent_type ? { agent_id: 'a1', agent_type } : {}),
@@ -673,6 +716,80 @@ describe('copy-credential (T-1461)', () => {
     expect(why).toContain(pat)
   })
 
+  test.each(KINDS)('pattern kind denies its fake: %s', (f, _text, pat) => {
+    const why = reason(`cp ../other/kinds/${f} src/`)
+    expect(why).toContain(`- ${path.join(root, 'other/kinds', f)}: `)
+    expect(why).toContain(pat)
+  })
+  test.each(CLEAN)('clean shape allowed: %s', (f) =>
+    expect(copy(`cp ../other/clean/${f} src/`).raw).toBe(''))
+  test('the clean shapes as one directory: allowed', () => expect(copy('cp -R ../other/clean ./clean').raw).toBe(''))
+
+  // QA fail 3: a link named on the command line counts as its target's repository.
+  test.each([
+    ['cp -r srclink/ dst/'],
+    ['rsync -a srclink/ dst/'],
+    ['cp -RL srclink dst'],
+    ['cp filelink.ts src/'],
+  ])('link to another repository: deny: %s', (cmd) =>
+    expect(reason(cmd)).toContain(`- ${path.join(root, 'other/src/client.ts')}: aws-access-key`))
+
+  // QA fail 4: braces.
+  test('brace expansion: a credential in an expanded source denies', () =>
+    expect(reason('cp ../other/{src,lib}/client.ts src/')).toContain(`- ${path.join(root, 'other/src/client.ts')}: `))
+  test('brace expansion: nested and sequence forms', () => {
+    expect(reason('cp ../other/{lib/{gh,x},src/util}.ts src/')).toContain('github-token')
+    expect(copy('cp ../other/src/{util,env-client}.ts src/').raw).toBe('')
+  })
+
+  // QA fail 1: a check that cannot finish denies as unchecked, naming the file and why, never a value.
+  const unchecked = (command: string): string => {
+    const t0 = Date.now()
+    const { status, out } = copy(command)
+    expect(Date.now() - t0, 'no FIFO read may block').toBeLessThan(10000)
+    expect(status).toBe(0)
+    expect(out?.hookSpecificOutput?.permissionDecision, `expected deny for: ${command}`).toBe('deny')
+    const why: string = out.hookSpecificOutput.permissionDecisionReason
+    expect(why).toContain(noteText('copy-unchecked'))
+    for (const v of Object.values(V)) expect(why).not.toContain(v)
+    return why
+  }
+  test('a FIFO operand: denied unchecked, not opened', () =>
+    expect(unchecked('cp ../other/fifo/pipe src/')).toContain(`- ${path.join(root, 'other/fifo/pipe')}: not checked (not a regular file)`))
+  test('a FIFO inside a copied directory: denied unchecked', () =>
+    expect(unchecked('cp -R ../other/fifodir ./x')).toContain(`- ${path.join(root, 'other/fifodir/pipe')}: not checked`))
+  test('a FIFO beside a credential file: both listed', () => {
+    const why = unchecked('cp ../other/fifo/pipe ../other/src/client.ts src/')
+    expect(why.startsWith('[prdt tool-note] ' + noteText('copy-credential') + '\n')).toBe(true)
+    expect(why).toContain(`- ${path.join(root, 'other/src/client.ts')}: aws-access-key`)
+    expect(why).toContain(`- ${path.join(root, 'other/fifo/pipe')}: not checked`)
+  })
+  test('a text file over the size cap: denied unchecked', () =>
+    expect(unchecked('cp ../other/big/data.txt src/')).toContain(`- ${path.join(root, 'other/big/data.txt')}: not checked (too large)`))
+  test('braces past the name cap: denied unchecked', () =>
+    expect(unchecked('cp ../other/src/{1..5000}.ts src/')).toContain('not checked (too many names)'))
+  test('grep past the time budget: denied unchecked', () => {
+    const bin = path.join(root, 'slow-bin')
+    fs.mkdirSync(bin, { recursive: true })
+    fs.writeFileSync(path.join(bin, 'grep'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 })
+    const env = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: path.join(root, 'proj'),
+      tool_input: { command: 'cp ../other/src/client.ts src/', description: 'x' } }
+    const t0 = Date.now()
+    const res = spawnSync('bash', [HOOK], {
+      input: JSON.stringify(env), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...process.env, PRDT_HOME: CORE_ROOT, SHELL: '/bin/zsh', PRDT_COPY_BUDGET: '1', PATH: `${bin}:${process.env.PATH}` },
+    })
+    expect(Date.now() - t0).toBeLessThan(10000)
+    const why: string = JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason
+    expect(why).toContain(noteText('copy-unchecked'))
+    expect(why).toContain(`- ${path.join(root, 'other/src/client.ts')}: not checked (timed out)`)
+  })
+  test('an ordinary copy from another repository stays fast', () => {
+    const t0 = Date.now()
+    expect(copy('cp ../other/src/util.ts src/').raw).toBe('')
+    expect(Date.now() - t0).toBeLessThan(1500)
+  })
+
   test('a clean file in the same call is not listed', () =>
     expect(reason('cp ../other/src/util.ts ../other/src/client.ts src/')).not.toContain('util.ts'))
   test('main session and every persona: judged the same', () => {
@@ -702,6 +819,8 @@ describe('copy-credential (T-1461)', () => {
     ['git log -- ../other/src/client.ts'],
   ])('allow: %s', (cmd) => expect(copy(cmd).raw).toBe(''))
 
-  test('the hook holds no copy of the rule line', () =>
-    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('copy-credential')))
+  test('the hook holds no copy of the rule line', () => {
+    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('copy-credential'))
+    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('copy-unchecked'))
+  })
 })
