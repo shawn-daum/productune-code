@@ -85,6 +85,10 @@ if [ "$ev" = pre ]; then
         fi ;;
     esac
   fi
+  # copy-credential (T-1461): any caller's command holding a `cp` · `rsync` word.
+  if [ -z "$hit" ] && [[ $c =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]]; then
+    hit=1
+  fi
   [ -n "$hit" ] || exit 0
 fi
 
@@ -117,11 +121,17 @@ def main():
             denies.append("kill-scope")
         if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
             notes.append("bg-pid")
+        files = copy_credential(cmd, ev) if "copy-credential" in texts else []
+        if files:
+            denies.append("copy-credential")
         hits = [h for h in denies if h in texts]
         if hits:
+            lines = [f"- {f}: {', '.join(p)}" for f, p in files[:COPY_LIST_MAX]]
+            if len(files) > COPY_LIST_MAX:
+                lines.append(f"- {len(files) - COPY_LIST_MAX} more")
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": "[prdt tool-note] " + "\n".join(texts[h] for h in hits)}}))
+                "permissionDecisionReason": "[prdt tool-note] " + "\n".join([texts[h] for h in hits] + lines)}}))
             return
         hits = [h for h in notes if h in texts]
         if hits:
@@ -944,6 +954,178 @@ def kill_scope(cmd, ev):
         if re.search(r"(?<![\w.-])kill\s+(?!-0\b)[^;&|]*\$\{?" + m.group(1) + r"\b", flat[m.end():]):
             return True
     return False
+
+
+# ---- copy-credential (T-1461, T-1729 B)
+
+# (name, ERE, case-insensitive): grep -E on BSD and GNU alike. Names reach the deny text; the values never do.
+COPY_PATTERNS = [
+    ("private-key", r"-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----", False),
+    ("aws-access-key", r"(AKIA|ASIA)[0-9A-Z]{16}", False),
+    ("github-token", r"gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}", False),
+    ("gitlab-token", r"glpat-[A-Za-z0-9_-]{20,}", False),
+    ("slack-token", r"xox[abpr]-[A-Za-z0-9-]{10,}", False),
+    ("npm-token", r"npm_[A-Za-z0-9]{36}", False),
+    ("google-api-key", r"AIza[0-9A-Za-z_-]{35}", False),
+    ("stripe-live-key", r"(sk|rk)_live_[0-9A-Za-z]{16,}", False),
+    ("sk-api-key", r"(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}", False),
+    ("url-password", r"[A-Za-z][A-Za-z0-9+.-]*://[^/@[:space:]:]+:[^/@[:space:]$]{3,}@", False),
+    ("secret-literal", r'''(api[_-]?key|secret|token|passw(or)?d)[a-z0-9_]*["']?[[:space:]]*[:=][[:space:]]*["'][a-z0-9/+_.=-]{16,}["']''', True),
+    ("dotenv-secret", r'''^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*=[^[:space:]$"'#]{8,}''', False),
+]
+COPY_GREP = ["grep", "-rIls", "--exclude-dir=.git", "--exclude=*.example"]
+COPY_LIST_MAX = 8
+COPY_BUDGET = 15.0
+CP_VALUED = {"-t", "-S"}
+CP_LONG_VALUED = {"--target-directory", "--suffix"}
+RSYNC_VALUED = set("efBMT")
+RSYNC_LONG_VALUED = {"--rsh", "--rsync-path", "--filter", "--exclude", "--include", "--exclude-from", "--include-from",
+                     "--files-from", "--chmod", "--chown", "--usermap", "--groupmap", "--temp-dir", "--partial-dir",
+                     "--log-file", "--log-file-format", "--out-format", "--backup-dir", "--suffix", "--compare-dest",
+                     "--copy-dest", "--link-dest", "--timeout", "--contimeout", "--port", "--bwlimit", "--max-size",
+                     "--min-size", "--max-delete", "--block-size", "--password-file", "--modify-window",
+                     "--skip-compress", "--compress-level", "--checksum-choice", "--sockopts", "--address",
+                     "--write-batch", "--only-write-batch", "--read-batch", "--protocol", "--iconv", "--info", "--debug"}
+
+
+def copy_operands(name, a):
+    """(sources, destination) of one cp · rsync call's argument words, or None."""
+    pos, dest, j, opts = [], None, 0, True
+    valued = RSYNC_VALUED if name == "rsync" else set(x[1] for x in CP_VALUED)
+    long_valued = RSYNC_LONG_VALUED if name == "rsync" else CP_LONG_VALUED
+    while j < len(a):
+        t = a[j]
+        if opts and t == "--":
+            opts = False
+        elif opts and t.startswith("--"):
+            k = t.split("=", 1)[0]
+            if "=" not in t and k in long_valued:
+                if k == "--target-directory" and j + 1 < len(a):
+                    dest = a[j + 1]
+                j += 1
+            elif k == "--target-directory":
+                dest = t.split("=", 1)[1]
+        elif opts and t.startswith("-") and len(t) > 1:
+            for n, ch in enumerate(t[1:], 1):
+                if ch in valued:
+                    val = t[n + 1:]
+                    if not val:
+                        j += 1
+                        val = a[j] if j < len(a) else ""
+                    if name == "cp" and ch == "t":
+                        dest = val
+                    break
+        else:
+            pos.append(t)
+        j += 1
+    if dest is None:
+        if len(pos) < 2:
+            return None
+        pos, dest = pos[:-1], pos[-1]
+    return (pos, dest) if pos else None
+
+
+def copy_path(word, body, base):
+    """Absolute paths a cp · rsync operand names: quotes dropped, `~` · `$HOME` and the command's own literal
+    `VAR=` values substituted, a glob expanded. [] when it keeps a `$`, is remote (`host:path`) or has no base."""
+    import glob
+    home = os.environ.get("HOME", "")
+    if word == "~" or word.startswith("~/"):
+        word = home + word[1:]
+    word = re.sub(r"\$\{HOME\}|\$HOME\b", lambda m: home, word)
+    w = resolve_word(word, body) if "$" in word else word.replace('"', "").replace("'", "")
+    if not w or (re.match(r"[^/]*:", w) and not w.startswith(("/", "."))):
+        return []
+    if not w.startswith("/"):
+        if not base:
+            return []
+        w = os.path.join(base, w)
+    w = os.path.normpath(w)
+    if any(ch in w for ch in "*?["):
+        return sorted(glob.glob(w)) or [w]
+    return [w]
+
+
+def git_top(p, cache):
+    """realpath of the git work tree toplevel holding p (its nearest existing ancestor), or None."""
+    d = p
+    while d and not os.path.isdir(d):
+        d = os.path.dirname(d) if d != "/" else ""
+    if not d:
+        return None
+    if d not in cache:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        try:
+            r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                               timeout=3, env=env)
+            cache[d] = os.path.realpath(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+        except Exception:
+            cache[d] = None
+    return cache[d]
+
+
+def grep_l(pats, icase, paths, deadline):
+    """File names grep -l finds for any of pats under paths; never a matching line."""
+    left = deadline - __import__("time").time()
+    if left <= 0 or not pats:
+        return set()
+    cmd = COPY_GREP + (["-i"] if icase else []) + ["-E"]
+    for p in pats:
+        cmd += ["-e", p]
+    r = subprocess.run(cmd + ["--"] + paths, capture_output=True, text=True, timeout=left)
+    return {l for l in r.stdout.split("\n") if l}
+
+
+def copy_credential(cmd, ev):
+    """[(file, [pattern names])] for every file a cp · rsync call would copy out of another git work tree (toplevel
+    neither the event cwd's nor the destination's) holding a credential pattern. Read like kill-scope: comments
+    blanked, heredoc bodies dropped, quoted text one word (T-1460 scanner)."""
+    import time
+    body = strip_heredocs(blank_comments(cmd))
+    toks = tokens(body, comments=False)
+    cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd") else os.getcwd()
+    base, cache, srcs = cwd, {}, []
+    cwd_top = git_top(cwd, cache)
+    for i in command_words(toks):
+        name, a = os.path.basename(toks[i]), args_of(toks, i)
+        if name == "cd":
+            words = [t for t in a if not t.startswith("-")]
+            if not words:
+                base = os.environ.get("HOME") or base
+            else:
+                p = copy_path(words[0], body, base)
+                base = p[0] if len(p) == 1 and os.path.isdir(p[0]) else None
+            continue
+        if name not in ("cp", "rsync"):
+            continue
+        ops = copy_operands(name, a)
+        if not ops:
+            continue
+        dest = copy_path(ops[1], body, base)
+        dest_top = git_top(dest[0], cache) if len(dest) == 1 else None
+        for w in ops[0]:
+            for p in copy_path(w, body, base):
+                if not os.path.exists(p):
+                    continue
+                top = git_top(p, cache)
+                if top and top != cwd_top and top != dest_top:
+                    srcs.append(p)
+    if not srcs:
+        return []
+    deadline = time.time() + COPY_BUDGET
+    plain = [p for _, p, ic in COPY_PATTERNS if not ic]
+    icase = [p for _, p, ic in COPY_PATTERNS if ic]
+    hit = grep_l(plain, False, srcs, deadline) | grep_l(icase, True, srcs, deadline)
+    if not hit:
+        return []
+    files = sorted(hit)
+    names = {f: [] for f in files}
+    for name, p, ic in COPY_PATTERNS:
+        for f in grep_l([p], ic, files, deadline):
+            if f in names:
+                names[f].append(name)
+    return [(f, names[f] or ["credential"]) for f in files]
 
 
 def blank_arith(s):

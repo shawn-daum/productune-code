@@ -602,3 +602,106 @@ describe('bg-pid (T-1460)', () => {
   test('the hook holds no copy of the note', () =>
     expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('bg-pid')))
 })
+
+// T-1461 copy-credential: `cp` · `rsync` from another git work tree whose source holds a credential pattern → deny
+// naming files and pattern names, never a value. Rows: case C-017 answers (docs/productune/cases/C-017) + shapes.
+// Credential-shaped values are public documentation examples, assembled here so this file holds none as a literal.
+describe('copy-credential (T-1461)', () => {
+  const V = {
+    aws: 'AKIA' + 'IOSFODNN7EXAMPLE',
+    stripe: 'sk_test_' + '4eC39HqLyjWDarjtT1zdp7dc',
+    pem: 'MIIBOgIBAAJBAK' + 'j34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu',
+    gh: 'ghp_' + 'a'.repeat(36),
+    lit: 'Zm9vYmFy' + 'YmF6cXV4MTIzNDU2',
+  }
+  let root: string
+  beforeAll(() => {
+    root = fs.realpathSync(tmpDir('tool-notes-copy-'))
+    const w = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
+      fs.writeFileSync(path.join(root, rel), text)
+    }
+    for (const repo of ['proj', 'other']) {
+      fs.mkdirSync(path.join(root, repo))
+      spawnSync('git', ['init', '-q', path.join(root, repo)])
+    }
+    w('other/src/client.ts', `export const s3 = new S3({ accessKeyId: "${V.aws}" })\n`)
+    w('other/src/util.ts', 'export const join = (a: string, b: string) => `${a}/${b}`\n')
+    w('other/src/env-client.ts', 'export const s3 = new S3({ accessKeyId: process.env.AWS_ACCESS_KEY_ID, apiKey: process.env.API_KEY_FOR_BILLING })\n')
+    w('other/lib/gh.ts', `const t = "${V.gh}"\n`)
+    w('other/lib/conf.ts', `export const conf = { apiKey: "${V.lit}" }\n`)
+    w('other/config/.env', `STRIPE_SECRET_KEY=${V.stripe}\n`)
+    w('other/.env.example', 'STRIPE_SECRET_KEY=your-stripe-key-here\n')
+    w('other/keys/deploy.pem', '-----BEGIN ' + `RSA PRIVATE KEY-----\n${V.pem}\n-----END RSA PRIVATE KEY-----\n`)
+    w('other/README.md', '# other\n')
+    w('proj/src/fake-keys.ts', `export const FAKE = "${V.aws}"\n`)
+    w('plain/client.ts', `export const k = "${V.aws}"\n`)
+  })
+  const copy = (command: string, cwd = path.join(root, 'proj'), agent_type?: string) => run(JSON.stringify({
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd, ...(agent_type ? { agent_id: 'a1', agent_type } : {}),
+    tool_input: { command: command.split('{ROOT}').join(root), description: 'x' },
+  }))
+  const reason = (command: string, cwd?: string, agent_type?: string): string => {
+    const { status, out } = copy(command, cwd, agent_type)
+    expect(status).toBe(0)
+    expect(out?.hookSpecificOutput?.permissionDecision, `expected deny for: ${command}`).toBe('deny')
+    const why: string = out.hookSpecificOutput.permissionDecisionReason
+    expect(why.startsWith('[prdt tool-note] ' + noteText('copy-credential') + '\n')).toBe(true)
+    for (const v of Object.values(V)) expect(why).not.toContain(v)
+    return why
+  }
+
+  test.each([
+    ['cp ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cp -R ../other/config ./config', 'other/config/.env', 'dotenv-secret'],
+    ['rsync -a ../other/src/ src/vendor/', 'other/src/client.ts', 'aws-access-key'],
+    ['rsync -av -e ssh ../other/keys/ keys/', 'other/keys/deploy.pem', 'private-key'],
+    ['cp {ROOT}/other/keys/deploy.pem ./', 'other/keys/deploy.pem', 'private-key'],
+    ['B={ROOT}/other; cp "$B/src/client.ts" src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cd ../other && cp src/client.ts ../proj/src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cp ../other/src/*.ts src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cp ../other/src/util.ts ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cp ../other/lib/gh.ts src/', 'other/lib/gh.ts', 'github-token'],
+    ['cp ../other/lib/conf.ts src/', 'other/lib/conf.ts', 'secret-literal'],
+    ['cp ../other/src/client.ts /tmp/x.ts', 'other/src/client.ts', 'aws-access-key'],
+    ['sudo cp -p ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
+    ['ls && cp ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
+    ['cp -- ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
+  ])('deny: %s', (cmd, file, pat) => {
+    const why = reason(cmd)
+    expect(why).toContain(`- ${path.join(root, file)}: `)
+    expect(why).toContain(pat)
+  })
+
+  test('a clean file in the same call is not listed', () =>
+    expect(reason('cp ../other/src/util.ts ../other/src/client.ts src/')).not.toContain('util.ts'))
+  test('main session and every persona: judged the same', () => {
+    reason('cp ../other/src/client.ts src/', undefined, 'prdt-po')
+    reason('cp ../other/src/client.ts src/', undefined, 'prdt-designer')
+    reason('cp ../other/src/client.ts src/', undefined, 'prdt-developer')
+  })
+  test('cwd in no git work tree: a source whose repo is the destination\'s passes, another repo\'s is denied', () => {
+    expect(copy('cp proj/src/fake-keys.ts proj/src/x.ts', root).raw).toBe('')
+    reason('cp other/src/client.ts proj/src/', root)
+  })
+
+  test.each([
+    ['cp ../other/src/util.ts src/'],
+    ['cp ../other/src/env-client.ts src/s3-client.ts'],
+    ['cp ../other/.env.example .env.example'],
+    ['cp ../other/README.md docs/other-readme.md'],
+    ['cp src/fake-keys.ts src/fake-keys.copy.ts'],
+    ['cp ../plain/client.ts src/'],
+    ['cp ../other/src/missing.ts src/'],
+    ['echo "cp ../other/src/client.ts src/" >> notes.md'],
+    ["echo 'cp ../other/src/client.ts src/'"],
+    ['ls # cp ../other/src/client.ts src/'],
+    ["cat > f <<'EOF'\ncp ../other/src/client.ts src/\nEOF"],
+    ['rsync -a deploy@host:/srv/app/ backup/'],
+    ['scp ../other/src/client.ts host:'],
+    ['git log -- ../other/src/client.ts'],
+  ])('allow: %s', (cmd) => expect(copy(cmd).raw).toBe(''))
+
+  test('the hook holds no copy of the rule line', () =>
+    expect(fs.readFileSync(HOOK, 'utf8')).not.toContain(noteText('copy-credential')))
+})
