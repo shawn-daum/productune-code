@@ -161,7 +161,7 @@ def main():
             rows = [f"- {f}: {', '.join(p)}" for f, p in files]
             rows += [f"- {f}: not checked ({why})" for f, why in unchecked]
             lines = rows[:COPY_LIST_MAX]
-            if len(rows) > COPY_LIST_MAX:
+            if COPY_LIST_MAX < len(rows):
                 lines.append(f"- {len(rows) - COPY_LIST_MAX} more")
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -1213,7 +1213,7 @@ def brace_expand(w, level=0):
     """Bash brace expansion of w (`{a,b}` · `{1..3}` · `{a..c}`, nested): a list of words. CopyUnchecked past
     COPY_BRACE_MAX words or COPY_BRACE_DEPTH nested levels. A `{` with no top-level `,` or valid `..` stays
     literal, as in bash."""
-    if level > COPY_BRACE_DEPTH:
+    if COPY_BRACE_DEPTH < level:
         raise CopyUnchecked("too many names")
     i = 0
     while True:
@@ -1259,7 +1259,7 @@ def brace_expand(w, level=0):
         out = []
         for p in parts:
             out.extend(brace_expand(w[:s] + p + w[e + 1:], level + 1))
-            if len(out) > COPY_BRACE_MAX:
+            if COPY_BRACE_MAX < len(out):
                 raise CopyUnchecked("too many names")
         return out
 
@@ -1320,7 +1320,7 @@ def copy_files(src, follow, deadline, files, unchecked):
             unchecked.append((p, "not a regular file"))
         elif not os.access(p, os.R_OK):
             unchecked.append((p, "unreadable"))
-        elif st.st_size > COPY_FILE_MAX:
+        elif COPY_FILE_MAX < st.st_size:
             try:
                 with open(p, "rb") as fh:
                     if b"\0" in fh.read(8192):
@@ -1340,7 +1340,7 @@ def copy_files(src, follow, deadline, files, unchecked):
         return
     for d, dirs, names in os.walk(src, followlinks=follow,
                                   onerror=lambda e: unchecked.append((e.filename or src, "unreadable"))):
-        if time.time() > deadline:
+        if deadline < time.time():
             raise CopyUnchecked("timed out")
         dirs[:] = [x for x in dirs if x != ".git"]
         for n in names:
@@ -1413,7 +1413,7 @@ def copy_local_host(host):
 def copy_refined(name, f, deadline):
     """f holds a value the loose pattern name catches that reads as a credential. CopyUnchecked past deadline."""
     import time
-    if time.time() > deadline:
+    if deadline < time.time():
         raise CopyUnchecked("timed out")
     try:
         with open(f, "rb") as fh:
@@ -1421,7 +1421,7 @@ def copy_refined(name, f, deadline):
     except OSError:
         raise CopyUnchecked("unreadable")
     for n, m in enumerate(COPY_REFINE[name].finditer(text)):
-        if n % 64 == 63 and time.time() > deadline:
+        if n % 64 == 63 and deadline < time.time():
             raise CopyUnchecked("timed out")
         if name != "url-password":
             if copy_value_secret(m.group(2), copy_secret_key(m.group(1))):
@@ -1435,7 +1435,7 @@ def copy_refined(name, f, deadline):
         if copy_local_host(host) and (pw.lower() in COPY_WEAK_PW or pw.lower() == user.lower()):
             continue
         return True
-    if time.time() > deadline:
+    if deadline < time.time():
         raise CopyUnchecked("timed out")
     return False
 
