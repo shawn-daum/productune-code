@@ -70,4 +70,4 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 ## copy-unchecked
 - if: `Bash(cp *)` · `Bash(rsync *)` · PreToolUse · deny
 - when: the copy-credential check could not finish for a source from another repository: a FIFO, socket or device (never opened), an unreadable file, a text file over 8 MB, braces past 256 names, or the 15 s budget spent. The deny lists file names and the reason only.
-> A file from another repository could not be checked for a credential literal (files and reasons below; do not open them). Do not copy it unchecked: take the code in env-var form.
+> `not checked` files below may hold a credential: do not open them or copy them unchecked; take the code in env-var form.
