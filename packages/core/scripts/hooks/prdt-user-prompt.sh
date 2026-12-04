@@ -873,6 +873,43 @@ def form_outline_bound():
         return False
 
 
+# T-1743: the final-reply word-list check (Stop, PO only). The PO ran `prdt wordlist check -`
+# on a draft, often a partial one, and the final reply was never checked (C-016, QA
+# d-v118-t1726-qa2: 「main에 합치」 shipped). Here the same engine runs on the reply itself;
+# hits → sent back once, same channel and `stop_hook_active` cap as the lang check.
+# The reason = this line + the command's own hit lines (`<stdin>:L:C: word → replacement`).
+WORDLIST_STOP_NOTICE = (
+    "[prdt wordlist] reply above has the hits below. Send it again now with each replacement; rest unchanged."
+)
+WORDLIST_STOP_TIMEOUT_S = 5
+
+
+def final_reply_wordlist_hits(reply, lang):
+    """T-1743: the hit lines `prdt wordlist check [--lang <lang>] -` prints for `reply`, or [].
+    A reply of one non-blank line is not checked (the `[prdt reply]` line's 'over one line').
+    The CLI is the mirror's (hooks/../bin/prdt), the checkout's (hooks/../prdt) or
+    $PRDT_HOME/bin/prdt; none, a timeout or any failure → [] (fails open)."""
+    try:
+        if sum(1 for ln in reply.split("\n") if ln.strip()) < 2:
+            return []
+        hd = os.environ.get("PRDT_HOOK_DIR") or ""
+        home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+        cands = ([os.path.join(hd, "..", "bin", "prdt"), os.path.join(hd, "..", "prdt")] if hd else []) \
+            + [os.path.join(home, "bin", "prdt")]
+        cli = next((c for c in cands if os.path.isfile(c)), None)
+        if not cli:
+            return []
+        cmd = [sys.executable, cli, "wordlist", "check"] + (["--lang", lang] if lang else []) + ["-"]
+        cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and os.path.isdir(ev.get("cwd")) else None
+        r = subprocess.run(cmd, input=reply, capture_output=True, text=True, cwd=cwd,
+                           timeout=WORDLIST_STOP_TIMEOUT_S)
+        if r.returncode != 1:  # 0 = no hits, 3 = error
+            return []
+        return [ln for ln in r.stdout.split("\n") if ln.startswith("<stdin>:")]
+    except Exception:
+        return []
+
+
 def stop_main():
     """T-1116: a PO reply whose prose is not in the user's chat language is returned
     once — Stop additionalContext (the T-1097 channel: no user-visible error line);
@@ -887,14 +924,21 @@ def stop_main():
     if not (isinstance(reply, str) and reply.strip()):
         return
     if ev.get("stop_hook_active") is not True:
+        notices = []
+        lang = None
         try:
             lang = session_lang()  # T-1281: never a device guess · T-1317: chat ask first
             if lang and lang_drift(reply, lang):
-                sys.stdout.write(json.dumps({"hookSpecificOutput": {
-                    "hookEventName": "Stop", "additionalContext": LANG_CHECK_NOTICE % lang}}))
-                sys.stdout.flush()
+                notices.append(LANG_CHECK_NOTICE % lang)
         except Exception:
             pass
+        hits = final_reply_wordlist_hits(reply, lang)  # T-1743
+        if hits:
+            notices.append("\n".join([WORDLIST_STOP_NOTICE] + hits))
+        if notices:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "Stop", "additionalContext": "\n\n".join(notices)}}))
+            sys.stdout.flush()
     if not form_outline_bound():
         return
     home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
