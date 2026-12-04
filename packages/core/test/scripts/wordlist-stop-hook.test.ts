@@ -56,7 +56,9 @@ function stop(sb: Sb, reply: string, extra: Record<string, unknown> = {}) {
   return out.trim() ? JSON.parse(out) : null
 }
 
-const INSTRUCTION = '[prdt wordlist] reply above has the hits below. Send it again now with each replacement; rest unchanged.'
+const INSTRUCTION = '[prdt wordlist] reply above: hits below. Send it again now, each hit → one replacement after its →; rest unchanged.'
+// beside the lang check line: no "rest unchanged" (that line asks for the whole reply in another language)
+const INSTRUCTION_WITH_LANG = '[prdt wordlist] reply above: hits below. Send it again now, each hit → one replacement after its →.'
 
 // C-016's shipped shape: 「main에 합치」 in a multi-line Korean final reply.
 const HIT_REPLY = '**결론:** T-1726 수정이 끝났어요.\n\n**다음:** 확인되면 main에 합치고 배포할게요.'
@@ -90,7 +92,8 @@ describe('a PO final reply with word-list hits is sent back once', () => {
     const reply = 'Done: the T-1726 fix landed and QA passed on every place it touched today.\n\nNext I will main에 합치 it.'
     const ctx: string = stop(sandbox('ko'), reply).hookSpecificOutput.additionalContext
     expect(ctx).toContain('[prdt lang check] reply above is not in lang=ko.')
-    expect(ctx).toContain(INSTRUCTION)
+    expect(ctx.split('\n')).toContain(INSTRUCTION_WITH_LANG)
+    expect(ctx).not.toContain('rest unchanged')
   })
 })
 

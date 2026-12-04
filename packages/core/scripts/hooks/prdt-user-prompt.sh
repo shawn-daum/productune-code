@@ -877,10 +877,13 @@ def form_outline_bound():
 # on a draft, often a partial one, and the final reply was never checked (C-016, QA
 # d-v118-t1726-qa2: 「main에 합치」 shipped). Here the same engine runs on the reply itself;
 # hits → sent back once, same channel and `stop_hook_active` cap as the lang check.
-# The reason = this line + the command's own hit lines (`<stdin>:L:C: word → replacement`).
+# The reason = this line + the command's own hit lines (`<stdin>:L:C: word (label) → a · b`).
+# Wording: T-1743 inject-edit. %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
+# the same output (its "Send it again now in that language" would contradict "rest unchanged").
 WORDLIST_STOP_NOTICE = (
-    "[prdt wordlist] reply above has the hits below. Send it again now with each replacement; rest unchanged."
+    "[prdt wordlist] reply above: hits below. Send it again now, each hit \u2192 one replacement after its \u2192%s."
 )
+WORDLIST_STOP_KEEP = "; rest unchanged"
 WORDLIST_STOP_TIMEOUT_S = 5
 
 
@@ -934,7 +937,7 @@ def stop_main():
             pass
         hits = final_reply_wordlist_hits(reply, lang)  # T-1743
         if hits:
-            notices.append("\n".join([WORDLIST_STOP_NOTICE] + hits))
+            notices.append("\n".join([WORDLIST_STOP_NOTICE % ("" if notices else WORDLIST_STOP_KEEP)] + hits))
         if notices:
             sys.stdout.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "Stop", "additionalContext": "\n\n".join(notices)}}))
