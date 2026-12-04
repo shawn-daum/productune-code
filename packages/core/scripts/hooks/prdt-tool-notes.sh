@@ -56,6 +56,17 @@ if [ "$ev" = pre ]; then
   else
     c="$(printf '%s' "$c" | LC_ALL=C sed -e 's/\\n/;/g' -e 's/\\t/ /g' 2>/dev/null)" || exit 0
   fi
+  # cj: c with every backslash-newline (now `\\;`) taken out, as bash joins the two lines (`c\<NL>p` is
+  # `cp`). The kill and copy words are matched on c and cj both: a `\;` taken out too only adds matches.
+  cj="$c"
+  case "$c" in
+    *'\\;'*)
+      if [ "${#c}" -le 1024 ]; then
+        cj="${c//\\\\;/}"
+      else
+        cj="$(printf '%s' "$c" | LC_ALL=C sed -e 's/\\\\;//g' 2>/dev/null)" || exit 0
+      fi ;;
+  esac
   sh_name="${CLAUDE_CODE_SHELL:-$SHELL}"; sh_name="${sh_name##*/}"
   # Regexes run on JSON-escaped text: `\\` is one backslash, `\"` one quote.
   re_sed_i='(^|[^[:alnum:]_.-])sed[[:space:]]([^&]*[[:space:]])?(-[A-Za-z]*i([[:space:]]|$)|--in-place)'
@@ -80,13 +91,15 @@ if [ "$ev" = pre ]; then
     case "$payload" in
       *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*)
         # kill-scope · bg-pid: a kill word, or a `&` not next to `&` · `>` · `|` (T-1460)
-        if [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] || [[ $c =~ (^|[^\&>|])\&([^\&>]|$) ]]; then
+        if [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] || [[ $c =~ (^|[^\&>|])\&([^\&>]|$) ]] \
+          || [[ $cj =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]]; then
           hit=1
         fi ;;
     esac
   fi
   # copy-credential (T-1461): any caller's command holding a `cp` · `rsync` word.
-  if [ -z "$hit" ] && [[ $c =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]]; then
+  if [ -z "$hit" ] && { [[ $c =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]] \
+      || [[ $cj =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]]; }; then
     hit=1
   fi
   [ -n "$hit" ] || exit 0
@@ -116,17 +129,29 @@ def main():
     event = ev.get("hook_event_name", "")
     if event == "PreToolUse":
         cmd = (ev.get("tool_input") or {}).get("command") or ""
-        denies, notes = judge_pre(cmd)
-        if kill_scope(cmd, ev):
-            denies.append("kill-scope")
-        if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
-            notes.append("bg-pid")
+        # The copy check runs first, in its own try, and every other check in its own: no check's error, for any
+        # caller, skips it (QA qa3: a RecursionError in kill-scope ended main() before it).
         copy_rules = {"copy-credential", "copy-unchecked"} & set(texts)
         try:
             files, unchecked = copy_credential(cmd, ev) if copy_rules else ([], [])
         except Exception:
             # A judging error never allows a copy silently: a command naming cp or rsync is denied unchecked.
-            files, unchecked = [], ([("cp / rsync source", "error")] if COPY_CMD_WORD.search(cmd) else [])
+            named = COPY_CMD_WORD.search(cmd) or COPY_CMD_WORD.search(cmd.replace("\\\n", ""))
+            files, unchecked = [], ([("cp / rsync source", "error")] if named else [])
+        try:
+            denies, notes = judge_pre(cmd)
+        except Exception:
+            denies, notes = [], []
+        try:
+            if kill_scope(cmd, ev):
+                denies.append("kill-scope")
+        except Exception:
+            pass
+        try:
+            if ev.get("agent_type") in KILL_WORKERS and bg_start(cmd):
+                notes.append("bg-pid")
+        except Exception:
+            pass
         if files:
             denies.append("copy-credential")
         if unchecked:
@@ -766,6 +791,113 @@ def _close_brace(s, i):
     return n
 
 
+def join_lines(s):
+    """s with every backslash-newline bash removes taken out: everywhere but inside '…', $'…', a `#` comment and
+    a quoted-delimiter heredoc body (an unquoted one is joined first, so `\\<NL>EOF` ends nothing) (QA qa3).
+    Iterative, one frame per open "…" · `…` · $(…): no nesting depth reaches the recursion limit."""
+    if "\\\n" not in s:
+        return s
+    out, i, n = [], 0, len(s)
+    frames = [["sh", 0, False]]  # [kind sh|dq|bq, open ( count, a $(…) frame]
+    pending = []
+    while i < n:
+        kind, ch = frames[-1][0], s[i]
+        if ch == "\\":
+            if s.startswith("\n", i + 1):
+                i += 2
+            else:
+                out.append(s[i:i + 2])
+                i += 2
+            continue
+        if kind == "dq":
+            if ch == '"':
+                frames.pop()
+            elif s.startswith("$(", i):
+                frames.append(["sh", 0, True])
+                out.append("$(")
+                i += 2
+                continue
+            elif ch == "\x60":
+                frames.append(["bq", 0, False])
+            out.append(ch)
+            i += 1
+            continue
+        # sh · bq
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            for dash, tag, quoted in pending:
+                while i < n:
+                    e = s.find("\n", i)
+                    e = n if e < 0 else e
+                    line = s[i:e]
+                    i = e + 1
+                    if not quoted:
+                        while i <= n and (len(line) - len(line.rstrip("\\"))) % 2 == 1:
+                            e = s.find("\n", i)
+                            e = n if e < 0 else e
+                            line = line[:-1] + s[i:e]
+                            i = e + 1
+                    out.append(line + ("\n" if i <= n else ""))
+                    if (line.lstrip("\t") if dash else line) == tag:
+                        break
+            pending = []
+            continue
+        if ch == "#" and (not out or out[-1][-1:] in " \t\n;&|()<>"):
+            e = s.find("\n", i)
+            e = n if e < 0 else e
+            out.append(s[i:e])
+            i = e
+            continue
+        if ch == "'":
+            e = s.find("'", i + 1)
+            e = n if e < 0 else e + 1
+            out.append(s[i:e])
+            i = e
+            continue
+        if s.startswith("$'", i):
+            j = i + 2
+            while j < n and s[j] != "'":
+                j += 2 if s[j] == "\\" else 1
+            out.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if s.startswith("<<", i) and not s.startswith("<<<", i):
+            m = HEREDOC_OP.match(s, i)
+            if m:
+                pending.append((m.group(1), m.group(3), bool(m.group(2))))
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == '"':
+            frames.append(["dq", 0, False])
+        elif ch == "\x60" and kind == "bq":
+            frames.pop()
+        elif ch == "\x60":
+            frames.append(["bq", 0, False])
+        elif s.startswith("$(", i):
+            frames.append(["sh", 0, True])
+            out.append("$(")
+            i += 2
+            continue
+        elif ch == "(":
+            frames[-1][1] += 1
+        elif ch == ")":
+            if frames[-1][1]:
+                frames[-1][1] -= 1
+            elif frames[-1][2]:
+                frames.pop()
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def shell_body(cmd):
+    """The command as its shell reads its words: continued lines joined, comments blanked, heredoc bodies
+    dropped. One reading for kill-scope, bg-pid and copy-credential."""
+    return strip_heredocs(blank_comments(join_lines(cmd)))
+
+
 def blank_comments(s):
     """s, same length, with every bash `#` comment blanked, its newline kept (a command separator). A `#` opens
     one only at a word's start (line start, or after unquoted whitespace or one of ; & | ( ) < >), outside '…',
@@ -910,7 +1042,7 @@ def kill_scope(cmd, ev):
     # python `os.kill`, `timeout … pkill`, a direct `prdt_cli.py resource kill` naming another dispatch.
     if ev.get("agent_type") not in KILL_WORKERS:
         return False
-    body = strip_heredocs(blank_comments(cmd))
+    body = shell_body(cmd)
     toks = tokens(body, comments=False)
     for i in command_words(toks):
         name, a = os.path.basename(toks[i]), args_of(toks, i)
@@ -1336,7 +1468,7 @@ def copy_credential(cmd, ev):
     comments blanked, heredoc bodies dropped, quoted text one word (T-1460 scanner)."""
     import time
     deadline = time.time() + float(os.environ.get("PRDT_COPY_BUDGET") or COPY_BUDGET)
-    body = strip_heredocs(blank_comments(cmd))
+    body = shell_body(cmd)
     toks = tokens(body, comments=False)
     cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd") else os.getcwd()
     base, cache, srcs, unchecked = cwd, {}, [], []
@@ -1427,7 +1559,7 @@ def blank_arith(s):
 def bg_start(cmd):
     """bg-pid (T-1460): a lone `&` token ends a command (never `&&` · `|&` · `>&` · `&>`, quotes or a heredoc
     body) and the command holds no `$!`."""
-    body = strip_heredocs(blank_comments(cmd))
+    body = shell_body(cmd)
     if "$!" in body:
         return False
     body = blank_arith(body)

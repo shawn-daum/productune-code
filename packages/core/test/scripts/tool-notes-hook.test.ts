@@ -530,6 +530,23 @@ describe('kill-scope (T-1460)', () => {
     ['ls # pkill -f vitest; killall node'],
   ])('allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
+  // QA qa3: a backslash-newline is removed before the words are read, as bash does.
+  test.each([
+    ['pkill \\\n  -f vitest'],
+    ['kill \\\n  -9 1'],
+    ['ki\\\nll 1'],
+    ['killall \\\n  node'],
+    ['lsof -ti :3000 \\\n  | xargs kill'],
+  ])('continued line: deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['kill \\\n  4242'],
+    ["echo 'kill \\\n 1'"],
+    ['ls # kill \\\nls'],
+  ])('continued line: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
   test('designer · PO · main session: not judged', () => {
     expect(worker('pkill -f "http.server 8765"', 'prdt-designer').raw).toBe('')
     expect(worker('pkill -f "http.server 8765"', 'prdt-po').raw).toBe('')
@@ -686,6 +703,7 @@ describe('copy-credential (T-1461)', () => {
     for (const [f, text] of KINDS) w(`other/kinds/${f}`, text)
     for (const [f, text] of CLEAN) w(`other/clean/${f}`, text)
     for (const [f, text] of MISS) w(`other/miss/${f}`, text)
+    w('other/v/dot-pw.txt', `DB_PASSWORD=${dice}\n`)
     // Long runs that made a scheme- or key-prefix regex quadratic, each beside a clean value the refine step reads.
     w('other/long/url-run.txt', 'a+.-'.repeat(50000) + ' postgres://postgres:postgres@localhost/app\n')
     w('other/long/key-run.ts', 'token'.repeat(40000) + '\nconst tokenFile = "./dist/a/index.js"\n')
@@ -829,6 +847,54 @@ describe('copy-credential (T-1461)', () => {
     expect(copy('cp ../other/src/util.ts src/').raw).toBe('')
     expect(Date.now() - t0).toBeLessThan(1500)
   })
+
+  // QA qa3 (1): a cp · rsync continued over lines is read as its one-line form.
+  test.each([
+    ['cp \\\n  ../other/v/dot-pw.txt \\\n  src/'],
+    ['rsync -a \\\n ../other/v/ \\\n src/v/'],
+    ['cp ../other/v/dot-pw.txt \\\n src/'],
+    ['c\\\np ../other/v/dot-pw.txt src/'],
+    ['cp "../other/v/dot-pw.txt" \\\n  src/ && ls'],
+    ['ls # a comment ends at its newline \\\ncp ../other/v/dot-pw.txt src/'],
+  ])('continued line: deny: %s', (cmd) =>
+    expect(reason(cmd)).toContain(`- ${path.join(root, 'other/v/dot-pw.txt')}: dotenv-secret`))
+  test.each([
+    ["echo 'cp \\\n ../other/v/dot-pw.txt src/'"],
+    ["cat > f <<'EOF'\ncp \\\nEOF\nEOF"],
+  ])('continued line: allow: %s', (cmd) => expect(copy(cmd).raw).toBe(''))
+  test('join_lines: bash\'s own rules (single quotes, $\'…\', comments, quoted heredoc keep it)', () => {
+    const src = fs.readFileSync(HOOK, 'utf8')
+    const py = src.slice(src.indexOf("<<'PYEOF'\n") + 10, src.indexOf('\ntry:\n    main()'))
+    const rows: [string, string][] = [
+      ['a\\\nb', 'ab'],
+      ["echo 'a\\\nb'", "echo 'a\\\nb'"],
+      ["echo $'a\\\nb'", "echo $'a\\\nb'"],
+      ['ls # x \\\ncp a b', 'ls # x \\\ncp a b'],
+      ['echo "a\\\nb" `c\\\nd` $(e\\\nf)', 'echo "ab" `cd` $(ef)'],
+      ["cat <<'EOF'\na \\\nEOF\nc\\\np", "cat <<'EOF'\na \\\nEOF\ncp"],
+      ['cat <<EOF\na \\\nEOF\nEOF\nc\\\np', 'cat <<EOF\na EOF\nEOF\ncp'],
+      ['echo \\\\\ncp', 'echo \\\\\ncp'],
+    ]
+    const probe = `${py}\nimport json, sys\nrows = json.loads(sys.stdin.read())\nprint(json.dumps([join_lines(a) for a, _ in rows]))\n` +
+      `deep = 'x="' + '$("' * 5000 + ')"' * 5000 + '"\\\\\\ncp'\nprint(join_lines(deep).endswith('"cp'))\n`
+    const res = spawnSync('python3', ['-c', probe], { input: JSON.stringify(rows), encoding: 'utf8', timeout: subprocessTimeout('hook') })
+    const [got, deep] = res.stdout.trim().split('\n')
+    expect(JSON.parse(got)).toEqual(rows.map(([, b]) => b))
+    expect(deep).toBe('True')
+  })
+
+  // QA qa3 (2): an error in any other check never turns the copy check off, for any caller. The fault: QA's
+  // 2000-level nested `"$(` (RecursionError in the comment scanner every check shares).
+  const nested = 'x=' + '"$('.repeat(2000) + ')"'.repeat(2000) + '; cp ../other/src/missing.ts src/'
+  test.each([[undefined], ['prdt-designer'], ['prdt-qa'], ['prdt-developer']])(
+    'a check that throws: the copy is still denied unchecked: %s', (agent) => {
+      const { status, out } = copy(nested, undefined, agent)
+      expect(status).toBe(0)
+      expect(out?.hookSpecificOutput?.permissionDecision).toBe('deny')
+      const why: string = out.hookSpecificOutput.permissionDecisionReason
+      expect(why).toContain(noteText('copy-unchecked'))
+      expect(why).toContain('- cp / rsync source: not checked (error)')
+    })
 
   test('a clean file in the same call is not listed', () =>
     expect(reason('cp ../other/src/util.ts ../other/src/client.ts src/')).not.toContain('util.ts'))
