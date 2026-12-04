@@ -15,6 +15,7 @@ Three checks, in order. Report what you ran, not what you assume.
 
 ## 2. Smoke the critical path
 - Run `surfaces[X].smoke`. Driver map: web → playwright · electron → playwright-electron (scripted launch, not a browser MCP) · ios/android → maestro.
+- Electron: booting a packaged GUI for verification sets BOTH process env `HOME`=sandbox and `--user-data-dir`=sandbox on the boot; a `homeDir` parameter alone does not reach a misfired GUI.
 - Mobile smoke needs BOTH the config command AND an in-repo `.maestro/*.yaml` flow; either missing = effectively `smoke: null`.
 - iOS acceptance on a real iPhone → you drive it with `iph` when `prdt doctor`'s iPhone line reads qualifying; it names a missing condition → that condition verbatim in `summary`, iph unused. iph acts on the phone, never host focus/IME: the isolated-environment line below does not route it. Under iph:
   - Non-production build + test account only; never a production account.
