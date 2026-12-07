@@ -113,7 +113,7 @@ notes="${PRDT_HOME:-$HOME/.prdt}/discipline/tool-notes/bash.md"
 # held in $(…) and ends it early on this python text.
 IFS= read -r -d '' PY <<'PYEOF'
 # prdt-tool-notes judge
-import json, os, re, shlex, subprocess, sys, platform
+import json, os, re, shlex, shutil, signal, subprocess, sys, platform
 
 def main():
     ev = json.loads(sys.stdin.read())
@@ -1004,9 +1004,74 @@ def ppid_ok(w, loop_vars):
     return bool(v) and v.group(1) in loop_vars
 
 
+# pkill's option reading (T-1739): getopt-style, so a -P glued into a cluster (`-fP 1`, `-fP1`) is a -P. Valued
+# letters: BSD pkill's getopt string `DF:G:ILP:U:ac:d:fg:ilnoqt:u:vx` (macOS /usr/bin/pkill) plus procps `-s`.
+PKILL_VALUED = set("FGPUcdgtus")
+PKILL_LONG_VALUED = {"--parent", "--pidfile", "--signal", "--group", "--pgroup", "--session", "--terminal", "--euid",
+                     "--uid", "--ns", "--nslist", "--delimiter", "--env", "--cgroup"}
+SIG_NAMES = {s.name[3:].upper() for s in signal.Signals if s.name.startswith("SIG") and not s.name.startswith("SIG_")}
+
+
+def _signal_of(v):
+    """The signal number a pkill signal word names, or None: digits, or a name with or without SIG (any case)."""
+    if v.isdigit():
+        return int(v)
+    u = v.upper()
+    u = u[3:] if u.startswith("SIG") else u
+    return getattr(signal, "SIG" + u).value if u in SIG_NAMES else None
+
+
+def pkill_parents(a, bsd):
+    """(skip, values) for one pkill call's argv `a` (quotes removed): skip = signal 0; values = every -P · --parent
+    value. Only argv[1] can be the signal (pkill's own read). BSD getopt stops at the first operand; GNU permutes."""
+    i, vals = 0, []
+    if a and a[0].startswith("-") and len(a[0]) > 1 and _signal_of(a[0][1:]) is not None:
+        if _signal_of(a[0][1:]) == 0:
+            return True, []
+        i = 1
+    while i < len(a):
+        t = a[i]
+        if t == "--":
+            break
+        if t.startswith("--"):
+            name, eq, v = t.partition("=")
+            if name in PKILL_LONG_VALUED:
+                if not eq:
+                    v = a[i + 1] if i + 1 < len(a) else ""
+                    i += 1
+                if name == "--parent":
+                    vals.append(v)
+                elif name == "--signal" and _signal_of(v) == 0:
+                    return True, []
+            i += 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for k in range(1, len(t)):
+                if t[k] in PKILL_VALUED:
+                    if k + 1 < len(t):
+                        v = t[k + 1:]
+                    else:
+                        v = a[i + 1] if i + 1 < len(a) else ""
+                        i += 1
+                    if t[k] == "P":
+                        vals.append(v)
+                    break
+            i += 1
+            continue
+        if bsd:
+            break
+        i += 1
+    return False, vals
+
+
+def pkill_bsd():
+    return platform.system() == "Darwin"
+
+
 def pkill_scoped(body):
-    """Every pkill call in `body` (outside quotes, not `-0`) has `-P` and EVERY `-P` · `--parent` value passes
-    ppid_ok: BSD pkill joins repeated -P (QA qa2). Read on the raw text: shlex splits `$(`."""
+    """Fallback reader (zsh missing or failing): every pkill call in `body` (outside quotes, not signal 0) has `-P`
+    and EVERY `-P` · `--parent` value passes ppid_ok: BSD pkill joins repeated -P (QA qa2). Read on the raw text:
+    shlex splits `$(`."""
     flat = body.replace("\n", ";")
     shown = blank_quotes(flat)
     loop_vars = {m.group(1) for m in re.finditer(
@@ -1022,17 +1087,124 @@ def pkill_scoped(body):
         if "-0" in a:
             continue
         seen = True
-        vals = []
-        for j, t in enumerate(a):
-            if t in ("-P", "--parent"):
-                vals.append(a[j + 1] if j + 1 < len(a) else "")
-            elif t.startswith("--parent="):
-                vals.append(t[9:])
-            elif t.startswith("-P") and len(t) > 2:
-                vals.append(t[2:])
+        skip, vals = pkill_parents([w.replace('"', "").replace("'", "") for w in a], pkill_bsd())
+        if skip:
+            continue
         if not vals or not all(ppid_ok(v, loop_vars) for v in vals):
             return False
     return seen
+
+
+# ---- the shell's own words (T-1739): zsh's lexer, `${(Z+C+)…}` (comments dropped, a newline kept as `;`) and
+# `(Q)` (quotes removed). Nothing runs: (z) only splits. A missing, failing or slow zsh → None → the fallback reader.
+ZSH_LEX = r"""emulate -R zsh
+setopt interactive_comments
+for c in "$@"; do
+  for w in "${(Z+C+)c}"; do [[ -n $w ]] && print -rn -- "$w"$'\0'"${(Q)w}"$'\0'; done
+  print -rn -- $'\1\0\1\0'
+done"""
+ZSH_TIMEOUT = 3.0
+ZSH_ARG_MAX = 200000
+ZSH_DEPTH = 8
+KILL_WORD = re.compile(r"(?<![\w.-])(?:kill|pkill|killall)(?=\s|$)")
+REDIR = re.compile(r"(?:\{[A-Za-z_]\w*\}|\d*)(?:<<<|<<-|<<|<>|<&|<|>>\||>>!|>>|>\||>!|>&|>|&>>|&>\||&>!|&>)")
+
+
+def zsh_lex(strs):
+    """One token list [(raw, unquoted)] per string in `strs`, or None."""
+    zsh = shutil.which("zsh")
+    if not zsh or sum(len(x) for x in strs) > ZSH_ARG_MAX:
+        return None
+    try:
+        r = subprocess.run([zsh, "-f", "-c", ZSH_LEX, "zsh"] + list(strs), capture_output=True, timeout=ZSH_TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
+    out, cur = [], []
+    for k in range(0, len(parts) - 1, 2):
+        if parts[k] == "\1" and parts[k + 1] == "\1":
+            out.append(cur)
+            cur = []
+        else:
+            cur.append((parts[k], parts[k + 1]))
+    return out if len(out) == len(strs) else None
+
+
+def subst_bodies(w):
+    """The bodies of every `$(…)` · backtick · `<(…)` · `>(…)` in one raw word, outside '…' and $'…'."""
+    out, i, n, dq = [], 0, len(w), False
+    while i < n:
+        ch = w[i]
+        if ch == "\\":
+            i += 2
+        elif not dq and w.startswith("$'", i):
+            i += 2
+            while i < n and w[i] != "'":
+                i += 2 if w[i] == "\\" else 1
+            i += 1
+        elif ch == "'" and not dq:
+            e = w.find("'", i + 1)
+            i = n if e < 0 else e + 1
+        elif ch == '"':
+            dq = not dq
+            i += 1
+        elif w.startswith("$(", i) or (not dq and w[i:i + 2] in ("<(", ">(")):
+            e = _close_paren(w, i + 2)
+            out.append(w[i + 2:e - 1])
+            i = e
+        elif ch == "\x60":
+            j = i + 1
+            while j < n and w[j] != "\x60":
+                j += 2 if w[j] == "\\" else 1
+            out.append(w[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def shell_token_lists(cmd):
+    """Every command list the shell reads in `cmd` — the top level, then each substitution body — as zsh token
+    lists, or None. Heredoc bodies are data: dropped (blank_comments · strip_heredocs) only when zsh saw a `<<`."""
+    lists = zsh_lex([cmd])
+    if lists is None:
+        return None
+    if any(raw in ("<<", "<<-") for raw, _ in lists[0]):
+        lists = zsh_lex([strip_heredocs(blank_comments(cmd))])
+        if lists is None:
+            return None
+    found, queue = list(lists), lists
+    for _ in range(ZSH_DEPTH):
+        subs = [b for toks in queue for raw, _ in toks for b in subst_bodies(raw) if b.strip()]
+        if not subs:
+            break
+        queue = zsh_lex(subs)
+        if queue is None:
+            return None
+        found += queue
+    return found
+
+
+def call_args(toks, i):
+    """Indexes of command toks[i]'s arguments: up to the next operator, redirections and their targets skipped."""
+    out, j = [], i + 1
+    while j < len(toks) and not is_op(toks[j][0]):
+        if REDIR.fullmatch(toks[j][0]):
+            j += 2
+            continue
+        out.append(j)
+        j += 1
+    return out
+
+
+def pids_cat_word(w):
+    """w (quotes removed) is `$(cat …/pids)` or its backtick form."""
+    if w.startswith("$(") and not w.startswith("$((") and w.endswith(")"):
+        return bool(re.fullmatch(PIDS_CAT, w[2:-1]))
+    return len(w) > 1 and w[0] == w[-1] == "\x60" and bool(re.fullmatch(PIDS_CAT, w[1:-1]))
 
 
 def kill_scope(cmd, ev):
@@ -1042,49 +1214,26 @@ def kill_scope(cmd, ev):
     # python `os.kill`, `timeout … pkill`, a direct `prdt_cli.py resource kill` naming another dispatch.
     if ev.get("agent_type") not in KILL_WORKERS:
         return False
+    if not (KILL_WORD.search(cmd) or KILL_WORD.search(cmd.replace("\\\n", ""))):
+        return False
     body = shell_body(cmd)
-    toks = tokens(body, comments=False)
-    for i in command_words(toks):
-        name, a = os.path.basename(toks[i]), args_of(toks, i)
-        if name == "killall":
+    lists = shell_token_lists(cmd)
+    if lists is None:
+        if kill_words_fallback(body, ev):
             return True
-        if name == "pkill":
-            if "-0" not in a and not pkill_scoped(body):
-                return True
-            continue
-        if name == "kill":
-            j = 0
-            if a and a[0] in ("-s", "-n"):
-                if len(a) > 1 and a[1] == "0":
-                    continue
-                j = 2
-            elif a and a[0] == "-0":
-                continue
-            elif a and a[0].startswith("-") and a[0] not in ("--",):
-                j = 1
-            if any(t in ("0", "1", "-1") for t in a[j:] if t != "--"):
-                return True
-        if name == "prdt" and a[:2] == ["resource", "kill"]:
-            live = live_dispatch(ev)
-            disp, target, rest = None, None, a[2:]
-            k = 0
-            while k < len(rest):
-                t = rest[k]
-                if t == "--dispatch" and k + 1 < len(rest):
-                    disp, k = rest[k + 1], k + 2
-                    continue
-                if t.startswith("--dispatch="):
-                    disp = t.split("=", 1)[1]
-                elif not t.startswith("-") and target is None:
-                    target = t
-                k += 1
-            if not live or disp is None or target is None:
-                return True
-            d, t_ = resolve_word(disp, body), resolve_word(target, body)
-            if d != live or t_ is None or not t_.startswith("/"):
-                return True
-            if (os.path.normpath(t_).rstrip("/") + "/").find(f"/{live}/") <= 0:
-                return True
+    else:
+        loop_vars = set()
+        for toks in lists:
+            for i in range(len(toks) - 4):
+                if toks[i][0] == "for" and toks[i + 2][0] == "in" and pids_cat_word(toks[i + 3][1]) \
+                        and (is_op(toks[i + 4][0]) or toks[i + 4][0] == "do"):
+                    loop_vars.add(toks[i + 1][1])
+        for toks in lists:
+            raw = [t[0] for t in toks]
+            for i in command_words(raw):
+                a = [toks[j][1] for j in call_args(toks, i)]
+                if kill_call(os.path.basename(toks[i][1]), a, body, ev, loop_vars):
+                    return True
     # a PID list made by pattern · port: substitution into kill, pipe into xargs kill, a for loop over it
     flat = blank_quotes(body.replace("\n", ";"))
     if re.search(r"(?<![\w.-])kill\s+(?!-0\b)(?!-s\s+0\b)[^;&|]*(?:\$\(|`)\s*" + PID_SOURCES, flat):
@@ -1093,6 +1242,62 @@ def kill_scope(cmd, ev):
         return True
     for m in re.finditer(r"\bfor\s+(\w+)\s+in\s+(?:\$\(|`)\s*" + PID_SOURCES, flat):
         if re.search(r"(?<![\w.-])kill\s+(?!-0\b)[^;&|]*\$\{?" + m.group(1) + r"\b", flat[m.end():]):
+            return True
+    return False
+
+
+def kill_words_fallback(body, ev):
+    """The pre-T-1739 reader (shlex words, pkill read on the raw text): used when zsh is missing or fails."""
+    toks = tokens(body, comments=False)
+    for i in command_words(toks):
+        name, a = os.path.basename(toks[i]), args_of(toks, i)
+        if name == "pkill":
+            if "-0" not in a and not pkill_scoped(body):
+                return True
+            continue
+        if kill_call(name, a, body, ev, None):
+            return True
+    return False
+
+
+def kill_call(name, a, body, ev, loop_vars):
+    """One call at command position, its argv `a` (quotes removed): True = deny. loop_vars None: pkill not read here."""
+    if name == "killall":
+        return True
+    if name == "pkill" and loop_vars is not None:
+        skip, vals = pkill_parents(a, pkill_bsd())
+        return not skip and not (vals and all(ppid_ok(v, loop_vars) for v in vals))
+    if name == "kill":
+        j = 0
+        if a and a[0] in ("-s", "-n"):
+            if len(a) > 1 and a[1] == "0":
+                return False
+            j = 2
+        elif a and a[0] == "-0":
+            return False
+        elif a and a[0].startswith("-") and a[0] not in ("--",):
+            j = 1
+        return any(t in ("0", "1", "-1") for t in a[j:] if t != "--")
+    if name == "prdt" and a[:2] == ["resource", "kill"]:
+        live = live_dispatch(ev)
+        disp, target, rest = None, None, a[2:]
+        k = 0
+        while k < len(rest):
+            t = rest[k]
+            if t == "--dispatch" and k + 1 < len(rest):
+                disp, k = rest[k + 1], k + 2
+                continue
+            if t.startswith("--dispatch="):
+                disp = t.split("=", 1)[1]
+            elif not t.startswith("-") and target is None:
+                target = t
+            k += 1
+        if not live or disp is None or target is None:
+            return True
+        d, t_ = resolve_word(disp, body), resolve_word(target, body)
+        if d != live or t_ is None or not t_.startswith("/"):
+            return True
+        if (os.path.normpath(t_).rstrip("/") + "/").find(f"/{live}/") <= 0:
             return True
     return False
 

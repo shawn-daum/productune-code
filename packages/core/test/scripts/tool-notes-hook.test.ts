@@ -547,6 +547,86 @@ describe('kill-scope (T-1460)', () => {
     ['ls # kill \\\nls'],
   ])('continued line: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
+  // T-1739: the words come from zsh's own lexer (`${(Z+C+)…}` + `(Q)`), pkill's options are read getopt-style
+  // (BSD pkill `DF:G:ILP:U:ac:d:fg:ilnoqt:u:vx`): a -P glued into a cluster after a valid -P is still a -P.
+  test.each([
+    ['pkill -P $$ -fP 1'],
+    ['pkill -P $$ -fP1'],
+    ['pkill -P $$ -fP1,0'],
+    ['pkill -P 4242 -fP 0 x'],
+    ['pkill -9 -P $$ -fP 0 x'],
+    ['pkill -P1,0'],
+    ['pkill -P $(cat $D/pids) -aP 1 -f x'],
+    ['pkill -P $$ -fP\\\n1'],
+    ['pkill -fP $PPID run-tests'],
+    ['pkill -P 4242 --parent=0'],
+  ])('glued option: deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
+  test.each([
+    ['pkill -fP $$ run-tests'],
+    ['pkill -fP4242 run-tests'],
+    ['pkill -fP "$(cat $D/pids)" x'],
+    ['pkill -TERM -fP $$ x'],
+    ['pkill -P $$ -fn x'],
+  ])('glued option: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+  // BSD getopt stops at the first operand: on macOS `-P` after the pattern is one more pattern, no parent
+  test.skipIf(!darwin)('BSD pkill: a -P after the pattern scopes nothing (deny)', () =>
+    expect(denied('pkill -f x -P $$')).toBe(true))
+  test.skipIf(darwin)('GNU pkill: a -P after the pattern still scopes (allow)', () =>
+    expect(worker('pkill -f x -P $$').raw).toBe(''))
+
+  // T-1739: quoting · escapes · $(…) · here-strings · line continuations, read as the shell reads them
+  test.each([
+    ["kill $'1'"],
+    ['kill \\1'],
+    ['kill "1\\\n"'],
+    ['x="$(pkill -f vitest)"'],
+    ['echo "$(echo "$(killall node)")"'],
+    ['diff <(pkill -f x) a'],
+    ['kill ${x:-$(killall node)}'],
+    ['cat <<< "$(pkill -f x)"'],
+    ['kill 4242 <<< x; kill 1'],
+    ['k\\\nill $\'0\''],
+    ['cat <<EOF\nkill 4242\nEOF\nkill 1'],
+    ["cat <<'EOF'\nit's\nEOF\nkill 1"],
+  ])('bash construct: deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
+  test.each([
+    ['kill 4242 <<< 1'],
+    ['kill 4242 2>&1'],
+    ['kill 4242 1>&2'],
+    ['kill \\\n4242'],
+    ["kill $'4242'"],
+    ['cat <<EOF\nkill 1\nEOF\nkill 4242'],
+    ["cat <<'EOF'\npkill -f x\nEOF"],
+    ['x="$(kill 4242)"'],
+  ])('bash construct: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
+  test('zsh failing or missing: the current reader judges, never an allow', () => {
+    const bin = fs.realpathSync(tmpDir('tool-notes-nozsh-'))
+    fs.writeFileSync(path.join(bin, 'zsh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    const viaStub = (command: string) => run(JSON.stringify({
+      session_id: 'sess', transcript_path: tp, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+      agent_id: 'a1', agent_type: 'prdt-developer', tool_input: { command, description: 'x' },
+    }), { pathPrefix: bin })
+    for (const cmd of ['pkill -f x', 'pkill -P $$ -fP 1', 'killall node', 'kill 1']) {
+      expect(viaStub(cmd).out?.hookSpecificOutput?.permissionDecision, cmd).toBe('deny')
+    }
+    expect(viaStub('pkill -P $$ -f x').raw).toBe('')
+  })
+  test('zsh runs only for a command holding a kill word', () => {
+    const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
+    const mark = path.join(bin, 'zsh-ran')
+    fs.writeFileSync(path.join(bin, 'zsh'), `#!/bin/sh\n: > "${mark}"\nexec /bin/zsh "$@"\n`, { mode: 0o755 })
+    const viaSpy = (command: string) => run(JSON.stringify({
+      hook_event_name: 'PreToolUse', tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-developer',
+      tool_input: { command, description: 'x' },
+    }), { pathPrefix: bin })
+    viaSpy('cp a.txt b.txt')
+    viaSpy('timeout 5 make test')
+    expect(fs.existsSync(mark)).toBe(false)
+    viaSpy('kill 4242')
+    expect(fs.existsSync(mark)).toBe(true)
+  })
+
   test('designer · PO · main session: not judged', () => {
     expect(worker('pkill -f "http.server 8765"', 'prdt-designer').raw).toBe('')
     expect(worker('pkill -f "http.server 8765"', 'prdt-po').raw).toBe('')
