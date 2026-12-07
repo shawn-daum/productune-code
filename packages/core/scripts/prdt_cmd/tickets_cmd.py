@@ -9,6 +9,9 @@ def cmd_tickets(args):
         _prior_hook()   # T-1471: the PostToolUse entry; finds its own root from the payload
         return
     if getattr(args, "action", None) == "effect-check":
+        if getattr(args, "override_pre", False) or getattr(args, "override_post", False):
+            cmd_tickets_override_record(post=bool(getattr(args, "override_post", False)))   # T-1527
+            return
         if not getattr(args, "gate", False):
             sys.exit(msg(load_messages(), "tickets.effect_check.usage"))
         cmd_tickets_effect_gate()   # T-1440: root comes in the request

@@ -2907,6 +2907,10 @@ def main():
     p.add_argument("--gate", action="store_true",
                    help="effect-check: judge one close write (stdin JSON {root, path, content, worker}) → JSON "
                         "{deny, notice}; the entry prdt-worktree-guard.sh calls (T-1440)")
+    p.add_argument("--override-pre", action="store_true",
+                   help="effect-check: record a machine override write before it runs (stdin JSON; T-1527 hook entry)")
+    p.add_argument("--override-post", action="store_true",
+                   help="effect-check: confirm a Bash call's machine override change after it ran (T-1527 hook entry)")
     p.add_argument("--version", help="list: filter · new: place the ticket in this version's folder "
                                      "([<product>/]vX.Y, created if absent; T-1084)")
     p.add_argument("--feature", help="list: filter · new: this ticket's `feature`")

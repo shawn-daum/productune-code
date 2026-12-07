@@ -201,6 +201,13 @@
 #   ticket cannot be read: a wrong refusal would block the PO from closing ordinary work. No CLI at all →
 #   silent. T-1634: the gate also refuses a close whose `outcome` is empty (the `fmt --check` rule, judged
 #   by the same CLI call). A Bash write is judged by the CLOSE WATCH below, not here.
+#   T-1527: a machine override (~/.prdt/overrides/**, no git) is in scope through a record instead of a commit:
+#   a main-session Write/Edit/MultiEdit of a file there, or a Bash call whose command names `overrides`, calls
+#   `prdt tickets effect-check --override-pre` (Write/Edit: one row with the bytes before; Bash: a capture under
+#   run/override-watch/), and the close watch calls `--override-post` for that Bash call before judging tickets
+#   (a row per file the call changed). Rows (run/override-changes.json) name the open tickets the current turn
+#   names; the gate reads them as class `machine override`. Accepted gaps: the installer's `_override-defaults`
+#   lines, a Bash write whose command never names `overrides`, a session with no project root.
 #   Helpers sit ABOVE `if tool != "Bash":` — that branch exits before later definitions run.
 #
 # CLOSE WATCH (T-1634): EVERY session, PostToolUse · matcher `Bash` (its own manifest entry). A Bash call can
@@ -262,7 +269,9 @@ case "$EV" in
     done
     [ -n "$cw_root" ] && [ -d "$cw_root/docs" ] || exit 0
     CW_SNAP="${PRDT_HOME:-$HOME/.prdt}/run/close-watch/${cw_root//\//%}.json"
-    if [ -f "$CW_SNAP" ]; then
+    # T-1527: a Bash call naming `overrides` may have changed a machine override → python confirms its capture
+    case "$EV" in *overrides*) cw_hit=1 ;; *) cw_hit="" ;; esac
+    if [ -z "$cw_hit" ] && [ -f "$CW_SNAP" ]; then
       cw_hit=$(find -L "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
       [ -n "$cw_hit" ] || exit 0
     fi
@@ -1636,8 +1645,33 @@ def close_watch():
     sys.exit(0)
 
 
+def override_record(post, file=None):
+    """T-1527: a PO write of $PRDT_HOME/overrides/** leaves a ticket-stamped row the close check reads
+    (`prdt tickets effect-check --override-pre|--override-post`; header: EFFECT CHECK). Main session only
+    (no worker writes there); any failure records nothing."""
+    if not is_main:
+        return
+    cli = prdt_cli_bin()
+    if not cli:
+        return
+    root = os.environ.get("PRDT_CW_ROOT", "") if post else find_root(os.environ.get("CLAUDE_PROJECT_DIR") or cwd or "")
+    if not root:
+        return
+    req = {"root": root, "session": ev.get("session_id"), "call": ev.get("tool_use_id"), "tool": tool, "file": file,
+           "transcript": ev.get("transcript_path"), "current": json.dumps(tin, ensure_ascii=False)}
+    try:
+        env = dict(os.environ)
+        env["PRDT_META_BACKUP"] = "0"
+        subprocess.run([cli, "tickets", "effect-check", "--override-post" if post else "--override-pre"], cwd=root,
+                       capture_output=True, text=True, timeout=15, env=env, input=json.dumps(req))
+    except Exception:
+        pass
+
+
 if CW_SNAP:
     if tool == "Bash":
+        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else ""):
+            override_record(True)   # T-1527: before the close watch, so one call writing both is judged
         close_watch()
     out_open()
 
@@ -1649,6 +1683,10 @@ if tool != "Bash":
     rp = home_target(target, cwd, ENV0)
     if rp:
         deny_home(rp, tool)
+    if tool in ("Write", "Edit", "MultiEdit") and isinstance(target, str) and target:
+        _ot = os.path.realpath(os.path.expanduser(target) if target.startswith(("/", "~")) else os.path.join(cwd or "", target))
+        if under_ci(_ot, os.path.join(prdt_home_abs, "overrides")):
+            override_record(False, _ot)   # T-1527
     rp = wiki_target(target, cwd)
     if rp:
         deny_wiki(rp, tool)
@@ -1666,6 +1704,8 @@ if tool != "Bash":
 cmd = tin.get("command")
 if not isinstance(cmd, str) or not cmd.strip():
     out_open()
+if "overrides" in cmd:
+    override_record(False)   # T-1527: the overrides before this call, compared at its PostToolUse
 _sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
 STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
 
