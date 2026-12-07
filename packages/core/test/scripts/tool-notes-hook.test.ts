@@ -568,6 +568,69 @@ describe('kill-scope (T-1460)', () => {
     ['pkill -TERM -fP $$ x'],
     ['pkill -P $$ -fn x'],
   ])('glued option: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+  // T-1739 QA qa1 F1: -v inverts every criterion (`pgrep -vP $$ x` matched 1102 of 1132 processes): an argv
+  // carrying it, clustered or split, anywhere in the options, or GNU --inverse, scopes nothing.
+  test.each([
+    ['pkill -vP $$ x'],
+    ['pkill -vfP $$ x'],
+    ['pkill -v -P $$ x'],
+    ['pkill -P $$ -v'],
+    ['pkill -P $$ -fv x'],
+    ['pkill -P 4242 --inverse x'],
+    ['pkill -9 -vP $(cat $D/pids)'],
+    ['for p in $(cat $D/pids); do pkill -vP $p; done'],
+    ['kill $(pgrep -vP $$ x)'],
+  ])('inverted match: deny: %s', (cmd) => expect(denied(cmd)).toBe(true))
+  test('inverted match: deny on the fallback reader too (zsh failing)', () => {
+    const bin = fs.realpathSync(tmpDir('tool-notes-nozsh-v-'))
+    fs.writeFileSync(path.join(bin, 'zsh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    for (const cmd of ['pkill -vP $$ x', 'pkill -v -P $$ x', 'pkill -P $$ -v']) {
+      const r = run(JSON.stringify({ session_id: 'sess', transcript_path: tp, hook_event_name: 'PreToolUse',
+        tool_name: 'Bash', agent_id: 'a1', agent_type: 'prdt-developer', tool_input: { command: cmd, description: 'x' } }),
+      { pathPrefix: bin })
+      expect(r.out?.hookSpecificOutput?.permissionDecision, cmd).toBe('deny')
+    }
+  })
+  test.each([
+    ['pkill -P $$ -f vitest'],
+    ['pkill -P 4242 -f x'],
+  ])('inverted match: a scoped call without -v stays allowed: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
+  // T-1739 QA qa1 F2: substitution nesting past ZSH_DEPTH (8) is never allowed on a partial read.
+  const nest = (n: number, inner: string) => 'echo $(echo '.repeat(n - 1) + `$(${inner})` + ')'.repeat(n - 1)
+  test('nesting: depth 8 is read in full (kill 1 denied, kill 4242 allowed)', () => {
+    expect(denied(nest(8, 'kill 1'))).toBe(true)
+    expect(worker(nest(8, 'kill 4242')).raw).toBe('')
+  })
+  test('nesting: depth 9 is past the bound: denied, whatever sits inside', () => {
+    expect(denied(nest(9, 'kill 1'))).toBe(true)
+    expect(denied('echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(kill 1)))))))))')).toBe(true)
+    expect(denied(nest(9, 'kill 4242'))).toBe(true)
+    expect(denied(nest(12, 'pkill -f x'))).toBe(true)
+  })
+  test('nesting: depth 9 with no kill-like text stays silent', () => expect(worker(nest(9, 'ls')).raw).toBe(''))
+
+  // T-1739 QA qa1 F3: a quoted or escaped command word is judged like the bare word.
+  test.each([
+    ["'pkill' -P 1"],
+    ['p"kill" -P 1'],
+    ['\\kill 1'],
+    ["'kill' 1"],
+    ['"killall" node'],
+    ["k'il'l 0"],
+    ["pk''ill -f x"],
+    ["\\pkill -f x"],
+    ["$'pkill' -f x"],
+  ])('quoted command word: deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ["'kill' 4242"],
+    ['p"kill" -P $$ x'],
+    ["echo 'killer app'"],
+  ])('quoted command word: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
   // BSD getopt stops at the first operand: on macOS `-P` after the pattern is one more pattern, no parent
   test.skipIf(!darwin)('BSD pkill: a -P after the pattern scopes nothing (deny)', () =>
     expect(denied('pkill -f x -P $$')).toBe(true))

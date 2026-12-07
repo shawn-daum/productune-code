@@ -90,9 +90,11 @@ if [ "$ev" = pre ]; then
   if [ -z "$hit" ]; then
     case "$payload" in
       *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*)
-        # kill-scope · bg-pid: a kill word, or a `&` not next to `&` · `>` · `|` (T-1460)
-        if [[ $c =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]] || [[ $c =~ (^|[^\&>|])\&([^\&>]|$) ]] \
-          || [[ $cj =~ (^|[^[:alnum:]_.-])(kill|pkill|killall)([[:space:]]|$) ]]; then
+        # kill-scope · bg-pid: a kill word, or a `&` not next to `&` · `>` · `|` (T-1460). The word's letters may
+        # carry quotes and backslashes between them (`'pkill'`, `p"kill"`, `\kill`: the shell's same word, T-1739).
+        q='[\\"'"'"']*'
+        re_kill="(^|[^[:alnum:]_.-])$q(p$q)?k${q}i${q}l${q}l$q(a${q}l${q}l$q)?([[:space:]]|\$)"
+        if [[ $c =~ $re_kill ]] || [[ $c =~ (^|[^\&>|])\&([^\&>]|$) ]] || [[ $cj =~ $re_kill ]]; then
           hit=1
         fi ;;
     esac
@@ -1023,8 +1025,10 @@ def _signal_of(v):
 
 def pkill_parents(a, bsd):
     """(skip, values) for one pkill call's argv `a` (quotes removed): skip = signal 0; values = every -P · --parent
-    value. Only argv[1] can be the signal (pkill's own read). BSD getopt stops at the first operand; GNU permutes."""
-    i, vals = 0, []
+    value. Only argv[1] can be the signal (pkill's own read). BSD getopt stops at the first operand; GNU permutes.
+    An inverting option (`-v` in any cluster, `--inverse`) matches every process -P does not name: values = []
+    (unscoped), QA qa1 F1."""
+    i, vals, inverted = 0, [], False
     if a and a[0].startswith("-") and len(a[0]) > 1 and _signal_of(a[0][1:]) is not None:
         if _signal_of(a[0][1:]) == 0:
             return True, []
@@ -1035,6 +1039,8 @@ def pkill_parents(a, bsd):
             break
         if t.startswith("--"):
             name, eq, v = t.partition("=")
+            if len(name) > 4 and "--inverse".startswith(name):
+                inverted = True
             if name in PKILL_LONG_VALUED:
                 if not eq:
                     v = a[i + 1] if i + 1 < len(a) else ""
@@ -1047,6 +1053,8 @@ def pkill_parents(a, bsd):
             continue
         if t.startswith("-") and len(t) > 1:
             for k in range(1, len(t)):
+                if t[k] == "v":
+                    inverted = True
                 if t[k] in PKILL_VALUED:
                     if k + 1 < len(t):
                         v = t[k + 1:]
@@ -1061,7 +1069,7 @@ def pkill_parents(a, bsd):
         if bsd:
             break
         i += 1
-    return False, vals
+    return False, ([] if inverted else vals)
 
 
 def pkill_bsd():
@@ -1106,14 +1114,17 @@ done"""
 ZSH_TIMEOUT = 3.0
 ZSH_ARG_MAX = 200000
 ZSH_DEPTH = 8
-KILL_WORD = re.compile(r"(?<![\w.-])(?:kill|pkill|killall)(?=\s|$)")
+# A kill word, its letters possibly split by quotes or backslashes (`'pkill'`, `p"kill"`, `\kill`): one shell word.
+_Q = r"[\\\"']*"
+KILL_WORD = re.compile(r"(?<![\w.-])" + _Q + "(?:p" + _Q + ")?" + _Q.join("kill") + _Q + "(?:a" + _Q + "l" + _Q + "l"
+                       + _Q + r")?(?=\s|$)")
 REDIR = re.compile(r"(?:\{[A-Za-z_]\w*\}|\d*)(?:<<<|<<-|<<|<>|<&|<|>>\||>>!|>>|>\||>!|>&|>|&>>|&>\||&>!|&>)")
 
 
 def zsh_lex(strs):
     """One token list [(raw, unquoted)] per string in `strs`, or None."""
     zsh = shutil.which("zsh")
-    if not zsh or sum(len(x) for x in strs) > ZSH_ARG_MAX:
+    if not zsh or ZSH_ARG_MAX < sum(len(x) for x in strs):
         return None
     try:
         r = subprocess.run([zsh, "-f", "-c", ZSH_LEX, "zsh"] + list(strs), capture_output=True, timeout=ZSH_TIMEOUT,
@@ -1166,9 +1177,13 @@ def subst_bodies(w):
     return out
 
 
+TOO_DEEP = "too-deep"
+
+
 def shell_token_lists(cmd):
     """Every command list the shell reads in `cmd` — the top level, then each substitution body — as zsh token
-    lists, or None. Heredoc bodies are data: dropped (blank_comments · strip_heredocs) only when zsh saw a `<<`."""
+    lists, or None. Heredoc bodies are data: dropped (blank_comments · strip_heredocs) only when zsh saw a `<<`.
+    Bodies still unread after ZSH_DEPTH rounds → TOO_DEEP: a partial read never judges (QA qa1 F2)."""
     lists = zsh_lex([cmd])
     if lists is None:
         return None
@@ -1177,10 +1192,12 @@ def shell_token_lists(cmd):
         if lists is None:
             return None
     found, queue = list(lists), lists
-    for _ in range(ZSH_DEPTH):
+    for depth in range(ZSH_DEPTH + 1):
         subs = [b for toks in queue for raw, _ in toks for b in subst_bodies(raw) if b.strip()]
         if not subs:
             break
+        if depth == ZSH_DEPTH:
+            return TOO_DEEP
         queue = zsh_lex(subs)
         if queue is None:
             return None
@@ -1218,6 +1235,8 @@ def kill_scope(cmd, ev):
         return False
     body = shell_body(cmd)
     lists = shell_token_lists(cmd)
+    if lists is TOO_DEEP:
+        return True
     if lists is None:
         if kill_words_fallback(body, ev):
             return True
