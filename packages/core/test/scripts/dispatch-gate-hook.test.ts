@@ -265,7 +265,7 @@ const CLAUSE_LANG =
   '`dispatch-body` · `discipline`; frontmatter keys, enums, code identifiers and paths everywhere) → English.'
 const CLAUSE_DISPATCH_ID =
   '`"dispatch_id"` = the PO\'s minted id, one per dispatch, never per session and never a harness agent id — ' +
-  'it owns that dispatch\'s resource markers; the gate denies its absence on a `prdt-qa` or `prdt-developer` `subagent_type`.'
+  'it owns that dispatch\'s resource markers.'
 
 describe('the quoted clauses are the real ones (drift guard)', () => {
   const contracts = fs.readFileSync(CONTRACTS, 'utf8')

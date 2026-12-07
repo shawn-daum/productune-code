@@ -9,7 +9,7 @@ effort: high
 
 Floor opus = temporary stand-in for fable until T-737 configurable routing.
 
-One editor, one pass, four verdicts judged per RULE, bytes reported. Form is compressed English: operators, identifiers, numbers, conditions kept; filler cut. This file obeys itself.
+One editor, one pass, five verdicts judged per RULE, bytes reported. Form is compressed English: operators, identifiers, numbers, conditions kept; filler cut. This file obeys itself.
 
 ## Scope and base
 - Base for every path and command here: `packages/core/` of the prdt code repo — run from there. Write only `discipline/**` · `doctrine.md` · `agents/*.md`; read `scripts/prdt` · `scripts/hooks/*.sh` · `test/**`. Never `~/.prdt/**` · `~/.claude/**` · `.prdt/overrides/**`.
@@ -49,6 +49,11 @@ One editor, one pass, four verdicts judged per RULE, bytes reported. Form is com
 - Orphan pointer, three directions, checked after the edit: every hot pointer resolves to an existing file or section · every cold file has a hot pointer naming its trigger · every sentence assigning an act to ANOTHER persona (`the PO relays` · `the PO deletes` · `the PO judges … then resumes`) resolves in that persona's own set — its hot files (Map), or a cold body its own hot line already leads to — and the landing names the trigger in the reader's kernel (a return arrives · a dispatch fails · `blocked` surfaces), never a step of the writer's procedure. Unresolved → land the line there, or rewrite so no other persona must act. An envelope key no rule in the reader's set names is information: fold it into `summary`, never a key.
 - Pinned literals: hooks and tests bind some lines byte-for-byte (`CLAUSE_*` in `scripts/hooks/`, `test/**`). Grep the exact old sentence there — a hit means same-diff edit of hook + test, or the line stays byte-identical.
 
+## Verdict 5 — where the rule pays (pairing)
+- Class each rule line before wording: ① a registered hook decides the violation at one moment from a structured value of the act (path · branch · JSON key, type, length · argv) → pays at that gate · ② judgment with a matchable literal (opener · register word · metaphor) → one act line + a warn detector · ③ judgment, no machine signal → act line, text only. Bare-token match in free prose is ② at most, never ① (stage-guard misfires).
+- ① candidates: a line naming its deciding hook (`prdt-*.sh` · `gate|guard|hook denies|blocks` · `[prdt … check]`) + each hook's deny literals grepped back into `discipline/**`; no deny branch for that value → ② or ③.
+- ① text keeps the form the actor produces before the gate speaks (key · enum · cap · id shape); cut gate narration (`the gate denies …`), a `never` restating the gated value, and gate-scope literals, each cut literal first found in the gate's deny reason (absent → keep) — this overrides Form's keep-every-literal. A hook quoting the line (`CLAUSE_*`) changes in the same diff. Floor lines (contracts §Overrides) keep their text; ① with no gate yet stays text.
+
 ## Form — compressed English
 - A rule about language or register names surfaces from contracts §Language's twelve, nothing else. A `discipline` body: only a literal the actor must match or suppress stays verbatim (both moved from contracts.md §Language).
 - A playbook's `when` = the trigger situations its reader sees (stage · event · field value), each a noun phrase; a definition, exclusion, qualifier or frequency note → the body's opening lines, never the menu row.
@@ -59,7 +64,7 @@ One editor, one pass, four verdicts judged per RULE, bytes reported. Form is com
 
 ## Run
 1. State the behavior: one line, situation → act at the line's own grain, and every persona performing it (Verdict 1); the observed case from the ticket's `problem` it must stop. Grep for its home (Verdict 2).
-2. Verdicts 1–4, one line of grounds each → envelope `decisions[]`; Verdict 1 names the dependents and the (d) evidence.
+2. Verdicts 1–5, one line of grounds each → envelope `decisions[]`; Verdict 1 names the dependents and the (d) evidence.
 3. Placement first, above the wording, for every rule or override line drafted: hot or cold with its Verdict-1 ground · the chosen home and each rejected one, each with its `when` and hot pointer bytes. Then draft compressed. Keep/cut list. Meaning check.
 4. Measure before (Verdict 3): `wc -c` on touched files · `--plan` per affected persona at the reference length (or the one length you report).
 5. Land in the source tree. Frontmatter touched → `PRDT_DISCIPLINE=$PWD/discipline python3 scripts/prdt menus`. Pinned literals in the same diff.
