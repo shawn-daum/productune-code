@@ -1318,6 +1318,33 @@ print(json.dumps(m.override_tickets(sys.argv[2], sys.argv[3], sys.argv[4])))
     expect(fs.statSync(snap).mtimeMs).toBe(m0)
   }, T)
 
+  test('perf: an unchanged pending capture (a read that exited non-zero) starts no python on an unrelated Bash call', () => {
+    ticket('T-105', { status: 'open' })
+    expect(post('true')).toBe('')
+    turn('T-105')
+    expect(bashCall(`grep -q nomatch ${ovr()}`, 'c105')).toBe('failed')
+    const snap = path.join(prdtHome, 'run', 'close-watch', `${root.split('/').join('%')}.json`)
+    const m0 = fs.statSync(snap).mtimeMs
+    expect(post('ls')).toBe('')
+    expect(fs.statSync(snap).mtimeMs).toBe(m0)
+    // the capture still charges a change made later in the session's next override call
+    expect(bashThenPost(flip('T-105'))).toBe('')
+  }, T)
+
+  test('perf: a ticket Write/Edit spawns the override consume only when this session holds a pending capture', () => {
+    const log = path.join(sb, 'cli-calls.log')
+    const wrap = path.join(sb, 'prdt-wrap')
+    fs.writeFileSync(wrap, `#!/bin/sh\necho "$*" >> ${log}\nexec python3 ${CLI} "$@"\n`)
+    fs.chmodSync(wrap, 0o755)
+    fs.mkdirSync(path.join(prdtHome, 'run', 'override-watch'), { recursive: true })
+    fs.writeFileSync(path.join(prdtHome, 'run', 'override-watch', 'other-session-x.json'), '{"files":{}}')
+    ticket('T-106', { status: 'open' })
+    fs.rmSync(log, { force: true })
+    guard('Edit', { file_path: tpath('T-106'), old_string: '- x', new_string: '- y' }, 'main', { PRDT_BIN: wrap })
+    expect(fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '').not.toContain('--override-post')
+    fs.rmSync(path.join(prdtHome, 'run', 'override-watch', 'other-session-x.json'))
+  }, T)
+
   test('run/ a link → the record is not written and the close says not checked', () => {
     const run = path.join(prdtHome, 'run'), moved = path.join(sb, 'run-real')
     fs.renameSync(run, moved); fs.symlinkSync(moved, run)

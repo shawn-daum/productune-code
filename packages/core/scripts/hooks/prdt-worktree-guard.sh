@@ -208,6 +208,12 @@
 #   (a row per file the call changed). Rows (run/override-changes.json) name the open tickets the current turn
 #   names; the gate reads them as class `machine override`. Accepted gaps: the installer's `_override-defaults`
 #   lines, a Bash write whose command never names `overrides`, a session with no project root.
+#   Cost: a pending capture costs a bash glob + `-nt` tests per Bash call; python runs only when an override file is
+#   newer than the capture (captures are not deleted by the prefilter, so a parallel call still running is not cut
+#   short). Accepted fail-open / race gaps: a landed Edit whose file another writer changes before any later record
+#   write or gate sees it is never confirmed (missed refusal); a read-only Bash call is charged when another writer
+#   changes the very file it names during the call; a parallel call's PostToolUse may consume a capture of a call
+#   still running. Kept: an add-then-remove Edit is charged (the PO can write `effect not shown`).
 #   Helpers sit ABOVE `if tool != "Bash":` — that branch exits before later definitions run.
 #
 # CLOSE WATCH (T-1634): EVERY session, PostToolUse · matcher `Bash` (its own manifest entry). A Bash call can
@@ -277,9 +283,14 @@ case "$EV" in
     if [ -z "$cw_hit" ]; then
       cw_sid=${EV#*'"session_id":'}; cw_sid=${cw_sid#' '}; cw_sid=${cw_sid#'"'}; cw_sid=${cw_sid%%'"'*}
       cw_sid=${cw_sid//[^A-Za-z0-9_.-]/_}
-      for cw_f in "${PRDT_HOME:-$HOME/.prdt}/run/override-watch/${cw_sid:0:120}"-*.json; do
-        [ -f "$cw_f" ] && cw_hit=1
-        break
+      cw_h="${PRDT_HOME:-$HOME/.prdt}"
+      for cw_f in "$cw_h/run/override-watch/${cw_sid:0:120}"-*.json; do
+        [ -f "$cw_f" ] || continue
+        # captures stay on disk until python consumes them; python runs only when an override file is newer
+        for cw_o in "$cw_h"/overrides/*.md "$cw_h"/overrides/playbooks/*.md; do
+          [ -f "$cw_o" ] && [ "$cw_o" -nt "$cw_f" ] && { cw_hit=1; break; }
+        done
+        [ -n "$cw_hit" ] && break
       done
     fi
     if [ -z "$cw_hit" ] && [ -f "$CW_SNAP" ]; then
@@ -1680,10 +1691,28 @@ def override_record(post, file=None):
         pass
 
 
+def override_pending():
+    """T-1527: this session holds a pending override capture AND an override *.md (playbooks/ included) is newer
+    than the oldest capture; an unreadable path counts as pending."""
+    try:
+        sid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(ev.get("session_id") or ""))[:120]
+        caps = glob.glob(os.path.join(glob.escape(os.path.join(prdt_home_abs, "run", "override-watch")),
+                                      glob.escape(sid) + "-*.json"))
+        if not caps:
+            return False
+        oldest = min(os.stat(c).st_mtime for c in caps)
+        ov = os.path.join(prdt_home_abs, "overrides")
+        for f in glob.glob(os.path.join(glob.escape(ov), "*.md")) + glob.glob(os.path.join(glob.escape(ov), "playbooks", "*.md")):
+            if oldest < os.stat(f).st_mtime:
+                return True
+        return False
+    except OSError:
+        return True
+
+
 if CW_SNAP:
     if tool == "Bash":
-        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else "") or glob.glob(
-                os.path.join(prdt_home_abs, "run", "override-watch", "*.json")):
+        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else "") or override_pending():
             override_record(True)   # T-1527: before the close watch, so one call writing both is judged
         close_watch()
     out_open()
@@ -1709,7 +1738,7 @@ if tool != "Bash":
     if tool == "Write":
         shipped_new_ticket_gate(target)  # T-1566
     if tool in ("Write", "Edit", "MultiEdit") and is_main and isinstance(target, str) and "/tickets/" in target \
-            and os.path.isdir(os.path.join(prdt_home_abs, "run", "override-watch")):
+            and override_pending():
         override_record("close")   # T-1527: a pending capture of a call that exited non-zero, before the close
     if tool in ("Write", "Edit", "MultiEdit"):
         build_entry_gate(target)  # T-1497
