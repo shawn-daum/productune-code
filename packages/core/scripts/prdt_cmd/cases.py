@@ -1111,7 +1111,10 @@ class CasesLumeVm:
         for d in sorted(self.runs_dir.iterdir()):
             if d.name == self.rid or not self.RID_RE.match(d.name) or not d.is_dir() or d.is_symlink():
                 continue
-            fd = os.open(str(d), os.O_RDONLY)
+            try:
+                fd = os.open(str(d), os.O_RDONLY)
+            except FileNotFoundError:
+                continue               # its run released it (rmdir) after iterdir() listed it
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
@@ -1665,7 +1668,7 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
     stray = next((f"{kid}:{arm}" for (kid, arm) in ks if kid not in ids), None)
     if stray:
         raise CasesError("cases.error.k_unknown_id", value=stray, ids=", ".join(ids))
-    writes, replay, impact, flipped, reduced, notes = {}, [], [], [], [], []
+    writes, grades, replay, impact, flipped, reduced, notes = {}, {}, [], [], [], [], []
     for cid in ids:
         led, _rows, row = cases_find(root, cid)
         case_dir = led.parent / cid
@@ -1740,16 +1743,18 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
                 notes.append(("cases.record.flipped", {"id": cid, "old": f"{old[0]}/{old[1]}", "new": f"{ka}/{na}"}))
         if "reduced" in got:
             reduced.append(f"- reduced: {cid} · {got['reduced'][0]}/{got['reduced'][1]}")
-        for arm, (k, n, ad) in got.items():
-            if _cases_grade(ad) is not None:
-                continue               # graded before: never rewritten
-            (ad / "grade.json").write_text(json.dumps({"case": cid, "arm": arm, "k": k, "n": n, "judge": judge,
-                                                       "date": today, "commit": commit}, indent=1), encoding="utf-8")
+        # T-1687 qa2 R1: grade.json is written only after this case's `last` is — a refusal later in the call
+        # (another case's no_runs · k_missing · …) then leaves both as they were, and a rerun grades it again
+        grades.setdefault(led, []).extend(
+            (ad, {"case": cid, "arm": arm, "k": k, "n": n, "judge": judge, "date": today, "commit": commit})
+            for arm, (k, n, ad) in got.items() if _cases_grade(ad) is None)   # graded before: never rewritten
     by_led = {}
     for (led, cid), last in writes.items():
         by_led.setdefault(led, {})[cid] = last
     for led, lasts in by_led.items():
         _cases_write_last(led, lasts)
+        for ad, g in grades.get(led, []):
+            (ad / "grade.json").write_text(json.dumps(g, indent=1), encoding="utf-8")
     lines = replay + ([f"- impact: {', '.join(impact)} · flipped {len(flipped)}/{len(impact)}"] if impact else []) + reduced
     return {"lines": lines, "notes": notes}
 

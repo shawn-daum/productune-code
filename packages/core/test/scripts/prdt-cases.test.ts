@@ -1554,6 +1554,45 @@ describe.skipIf(!PY)('T-1687 cases runner: same day, relabel, concurrency, cost'
     expect(fs.readFileSync(led, 'utf-8')).toContain('before 1/1 · after 1/1 · 2026-12-09 · 99999999')
   }, T)
 
+  test('(2) a record refused partway through writes no grade.json and no `last`; a later record of the case writes the right `last` (qa2 R1)', () => {
+    // its own project: C-001 has a graded `last` and a new to-be campaign; C-002 has an as-is campaign only
+    const pj = path.join(sb, 'partial')
+    const cdir = (id: string) => path.join(pj, 'docs', 'p', 'cases', id)
+    put(path.join(pj, '.prdt', 'po-state.json'), '{}\n')
+    put(path.join(pj, '.prdt', 'config.json'), '{"slug":"p"}\n')
+    fs.mkdirSync(path.join(pj, 'docs', '_shared'), { recursive: true })
+    const pled = path.join(pj, 'docs', 'p', 'cases', 'ledger.md')
+    put(pled, LED().replace('2026-11-30 · 8f6c2f8a', '2026-12-01 · ccccccc3'))
+    for (const id of ['C-001', 'C-002']) put(path.join(cdir(id), 'grading.md'), GRADING)
+    const tb = path.join(cdir('C-001'), 'runs', '2026-12-03-to-be')
+    sample(path.join(tb, '1'))
+    sample(path.join(cdir('C-002'), 'runs', '2026-12-03-as-is', '1'))
+    const ledBefore = fs.readFileSync(pled, 'utf-8')
+    // each refusal raised after C-001 was graded in the same call
+    const refusals: [string, string][] = [
+      ['{("C-001", "to-be"): (0, 1), ("C-002", "as-is"): (1, 1)}', 'cases.error.no_runs'],      // C-002 has no to-be run
+      ['{("C-001", "to-be"): (0, 1), ("C-002", "as-is"): (5, 1)}', 'cases.error.k_n'],
+      ['{("C-001", "to-be"): (0, 1)}', 'cases.error.k_missing'],                                 // no k for C-002 and no tty
+    ]
+    for (const [ks, key] of refusals) {
+      const e = call(`ERR(lambda: cases_record(R, ["C-001", "C-002"], ${ks}, "ddddddd4", today="2026-12-07"))`, { R: pj })
+      expect(e.key).toBe(key)
+      expect(fs.existsSync(path.join(tb, 'grade.json'))).toBe(false)     // c0004c68: written before the refusal
+      expect(fs.readFileSync(pled, 'utf-8')).toBe(ledBefore)
+    }
+    // a failed sample in the later case
+    sample(path.join(cdir('C-002'), 'runs', '2026-12-04-as-is', '1'), 1, true)
+    const f = call('ERR(lambda: cases_record(R, ["C-001", "C-002"], {("C-001", "to-be"): (0, 1)}, "ddddddd4", today="2026-12-07"))', { R: pj })
+    expect(f.key).toBe('cases.error.failed_samples')
+    expect(fs.existsSync(path.join(tb, 'grade.json'))).toBe(false)
+    expect(fs.readFileSync(pled, 'utf-8')).toBe(ledBefore)
+    // the rerun of C-001 alone grades its latest campaign and writes `last` from it (before = the old `last`'s after)
+    const r = call('cases_record(R, ["C-001"], {("C-001", "to-be"): (0, 1)}, "ddddddd4", today="2026-12-07")', { R: pj })
+    expect(r.notes[0]).toEqual(['cases.record.updated', { id: 'C-001', last: 'before 0/3 · after 0/1 · 2026-12-07 · ddddddd4' }])
+    expect(fs.readFileSync(pled, 'utf-8')).toContain('| before 0/3 · after 0/1 · 2026-12-07 · ddddddd4 |')
+    expect(JSON.parse(fs.readFileSync(path.join(tb, 'grade.json'), 'utf-8'))).toMatchObject({ k: 0, n: 1, date: '2026-12-07', commit: 'ddddddd4' })
+  }, T)
+
   test('(4) a multi-turn case is priced from its last finished runs: within 30% of their measured spend; no history → per-turn rate', () => {
     const cd = path.join(sb, 'cost', 'C-002')
     put(path.join(cd, 'request.txt'), 'one\ntwo\nthree\n')
@@ -1707,6 +1746,33 @@ OUT = {"created": created, "stale": stale, "a": a.rid}
 `, { W: path.join(sb, 'work') }, 'claim2')
     expect(out.created.length).toBe(1)                   // A's dir exists, unlocked
     expect(out.stale).toEqual([])                        // d0c30b07: B returned A's id as stale
+  }, T)
+
+  test('(1) a run dir removed by its owner\'s release between the scan\'s listing and its open is skipped, not a FileNotFoundError (qa2 R2)', () => {
+    const out = vmCall(`
+import os
+from pathlib import Path
+a = CasesLumeVm("cua", Path(W) / "va")
+a.runs_dir.mkdir(parents=True, exist_ok=True)
+gone = a.runs_dir / "1-abcdef"; gone.mkdir()      # another run's id, released (rmdir) once listed
+real_open = os.open
+def racy(path, *x, **kw):
+    if str(path) == str(gone) and gone.exists():
+        gone.rmdir()
+    return real_open(path, *x, **kw)
+os.open = racy
+try:
+    stale = a._claim()
+    err = None
+except Exception as e:
+    stale, err = None, type(e).__name__
+finally:
+    os.open = real_open
+a._release()
+OUT = {"stale": stale, "err": err}
+`, { W: path.join(sb, 'work') }, 'vanish')
+    expect(out.err).toBeNull()                           // c0004c68: FileNotFoundError out of _claim
+    expect(out.stale).toEqual([])
   }, T)
 
   test('(1) one run per work dir: a second run on the same --work is refused while the first holds it', () => {
