@@ -1009,8 +1009,9 @@ class CasesLumeVm:
     and keyed by the VM's name (not its IP); a changed key is refused before anything is sent.
     T-1687: every run owns its guest dirs by a run id (`<pid>-<hex6>`): work dir `~/prdt-cases/<work name>--<id>`,
     token dir `.auth/<id>`. The id is held on the host as a flock'ed dir `<prdt home>/run/cases/vm-<name>.runs/<id>/`
-    for the run's whole life; `open()` sweeps only the guest dirs of ids whose flock nobody holds (a killed run's),
-    so a second run on the same VM never removes the first one's token files or work dir."""
+    for the run's whole life — made as `.claim-<id>`, locked, then renamed, so an id dir is never seen unlocked by a
+    live run; `open()` sweeps only the guest dirs of ids whose flock nobody holds (a killed run's), so a second run
+    on the same VM never removes the first one's token files or work dir."""
     USER = "lume"
     RID_RE = re.compile(r"^\d+-[0-9a-f]{6}$")
 
@@ -1096,13 +1097,16 @@ class CasesLumeVm:
 
     def _claim(self):
         """Hold this run's id (flock on its own dir under `runs_dir`) and return the ids of dead runs: every other
-        id dir whose flock can be taken. A dead id's lock is kept until `open()` swept its guest dirs."""
+        id dir whose flock can be taken. The id dir is made as `.claim-<id>` (never a sweep candidate), locked, and
+        only then renamed to `<id>` (the flock stays on the dir), so a scan never meets a live id unlocked. The probe
+        drops its lock at once: two runs may both sweep one dead id, which only repeats an `rm -rf`."""
         import fcntl
         self.runs_dir.mkdir(parents=True, exist_ok=True)
-        mine = self.runs_dir / self.rid
-        mine.mkdir()
-        self.lock_fd = os.open(str(mine), os.O_RDONLY)
+        tmp = self.runs_dir / (".claim-" + self.rid)
+        tmp.mkdir()
+        self.lock_fd = os.open(str(tmp), os.O_RDONLY)
         fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.rename(tmp, self.runs_dir / self.rid)
         stale = []
         for d in sorted(self.runs_dir.iterdir()):
             if d.name == self.rid or not self.RID_RE.match(d.name) or not d.is_dir() or d.is_symlink():
@@ -1666,7 +1670,7 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
         led, _rows, row = cases_find(root, cid)
         case_dir = led.parent / cid
         judge = cases_check_grading(case_dir, row["grading"], cid)
-        got = {}
+        got, fresh = {}, False
         for arm in CASES_ARMS:
             ad = cases_latest_arm_dir(case_dir, arm)
             given = ks.get((cid, arm))
@@ -1703,6 +1707,7 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
                 if k > n:
                     raise CasesError("cases.error.k_n", id=cid, arm=arm, n=k, have=n, dir=str(ad))
             got[arm] = (k, n, ad)
+            fresh = True
         for (kid, arm) in ks:
             if kid == cid and arm not in got:
                 raise CasesError("cases.error.no_runs", id=cid, arm=arm)
@@ -1717,6 +1722,10 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
             kb, nb = int(prev["ka"]), int(prev["na"])
         else:
             raise CasesError("cases.error.no_before", id=cid)
+        if not fresh:
+            # every arm picked is graded already: `last` keeps the date and commit it was graded with (qa F1)
+            notes.append(("cases.record.unchanged", {"id": cid, "last": row.get("last") or "-"}))
+            continue
         writes[(led, cid)] = f"before {kb}/{nb} · after {ka}/{na} · {today} · {commit}"
         notes.append(("cases.record.updated", {"id": cid, "last": writes[(led, cid)]}))
         if "as-is" in got and role != "impact":

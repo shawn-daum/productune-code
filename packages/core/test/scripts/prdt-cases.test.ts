@@ -1536,6 +1536,24 @@ describe.skipIf(!PY)('T-1687 cases runner: same day, relabel, concurrency, cost'
     expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
   }, T)
 
+  test('(2) re-recording campaigns that are all graded leaves `last` on their grade\'s date and commit and says nothing new was graded (qa F1)', () => {
+    const cd = caseDir('C-002')
+    // test (3) graded C-002's latest to-be and as-is at 2026-12-07 · abcdef1
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    expect(ledBefore).toContain('before 1/1 · after 0/1 · 2026-12-07 · abcdef1')
+    const r = call('cases_record(R, ["C-002"], {}, "99999999", today="2026-12-09")', { R: proj })
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
+    expect(r.lines).toEqual([])                                     // no `- replay:` line a second time
+    expect(r.notes).toEqual([['cases.record.unchanged', { id: 'C-002', last: 'before 1/1 · after 0/1 · 2026-12-07 · abcdef1' }]])
+    expect(call('msg(load_messages(), K, **KW)', { K: r.notes[0][0], KW: r.notes[0][1] }, { PRDT_LANG: 'en' }))
+      .toBe('C-002: nothing new to grade; last stays before 1/1 · after 0/1 · 2026-12-07 · abcdef1')
+    // a newly graded arm still writes `last` as before
+    sample(path.join(cd, 'runs', '2026-12-09-to-be', '1'))
+    const r2 = call('cases_record(R, ["C-002"], {("C-002", "to-be"): (1, 1)}, "99999999", today="2026-12-09")', { R: proj })
+    expect(r2.notes[0]).toEqual(['cases.record.updated', { id: 'C-002', last: 'before 1/1 · after 1/1 · 2026-12-09 · 99999999' }])
+    expect(fs.readFileSync(led, 'utf-8')).toContain('before 1/1 · after 1/1 · 2026-12-09 · 99999999')
+  }, T)
+
   test('(4) a multi-turn case is priced from its last finished runs: within 30% of their measured spend; no history → per-turn rate', () => {
     const cd = path.join(sb, 'cost', 'C-002')
     put(path.join(cd, 'request.txt'), 'one\ntwo\nthree\n')
@@ -1637,6 +1655,58 @@ OUT = {"b_open": after_b_open, "b_close": after_b_close, "c_open": after_c_open,
     expect(out.a_gone).toEqual([false, false])
     expect(out.auth_left).toEqual([])
     expect(out.runs_left).toEqual([])
+  }, T)
+
+  test('(1) a run id is visible to another run\'s claim only once its lock is held; a claim in progress is never taken for dead (qa F2)', () => {
+    const out = vmCall(`
+import fcntl, os
+from pathlib import Path
+a = CasesLumeVm("cua", Path(W) / "ra")
+real_flock, seen = fcntl.flock, []
+def spy(fd, op):
+    seen.append((a.runs_dir / a.rid).exists())      # is A's id visible to a scan at the moment A takes its lock?
+    return real_flock(fd, op)
+fcntl.flock = spy
+try:
+    a._claim()
+finally:
+    fcntl.flock = real_flock
+# B scans while A holds its id: A is live
+b = CasesLumeVm("cua", Path(W) / "rb")
+b_stale = b._claim()
+OUT = {"visible_at_lock": seen[0], "b_stale": b_stale, "a": a.rid}
+a._release(); b._release()
+`, { W: path.join(sb, 'work') }, 'claim')
+    expect(out.visible_at_lock).toBe(false)              // d0c30b07: mkdir <rid> came before its flock
+    expect(out.b_stale).not.toContain(out.a)
+  }, T)
+
+  test('(1) a claim caught between creating its id dir and locking it is not swept by another run (qa F2)', () => {
+    const out = vmCall(`
+import os
+from pathlib import Path
+a = CasesLumeVm("cua", Path(W) / "ma")
+a.runs_dir.mkdir(parents=True, exist_ok=True)
+# A's claim stopped at its first open() of its id dir, i.e. before it can hold a lock there
+created = []
+real_open = os.open
+def stop(path, *x, **kw):
+    created.extend(sorted(os.listdir(a.runs_dir)))
+    raise KeyboardInterrupt
+os.open = stop
+try:
+    a._claim()
+except KeyboardInterrupt:
+    pass
+finally:
+    os.open = real_open
+b = CasesLumeVm("cua", Path(W) / "mb")
+stale = b._claim()
+b._release()
+OUT = {"created": created, "stale": stale, "a": a.rid}
+`, { W: path.join(sb, 'work') }, 'claim2')
+    expect(out.created.length).toBe(1)                   // A's dir exists, unlocked
+    expect(out.stale).toEqual([])                        // d0c30b07: B returned A's id as stale
   }, T)
 
   test('(1) one run per work dir: a second run on the same --work is refused while the first holds it', () => {
