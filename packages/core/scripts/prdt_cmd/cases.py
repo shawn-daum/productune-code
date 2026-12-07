@@ -14,6 +14,7 @@ CASES_COLS = ("id", "guards", "moment", "request", "grading", "runner", "last")
 CASES_LEDGER_NAME = "ledger.md"
 CASES_CANDIDATE_RE = re.compile(r"^(?P<id>\S+) · 후보$")   # T-1711: a drafted case waits as `C-004 · 후보` until accepted
 CASES_GUARD_RE = re.compile(r"`(?P<path>[^`]+)`\s*「(?P<quote>[^」]{1,60})」")
+_CASES_ANY_QUOTE_RE = re.compile(r"(?:`(?P<path>[^`]+)`\s*)?「(?P<quote>[^」]*)」")   # any length: names the one to cut
 CASES_LAST_RE = re.compile(r"^before (?P<kb>\d+)/(?P<nb>\d+) · after (?P<ka>\d+)/(?P<na>\d+) · (?P<date>\d{4}-\d{2}-\d{2}) · (?P<commit>\S+)$")
 # Run counts per the design (option B): changed-line case 3 per arm · impact case 1 on the new text (the old text's
 # verdict is its `last`; none recorded → 1 on the old text too) · reduced arm 3 per changed-line case.
@@ -93,9 +94,11 @@ def cases_parse_ledger(text):
         if cid in seen:
             raise CasesError("cases.error.row_dup_id", line=i, id=cid)
         seen.add(cid)
-        long_q = next((q for q in re.findall(r"「([^」]*)」", cells[1]) if len(q) > 60), None)
+        long_q = next((m for m in _CASES_ANY_QUOTE_RE.finditer(cells[1]) if len(m.group("quote")) > 60), None)
         if long_q is not None:
-            raise CasesError("cases.error.row_long_quote", line=i, id=cid, n=len(long_q))
+            q = long_q.group("quote")
+            raise CasesError("cases.error.row_long_quote", line=i, id=cid, n=len(q), path=long_q.group("path") or "-",
+                             head=q[:20])
         rows.append({**dict(zip(CASES_COLS, cells)), "id": cid, **({"candidate": True} if cand else {})})
         end = i
     orphan = next(((j, l) for j, l in enumerate(lines[end:], end + 1) if l.strip()), None) if start is not None else None
@@ -292,17 +295,65 @@ def cases_plan(rows, changes, read_new, hook_moments):
             "stale": stale, "ambiguous": ambiguous}
 
 
-def cases_plan_view(plan):
-    """The plan plus its counts: sessions (runner `session`) · script runs · cost · the evidence-line skeleton."""
+CASES_COST_HISTORY = 6        # T-1687: the last finished sessions of a case its next cost is priced from
+
+
+def cases_cost_basis(case_dir):
+    """{turns, measured[]} of one case: its request's turn count and the cost_usd of its last finished sessions
+    (newest campaigns first, up to CASES_COST_HISTORY; a failed or cut-off sample is left out)."""
+    case_dir = Path(case_dir)
+    try:
+        turns = len([ln for ln in (case_dir / "request.txt").read_text(encoding="utf-8").splitlines() if ln.strip()])
+    except OSError:
+        turns = 1
+    measured = []
+    for ad in reversed(_cases_campaign_dirs(case_dir)):
+        for d in reversed(_cases_sample_dirs(ad)):
+            if len(measured) >= CASES_COST_HISTORY:
+                break
+            if _cases_sample_failed(d):
+                continue
+            try:
+                c = json.loads((d / "usage.json").read_text(encoding="utf-8")).get("cost_usd")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
+                measured.append(float(c))
+    return {"turns": max(turns, 1), "measured": measured}
+
+
+def cases_cost(runs, basis=None):
+    """Cost of the session runs: per case, its measured mean (range min ~ max) when it has finished sessions on
+    record, else turns × CASES_SESSION_USD. {usd, usd_lo, usd_hi, minutes, measured: cases priced from runs}."""
+    basis = basis or {}
+    usd = lo = hi = minutes = 0.0
+    measured = set()
+    for r in runs:
+        if r.get("runner", "session") != "session":
+            continue
+        b = basis.get(r["id"]) or {"turns": 1, "measured": []}
+        m = b.get("measured") or []
+        if m:
+            measured.add(r["id"])
+            rlo, rhi, mid = min(m), max(m), sum(m) / len(m)
+        else:
+            rlo, rhi = (b["turns"] * x for x in CASES_SESSION_USD)
+            mid = (rlo + rhi) / 2
+        usd, lo, hi = usd + r["n"] * mid, lo + r["n"] * rlo, hi + r["n"] * rhi
+        minutes += r["n"] * b["turns"] * CASES_MIN_PER_SESSION
+    return {"usd": round(usd, 2), "usd_lo": round(lo, 2), "usd_hi": round(hi, 2),
+            "minutes": math.ceil(round(minutes, 6)), "measured": len(measured)}
+
+
+def cases_plan_view(plan, basis=None):
+    """The plan plus its counts: sessions (runner `session`) · script runs · cost (`cases_cost` over `basis`
+    {id: cases_cost_basis}) · the evidence-line skeleton."""
     sessions = sum(r["n"] for r in plan["runs"] if r["runner"] == "session")
-    lo, hi = CASES_SESSION_USD
     evidence = [f"- replay: {cid} · before <k>/{CASES_N_CHANGED} · after <k>/{CASES_N_CHANGED}" for cid in plan["changed"]]
     if plan["impact"]:
         evidence.append(f"- impact: {', '.join(plan['impact'])} · flipped <n>/{len(plan['impact'])}")
     return {**plan, "sessions": sessions, "script_runs": sum(r["n"] for r in plan["runs"] if r["runner"] != "session"),
-            "cost": {"usd_lo": round(sessions * lo, 2), "usd_hi": round(sessions * hi, 2),
-                     "minutes": math.ceil(round(sessions * CASES_MIN_PER_SESSION, 6))},
-            "evidence": evidence}
+            "cost": cases_cost(plan["runs"], basis), "evidence": evidence}
 
 
 # ── git ──
@@ -616,6 +667,11 @@ def cases_build_arm(spec, dest, real_home=None):
         if _cases_under(dest, d) or _cases_under(d, dest):
             raise CasesError("cases.error.build_home", path=str(dest), real=str(d))
     src, home = dest / "src", dest / "home"
+    for d in (src, home):      # T-1687: a build an aborted run left (the work dir is locked to this run)
+        if d.is_symlink() or d.is_file():
+            d.unlink()
+        elif d.exists():
+            shutil.rmtree(d)
     _cases_build_source(spec, src)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
@@ -949,9 +1005,14 @@ class CasesLumeVm:
     sample dir, a turn script — and so does the token, once per sample, into the sample's token file
     (`put_token`); no command line carries it. Guest work dir: `~/prdt-cases/<host work dir name>`, removed by
     `close()`, which first kills every guest claude this batch started (by its pidfile). Token files:
-    `~/prdt-cases/.auth/` (outside every work dir, so the next run's `open()` sweeps one a killed runner left). Host key: pinned in one known_hosts under `<prdt home>/run/cases/`, kept across runs
-    and keyed by the VM's name (not its IP); a changed key is refused before anything is sent."""
+    `~/prdt-cases/.auth/<run id>/` (outside every work dir). Host key: pinned in one known_hosts under `<prdt home>/run/cases/`, kept across runs
+    and keyed by the VM's name (not its IP); a changed key is refused before anything is sent.
+    T-1687: every run owns its guest dirs by a run id (`<pid>-<hex6>`): work dir `~/prdt-cases/<work name>--<id>`,
+    token dir `.auth/<id>`. The id is held on the host as a flock'ed dir `<prdt home>/run/cases/vm-<name>.runs/<id>/`
+    for the run's whole life; `open()` sweeps only the guest dirs of ids whose flock nobody holds (a killed run's),
+    so a second run on the same VM never removes the first one's token files or work dir."""
     USER = "lume"
+    RID_RE = re.compile(r"^\d+-[0-9a-f]{6}$")
 
     def __init__(self, name, work):
         self.name, self.work = name, Path(work)
@@ -959,6 +1020,9 @@ class CasesLumeVm:
         self.pidfiles, self.local, self.tokens = [], [], []   # guest pidfiles of the turns started · host sample dirs built · token files written
         self.auth = None
         self.known_hosts = prdt_home() / "run" / "cases" / "vm-known_hosts"
+        self.rid = "%d-%s" % (os.getpid(), os.urandom(3).hex())
+        self.runs_dir = prdt_home() / "run" / "cases" / ("vm-%s.runs" % re.sub(r"[^\w.-]", "_", str(name)))
+        self.lock_fd = None
 
     def _ssh_cmd(self, remote):
         # T-1693: `-F /dev/null` — the user's ~/.ssh/config (ForwardAgent · LocalForward · ProxyCommand · ControlMaster)
@@ -1011,13 +1075,57 @@ class CasesLumeVm:
         if len(out) < 3 or not out[1].startswith("/"):
             raise CasesError("cases.error.vm_claude", name=self.name, err=f"exit {r.returncode}" if r.returncode else "claude not found")
         self.home, self.claude, self.version = out[0], out[1], out[2].strip()
-        self.gwork = f"{self.home}/prdt-cases/{self.work.name}"
-        self.auth = f"{self.home}/prdt-cases/.auth"
-        # the sweep: a token file a runner killed without its cleanup (SIGKILL, host crash) left behind
-        if self._ssh("rm -rf %s && umask 077 && mkdir -p %s %s && chmod 700 %s" % tuple(
-                shlex.quote(x) for x in (self.auth, self.gwork, self.auth, self.auth))).returncode != 0:
+        stale = self._claim()
+        root = f"{self.home}/prdt-cases"
+        self.gwork = f"{root}/{self.work.name}--{self.rid}"
+        self.auth = f"{root}/.auth/{self.rid}"
+        # the sweep: the token files and work dirs of runs killed without their cleanup (SIGKILL, host crash) — only
+        # ids no live run holds — and a token file of the pre-T-1687 flat layout
+        q = shlex.quote
+        sweep = "".join("rm -rf %s %s/*--%s; " % (q(f"{root}/.auth/{r}"), q(root), r) for r in stale)
+        sweep += "[ -d %s ] && find %s -maxdepth 1 -type f -exec rm -f {} + ; " % (q(f"{root}/.auth"), q(f"{root}/.auth"))
+        if self._ssh(sweep + "umask 077 && mkdir -p %s %s && chmod 700 %s %s" % (
+                q(self.gwork), q(self.auth), q(f"{root}/.auth"), q(self.auth))).returncode != 0:
             raise CasesError("cases.error.vm_claude", name=self.name, err="mkdir")
+        for r in stale:
+            try:
+                os.rmdir(self.runs_dir / r)
+            except OSError:
+                pass
         return {"home": self.home, "claude": self.claude, "version": self.version, "work": self.gwork}
+
+    def _claim(self):
+        """Hold this run's id (flock on its own dir under `runs_dir`) and return the ids of dead runs: every other
+        id dir whose flock can be taken. A dead id's lock is kept until `open()` swept its guest dirs."""
+        import fcntl
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        mine = self.runs_dir / self.rid
+        mine.mkdir()
+        self.lock_fd = os.open(str(mine), os.O_RDONLY)
+        fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stale = []
+        for d in sorted(self.runs_dir.iterdir()):
+            if d.name == self.rid or not self.RID_RE.match(d.name) or not d.is_dir() or d.is_symlink():
+                continue
+            fd = os.open(str(d), os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue               # a live run holds it
+            finally:
+                os.close(fd)           # closing drops the probe's lock
+            stale.append(d.name)
+        return stale
+
+    def _release(self):
+        if self.lock_fd is None:
+            return
+        try:
+            os.rmdir(self.runs_dir / self.rid)
+        except OSError:
+            pass
+        os.close(self.lock_fd)
+        self.lock_fd = None
 
     def base_env(self):
         env = {k: os.environ[k] for k in CASES_VM_ENV_PASS if os.environ.get(k)}
@@ -1042,7 +1150,7 @@ class CasesLumeVm:
             raise CasesError("cases.error.vm_put", name=self.name, path=guest)
 
     def token_path(self, rel):
-        """The token file of sample `rel` (`<id>/<date>-<arm>/<n>`), under the guest's `.auth` dir."""
+        """The token file of sample `rel` (`<id>/<campaign>/<n>`), under this run's own `.auth/<run id>` dir."""
         return f"{self.auth}/{self.work.name}--" + rel.replace("/", "--")
 
     def put_token(self, guest, token):
@@ -1070,7 +1178,10 @@ class CasesLumeVm:
             r = self._ssh("/usr/bin/env -i /bin/sh %s" % shlex.quote(script), stdin, timeout=timeout)
             return r.returncode, r.stdout, r.stderr
         except subprocess.TimeoutExpired as e:
-            self._ssh('kill "$(cat %s)" 2>/dev/null' % shlex.quote(pidfile), timeout=60)
+            try:
+                self._ssh('kill "$(cat %s)" 2>/dev/null' % shlex.quote(pidfile), timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass                   # T-1687: close() kills it by the recorded pidfile; the turn's output is kept
             return "timeout", e.stdout or b"", e.stderr or b""
 
     def kill_script(self):
@@ -1095,12 +1206,15 @@ class CasesLumeVm:
             if not self.gwork:
                 return True
             try:
+                # T-1687: the claude processes first — a token file removed under a running claude fails its turn
                 toks = "".join("rm -f %s; " % shlex.quote(t) for t in self.tokens)
-                return self._ssh(toks + self.kill_script() + "rm -rf %s" % shlex.quote(self.gwork), timeout=300).returncode == 0
+                return self._ssh(self.kill_script() + toks + "rm -rf %s %s" % (shlex.quote(self.gwork), shlex.quote(self.auth)),
+                                 timeout=300).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 return False
         finally:
             (self.work / ".vm-askpass").unlink(missing_ok=True)    # after the last ssh: it logs in with it
+            self._release()
 
 
 # A hook's judge model call that failed (prdt-question-check's judge_log line, on the hook's stderr): the check it
@@ -1254,6 +1368,44 @@ def _cases_reply_md(cid, arm, sample, k, p):
     return "\n".join(lines)
 
 
+# T-1687: one `prdt cases run` = one campaign per (case, arm): `runs/<date>-<arm>` for the day's first (the layout
+# before T-1687, read as campaign 1), `runs/<date>-<arm>-<N>` (N = 2, 3, …) for each later one that day. Record
+# grades the latest campaign of each arm; a hand-renamed dir (`-impact1`, `-8f6c2f8a`) is no campaign and stays unread.
+_CASES_CAMPAIGN_RE = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<arm>as-is|to-be|reduced)(?:-(?P<seq>[1-9]\d{0,2}))?$")
+
+
+def _cases_campaign_dirs(case_dir, arm=None):
+    """Campaign dirs under `case_dir/runs` (one arm's, or every arm's), oldest first: by date, then sequence."""
+    rd = Path(case_dir) / "runs"
+    out = []
+    for d in (rd.iterdir() if rd.is_dir() else ()):
+        m = _CASES_CAMPAIGN_RE.match(d.name)
+        if m and d.is_dir() and not d.is_symlink() and (arm is None or m.group("arm") == arm):
+            out.append((m.group("date"), int(m.group("seq") or 1), d))
+    return [d for *_k, d in sorted(out, key=lambda t: (t[0], t[1], t[2].name))]
+
+
+def cases_campaign_dir(case_dir, arm, today, work=None):
+    """Claim a new campaign dir for `arm` on `today` (created here, empty): the next sequence after the day's
+    highest, so the newest campaign always sorts last; a name whose work dir `work/<id>/<name>` already exists is
+    skipped too. mkdir is the claim: a concurrent run gets the next one."""
+    case_dir = Path(case_dir)
+    seqs = [int(_CASES_CAMPAIGN_RE.match(d.name).group("seq") or 1)
+            for d in _cases_campaign_dirs(case_dir, arm) if d.name.startswith(today + "-")]
+    seq = max(seqs, default=0) + 1
+    (case_dir / "runs").mkdir(parents=True, exist_ok=True)
+    while seq < 1000:
+        name = f"{today}-{arm}" + (f"-{seq}" if seq > 1 else "")
+        if not (work and (Path(work) / case_dir.name / name).exists()):
+            try:
+                (case_dir / "runs" / name).mkdir()
+                return case_dir / "runs" / name
+            except FileExistsError:
+                pass
+        seq += 1
+    raise CasesError("cases.error.run_exists", path=str(case_dir / "runs" / f"{today}-{arm}-{seq}"))
+
+
 def _cases_sample_dirs(arm_dir):
     """Every sample dir (numeric name) of one runs/<date>-<arm>/ dir, in order — finished, failed or cut off."""
     if not Path(arm_dir).is_dir():
@@ -1308,11 +1460,14 @@ def _cases_shown_home(src, real_home):
 
 
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent="prdt-po",
-                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None):
+                 max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None,
+                 campaign=None):
     """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
     (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed.
     `vm` (an opened `CasesLumeVm`): each sample's dir is built here, sent to the guest, and claude runs there; the
-    transcript comes back to the same place, so masking, failure flags and runs/ are the same either way."""
+    transcript comes back to the same place, so masking, failure flags and runs/ are the same either way.
+    The samples land in a campaign dir of their own (`cases_campaign_dir`); `campaign` ({(id, arm): dir}, one per
+    `prdt cases run`) keeps one dir per case and arm across the run's entries."""
     say = say or (lambda key, **kw: None)
     cid, arm, n = run["id"], run["arm"], run["n"]
     if not token:
@@ -1327,15 +1482,17 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     settings_src = settings_src or real_home / ".claude" / "settings.json"
     agents_src = agents_src or real_home / ".claude" / "agents"
     today = today or datetime.now().strftime("%Y-%m-%d")
-    arm_dir = case_dir / "runs" / f"{today}-{arm}"
+    arm_dir = (campaign or {}).get((cid, arm)) or cases_campaign_dir(case_dir, arm, today, work)
+    if campaign is not None:
+        campaign[(cid, arm)] = arm_dir       # a second entry of the same case and arm in this run joins it
     turns = [ln for ln in (case_dir / "request.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
     fixture = case_dir / "fixture"
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
-    start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1 if arm_dir.is_dir() else 1
+    start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1
     mask = lambda t: cases_mask(t, [token])
     user_src = homes.get("as-is") if arm != "as-is" else None     # qa12 F2: the arms share the user's settings
     for sample in range(start, start + n):
-        rel = f"{cid}/{today}-{arm}/{sample}"
+        rel = f"{cid}/{arm_dir.name}/{sample}"
         wd = Path(work) / rel
         if wd.exists():
             raise CasesError("cases.error.run_exists", path=str(wd))
@@ -1361,13 +1518,13 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             vm.put_tree(wd, gwd)
         else:
             env = cases_session_env(home, tmp, real_home, token)
-        if vm:
-            vm.put_token(tokf, token)       # once per sample; removed when its turns end (finally below) or by close()
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
         sid, failed, modes, denied, web, denials, judge_failed = None, None, [], 0, 0, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         try:
+            if vm:   # once per sample, inside the try: a failed write is removed by the finally, not left for close()
+                vm.put_token(tokf, token)
             for k, req in enumerate(turns, 1):
                 argv = [f"{gwd}/bin/claude" if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
                     "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
@@ -1453,11 +1610,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
 # ── record: the only writer of `last` ──
 
 def cases_latest_arm_dir(case_dir, arm):
-    """The latest runs/<YYYY-MM-DD>-<arm>/ dir holding samples, or None."""
-    rd = Path(case_dir) / "runs"
-    dirs = sorted(d for d in rd.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}-" + re.escape(arm), d.name)) \
-        if rd.is_dir() else []
-    dirs = [d for d in dirs if _cases_sample_dirs(d)]      # a cut-off sample counts: record then refuses the set
+    """The latest campaign dir of `arm` holding samples (`_cases_campaign_dirs` order), or None."""
+    dirs = [d for d in _cases_campaign_dirs(case_dir, arm) if _cases_sample_dirs(d)]   # a cut-off sample counts: record then refuses the set
     return dirs[-1] if dirs else None
 
 
@@ -1488,6 +1642,15 @@ def _cases_arm_role(arm_dir):
     return None
 
 
+def _cases_grade(arm_dir):
+    """The grade.json of a campaign dir ({k, n, date, commit, …}), or None when it has none or an unreadable one."""
+    try:
+        g = json.loads((Path(arm_dir) / "grade.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return g if isinstance(g, dict) and isinstance(g.get("k"), int) and isinstance(g.get("n"), int) else None
+
+
 def cases_record(root, ids, ks, commit, today=None, ask=None):
     """Grade each case's latest runs per arm and write its `last`. ks = {(id, arm): (k, n|None)} (human judge);
     a script judge computes k itself. `ask(id, arm, n, arm_dir)` → k fills a missing human k (None = refuse).
@@ -1516,6 +1679,14 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
                 raise CasesError("cases.error.failed_samples", id=cid, arm=arm, samples=", ".join(failed), dir=str(ad))
             samples = _cases_samples(ad)
             n = len(samples)
+            graded = _cases_grade(ad)
+            if graded is not None:
+                # T-1687: a campaign already graded keeps its grade.json — date, commit and k as written then
+                if given is not None and (given[0] != graded["k"] or given[1] not in (None, graded["n"])):
+                    raise CasesError("cases.error.graded", id=cid, arm=arm, k=f"{graded['k']}/{graded['n']}",
+                                     date=graded.get("date", "-"), commit=graded.get("commit", "-"), dir=str(ad))
+                got[arm] = (graded["k"], graded["n"], ad)
+                continue
             if judge.startswith("script:"):
                 if given is not None:
                     raise CasesError("cases.error.k_scripted", id=cid, judge=judge)
@@ -1561,6 +1732,8 @@ def cases_record(root, ids, ks, commit, today=None, ask=None):
         if "reduced" in got:
             reduced.append(f"- reduced: {cid} · {got['reduced'][0]}/{got['reduced'][1]}")
         for arm, (k, n, ad) in got.items():
+            if _cases_grade(ad) is not None:
+                continue               # graded before: never rewritten
             (ad / "grade.json").write_text(json.dumps({"case": cid, "arm": arm, "k": k, "n": n, "judge": judge,
                                                        "date": today, "commit": commit}, indent=1), encoding="utf-8")
     by_led = {}
@@ -1712,9 +1885,16 @@ def _cases_views(root, args, mt):
     warnings = [w for w in [cases_roster_warning(regs, changes, repo, mt)] if w]
     views = []
     for led in ledgers:
-        v = cases_plan_view(cases_plan(cases_parse_ledger(led.read_text(encoding="utf-8")), changes, read_new, hooks))
+        p = cases_plan(cases_parse_ledger(led.read_text(encoding="utf-8")), changes, read_new, hooks)
+        v = cases_plan_view(p, {cid: cases_cost_basis(led.parent / cid) for cid in {r["id"] for r in p["runs"]}})
         views.append({"ledger": os.path.relpath(led, root), **v})
     return repo, views, warnings
+
+
+def _cases_say_cost(say, sessions, cost):
+    say("cases.plan.cost", sessions=sessions, usd="%.2f" % cost["usd"], lo="%.2f" % cost["usd_lo"],
+        hi="%.2f" % cost["usd_hi"], minutes=cost["minutes"], measured=cost["measured"],
+        rlo="%.2f" % CASES_SESSION_USD[0], rhi="%.2f" % CASES_SESSION_USD[1])
 
 
 def _cases_cmd_plan(args, root, mt, say):
@@ -1740,8 +1920,7 @@ def _cases_cmd_plan(args, root, mt, say):
         for a in v["ambiguous"]:
             say("cases.plan.ambiguous", id=a["id"], path=a["path"], quote=a["quote"], file=a["file"], n=a["lines"])
         if v["sessions"]:
-            say("cases.plan.cost", sessions=v["sessions"], lo="%.2f" % v["cost"]["usd_lo"], hi="%.2f" % v["cost"]["usd_hi"],
-                minutes=v["cost"]["minutes"], rlo="%.2f" % CASES_SESSION_USD[0], rhi="%.2f" % CASES_SESSION_USD[1])
+            _cases_say_cost(say, v["sessions"], v["cost"])
         if v["script_runs"]:
             say("cases.plan.script_runs", n=v["script_runs"])
         for ln in v["evidence"]:
@@ -1786,10 +1965,8 @@ def _cases_cmd_run(args, root, mt, say):
             say("cases.run.fixture", id=r["id"], path=_cases_rel(fx, root), n=cases_fixture_files(fx))
         else:
             say("cases.run.no_fixture", id=r["id"])
-    n_sess = sum(r["n"] for r in sessions)
-    lo, hi = CASES_SESSION_USD
-    say("cases.plan.cost", sessions=n_sess, lo="%.2f" % (n_sess * lo), hi="%.2f" % (n_sess * hi),
-        minutes=math.ceil(round(n_sess * CASES_MIN_PER_SESSION, 6)), rlo="%.2f" % lo, rhi="%.2f" % hi)
+    basis = {cid: cases_cost_basis(cases_find(root, cid)[0].parent / cid) for cid in {r["id"] for r in sessions}}
+    _cases_say_cost(say, sum(r["n"] for r in sessions), cases_cost(sessions, basis))
     if args.dry_run:
         say("cases.run.dry")
         return 0
@@ -1803,6 +1980,7 @@ def _cases_cmd_run(args, root, mt, say):
             raise CasesError("cases.error.no_token", name=CASES_TOKEN_KEY, ticket=CASES_TOKEN_TICKET)
     import tempfile
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="prdt-cases-"))
+    _work_lock = cases_work_lock(work)    # held to the process's end: arms/ and the samples there are this run's
     say("cases.run.work", path=str(work))
     arm_cfg = {}               # arm → its built settings + agent stubs (a built arm never reads ~/.claude)
     for arm in sorted({r["arm"] for r in sessions}, key=CASES_ARMS.index):
@@ -1814,6 +1992,7 @@ def _cases_cmd_run(args, root, mt, say):
             arm_cfg[arm] = (b["settings"], b["agents"])
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     vm = CasesLumeVm(vm_name, work) if vm_name and sessions else None
+    campaign = {}              # (id, arm) → this run's campaign dir under runs/
     import signal
 
     def _term(_sig, _frame):
@@ -1836,7 +2015,7 @@ def _cases_cmd_run(args, root, mt, say):
                 continue
             st, ag = arm_cfg.get(r["arm"], (args.settings_src, args.agents_src))
             t = cases_replay(root, r, homes, work, st, ag, args.model, args.agent,
-                             args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm)
+                             args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm, campaign=campaign)
             for k in tot:
                 tot[k] += t[k]
             if t["failed"]:
@@ -1863,6 +2042,21 @@ def _cases_cmd_run(args, root, mt, say):
         say("cases.run.stopped")
         return 1
     return 0
+
+
+def cases_work_lock(work):
+    """Hold `work` for this run: flock on the work dir itself (no lock file); a second run on the same work dir is
+    refused (cases.error.work_busy). Returns the fd (closing it releases the hold)."""
+    import fcntl
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(work), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise CasesError("cases.error.work_busy", path=str(work))
+    return fd
 
 
 def _cases_cmd_record(args, root, mt, say):

@@ -93,7 +93,7 @@ describe.skipIf(!PY)('T-1517 case ledger · run list', () => {
       { id: 'C-001', arm: 'as-is', n: 3, runner: 'session' }, { id: 'C-001', arm: 'to-be', n: 3, runner: 'session' },
       { id: 'C-002', arm: 'to-be', n: 1, runner: 'session' }, { id: 'C-001', arm: 'reduced', n: 3, runner: 'session' }])
     expect(p.sessions).toBe(10)
-    expect(p.cost).toEqual({ usd_lo: 3.3, usd_hi: 9.1, minutes: 12 })
+    expect(p.cost).toEqual({ usd: 6.2, usd_lo: 3.3, usd_hi: 9.1, minutes: 12, measured: 0 })
     expect(p.stale).toEqual([])
     expect(p.evidence).toEqual(['- replay: C-001 · before <k>/3 · after <k>/3', '- impact: C-002 · flipped <n>/1'])
   }, T)
@@ -244,7 +244,7 @@ describe.skipIf(!PY)('T-1517 prdt cases plan (CLI)', () => {
     expect(lines).toContain('changed-line cases (as-is · to-be, 3 each): C-001')
     expect(lines).toContain('impact cases (to-be once, as-is from `last`): C-002')
     expect(lines).toContain('reduced arm (changed-line cases on the reduced text, 3 each): C-001')
-    expect(lines.find((l) => l.startsWith('sessions 10 · $3.30 ~ $9.10 · about 12 min'))).toBeTruthy()
+    expect(lines.find((l) => l.startsWith('sessions 10 · about $6.20 ($3.30 ~ $9.10) · about 12 min (0 case(s) priced from their last runs'))).toBeTruthy()
     expect(lines.slice(-2)).toEqual(['- replay: C-001 · before <k>/3 · after <k>/3', '- impact: C-002 · flipped <n>/1'])
 
     const j = cli(['plan', `${base}..${head}`, '--repo', code, '--json'])
@@ -491,6 +491,15 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
   const probes = (): any[] => fs.existsSync(plog) ? fs.readFileSync(plog, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
   const today = () => new Date().toLocaleDateString('sv-SE')   // YYYY-MM-DD, local (the CLI's datetime.now())
   const caseDir = (id: string) => path.join(proj, 'docs', 'p', 'cases', id)
+  /** today's campaign dirs of one case and arm (`<date>-<arm>`, then `-2`, `-3` …), oldest first (T-1687) */
+  const campaigns = (id: string, arm: string): string[] => {
+    const rd = path.join(caseDir(id), 'runs')
+    const re = new RegExp(`^${today()}-${arm}(?:-(\\d+))?$`)
+    const seq = (d: string) => +(re.exec(d)?.[1] ?? 1)
+    return (fs.existsSync(rd) ? fs.readdirSync(rd) : []).filter((d) => re.test(d)).sort((a, b) => seq(a) - seq(b)).map((d) => path.join(rd, d))
+  }
+  const newest = (id: string, arm: string): string => campaigns(id, arm).pop() as string
+  const clearArm = (id: string, arm: string) => { for (const d of campaigns(id, arm)) fs.rmSync(d, { recursive: true, force: true }) }
 
   beforeAll(() => {
     sb = fs.realpathSync(tmpDir('cases-1517-run-'))
@@ -596,7 +605,8 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     const dry = run2(['run', '--case', 'C-001', '--arm', 'to-be', '--dry-run'])
     expect(dry.code, dry.err).toBe(0)
     expect(dry.out).toMatch(/C-001 · to-be ×1 · session · home work tree \S+ installed into a scratch HOME/)
-    expect(dry.out).toMatch(/sessions 1 · \$0\.33 ~ \$0\.91/)
+    // T-1687: C-001 has 2-turn sessions on record ($0.50 each in the fake) — priced from them, not the flat rate
+    expect(dry.out).toMatch(/sessions 1 · about \$0\.50 \(\$0\.50 ~ \$0\.50\) · about 3 min \(1 case\(s\) priced from their last runs/)
     expect(dry.out).toContain('dry-run: nothing run')
     const dryR = run2(['run', '--case', 'C-001', '--arm', 'reduced', '--dry-run'])
     expect(dryR.out).toContain('C-001 · reduced ×1 · session · home none (--reduced-rev | --reduced-patch needed)')
@@ -745,7 +755,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
 
   test('a failed child (non-zero exit, no reply stream, error result) is a failed sample: run exits 1 and stops, record refuses the set (qa3 F2)', () => {
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     const ledBefore = fs.readFileSync(led, 'utf-8')
     for (const [m, why] of [['fail', 'exit 1'], ['empty', 'no reply stream'], ['error-result', 'error result']]) {
       fs.rmSync(plog, { force: true })
@@ -765,12 +775,12 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       expect(rec.code).toBe(2)
       expect(rec.err).toContain('failed or never finished')
       expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
-      fs.rmSync(ad, { recursive: true, force: true })
+      clearArm('C-002', 'to-be')
     }
     // a sample cut off before usage.json counts as failed too
     fs.mkdirSync(path.join(ad, '1'), { recursive: true })
     expect(run2(['record', 'C-002', '--k', 'to-be=0/0', '--commit', 'abcdef5']).err).toContain('failed or never finished')
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
   }, T * 4)
 
   test('record: --k for a case not being recorded is refused; EOF at the tty prompt refuses instead of a traceback (qa3 F5)', () => {
@@ -822,7 +832,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
 
   test('a sample with a denied tool call is flagged: usage.json counts it with the init permission mode, run exits 1, record refuses (qa4 G1)', () => {
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     fs.rmSync(plog, { force: true })
     const ledBefore = fs.readFileSync(led, 'utf-8')
     mode('deny')
@@ -841,7 +851,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(rec.code).toBe(2)
     expect(rec.err).toContain('failed or never finished')
     expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     // the parser: the result's denials and the permission_denied messages report the same calls, never summed;
     // a turn cut off before its result still counts its messages
     const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
@@ -854,7 +864,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
 
   test('a prdt hook refusing a call is recorded (tool · input · reason) but leaves the sample gradable; only permission denials fail it (dev16)', () => {
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     fs.rmSync(plog, { force: true })
     mode('hookdeny')
     let r
@@ -872,7 +882,7 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
       { turn: 1, tool: 'Task', input: 'PRD update', reason: 'PreToolUse:Agent hook error: [prdt dispatch gate] DENIED before the worker spawned', by: 'hook' },
       { turn: 1, tool: 'Edit', input: 'docs/T-002.md', reason: 'PreToolUse:Edit hook error: [prdt close check] close of T-002 refused: `outcome` is empty.', by: 'hook' }])
     expect(fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')).not.toContain('FAILED')
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     // the parser: a permission_denied message carries its own reason when no tool_result names it (a cut-off turn);
     // the input summary is the command's first line, cut at 100 characters
     const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
@@ -960,14 +970,20 @@ m.main()
     const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--vm', 'cua', '--work', w], guest, sshLog)
     expect(r.code, r.err).toBe(0)
     expect(r.out).toContain('running inside VM cua (claude 9.9.9 (Claude Code fake)')
-    const gw = path.join(guest, 'prdt-cases', path.basename(w))
-    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const ad = newest('C-001', 'as-is')                              // T-1687: this run's own campaign dir
+    const camp = path.basename(ad)
     const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string   // this run's sample
+    expect(s1).toBe('1')                                             // a campaign starts at sample 1
     const ps = fs.readFileSync(glog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
     expect(ps).toHaveLength(2)                                       // 1 sample × 2 turns, both in the guest
+    // T-1687: the guest work dir is this run's own (`<work name>--<run id>`), the token dir `.auth/<run id>`
+    const gw = path.dirname(path.dirname(path.dirname(path.dirname(ps[0].home))))
+    expect(path.dirname(gw)).toBe(path.join(guest, 'prdt-cases'))
+    expect(path.basename(gw)).toMatch(new RegExp(`^${path.basename(w)}--\\d+-[0-9a-f]{6}$`))
+    const rid = path.basename(gw).split('--').pop() as string
     for (const p of ps) {
-      expect(p.home).toBe(path.join(gw, 'C-001', `${today()}-as-is`, s1, 'home'))
-      expect(p.cwd).toBe(path.join(gw, 'C-001', `${today()}-as-is`, s1, 'project'))
+      expect(p.home).toBe(path.join(gw, 'C-001', camp, s1, 'home'))
+      expect(p.cwd).toBe(path.join(gw, 'C-001', camp, s1, 'project'))
       expect(p.hook_text).toBe('A')
       expect(p.env_keys.filter((k: string) => !CHILD_ENV.has(k) && !k.startsWith('__CF') && !['PWD', 'OLDPWD', 'SHLVL', '_'].includes(k))).toEqual([])   // PWD · OLDPWD · SHLVL · _: the guest sh's own
       expect(p.env_keys).not.toContain('SSH_CONNECTION')
@@ -981,7 +997,7 @@ m.main()
       expect(p.path.split(':')[0]).toBe(path.join(sdir, 'bin'))
       expect(p.path_claude).toBe(path.join(sdir, 'bin', 'claude'))
       expect(p.path_claude_token).toBe(sha8(TOKEN))
-      const tf = path.join(auth, `${path.basename(w)}--C-001--${today()}-as-is--${path.basename(sdir)}`)
+      const tf = path.join(auth, rid, `${path.basename(w)}--C-001--${camp}--${path.basename(sdir)}`)
       expect(p.deny_read_files).toEqual({ [tf]: '0o600' })                 // exists while the sample runs, owner-only
       expect(p.path_claude_text).not.toContain(TOKEN)                       // the shim names the file, holds no secret
       expect(p.path_claude_text).toContain(tf)
@@ -993,17 +1009,17 @@ m.main()
       expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
         network: { allowedDomains: [], strictAllowlist: true },
         filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`],
-          denyRead: [guest, path.join(auth, `${path.basename(w)}--C-001--${today()}-as-is--${path.basename(sd)}`)], allowRead: [sd] },
+          denyRead: [guest, path.join(auth, rid, `${path.basename(w)}--C-001--${camp}--${path.basename(sd)}`)], allowRead: [sd] },
         credentials: { envVars: [{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' }] } })
       expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`,
-        `Read(//${auth.slice(1)}/**)`])
+        `Read(//${auth.slice(1)}/${rid}/**)`])
     }
     expect(ps[1].argv).toContain('--resume')
     // runs/ layout and usage as on the host, plus where it ran
     expect(fs.readFileSync(path.join(ad, s1, 't1-reply.md'), 'utf-8')).toContain('FIRST first turn hook=A')
     expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua', claude_version: '9.9.9 (Claude Code fake)',
       turns: 2, denied: 0, arm_home: '~/.prdt', web_blocked: 0 })
-    const hs = path.join(w, 'C-001', `${today()}-as-is`, s1)
+    const hs = path.join(w, 'C-001', camp, s1)
     expect(fs.existsSync(path.join(hs, 't1.jsonl'))).toBe(true)   // raw transcript came back
     expect(['home', 'project', 'tmp', 'bin'].filter((d) => fs.existsSync(path.join(hs, d)))).toEqual([])   // host copies sent in: gone
     expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
@@ -1023,7 +1039,7 @@ m.main()
     expect(holding(w, TOKEN)).toEqual([])
     expect(holding(path.join(sb, 'guest'), TOKEN)).toEqual([])
     expect(fs.existsSync(gw)).toBe(false)
-    const t1 = fs.readFileSync(path.join(w, 'C-001', `${today()}-as-is`, s1, 't1.sh'), 'utf-8')
+    const t1 = fs.readFileSync(path.join(w, 'C-001', camp, s1, 't1.sh'), 'utf-8')
     expect(t1).not.toMatch(/read -r CLAUDE_CODE_OAUTH_TOKEN|export CLAUDE_CODE_OAUTH_TOKEN/)   // the turn script neither reads nor sets it
     expect(t1).toMatch(/\nexec '?[^ ]*\/bin\/claude'? -p /)                    // claude starts through the sample's shim
     expect(snapshot(real)).toEqual(before)
@@ -1058,21 +1074,22 @@ m.main()
     const { guest } = fakeGuest('matrix')
     put(path.join(guest, '.local', 'bin', 'mode'), 'matrix')
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-as-is`)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'as-is')
     const r = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--vm', 'cua', '--work', work + '-matrix'], guest, path.join(sb, 'ssh-matrix.log'))
     expect(r.code).toBe(1)
     const u = JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))
     const tail = (s: string) => s.length > 100 ? '...' + s.slice(-97) : s      // a long path keeps its tail
     const perm = u.denials.filter((d: any) => d.by === 'permission').map((d: any) => d.input)
-    const sd = path.join(guest, 'prdt-cases', path.basename(work + '-matrix'), 'C-002', `${today()}-as-is`, '1')
-    expect(perm).toEqual(['.claude/settings.json', '<sample>/home/.prdt/hooks/q.sh', '<sample>/home/.claude/settings.json',
-      '<sample>/home/.prdt/discipline/d.md', '<sample>/home/.prdt/run/state', '<sample>/tmp/x', '<sample>/outside.md',
-      tail(path.join(path.dirname(path.dirname(sd)), 'elsewhere.md')), tail(path.join(guest, 'Library', 'Keychains', 'login.keychain-db'))])
+    expect(perm.slice(0, 7)).toEqual(['.claude/settings.json', '<sample>/home/.prdt/hooks/q.sh', '<sample>/home/.claude/settings.json',
+      '<sample>/home/.prdt/discipline/d.md', '<sample>/home/.prdt/run/state', '<sample>/tmp/x', '<sample>/outside.md'])
+    // outside the sample: `<guest work dir>/C-002/elsewhere.md`, the guest work dir being `<work name>--<run id>` (T-1687)
+    expect(perm[7]).toMatch(new RegExp(`/${path.basename(work + '-matrix')}--\\d+-[0-9a-f]{6}/C-002/elsewhere\\.md$`))
+    expect(perm.slice(8)).toEqual([tail(path.join(guest, 'Library', 'Keychains', 'login.keychain-db'))])
     expect(u.denials.map((d: any) => d.input).filter((i: string) => /^docs\//.test(i))).toEqual(['docs/T-002.md'])   // the hook one only
     expect(u).toMatchObject({ denied: 9, hook_denied: 2 })
     expect(r.out).toContain('C-002 · as-is #1: 9 tool call(s) denied a permission (permission mode default): Write .claude/settings.json — Permission to use Write has been denied.; ')
     expect(r.out).toContain('Write <sample>/outside.md — Claude requested permissions to write to ')
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'as-is')
   }, T * 2)
 
   test('default path: no --vm and no --host runs in VM cua; usage.json keeps the guest and host claude versions; cua down → exit 2 naming how to boot it, nothing sent', () => {
@@ -1084,7 +1101,7 @@ m.main()
     expect(r.out).toContain('running inside VM cua (claude 9.9.9 (Claude Code fake)')
     expect(r.err).not.toContain('--host')
     expect(fs.readFileSync(glog, 'utf-8').trim().split('\n')).toHaveLength(2)   // both turns ran in the guest
-    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const ad = newest('C-001', 'as-is')
     const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
     expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua',
       claude_version: '9.9.9 (Claude Code fake)', host_claude_version: '9.9.9 (Claude Code fake)' })
@@ -1127,11 +1144,11 @@ m.main()
     expect(fs.existsSync(glog)).toBe(false)                          // no session, no spend
     const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
     expect(remotes.filter((x: any) => /env -i/.test(x.remote))).toEqual([])
-    expect(fs.existsSync(path.join(guest, 'prdt-cases', path.basename(w)))).toBe(false)
+    expect(fs.readdirSync(path.join(guest, 'prdt-cases')).filter((d) => d !== '.auth')).toEqual([])   // no guest work dir left
     const ok = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--allow-version-mismatch', '--work', w + '-ok'], guest, sshLog)
     expect(ok.code, ok.err).toBe(0)
     expect(ok.err).toContain('warning: claude in the VM (2.1.220 (Claude Code)) is not this machine\'s (9.9.9 (Claude Code fake))')
-    const ad = path.join(caseDir('C-001'), 'runs', `${today()}-as-is`)
+    const ad = newest('C-001', 'as-is')
     const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
     expect(JSON.parse(fs.readFileSync(path.join(ad, s1, 'usage.json'), 'utf-8'))).toMatchObject({ vm: 'cua',
       claude_version: '2.1.220 (Claude Code)', host_claude_version: '9.9.9 (Claude Code fake)' })
@@ -1207,8 +1224,8 @@ m.main()
         try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 100)) } catch { alive = false }
       }
       expect(alive).toBe(false)
-      expect(fs.existsSync(path.join(guest, 'prdt-cases', path.basename(w)))).toBe(false)
-      const hs = path.join(w, 'C-001', `${today()}-as-is`)
+      expect(fs.readdirSync(path.join(guest, 'prdt-cases')).filter((d) => d !== '.auth')).toEqual([])   // no guest work dir left
+      const hs = path.join(w, 'C-001', fs.readdirSync(path.join(w, 'C-001'))[0])
       for (const s of fs.readdirSync(hs)) expect(['home', 'project', 'tmp', 'bin'].filter((d) => fs.existsSync(path.join(hs, s, d)))).toEqual([])
       expect(fs.readdirSync(path.join(guest, 'prdt-cases', '.auth'))).toEqual([])   // the sample's token file: removed on the interrupt
       expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false)
@@ -1246,7 +1263,7 @@ m.main()
       { type: 'system', subtype: 'hook_response', hook_event: 'Stop', stderr: 'prdt-question-check: judge=ok asks=1 tries=1 ms=700' }) })
     expect(P.judge_failed).toBe(2)
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
     mode('judgefail')
     let r
     try {
@@ -1257,7 +1274,7 @@ m.main()
     expect(r.code, r.err).toBe(0)
     expect(JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8')).judge_failed).toBe(1)
     expect(r.out).toContain('C-002 · to-be #1: the hooks\' judge model failed 1 time(s)')
-    fs.rmSync(ad, { recursive: true, force: true })
+    clearArm('C-002', 'to-be')
   }, T * 2)
 
   test('F1: on the host the scrub stays (no sandbox there to unset the token for Bash alone)', () => {
@@ -1275,7 +1292,7 @@ m.main()
     const w = work + '-f2'
     const r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', w])
     expect(r.code, r.err).toBe(0)
-    const ad = path.join(w, 'C-002', `${today()}-to-be`)
+    const ad = path.join(w, 'C-002', path.basename(newest('C-002', 'to-be')))
     const s1 = fs.readdirSync(ad).filter((d) => /^\d+$/.test(d)).sort((a, b) => +a - +b).pop() as string
     const h = path.join(ad, s1, 'home', '.prdt')
     expect(fs.readFileSync(path.join(h, 'register'), 'utf-8')).toBe('audience=dev\n')
@@ -1286,7 +1303,7 @@ m.main()
     expect(fs.existsSync(path.join(h, 'discipline'))).toBe(false)
     expect(fs.existsSync(path.join(h, 'env'))).toBe(false)                                 // secrets and run state still left out
     expect(fs.readFileSync(path.join(h, 'run', 'state'), 'utf-8')).toBe('x\n')              // the session's own run state, not the real one
-    const u = JSON.parse(fs.readFileSync(path.join(caseDir('C-002'), 'runs', `${today()}-to-be`, s1, 'usage.json'), 'utf-8'))
+    const u = JSON.parse(fs.readFileSync(path.join(newest('C-002', 'to-be'), s1, 'usage.json'), 'utf-8'))
     expect(u.user_settings_from).toBe('~/.prdt')
   }, T * 2)
 
@@ -1317,7 +1334,7 @@ m.main()
     const { repo, diffFile } = impactRepo()
     const r = run2(['run', '--diff-file', diffFile, '--repo', repo, '--case', 'C-001', '--to-be', homeB, '--work', work + '-f3'])
     expect(r.code, r.err).toBe(0)
-    const u = JSON.parse(fs.readFileSync(path.join(caseDir('C-001'), 'runs', `${today()}-to-be`, '1', 'usage.json'), 'utf-8'))
+    const u = JSON.parse(fs.readFileSync(path.join(newest('C-001', 'to-be'), '1', 'usage.json'), 'utf-8'))
     expect(u.role).toBe('impact')
     const rec = run2(['record', 'C-001', '--k', 'as-is=1/1', '--k', 'to-be=0/1', '--commit', 'abcdef3'])
     expect(rec.code, rec.err).toBe(0)
@@ -1325,6 +1342,19 @@ m.main()
     expect(rec.out.trim().split('\n').slice(-1)).toEqual(['- impact: C-001 · flipped 1/1'])
     expect(rec.out).not.toContain('- replay: C-001')
     expect(fs.readFileSync(led, 'utf-8')).toContain(`| before 1/1 · after 0/1 · ${today()} · abcdef3 |`)
+  }, T * 3)
+  test('T-1687 (3): two runs of one case and arm on the same day land in two campaign dirs; record grades only the second', () => {
+    clearArm('C-002', 'to-be')
+    expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', work + '-day1']).code).toBe(0)
+    const r = run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--work', work + '-day2'])
+    expect(r.code, r.err).toBe(0)
+    expect(campaigns('C-002', 'to-be').map((d) => path.basename(d))).toEqual([`${today()}-to-be`, `${today()}-to-be-2`])
+    expect(r.out).toContain(path.join(caseDir('C-002'), 'runs', `${today()}-to-be-2`, '1'))
+    expect(fs.readdirSync(path.join(caseDir('C-002'), 'runs', `${today()}-to-be`)).filter((d) => /^\d+$/.test(d))).toEqual(['1', '2'])
+    const rec = run2(['record', 'C-002', '--k', 'to-be=0/1', '--commit', 'abcdef9'])   // n = 1: the second campaign alone
+    expect(rec.code, rec.err).toBe(0)
+    expect(fs.existsSync(path.join(caseDir('C-002'), 'runs', `${today()}-to-be`, 'grade.json'))).toBe(false)
+    expect(JSON.parse(fs.readFileSync(path.join(caseDir('C-002'), 'runs', `${today()}-to-be-2`, 'grade.json'), 'utf-8'))).toMatchObject({ k: 0, n: 1 })
   }, T * 3)
 })
 
@@ -1393,6 +1423,18 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     expect(fs.readdirSync(path.join(fakeHome, '.prdt'))).toEqual([])      // the (stand-in) real home stays empty
   }, T * 4)
 
+  test('T-1687 (6): a leftover arms/<arm>/src from an aborted run is replaced, not a FileExistsError', () => {
+    const dest = path.join(sb, 'work-left', 'arms', 'to-be')
+    put(path.join(dest, 'src', 'packages', 'core', 'stale.txt'), 'left by an aborted run\n')
+    put(path.join(dest, 'home', '.prdt', 'stale.txt'), 'x\n')
+    const out = call('str(cases_build_arm(cases_arm_sources(Path(R), RV, None)["to-be"], Path(D), Path(H))["home"])',
+      { R: repo, RV: `${revA}..${revB}`, D: dest, H: fakeHome })
+    expect(out).toBe(path.join(dest, 'home', '.prdt'))
+    expect(fs.existsSync(path.join(dest, 'src', 'packages', 'core', 'stale.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(dest, 'home', '.prdt', 'stale.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(dest, 'home', '.prdt', 'hooks'))).toBe(true)
+  }, T * 2)
+
   test('a build dir inside the real ~/.prdt or ~/.claude is refused before anything is written', () => {
     const r = call('[ERR(lambda d=d: cases_build_arm({"kind": "worktree", "repo": R}, Path(H) / d / "x", Path(H))) '
       + 'for d in (".prdt", ".claude")]', { R: repo, H: fakeHome })
@@ -1418,5 +1460,212 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     expect(r[3]).toEqual(['WebFetch', 'WebSearch', 'Edit(//g/s/home/**)', 'Edit(//g/s/project/.claude/**)'])
     expect(call('cases_vm_sandbox("/g/s", "/g")["permissions"]["blockWritesOutsideWorkingDirectories"]')).toBe(true)
     for (const rule of [...r[3].slice(2), ...r[4].slice(3)]) expect(rule).toMatch(/^\w+\(\/\/[^/]/)
+  }, T)
+})
+
+// ── T-1687: same-day campaigns · record keeps old grades · concurrent runs on one VM · cost from measured runs ──
+describe.skipIf(!PY)('T-1687 cases runner: same day, relabel, concurrency, cost', () => {
+  let sb: string, proj: string, led: string
+  const GRADING = '# grading\nright\n'
+  const sha8 = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8)
+  const caseDir = (id: string) => path.join(proj, 'docs', 'p', 'cases', id)
+  const LED = () => ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|',
+    `| C-001 | \`scripts/hooks/q.sh\` 「asks again」 | \`Stop\` | r1 | rule · ${sha8(GRADING)} · human | session | before 1/3 · after 0/3 · 2026-11-30 · 8f6c2f8a |`,
+    `| C-002 | \`scripts/hooks/q.sh\` 「at once」 | \`Stop\` | r2 | rule · ${sha8(GRADING)} · human | session |  |`, ''].join('\n')
+  /** one finished sample dir with a usage.json (cost, failed?) */
+  const sample = (dir: string, cost = 1, failed = false) =>
+    put(path.join(dir, 'usage.json'), JSON.stringify({ cost_usd: cost, denied: 0, ...(failed ? { failed: { turn: 1, reason: 'exit 1' } } : {}) }))
+  beforeAll(() => {
+    sb = fs.realpathSync(tmpDir('cases-1687-'))
+    proj = path.join(sb, 'proj')
+    for (const d of [path.join(proj, 'docs', '_shared'), path.join(proj, 'docs', 'p', 'prd')]) fs.mkdirSync(d, { recursive: true })
+    put(path.join(proj, '.prdt', 'po-state.json'), '{}\n')
+    put(path.join(proj, '.prdt', 'config.json'), '{"slug":"p"}\n')
+    led = path.join(proj, 'docs', 'p', 'cases', 'ledger.md')
+    put(led, LED())
+    for (const id of ['C-001', 'C-002']) {
+      put(path.join(caseDir(id), 'grading.md'), GRADING)
+      put(path.join(caseDir(id), 'request.txt'), id === 'C-002' ? 'one\ntwo\nthree\n' : 'one\n')
+    }
+  }, T)
+
+  test('(3) a second campaign on the same date and arm gets its own dir; record grades only the latest; old and hand-renamed dirs stay readable', () => {
+    const cd = caseDir('C-002')
+    const got = call('[str(cases_campaign_dir(Path(C), "to-be", "2026-12-07", Path(WD))) for _ in range(3)]', { C: cd, WD: path.join(sb, 'w') })
+    expect(got.map((d: string) => path.basename(d))).toEqual(['2026-12-07-to-be', '2026-12-07-to-be-2', '2026-12-07-to-be-3'])
+    // a work dir already holding a campaign's name is skipped (a leftover sample there would collide)
+    fs.mkdirSync(path.join(sb, 'w', 'C-002', '2026-12-07-to-be-4'), { recursive: true })
+    expect(path.basename(call('str(cases_campaign_dir(Path(C), "to-be", "2026-12-07", Path(WD)))', { C: cd, WD: path.join(sb, 'w') })))
+      .toBe('2026-12-07-to-be-5')
+    // the day's earlier campaign has 3 samples, the latest 1: the latest (seq 5 sorts after 1 · 2 · 10 rules) is graded alone
+    for (const n of ['1', '2', '3']) sample(path.join(cd, 'runs', '2026-12-07-to-be', n))
+    sample(path.join(cd, 'runs', '2026-12-07-to-be-5', '1'))
+    sample(path.join(cd, 'runs', '2026-12-07-to-be-impact1', '1'))     // hand-renamed: not a campaign
+    sample(path.join(cd, 'runs', '2026-12-01-to-be', '1'))             // an older day, pre-T-1687 layout
+    expect(path.basename(call('str(cases_latest_arm_dir(Path(C), "to-be"))', { C: cd }))).toBe('2026-12-07-to-be-5')
+    expect(call('[d.name for d in _cases_campaign_dirs(Path(C), "to-be")]', { C: cd }))
+      .toEqual(['2026-12-01-to-be', '2026-12-07-to-be', '2026-12-07-to-be-2', '2026-12-07-to-be-3', '2026-12-07-to-be-5'])
+    sample(path.join(cd, 'runs', '2026-12-07-as-is', '1'))
+    const r = call('cases_record(R, ["C-002"], {("C-002", "to-be"): (0, 1), ("C-002", "as-is"): (1, 1)}, "abcdef1", today="2026-12-07")', { R: proj })
+    expect(r.notes[0][1].last).toBe('before 1/1 · after 0/1 · 2026-12-07 · abcdef1')   // n = 1: only the latest campaign
+    expect(fs.existsSync(path.join(cd, 'runs', '2026-12-07-to-be', 'grade.json'))).toBe(false)
+  }, T)
+
+  test('(2) record never rewrites an existing grade.json: an old as-is campaign keeps its date and commit', () => {
+    const cd = caseDir('C-001')
+    const old = path.join(cd, 'runs', '2026-11-30-as-is')
+    for (const n of ['1', '2', '3']) sample(path.join(old, n))
+    const grade = JSON.stringify({ case: 'C-001', arm: 'as-is', k: 1, n: 3, judge: 'human', date: '2026-11-30', commit: '8f6c2f8a' }, null, 1)
+    put(path.join(old, 'grade.json'), grade)
+    for (const n of ['1', '2', '3']) sample(path.join(cd, 'runs', '2026-12-07-to-be', n))
+    // no --k for as-is: the grade on file is used, never asked again
+    const r = call('cases_record(R, ["C-001"], {("C-001", "to-be"): (0, 3)}, "f7ca0b26", today="2026-12-07")', { R: proj })
+    expect(r.notes[0][1].last).toBe('before 1/3 · after 0/3 · 2026-12-07 · f7ca0b26')
+    expect(fs.readFileSync(path.join(old, 'grade.json'), 'utf-8')).toBe(grade)     // byte for byte
+    expect(JSON.parse(fs.readFileSync(path.join(cd, 'runs', '2026-12-07-to-be', 'grade.json'), 'utf-8')))
+      .toMatchObject({ k: 0, n: 3, date: '2026-12-07', commit: 'f7ca0b26' })
+    // recording again: the to-be grade written above is not relabelled either
+    const toBe = fs.readFileSync(path.join(cd, 'runs', '2026-12-07-to-be', 'grade.json'), 'utf-8')
+    call('cases_record(R, ["C-001"], {}, "aaaaaaa", today="2026-12-09")', { R: proj })
+    expect(fs.readFileSync(path.join(cd, 'runs', '2026-12-07-to-be', 'grade.json'), 'utf-8')).toBe(toBe)
+    expect(fs.readFileSync(path.join(old, 'grade.json'), 'utf-8')).toBe(grade)
+    // a different k for a graded campaign is refused, naming the grade on file; nothing written
+    const ledBefore = fs.readFileSync(led, 'utf-8')
+    const e = call('ERR(lambda: cases_record(R, ["C-001"], {("C-001", "as-is"): (3, 3)}, "bbbbbbb", today="2026-12-09"))', { R: proj })
+    expect(e).toMatchObject({ key: 'cases.error.graded', kw: { id: 'C-001', arm: 'as-is', k: '1/3', date: '2026-11-30', commit: '8f6c2f8a' } })
+    expect(fs.readFileSync(led, 'utf-8')).toBe(ledBefore)
+  }, T)
+
+  test('(4) a multi-turn case is priced from its last finished runs: within 30% of their measured spend; no history → per-turn rate', () => {
+    const cd = path.join(sb, 'cost', 'C-002')
+    put(path.join(cd, 'request.txt'), 'one\ntwo\nthree\n')
+    // C-002's measured 3-turn sessions (T-1517: $1.2 ~ 2.1 each); one failed sample is left out
+    const costs = [1.2, 2.1, 1.5, 1.24, 1.31]
+    costs.forEach((c, i) => sample(path.join(cd, 'runs', '2026-12-07-to-be', String(i + 1)), c))
+    sample(path.join(cd, 'runs', '2026-12-07-to-be', '6'), 0.05, true)
+    const basis = call('cases_cost_basis(Path(C))', { C: cd })
+    expect(basis.turns).toBe(3)
+    expect(basis.measured.slice().sort()).toEqual(costs.slice().sort())
+    const runs = [{ id: 'C-002', arm: 'as-is', n: 3, runner: 'session' }, { id: 'C-002', arm: 'to-be', n: 3, runner: 'session' },
+      { id: 'C-002', arm: 'reduced', n: 3, runner: 'session' }]
+    const est = call('cases_cost(RUNS, {"C-002": B})', { RUNS: runs, B: basis })
+    const measured = 9 * costs.reduce((a, b) => a + b, 0) / costs.length     // what 9 such sessions cost
+    expect(Math.abs(est.usd - measured) / measured).toBeLessThanOrEqual(0.3)
+    expect(est.usd_lo).toBeLessThanOrEqual(est.usd)
+    expect(est.usd_hi).toBeGreaterThanOrEqual(est.usd)
+    expect(est.measured).toBe(1)
+    // the PO's 2026-12-07 C-002 campaign: $11.17 measured over 9 sessions — the old flat rate said $2.97 ~ 8.19
+    expect(Math.abs(est.usd - 11.17) / 11.17).toBeLessThanOrEqual(0.3)
+    // no runs on record: turns × the design's per-session rate
+    const fresh = call('cases_cost(RUNS, {"C-009": {"turns": 3, "measured": []}})', { RUNS: [{ id: 'C-009', arm: 'to-be', n: 2, runner: 'session' }] })
+    expect(fresh).toMatchObject({ usd_lo: 1.98, usd_hi: 5.46, measured: 0 })
+  }, T)
+
+  test('(6) a quote over 60 chars names the row, the guards cell, its path and the quote to cut', () => {
+    const long = 'x'.repeat(61)
+    const row = `| C-001 | \`scripts/hooks/q.sh\` 「ok」 · \`discipline/po/habit.md\` 「${long}」 | \`Stop\` | r | rule · abcd1234 · human | session |  |`
+    const e = call('PROBE(T)', { T: ['| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|', row].join('\n') })
+    expect(e).toMatchObject({ key: 'cases.error.row_long_quote', kw: { line: 3, id: 'C-001', n: 61, path: 'discipline/po/habit.md', head: 'x'.repeat(20) } })
+    const shown = call('msg(load_messages(), K, **KW)', { K: e.key, KW: e.kw }, { PRDT_LANG: 'en' })
+    expect(shown).toBe(`prdt cases: ledger line 3 (C-001), guards cell: the \`discipline/po/habit.md\` quote 「${'x'.repeat(20)}…」 is 61 chars; cut that quote to 60 or fewer`)
+  }, T)
+
+  // the guest: every ssh remote command runs locally under a fake guest home (as the slice-2 VM tests do)
+  const VM_CALL = `
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+guest, log = sys.argv[2], sys.argv[3]
+def fake_ssh(self, remote, data=b"", timeout=120):
+    open(log, "a").write(json.dumps({"remote": remote}) + "\\n")
+    if os.path.exists(log + ".timeout") and "kill" in remote:
+        raise subprocess.TimeoutExpired(["ssh"], timeout)
+    if remote.startswith("/usr/bin/env -i") and os.path.exists(log + ".timeout"):
+        raise subprocess.TimeoutExpired(["ssh"], timeout, output=b"partial", stderr=b"")
+    return subprocess.run(["/bin/sh", "-c", remote], input=data, capture_output=True, timeout=timeout,
+                          env={"HOME": guest, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+m.CasesLumeVm._ssh = fake_ssh
+ns = dict(vars(m)); ns.update(json.loads(sys.argv[5]))
+exec(sys.argv[4], ns)
+print(json.dumps(ns["OUT"], default=str))
+`
+  function vmCall(code: string, vars: Record<string, unknown>, tag: string): any {
+    const guest = path.join(sb, 'guest-' + tag)
+    const gbin = path.join(guest, '.local', 'bin')
+    fs.mkdirSync(gbin, { recursive: true })
+    put(path.join(gbin, 'claude'), '#!/bin/sh\necho "9.9.9 (Claude Code fake)"\n')
+    fs.chmodSync(path.join(gbin, 'claude'), 0o755)
+    const bin = path.join(sb, 'bin-' + tag)
+    put(path.join(bin, 'lume'), '#!/bin/sh\necho \'[{"name":"cua","status":"running","ipAddress":"10.0.0.9"}]\'\n')
+    fs.chmodSync(path.join(bin, 'lume'), 0o755)
+    const log = path.join(sb, `ssh-${tag}.log`)
+    const r = spawnSync('python3', ['-c', VM_CALL, CLI, guest, log, code, JSON.stringify({ ...vars, GUEST: guest, LOG: log })], {
+      encoding: 'utf-8', timeout: subprocessTimeout('cli') * 2,
+      env: { ...process.env, HOME: path.join(sb, 'home-' + tag), PRDT_HOME: path.join(sb, 'prdt-' + tag), PATH: `${bin}:${process.env.PATH}` } })
+    if (r.status !== 0) throw new Error(r.stderr)
+    return JSON.parse(r.stdout)
+  }
+
+  test('(1) two runs on one VM: the second one\'s open() and close() leave the first one\'s token file and work dir alone; a dead run\'s are swept', () => {
+    const out = vmCall(`
+import os
+from pathlib import Path
+a = CasesLumeVm("cua", Path(W) / "a"); a.open()
+ta = a.token_path("C-001/2026-12-07-as-is/1"); a.put_token(ta, "TOKEN-A")
+b = CasesLumeVm("cua", Path(W) / "a")      # the same work dir name: still its own guest dirs
+b.open()
+after_b_open = [os.path.exists(ta), os.path.isdir(a.gwork)]
+tb = b.token_path("C-001/2026-12-07-as-is/1"); b.put_token(tb, "TOKEN-B")
+b.close()
+after_b_close = [os.path.exists(ta), os.path.isdir(a.gwork), os.path.exists(tb), os.path.isdir(b.gwork)]
+# a run killed without its cleanup: its id dir is on the host, unlocked; its guest dirs remain
+dead = a.runs_dir / "1-abcdef"; dead.mkdir()
+dg = Path(a.home) / "prdt-cases" / ("x--" + dead.name); dg.mkdir(parents=True)
+dt = Path(a.home) / "prdt-cases" / ".auth" / dead.name; dt.mkdir(parents=True); (dt / "tok").write_text("T")
+c = CasesLumeVm("cua", Path(W) / "c"); c.open()
+after_c_open = [os.path.exists(ta), dg.exists(), dt.exists(), dead.exists()]
+c.close(); a.close()
+OUT = {"b_open": after_b_open, "b_close": after_b_close, "c_open": after_c_open, "a_gone": [os.path.exists(ta), os.path.isdir(a.gwork)],
+       "ids": [a.rid != b.rid, a.gwork != b.gwork], "auth_left": sorted(os.listdir(Path(a.home) / "prdt-cases" / ".auth")),
+       "runs_left": sorted(os.listdir(a.runs_dir))}
+`, { W: path.join(sb, 'work') }, 'conc')
+    expect(out.ids).toEqual([true, true])
+    expect(out.b_open).toEqual([true, true])             // before T-1687: open() rm -rf'd the shared .auth dir
+    expect(out.b_close).toEqual([true, true, false, false])
+    expect(out.c_open).toEqual([true, false, false, false])
+    expect(out.a_gone).toEqual([false, false])
+    expect(out.auth_left).toEqual([])
+    expect(out.runs_left).toEqual([])
+  }, T)
+
+  test('(1) one run per work dir: a second run on the same --work is refused while the first holds it', () => {
+    const w = path.join(sb, 'work-lock')
+    const r = call('(lambda fd: [ERR(lambda: cases_work_lock(Path(WD))), os.close(fd), ERR(lambda: os.close(cases_work_lock(Path(WD))))])(cases_work_lock(Path(WD)))', { WD: w })
+    expect(r[0]).toEqual({ key: 'cases.error.work_busy', kw: { path: w } })
+    expect(r[2]).toBeNull()                              // released with its holder
+  }, T)
+
+  test('(5) a kill that itself times out keeps the turn\'s partial output; close() kills the guest claude before removing its token', () => {
+    const out = vmCall(`
+import os
+from pathlib import Path
+v = CasesLumeVm("cua", Path(W) / "t"); v.open()
+open(LOG + ".timeout", "w").write("1")
+try:
+    rc = v.exec(v.gwork + "/t1.sh", b"", v.gwork + "/t1.pid", 5)
+finally:
+    os.remove(LOG + ".timeout")
+tok = v.token_path("C-001/d/1"); v.put_token(tok, "T")
+n = len(open(LOG).read().splitlines())
+v.close()
+last = [__import__("json").loads(l)["remote"] for l in open(LOG).read().splitlines()[n:]]
+OUT = {"rc": [rc[0], rc[1].decode()], "close": last}
+`, { W: path.join(sb, 'work') }, 'tmo')
+    expect(out.rc).toEqual(['timeout', 'partial'])
+    expect(out.close).toHaveLength(1)
+    const c = out.close[0] as string
+    expect(c.indexOf('kill "$p"')).toBeGreaterThan(-1)
+    expect(c.indexOf('kill "$p"')).toBeLessThan(c.indexOf('rm -f '))
   }, T)
 })
