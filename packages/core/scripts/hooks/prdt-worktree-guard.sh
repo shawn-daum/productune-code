@@ -269,8 +269,19 @@ case "$EV" in
     done
     [ -n "$cw_root" ] && [ -d "$cw_root/docs" ] || exit 0
     CW_SNAP="${PRDT_HOME:-$HOME/.prdt}/run/close-watch/${cw_root//\//%}.json"
-    # T-1527: a Bash call naming `overrides` may have changed a machine override → python confirms its capture
-    case "$EV" in *overrides*) cw_hit=1 ;; *) cw_hit="" ;; esac
+    # T-1527: a Bash call whose COMMAND names `overrides` (tool_input, never tool_response: a log that prints the
+    # word starts no python), or a session holding a pending capture (a call that exited non-zero gets no
+    # PostToolUse) → python consumes the capture before the close watch
+    cw_hit=""
+    case "$EV" in *'"tool_input"'*overrides*'"tool_response"'*) cw_hit=1 ;; esac
+    if [ -z "$cw_hit" ]; then
+      cw_sid=${EV#*'"session_id":'}; cw_sid=${cw_sid#' '}; cw_sid=${cw_sid#'"'}; cw_sid=${cw_sid%%'"'*}
+      cw_sid=${cw_sid//[^A-Za-z0-9_.-]/_}
+      for cw_f in "${PRDT_HOME:-$HOME/.prdt}/run/override-watch/${cw_sid:0:120}"-*.json; do
+        [ -f "$cw_f" ] && cw_hit=1
+        break
+      done
+    fi
     if [ -z "$cw_hit" ] && [ -f "$CW_SNAP" ]; then
       cw_hit=$(find -L "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
       [ -n "$cw_hit" ] || exit 0
@@ -338,7 +349,7 @@ if [ -n "$CW_SNAP" ]; then
   EVJ=""
 fi
 PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
-import fnmatch, hashlib, json, os, re, shlex, shutil, subprocess, sys
+import fnmatch, glob, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
     sys.exit(0)
@@ -1654,11 +1665,12 @@ def override_record(post, file=None):
     cli = prdt_cli_bin()
     if not cli:
         return
-    root = os.environ.get("PRDT_CW_ROOT", "") if post else find_root(os.environ.get("CLAUDE_PROJECT_DIR") or cwd or "")
+    root = os.environ.get("PRDT_CW_ROOT", "") if post is True else find_root(os.environ.get("CLAUDE_PROJECT_DIR") or cwd or "")
     if not root:
         return
-    req = {"root": root, "session": ev.get("session_id"), "call": ev.get("tool_use_id"), "tool": tool, "file": file,
-           "transcript": ev.get("transcript_path"), "current": json.dumps(tin, ensure_ascii=False)}
+    req = {"root": root, "session": ev.get("session_id"), "call": None if post == "close" else ev.get("tool_use_id"),
+           "tool": tool, "file": file, "input": tin, "transcript": ev.get("transcript_path"),
+           "current": json.dumps(tin, ensure_ascii=False)}
     try:
         env = dict(os.environ)
         env["PRDT_META_BACKUP"] = "0"
@@ -1670,7 +1682,8 @@ def override_record(post, file=None):
 
 if CW_SNAP:
     if tool == "Bash":
-        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else ""):
+        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else "") or glob.glob(
+                os.path.join(prdt_home_abs, "run", "override-watch", "*.json")):
             override_record(True)   # T-1527: before the close watch, so one call writing both is judged
         close_watch()
     out_open()
@@ -1695,6 +1708,9 @@ if tool != "Bash":
         deny(rp, tool)
     if tool == "Write":
         shipped_new_ticket_gate(target)  # T-1566
+    if tool in ("Write", "Edit", "MultiEdit") and is_main and isinstance(target, str) and "/tickets/" in target \
+            and os.path.isdir(os.path.join(prdt_home_abs, "run", "override-watch")):
+        override_record("close")   # T-1527: a pending capture of a call that exited non-zero, before the close
     if tool in ("Write", "Edit", "MultiEdit"):
         build_entry_gate(target)  # T-1497
         effect_close_gate(target)  # T-1440

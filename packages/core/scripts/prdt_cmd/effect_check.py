@@ -834,11 +834,12 @@ def _effect_order(cls):
 # ── T-1527: machine override change record (~/.prdt/overrides is no git: no commit names the ticket) ──
 # The worktree guard captures each PO write of $PRDT_HOME/overrides/** (`effect-check --override-pre|--override-post`)
 # into run/override-changes.json, one row per file {ts, session, root, tickets, file, before, tool}: a Write/Edit at
-# PreToolUse (the bytes before; counted only while the file now differs, so an Edit that never landed charges no
-# one), a Bash call by its PreToolUse capture (run/override-watch/<session>-<call>.json) compared at its
-# PostToolUse (only the files that call changed; a change made outside any call is never charged). `tickets` = the
-# project's open tickets the current turn names (prompt + tool calls, the call itself included), else the last
-# open one the session named. effect_scopes reads the rows as class `machine override`, so the Edit close, the
+# PreToolUse with the bytes the write will leave (`after`; confirmed — and charged — only once the file is seen
+# holding them, so a write that never landed charges no one), a Bash call by its PreToolUse capture
+# (run/override-watch/<session>-<call>.json, only the override files its command names when it names any) compared at
+# its PostToolUse, or — a call that exited non-zero gets none — at the session's next override call, Bash call or
+# ticket close. `tickets` = the project's open tickets the writing turn names (prompt + tool calls, the call itself
+# included); a turn naming none → no ticket. effect_scopes reads the rows as class `machine override`, so the Edit close, the
 # Bash close watch, `fmt --check` and doctor (this machine only) judge it like a committed override. Accepted
 # gaps: `prdt _override-defaults` (installer), a Bash write whose command text never names `overrides`, a call
 # from a session with no project root. Any failure records nothing (a wrong refusal blocks ordinary closes).
@@ -847,6 +848,12 @@ OVR_WATCH_DIR = "override-watch"
 OVR_ROWS_MAX = 500
 OVR_TAIL_BYTES = 8 * 1024 * 1024
 OVR_PRE_STALE_S = 86400
+OVR_PRE_KEEP_S = 600   # another call's capture with no change yet: maybe still running — kept this long
+_OVR_NAMED_RE = re.compile(r"overrides/((?:playbooks/)?[\w.-]+\.md)")
+
+
+class OverrideRecordError(OSError):
+    """The record cannot be read or written (run/ a link): the close is `not checked`, never refused."""
 _OVR_ID_RE = re.compile(r"(?<![\w-])([A-Za-z][A-Za-z0-9]*-\d+[A-Za-z]?)(?![\w-])")
 
 
@@ -938,18 +945,18 @@ def override_tickets(root, transcript, current=""):
     turns = _ovr_transcript_turns(transcript)
     turns[-1] = turns[-1] + ([current] if current else [])
     names = lambda texts: [m.group(1) for x in texts for m in _OVR_ID_RE.finditer(x)]
-    now = [t for t in dict.fromkeys(names(turns[-1])) if is_open(t)]
-    if now:
-        return now
-    for texts in reversed(turns[:-1]):
-        hit = [t for t in names(texts) if is_open(t)]
-        if hit:
-            return [hit[-1]]
-    return []
+    return [t for t in dict.fromkeys(names(turns[-1])) if is_open(t)]
+
+
+def _ovr_run_dir(home):
+    run = Path(home) / "run"
+    if run.is_symlink():
+        raise OverrideRecordError("run/ is a link")
+    return run
 
 
 def _ovr_rows_load(home):
-    p = Path(home) / "run" / OVR_RECORD
+    p = _ovr_run_dir(home) / OVR_RECORD
     if not p.exists():
         return []
     if p.is_symlink():
@@ -961,20 +968,100 @@ def _ovr_rows_load(home):
 def _ovr_rows_add(home, new):
     if not new:
         return
-    run = Path(home) / "run"
+    run = _ovr_run_dir(home)
     run.mkdir(parents=True, exist_ok=True)
     fd = os.open(run, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:   # one writer at a time: a flock on run/ itself (no lock file to write)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rows = (_ovr_rows_load(home) + new)[-OVR_ROWS_MAX:]
+        rows = _ovr_confirm(home, _ovr_rows_load(home) + new)[-OVR_ROWS_MAX:]
         state_write(Path(home), run / OVR_RECORD, json.dumps({"rows": rows}, ensure_ascii=False))
     finally:
         os.close(fd)
 
 
+def _ovr_safe(x):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(x))
+
+
 def _ovr_watch_path(home, session, call):
-    s = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{session}-{call}")[:200]
-    return Path(home) / "run" / OVR_WATCH_DIR / f"{s}.json"
+    return _ovr_run_dir(home) / OVR_WATCH_DIR / f"{_ovr_safe(session)[:120]}-{_ovr_safe(call)[:80]}.json"
+
+
+def _ovr_confirm(home, rows):
+    """A Write/Edit row is `confirmed` once its file is seen holding the bytes it would leave; a row never
+    confirmed charges no one."""
+    for r in rows:
+        if not r.get("confirmed") and r.get("after") and _ovr_sha(os.path.join(home, r.get("file") or "")) == r["after"]:
+            r["confirmed"] = True
+    return rows
+
+
+def _ovr_after(path, tool, tin):
+    """sha256 of the bytes a Write/Edit/MultiEdit would leave, or None when it would fail or change nothing."""
+    if tool == "Write":
+        text = tin.get("content")
+        return hashlib.sha256(text.encode("utf-8")).hexdigest() if isinstance(text, str) else None
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    edits = tin.get("edits") if tool == "MultiEdit" else [tin]
+    if not isinstance(edits, list):
+        return None
+    for e in edits:
+        old, new = (e or {}).get("old_string"), (e or {}).get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str) or not old or old == new:
+            return None
+        n = text.count(old)
+        if n == 0 or (n > 1 and not e.get("replace_all")):
+            return None
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _ovr_named(home, command):
+    """The override files (relative to $PRDT_HOME) a Bash command names, or None when it names none (→ all)."""
+    got = sorted({"overrides/" + m.group(1) for m in _OVR_NAMED_RE.finditer(command or "")})
+    return got or None
+
+
+def _ovr_consume(home, session, call=None):
+    """Compare this session's pending Bash captures with the files now: rows for every changed file. `call`'s own
+    capture is always consumed; another call's (it exited non-zero, so no PostToolUse came, or it still runs) is
+    consumed once it shows a change or is older than OVR_PRE_KEEP_S. Stale captures of any session go after a day."""
+    wdir = _ovr_run_dir(home) / OVR_WATCH_DIR
+    if not wdir.is_dir():
+        return
+    now_t = datetime.now().timestamp()
+    pre_n = _ovr_safe(session)[:120] + "-"
+    own = _ovr_watch_path(home, session, call).name if call else None
+    rows = []
+    for q in sorted(wdir.glob("*.json")):
+        try:
+            if q.is_symlink() or not q.is_file():
+                continue
+            age = now_t - q.stat().st_mtime
+            if not q.name.startswith(pre_n):
+                if age > OVR_PRE_STALE_S:
+                    q.unlink()
+                continue
+            pre = json.loads(q.read_text(encoding="utf-8"))
+            files = pre.get("files") if isinstance(pre, dict) else None
+            if not isinstance(files, dict):
+                q.unlink()
+                continue
+            cur = {f: _ovr_sha(os.path.join(home, f)) for f in files} if pre.get("named") else _ovr_files(home)
+            changed = [f for f in sorted(set(cur) | set(files)) if cur.get(f) != files.get(f)]
+            if q.name != own and not changed and age < OVR_PRE_KEEP_S:
+                continue
+            q.unlink()
+            ts = datetime.now().isoformat(timespec="seconds")
+            rows += [{"ts": ts, "session": session, "root": pre.get("root"), "tickets": pre.get("tickets") or [],
+                      "file": f, "before": files.get(f), "tool": "Bash", "confirmed": True} for f in changed]
+        except (OSError, ValueError):
+            continue
+    _ovr_rows_add(home, rows)
 
 
 def override_record_pre(req):
@@ -983,61 +1070,43 @@ def override_record_pre(req):
     root = os.path.realpath(req["root"])
     if not (Path(root) / ".prdt").is_dir():
         return
+    _ovr_consume(home, req.get("session"))   # an earlier call of this session that exited non-zero
     tickets = override_tickets(root, req.get("transcript"), req.get("current") or "")
+    tin = req.get("input") if isinstance(req.get("input"), dict) else {}
     if req.get("tool") == "Bash":
+        named = _ovr_named(home, tin.get("command"))
+        files = {f: _ovr_sha(os.path.join(home, f)) for f in named} if named else _ovr_files(home)
         p = _ovr_watch_path(home, req.get("session"), req.get("call"))
         p.parent.mkdir(parents=True, exist_ok=True)
-        state_write(Path(home), p, json.dumps({"root": root, "tickets": tickets, "files": _ovr_files(home)}))
+        state_write(Path(home), p, json.dumps({"root": root, "tickets": tickets, "files": files, "named": bool(named)}))
         return
     f = os.path.realpath(req.get("file") or "")
     base = os.path.join(home, "overrides") + os.sep
-    if not f.startswith(base):
+    after = _ovr_after(f, req.get("tool"), tin) if f.startswith(base) else None
+    if not after or after == _ovr_sha(f):
         return
     _ovr_rows_add(home, [{"ts": datetime.now().isoformat(timespec="seconds"), "session": req.get("session"),
                           "root": root, "tickets": tickets, "file": os.path.relpath(f, home),
-                          "before": _ovr_sha(f), "tool": req.get("tool")}])
+                          "before": _ovr_sha(f), "after": after, "tool": req.get("tool"), "confirmed": False}])
 
 
 def override_record_post(req):
-    """PostToolUse of a Bash call: its capture vs the files now → one row per file that call changed."""
-    home = os.path.realpath(str(prdt_home()))
-    wdir = Path(home) / "run" / OVR_WATCH_DIR
-    p = _ovr_watch_path(home, req.get("session"), req.get("call"))
-    pre = None
-    if p.is_file() and not p.is_symlink():
-        try:
-            pre = json.loads(p.read_text(encoding="utf-8"))
-        finally:
-            p.unlink()
-    try:
-        cut = datetime.now().timestamp() - OVR_PRE_STALE_S
-        for q in wdir.glob("*.json"):   # a call that failed never gets its PostToolUse
-            if q.is_file() and q.stat().st_mtime < cut:
-                q.unlink()
-    except OSError:
-        pass
-    if not isinstance(pre, dict) or not isinstance(pre.get("files"), dict):
-        return
-    now = _ovr_files(home)
-    ts = datetime.now().isoformat(timespec="seconds")
-    rows = [{"ts": ts, "session": req.get("session"), "root": pre.get("root"), "tickets": pre.get("tickets") or [],
-             "file": f, "before": pre["files"].get(f), "tool": "Bash"}
-            for f in sorted(set(now) | set(pre["files"])) if now.get(f) != pre["files"].get(f)]
-    _ovr_rows_add(home, rows)
+    """PostToolUse of a Bash call (`call`), or a ticket close (no `call`): this session's pending captures → rows."""
+    _ovr_consume(os.path.realpath(str(prdt_home())), req.get("session"), req.get("call"))
 
 
 def machine_override_hits(root, tids):
     """{tid: [file, …]} of the record rows naming each ticket of `root` whose file now differs from the bytes
     before the write. Raises on an unreadable record."""
     home = os.path.realpath(str(prdt_home()))
-    rows = _ovr_rows_load(home)
+    rows = _ovr_confirm(home, _ovr_rows_load(home))
     rr = os.path.realpath(str(root))
     out = {t: [] for t in tids}
     for r in rows:
         if r.get("root") != rr or not isinstance(r.get("tickets"), list) or not isinstance(r.get("file"), str):
             continue
         named = [t for t in tids if t in r["tickets"]]
-        if not named or _ovr_sha(os.path.join(home, r["file"])) == r.get("before"):
+        if not named or not r.get("confirmed"):
             continue
         for t in named:
             if r["file"] not in out[t]:
@@ -1157,8 +1226,9 @@ def effect_scopes(root, tids):
                 cls[t].add("machine override")
                 ref[t] = ref[t] or " · ".join(files)
     except Exception as e:
+        why = str(e) if isinstance(e, OverrideRecordError) else e.__class__.__name__
         for t in tids:
-            errors[t].append(f"machine override record: {e.__class__.__name__}")
+            errors[t].append(f"machine override record: {why}")
     return {t: (_effect_order(cls[t]), ref[t], errors[t], detail[t]) for t in tids}
 
 
