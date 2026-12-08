@@ -274,4 +274,17 @@ describe.skipIf(!PYTHON3)('prdt wiki refs — chunks (T-1723 / T-1703)', () => {
     expect(t).toHaveProperty(['prdt_cmd/wiki.py'])
     expect(t).not.toHaveProperty(['docs/_shared/wiki'])
   })
+
+  test('"no candidate" names why: terms too common to count, and a match on one term only (T-1723 PO run)', () => {
+    // The PO ran the T-1723 files alone and read "no chunk shares wording" while
+    // `refs` sat in 11 pages (one term, under the two-term floor) and `wiki`
+    // in 46 of 148 (over the 30% cap). The line now says which of the two it was.
+    for (let i = 0; i < 4; i++) projectPage(`fact--w${i}`, `w${i}`, 'the wiki keeps notes')
+    projectPage('fact--refs', 'refs', 'the wiki refs command ranks pages')
+    const out = runPrdt(['wiki', 'refs', JSON.stringify({ files: ['scripts/prdt_cmd/wiki.py', 'test/prdt-wiki-refs.test.ts'] })])
+    const line = out.split('\n').find((l) => l.startsWith('(no candidate'))!
+    expect(line).toMatch(/too common to count: [^;)]*\bwiki\b/)
+    expect(line).toMatch(/one term only: fact--refs \(refs\)/)
+    expect(out.trim().split('\n').length).toBe(2)   // still one line + the honesty line
+  })
 })

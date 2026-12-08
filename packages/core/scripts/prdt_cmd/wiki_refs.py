@@ -68,10 +68,15 @@ def refs_terms(change_meta, slug):
     return terms
 
 
-def wiki_refs(pages, change_meta, slug):
+def wiki_refs(pages, change_meta, slug, why=None):
     """Ranked candidates: [(score, page, [(term, weight), …])]. Both stores at once —
     the T-442 page lives in the machine store, so a project-only derivation would
-    reproduce the very miss this exists to stop."""
+    reproduce the very miss this exists to stop.
+
+    `why` (a dict, optional) is filled with what an empty result is made of:
+    `common` = terms dropped for sitting in more than REFS_DF_CAP of the pages,
+    `lone` = [(page, term)] pages whose evidence was a single term (T-1723: the
+    PO read "no chunk shares wording" while `refs` matched 11 pages alone)."""
     # T-1703: the unit handed over is a chunk, and a `superseded` one is never a
     # candidate (wiki-chunk-format §5). It still counts for rarity: a word is
     # common or rare across the wiki as written, so dropping superseded pages
@@ -92,6 +97,8 @@ def wiki_refs(pages, change_meta, slug):
     for term, mult in refs_terms(change_meta, slug).items():
         matched = [pg["name"] for pg, text in texts if term in text]
         df = len({wiki_page_key(n) for n in matched})
+        if matched and df > df_cap and why is not None:
+            why.setdefault("common", []).append(term)
         if not matched or df > df_cap:
             continue
         weight = math.log(n_pages / df) * mult
@@ -113,6 +120,8 @@ def wiki_refs(pages, change_meta, slug):
                 ev[t] = w
         if len(ev) >= REFS_MIN_TERMS:      # a lone weak term is a coincidence
             scored.append((sum(ev.values()), key, rows))
+        elif ev and why is not None:
+            why.setdefault("lone", []).append((key, next(iter(ev))))
     scored.sort(key=lambda r: (-r[0], r[1]))
     # a tail below half the leader is the "10 candidates" failure — the PO then
     # loads the whole list or discards the whole list, and both lose the signal.

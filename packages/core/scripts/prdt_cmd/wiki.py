@@ -53,7 +53,8 @@ def cmd_wiki(args):
         # the PO holds a `[ctx]` at dispatch time and a `change_meta` inside it;
         # taking either verbatim keeps this a copy, never a re-typing.
         cm = payload.get("change_meta") if isinstance(payload.get("change_meta"), dict) else payload
-        cands = wiki_refs(scan_wiki(root) + scan_machine_wiki(), cm, payload.get("slug"))
+        why = {}
+        cands = wiki_refs(scan_wiki(root) + scan_machine_wiki(), cm, payload.get("slug"), why)
         # T-1703 output: per chunk its address · title · size, the absolute path a
         # worker hands straight to Read (one chunk, never the whole page), and why.
         for _score, pg, ev in cands:
@@ -63,13 +64,35 @@ def cmd_wiki(args):
                   f"    {Path(root, pg['path'])}\n    matched: "
                   + " · ".join(t for t, _ in ev[:5]))   # the reason, at a glance
         if not cands:
-            print("(no candidate — no chunk in either wiki shares wording with these files/flags/slug)")
+            reason = _refs_none_reason(why)
+            if reason:
+                print(f"(no candidate — no page shares two rare terms with these files/flags/slug; {reason})")
+            else:
+                print("(no candidate — no chunk in either wiki shares wording with these files/flags/slug)")
         print(REFS_NOTE)
     elif args.action == "lint":
         warns = wiki_lint(root)
         for w in warns:
             print(f"⚠ {w}")
         print("wiki lint: clean" if not warns else f"wiki lint: {len(warns)} warning(s)")
+
+
+REFS_WHY_SHOWN = 5
+
+
+def _refs_none_reason(why):
+    """What an empty `prdt wiki refs` is made of, or "" (T-1723: the PO read "no
+    chunk shares wording" for the T-1723 files while `refs` matched 11 pages on
+    its own and `wiki` sat in 46 of 148 pages — two different causes)."""
+    common, lone = why.get("common") or [], why.get("lone") or []
+    parts = []
+    if common:
+        parts.append(f"too common to count: {' · '.join(common[:REFS_WHY_SHOWN])}")
+    if lone:
+        shown = " · ".join(f"{p} ({t})" for p, t in lone[:REFS_WHY_SHOWN])
+        more = f" +{len(lone) - REFS_WHY_SHOWN} more" if len(lone) > REFS_WHY_SHOWN else ""
+        parts.append(f"one term only: {shown}{more}")
+    return "; ".join(parts)
 
 
 def _refs_kb(n):
