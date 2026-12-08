@@ -7,7 +7,7 @@ fires_on: "PO prompt, not a hand-back: override term ≤24 chars from a wording 
 hot_for: {shared: [designer, developer, qa]}
 ---
 ## Skill
-- Designer `inject-edit` drafts the wording; `harness-engineering` (project skill) maps where it arrives.
+- Designer `inject-edit` drafts the wording; you relay each override line with its `(<N> B)`; `harness-engineering` (project skill) maps where it arrives.
 
 ## Think
 - Change to hook-injected text or a prompt → dispatch with no wording confirm; `acceptance` names each case it must flip: its case-ledger id (`docs/<product>/cases/ledger.md`), else a new case — request sentence + grading rule fixed before any run.
