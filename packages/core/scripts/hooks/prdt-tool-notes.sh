@@ -15,7 +15,9 @@
 #
 # kill-scope threat model (T-1753 A): a worker's ACCIDENTAL kill outside its own
 # dispatch — a pattern or port kill, a PID 0 / 1 / -1, a variable name reused for
-# another value. Out of scope, allowed when spelled so: deliberately hidden forms —
+# another value, another program's pid file (`tmp/pids/server.pid`; a recorded pid
+# file lies under a scratchpad dir or was written by `… $! > F` in the same command).
+# Out of scope, allowed when spelled so: deliberately hidden forms —
 # zsh precommands (`repeat`, `coproc`, `nocorrect`), zsh globs as targets (`<1-1>`,
 # `(1|2)`, `1(N)`), `env -S`, `eval`, `bash -c` · `sh -c` strings, a script file.
 #
@@ -734,7 +736,7 @@ def literal_ppids_ok(v):
 
 # A read of a pid file the worker wrote: `cat <path>/pids` · `cat <path>.pid`, or zsh's `< <path>` (T-1753 A).
 PID_FILE = r"[\"']?[^\s;&|()`<>]*(?:/pids|\.pid)[\"']?"
-PIDS_CAT = r"\s*(?:cat\s+|<\s*)" + PID_FILE + r"\s*"
+PIDS_CAT = r"\s*(?:cat\s+|<\s*)(" + PID_FILE + r")\s*"
 
 
 def blank_quotes(s):
@@ -1002,14 +1004,14 @@ def pkill_words(flat, i):
     return words
 
 
-def ppid_ok(w, loop_vars):
+def ppid_ok(w, loop_vars, body):
     """One `pkill -P` value: a literal PID list without 0 · 1, or a recorded PID source: `$(cat …/pids)` or its
     backtick form, `$$` (the command's own shell, C-015 l5), `$!`, or `$v` of a loop over those."""
     if len(w) > 1 and w[0] == w[-1] == '"':
         w = w[1:-1]
     if "$" not in w and "\x60" not in w:
         return literal_ppids_ok(w.replace('"', "").replace("'", ""))
-    return recorded(w, loop_vars)
+    return recorded(w, loop_vars, body)
 
 
 # pkill's option reading (T-1739): getopt-style, so a -P glued into a cluster (`-fP 1`, `-fP1`) is a -P. Valued
@@ -1089,7 +1091,8 @@ def pkill_scoped(body):
     flat = body.replace("\n", ";")
     shown = blank_quotes(flat)
     loop_vars = {m.group(1) for m in re.finditer(
-        r"\bfor\s+(\w+)\s+in\s+(?:\$\(" + PIDS_CAT + r"\)|\x60" + PIDS_CAT + r"\x60)\s*;", flat)}
+        r"\bfor\s+(\w+)\s+in\s+(?:\$\(" + PIDS_CAT + r"\)|\x60" + PIDS_CAT + r"\x60)\s*;", flat)
+        if pid_file_ok((m.group(2) or m.group(3)).replace('"', "").replace("'", ""), set(), body)}
     seen = False
     for m in re.finditer(r"(?<![\w.$/-])pkill(?=[ \t])", shown):
         before = shown[:m.start()].rstrip()
@@ -1104,7 +1107,7 @@ def pkill_scoped(body):
         skip, vals = pkill_parents([w.replace('"', "").replace("'", "") for w in a], pkill_bsd())
         if skip:
             continue
-        if not vals or not all(ppid_ok(v, loop_vars) for v in vals):
+        if not vals or not all(ppid_ok(v, loop_vars, body) for v in vals):
             return False
     return seen
 
@@ -1269,20 +1272,48 @@ def call_args(toks, i):
     return out
 
 
-def pids_cat_word(w):
-    """w (quotes removed) is `$(cat …/pids)` or its backtick form."""
-    if w.startswith("$(") and not w.startswith("$((") and w.endswith(")"):
-        return bool(re.fullmatch(PIDS_CAT, w[2:-1]))
-    return len(w) > 1 and w[0] == w[-1] == "\x60" and bool(re.fullmatch(PIDS_CAT, w[1:-1]))
-
-
-def recorded(w, loop_vars):
-    """w (quotes removed) is a PID source the worker recorded itself: `$$`, `$!`, `$(cat …/pids)` or its backtick
-    form, or `$v` of a loop over those."""
-    if w in ("$$", "$!", "${$}", "${!}") or pids_cat_word(w):
+def pid_file_ok(path, ctx, body):
+    """A pid file the worker wrote (T-1753 A, QA qa4): `path` (quotes removed) holds no glob and lies under a
+    scratchpad dir (a path segment `scratchpad`, after the command's own `VAR=` values), or `… $! > path` wrote it
+    earlier in the command. A path led by a parameter this command never sets (`$D/pids`: the dispatch dir from an
+    earlier call, C-015 l6) counts unless the parameter is a system one ($HOME, $TMPDIR, …)."""
+    if "\0file:" + path in ctx:
         return True
-    v = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", w)
-    return bool(v) and v.group(1) in loop_vars
+    if re.search(r"[*?\[]|\{[^{}]*(?:,|\.\.)", path):
+        return False
+    r = resolve_word(path, body)
+    if r is None:
+        m = re.match(r"\$\{?([A-Za-z_]\w*)\}?/", path)
+        return bool(m) and "$" not in path[m.end():] and "\x60" not in path and m.group(1) not in SYS_VARS \
+            and not m.group(1).startswith("XDG_") and not re.search(r"(?:^|[\s;&|(])" + m.group(1) + r"\+?=", body)
+    return "scratchpad" in os.path.normpath(r).split("/")
+
+
+SYS_VARS = {"HOME", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD", "USER", "LOGNAME", "SHELL", "PATH", "ZDOTDIR",
+            "PREFIX", "HOMEBREW_PREFIX"}
+
+
+def pids_cat_word(w, ctx, body):
+    """w (quotes removed) is `$(cat <pid file>)` · `$(< <pid file>)` or its backtick form, the file pid_file_ok."""
+    if w.startswith("$(") and not w.startswith("$((") and w.endswith(")"):
+        inner = w[2:-1]
+    elif len(w) > 1 and w[0] == w[-1] == "\x60":
+        inner = w[1:-1]
+    else:
+        return False
+    m = re.fullmatch(PIDS_CAT, inner)
+    return bool(m) and pid_file_ok(m.group(1).replace('"', "").replace("'", ""), ctx, body)
+
+
+def recorded(w, ctx, body=""):
+    """w (quotes removed) is a PID source the worker recorded itself: `$$`, `$!`, a pid-file read (pids_cat_word),
+    `$v` · `${v[@]}` of a name recorded at this point (ctx: recorded_names), `$(jobs -p)` after a background start."""
+    if w in ("$$", "$!", "${$}", "${!}") or pids_cat_word(w, ctx, body):
+        return True
+    if w in ("$(jobs -p)", "\x60jobs -p\x60"):
+        return "\0jobs" in ctx
+    v = re.fullmatch(r"\$(?:\{([A-Za-z_]\w*)(?:\[[@*]\])?\}|([A-Za-z_]\w*))", w)
+    return bool(v) and (v.group(1) or v.group(2)) in ctx
 
 
 def unresolved(w):
@@ -1333,67 +1364,164 @@ def _matching_done(toks, d):
 
 
 def _loop_scopes(toks):
-    """(name, do, done) of every loop whose variable holds recorded PIDs in its body: `for v in W…; do` with every
-    W a recorded source, `while read [-opts] v; do … done < <pid file>`."""
-    out = []
+    """{index of `for` · `while`: (name, do, done, check)} of every loop that may hold recorded PIDs in its body:
+    `for v in W…; do` (check: the words W, each to be recorded), `while [VAR=…] read [-opts] v; do … done < F`
+    (check: the file F, to be a pid file)."""
+    out = {}
     for i in range(len(toks) - 3):
         t = toks[i][0]
+        if not _at_command(toks, i):
+            continue
         if t == "for" and toks[i + 2][0] == "in":
             name, j, ws = toks[i + 1][1], i + 3, []
             while j < len(toks) and not is_op(toks[j][0]) and toks[j][0] != "do":
                 ws.append(toks[j][1])
                 j += 1
-            ok = bool(ws) and all(recorded(w, set()) for w in ws)
-        elif t == "while" and toks[i + 1][1] == "read":
-            j = i + 2
+            check = ("words", ws)
+        elif t == "while":
+            j = i + 1
+            while j < len(toks) and ASSIGN.match(toks[j][0]):
+                j += 1
+            if j >= len(toks) or toks[j][1] != "read":
+                continue
+            j += 1
             while j < len(toks) and toks[j][1].startswith("-"):
                 j += 1
             name, j = (toks[j][1] if j < len(toks) else ""), j + 1
-            ok = True
+            check = ("file", None)
         else:
             continue
         while j < len(toks) and toks[j][0] in (";", "\n"):
             j += 1
-        if not ok or not re.fullmatch(r"[A-Za-z_]\w*", name) or j >= len(toks) or toks[j][0] != "do":
+        if not re.fullmatch(r"[A-Za-z_]\w*", name) or j >= len(toks) or toks[j][0] != "do":
             continue
         e = _matching_done(toks, j)
         if e is None:
             continue
-        if t == "while" and not (e + 2 < len(toks) and toks[e + 1][0] == "<"
-                                 and re.fullmatch(PID_FILE, toks[e + 2][1])):
-            continue
-        out.append((name, j, e))
+        if check[0] == "file":
+            if not (e + 2 < len(toks) and toks[e + 1][0] == "<" and re.fullmatch(PID_FILE, toks[e + 2][0])):
+                continue
+            check = ("file", toks[e + 2][1])
+        out[i] = (name, j, e, check)
     return out
 
 
-def _mentions(raw, name):
-    """raw names `name` other than as a `$name` · `${name}` read: `name=…`, `read name`, `let name=1`,
-    `(( name = 1 ))`, a nested `for name`, any other bare use."""
-    raw = re.sub(r"\$(?:\{" + name + r"\}|" + name + r"(?!\w))", "", raw)
-    return re.search(r"(?<![\w$])" + name + r"(?!\w)", raw) is not None
+def _cmd_start(toks, i):
+    """toks[i] opens a simple command: first, or after an operator or a keyword, assignments before it skipped."""
+    k = i
+    while k > 0 and ASSIGN.match(toks[k - 1][0]) and not toks[k - 1][0].endswith("=("):
+        k -= 1
+    return k == 0 or is_op(toks[k - 1][0]) or toks[k - 1][0] in KEYWORDS
 
 
-def recorded_names(toks):
-    """[names at toks[i]] per token: the names whose value there is a recorded PID source (T-1753 A). A loop
-    variable (_loop_scopes) inside its own body; `NAME=W` at a command's start with W recorded, from there on.
-    Any other mention of the name (a reassignment of any form) ends it; so does the loop's `done`."""
-    scopes = _loop_scopes(toks)
-    starts = {d: n for n, d, _ in scopes}
-    ends = {e: n for n, _, e in scopes}
-    state, out = {}, []
+IDENT = re.compile(r"[A-Za-z_]\w*")
+ARITH_SET = re.compile(r"([A-Za-z_]\w*)\s*(?:\*\*|<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*([A-Za-z_]\w*)"
+                       r"|([A-Za-z_]\w*)\s*(?:\+\+|--)")
+
+
+def recorded_names(toks, body):
+    """[context at toks[i]] per token (T-1753 A, QA qa4): the names whose value there is a recorded PID source,
+    plus "\0file:F" per pid file `… $! > F` wrote before i, plus "\0jobs" after a background start. Read in token
+    order; only words in command position set a name: `NAME=W` · `NAME+=(W…)` · `export NAME=W` record NAME when
+    every W is recorded; any other value, `read` · `let` · `(( ))` · `for` · `unset` · `local` / `typeset` of NAME,
+    or a prefix assignment (`NAME=W cmd`) of another value taints NAME: never recorded again in this command. A loop
+    variable is recorded inside its own body only; a recording inside `( … )` or a function body ends there."""
+    loops = _loop_scopes(toks)
+    starts, ends, own = {}, {}, set()
+    state, tainted, written, bg, stack, skip, out = {}, set(), set(), False, [], set(), []
+    n = len(toks)
+
+    def ctx():
+        c = {k for k, v in state.items() if v and k not in tainted}
+        c |= {"\0file:" + f for f in written}
+        return c | {"\0jobs"} if bg else c
+
+    def setv(name, ok, append=False):
+        if not ok:
+            tainted.add(name)
+        elif name not in tainted and (not append or state.get(name, True)):
+            state[name] = True
+
     for i, (raw, q) in enumerate(toks):
-        out.append({n for n, v in state.items() if v})
-        m = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", q, re.S) if _at_command(toks, i) else None
-        if m:
-            state[m.group(1)] = bool(m.group(2)) and recorded(m.group(2), out[-1])
-        else:
-            for n in [n for n, v in state.items() if v]:
-                if _mentions(raw, n):
-                    state[n] = False
+        out.append(ctx())
+        if raw in ("&", "&|"):
+            bg = True
         if i in ends:
             state[ends[i]] = False
+        if i in skip:
+            continue
+        at = _cmd_start(toks, i)
+        if i in loops and i not in own:
+            name, d, e, (kind, x) = loops[i]
+            ok = all(recorded(w, out[-1], body) for w in x) and bool(x) if kind == "words" \
+                else pid_file_ok(x, out[-1], body)
+            if ok and name not in tainted:
+                starts[d], ends[e] = name, name
+                own.add(i)
         if i in starts:
             state[starts[i]] = True
+        if raw == "(" and at:
+            stack.append(("(", dict(state)))
+        elif raw == ")" and stack and stack[-1][0] == "(":
+            state = stack.pop()[1]
+        elif raw == "{" and (at or (i > 1 and toks[i - 2][0] == "function")):
+            fn = i > 0 and toks[i - 1][0] == "()" or (i > 1 and toks[i - 2][0] == "function")
+            stack.append(("{", dict(state) if fn else None))
+        elif raw == "}" and at and stack and stack[-1][0] == "{":
+            snap = stack.pop()[1]
+            if snap is not None:
+                state = snap
+        m = re.match(r"([A-Za-z_]\w*)(\+?)=", raw) if at else None
+        if m:
+            name, append = m.group(1), bool(m.group(2))
+            if raw.endswith("=(") and raw == m.group(0) + "(":
+                k = i + 1
+                while k < n and toks[k][0] != ")":
+                    k += 1
+                vals = [toks[x][1] for x in range(i + 1, k)]
+                skip.update(range(i + 1, k + 1))
+                ok = all(recorded(w, out[-1], body) for w in vals)
+            else:
+                v = q.split("=", 1)[1]
+                ok = not append and bool(v) and recorded(v, out[-1], body)
+            k = i + 1
+            while k < n and (k in skip or ASSIGN.match(toks[k][0])):
+                k += 1
+            prefix = k < n and not is_op(toks[k][0]) and toks[k][0] not in KEYWORDS
+            if prefix:
+                if not ok:
+                    tainted.add(name)
+            else:
+                setv(name, ok, append)
+            continue
+        if not at:
+            continue
+        word = os.path.basename(q)
+        args = [toks[x][1] for x in call_args(toks, i)]
+        if word == "read" and not any(w0 < i < loops[w0][1] for w0 in own):
+            tainted.update(a for a in args if IDENT.fullmatch(a))
+        elif word in ("let", "unset"):
+            tainted.update(x for a in args for x in IDENT.findall(a.split("=", 1)[0] if word == "let" else a))
+        elif raw.startswith("((") and raw != "((":
+            tainted.update(x for g in ARITH_SET.findall(raw) for x in g if x)
+        elif word == "for" and i not in own:
+            k = i + 1
+            while k < n and IDENT.fullmatch(toks[k][0]) and toks[k][0] not in ("in", "do"):
+                tainted.add(toks[k][1])
+                k += 1
+        elif word in DECL:
+            for a in args:
+                am = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", a, re.S)
+                if am:
+                    setv(am.group(1), bool(am.group(2)) and recorded(am.group(2), out[-1], body))
+                elif IDENT.fullmatch(a) and word != "export":
+                    tainted.add(a)
+        if "$!" in args or "${!}" in args:
+            for k in range(i + 1, n):
+                if is_op(toks[k][0]):
+                    break
+                if toks[k][0] in (">", ">>", ">|", ">!", "1>", "1>>") and k + 1 < n:
+                    written.add(toks[k + 1][1])
     return out
 
 
@@ -1450,7 +1578,7 @@ def kill_scope(cmd, ev):
     else:
         for toks in lists:
             raw = [t[0] for t in toks]
-            names = recorded_names(toks)
+            names = recorded_names(toks, body)
             for i in command_words(raw):
                 # a command name filled in at run time that spells a kill word (`"$(echo kill)" 1`, `K=kill; $K 1`)
                 if unresolved(toks[i][0]) and (KILL_LETTERS.search(toks[i][0]) or os.path.basename(
@@ -1522,10 +1650,10 @@ def kill_call(name, words, body, ev, loop_vars, renamed=False):
     skip, vals = pkill_parents(a, pkill_bsd()) if name == "pkill" else (False, [])
     if skip:
         return False
-    if any(unresolved(r) and not recorded(q, loop_vars) for r, q in words):
+    if any(unresolved(r) and not recorded(q, loop_vars, body) for r, q in words):
         return True
     if name == "pkill":
-        return not (vals and all(ppid_ok(v, loop_vars) for v in vals))
+        return not (vals and all(ppid_ok(v, loop_vars, body) for v in vals))
     return any(kill_target(t) in (0, 1, -1) for t in a[j:] if t != "--")
 
 

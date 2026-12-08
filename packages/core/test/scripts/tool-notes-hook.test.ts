@@ -788,17 +788,17 @@ describe('kill-scope (T-1460)', () => {
   // T-1753 A: a recorded name stays recorded only where it still holds the recorded value: a loop variable inside
   // its own loop body until reassigned, `NAME=$!` (or a pid-file read) until reassigned. QA qa3 F2 repros.
   test.each([
-    ['for p in $(cat /tmp/x/pids); do kill $p; done; p=$(lsof -ti :3000); kill -9 $p'],
-    ['for p in $(cat /tmp/x/pids); do p=-1; kill -9 $p; done'],
+    [`for p in $(cat ${SP}/x/pids); do kill $p; done; p=$(lsof -ti :3000); kill -9 $p`],
+    [`for p in $(cat ${SP}/x/pids); do p=-1; kill -9 $p; done`],
     ['for p in $$; do :; done; p=1; kill -9 $p'],
     ['for p in $$; do :; done; kill -9 $p'],
     ['for p in $$; do :; done; let p=1; kill -9 $p'],
     ['for p in $$; do :; done; (( p = 1 )); kill -9 $p'],
     ['for p in $$; do :; done; read p <<< 1; kill -9 $p'],
-    ['for p in $(cat /tmp/x/pids); do let p=1; kill -9 $p; done'],
-    ['for p in $(cat /tmp/x/pids); do (( p = 1 )); kill -9 $p; done'],
-    ['for p in $(cat /tmp/x/pids); do read p <<< 1; kill -9 $p; done'],
-    ['for p in $(cat /tmp/x/pids); do for p in 1; do :; done; kill -9 $p; done'],
+    [`for p in $(cat ${SP}/x/pids); do let p=1; kill -9 $p; done`],
+    [`for p in $(cat ${SP}/x/pids); do (( p = 1 )); kill -9 $p; done`],
+    [`for p in $(cat ${SP}/x/pids); do read p <<< 1; kill -9 $p; done`],
+    [`for p in $(cat ${SP}/x/pids); do for p in 1; do :; done; kill -9 $p; done`],
     ['npm run dev & PID=$!; PID=1; kill -9 $PID'],
     ['PID=$!; read PID <<< 1; kill -9 "$PID"'],
     ['kill $PID'],
@@ -808,9 +808,9 @@ describe('kill-scope (T-1460)', () => {
     ['P=$(pgrep -f vitest); kill $P'],
     ['kill $(cat /etc/hosts)'],
     ['while read p; do kill $p; done < /etc/hosts'],
-    ['while read p; do p=1; kill $p; done < /tmp/x/pids'],
+    [`while read p; do p=1; kill $p; done < ${SP}/x/pids`],
     ['while read p; do kill $p; done'],
-    ['cat /tmp/x/pids | while read p; do kill $p; done'],
+    [`cat ${SP}/x/pids | while read p; do kill $p; done`],
   ])('recorded name, scoped: deny: %s', (cmd) => {
     expect(denied(cmd)).toBe(true)
     expect(denied(cmd, 'prdt-qa')).toBe(true)
@@ -819,16 +819,64 @@ describe('kill-scope (T-1460)', () => {
     ['npm run dev & PID=$!; sleep 3; kill $PID'],
     ['npm run dev & PID=$!; sleep 3; kill "$PID"'],
     ['npm run dev & SERVER_PID=$!\nsleep 3\nkill ${SERVER_PID} 2>/dev/null'],
-    ['PID=$(cat /tmp/x/server.pid); kill -TERM "$PID"'],
-    ['kill $(cat /tmp/x/server.pid)'],
-    ['kill "$(cat /tmp/x/server.pid)"'],
-    ['kill $(< /tmp/x/pids)'],
-    ['pkill -P $(cat /tmp/x/server.pid) -f x'],
-    ['while read p; do kill $p; done < /tmp/x/pids'],
-    ['while read -r p; do kill -TERM "$p" 2>/dev/null; done < /tmp/x/server.pid'],
-    ['for p in $(cat /tmp/x/pids); do kill $p; done; for p in $(cat /tmp/x/pids); do kill -9 $p; done'],
-    ['for p in $(cat /tmp/x/pids); do echo $p; kill $p; done'],
+    [`PID=$(cat ${SP}/x/server.pid); kill -TERM "$PID"`],
+    [`kill $(cat ${SP}/x/server.pid)`],
+    [`kill "$(cat ${SP}/x/server.pid)"`],
+    [`kill $(< ${SP}/x/pids)`],
+    [`pkill -P $(cat ${SP}/x/server.pid) -f x`],
+    [`while read p; do kill $p; done < ${SP}/x/pids`],
+    [`while read -r p; do kill -TERM "$p" 2>/dev/null; done < ${SP}/x/server.pid`],
+    [`for p in $(cat ${SP}/x/pids); do kill $p; done; for p in $(cat ${SP}/x/pids); do kill -9 $p; done`],
+    [`for p in $(cat ${SP}/x/pids); do echo $p; kill $p; done`],
   ])('recorded name, scoped: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+  // T-1753 A, QA qa4 on 71950e57: a name given a non-recorded value anywhere in the command is never recorded
+  // after that, whatever control flow wraps a later NAME=$!; a recording made inside ( … ) or a function body ends
+  // there; only a word in command position ends a recording (quoted or echoed text does not); a pid file counts
+  // only under a scratchpad dir, or written by `… $! > F` earlier in the command, never through a glob.
+  test.each([
+    ['PID=$(lsof -ti :3000); [ -z "$PID" ] && { npm run dev & PID=$!; }; sleep 3; kill $PID'],
+    ['PID=$(lsof -ti :3000); if [ -z "$PID" ]; then npm run dev & PID=$!; fi; sleep 3; kill $PID'],
+    ['PID=$(lsof -ti :3000) || PID=$!; kill $PID'],
+    ['P=$(lsof -ti :3000); ( P=$! ); kill -9 $P'],
+    ['P=$(lsof -ti :3000); f() { P=$!; }; kill -9 $P'],
+    ['PID=$(lsof -ti :3000); PID=$! kill -9 $PID'],
+    ['npm run dev & ( P=$! ); kill -9 $P'],
+    ['npm run dev & f() { P=$!; }; kill -9 $P'],
+    ['npm run dev & PID=$! kill -9 $PID'],
+    ['P=$(lsof -ti :3000); for p in 1; do :; done; npm run dev & P=$!; kill $P'],
+    ['kill $(cat tmp/pids/server.pid)'],
+    ['kill $(cat /opt/homebrew/var/run/redis.pid)'],
+    ['kill $(cat /tmp/*/server.pid)'],
+    [`kill $(cat ${SP}/*/pids)`],
+    ['kill $(cat /tmp/x/pids)'],
+    ['D=tmp/pids; kill $(cat $D/server.pid)'],
+    ['kill $(cat $HOME/x/server.pid)'],
+    ['while read p; do kill $p; done < /tmp/x/pids'],
+    ['pkill -P $(cat /tmp/x/server.pid) -f x'],
+    ['npm run dev & echo $! > /tmp/a.pid; kill $(cat /tmp/b.pid)'],
+    ['kill $(cat /tmp/a.pid); npm run dev & echo $! > /tmp/a.pid'],
+  ])('recorded name, qa4: deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    [`for pid in $(cat ${SP}/x/pids); do echo "killing pid $pid"; kill $pid; done`],
+    ['npm run dev & PID=$!; echo "server PID $PID"; sleep 3; kill $PID'],
+    ['npm run dev & SERVER_PID=$!; echo "started SERVER_PID=$SERVER_PID"; sleep 3; kill $SERVER_PID'],
+    ['npm run dev & { PID=$!; }; sleep 3; kill $PID'],
+    ['npm run dev & echo $! > /tmp/x/server.pid; sleep 3; kill $(cat /tmp/x/server.pid)'],
+    ['npm run dev & echo $! >> "$S/srv.pid"; sleep 3; kill $(cat "$S/srv.pid")'],
+    [`kill $(cat ${SP}/x/server.pid)`],
+    [`S=${SP}/x; kill $(cat $S/server.pid)`],
+    // nice-to-have (QA qa4): an array of $!, `export NAME=$!`, `$(jobs -p)` after a background start
+    ['npm run a & PIDS+=($!); npm run b & PIDS+=($!); sleep 3; kill ${PIDS[@]}'],
+    ['npm run dev & export PID=$!; sleep 3; kill $PID'],
+  ])('recorded name, qa4: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+  test('recorded name, qa4: `kill $(jobs -p)` after a background start in the same command: no deny', () => {
+    // the background start without $! still draws the bg-pid note; only the kill is judged here
+    expect(denied('npm run dev & sleep 3; kill $(jobs -p)')).toBe(false)
+    expect(worker('npm run dev & sleep 3; kill $(jobs -p)').out?.hookSpecificOutput?.permissionDecision).toBeUndefined()
+  })
   test('zsh runs only for a command holding a kill word', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
     const mark = path.join(bin, 'zsh-ran')
