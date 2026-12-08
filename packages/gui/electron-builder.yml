@@ -78,6 +78,7 @@ extraResources:
       - "doctrine.md"
       - "discipline/**"
       - "override-defaults/*.md"
+      - "override-defaults/*.json"
       - "agents/prdt-*.md"
       - "scripts/prdt"
       - "scripts/prdt-messages.json"

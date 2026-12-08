@@ -555,3 +555,75 @@ test('T-431: missing payload → fails with payload-missing, nothing written', (
   expect(res.code).toBe('payload-missing')
   expect(fs.existsSync(path.join(home, '.prdt'))).toBe(false)
 })
+
+// T-719 (QA d-v118-t719 round 2): the packaged payload is `../core` THROUGH electron-builder.yml's
+// prdt-core filter, not the raw core tree the tests above use. A filter that left out
+// `override-defaults/superseded.json` let every app update append the new default line beside the old
+// one. These read the filter itself and build the payload the app actually ships.
+const BUILDER_YML = path.resolve(HERE, '..', 'electron-builder.yml')
+function prdtCoreFilter(): string[] {
+  const lines = fs.readFileSync(BUILDER_YML, 'utf-8').split('\n')
+  const at = lines.findIndex((l) => /^\s*-\s*from:\s*\.\.\/core\s*$/.test(l))
+  expect(at, 'electron-builder.yml has a `from: ../core` entry').toBeGreaterThanOrEqual(0)
+  expect(lines[at + 1]).toMatch(/^\s*to:\s*prdt-core\s*$/)
+  expect(lines[at + 2]).toMatch(/^\s*filter:\s*$/)
+  const out: string[] = []
+  for (const l of lines.slice(at + 3)) {
+    const m = l.match(/^\s*-\s*"([^"]+)"\s*$/)
+    if (!m) break
+    out.push(m[1])
+  }
+  return out
+}
+/** electron-builder's file filter globs (minimatch subset used there: `**` and `*`). */
+const globRe = (g: string) => new RegExp('^' + g.split('**').map((p) =>
+  p.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*') + '$')
+function shippedPayload(dest: string) {
+  const res = prdtCoreFilter().map(globRe)
+  const walk = (rel: string) => {
+    for (const e of fs.readdirSync(path.join(PAYLOAD, rel), { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name
+      if (e.name === 'node_modules' || e.name === '.git') continue
+      if (e.isDirectory()) walk(r)
+      else if (res.some((re) => re.test(r))) {
+        fs.mkdirSync(path.dirname(path.join(dest, r)), { recursive: true })
+        fs.copyFileSync(path.join(PAYLOAD, r), path.join(dest, r))
+        fs.chmodSync(path.join(dest, r), fs.statSync(path.join(PAYLOAD, r)).mode & 0o777)
+      }
+    }
+  }
+  walk('')
+}
+
+test('T-719: the builder prdt-core filter ships every file of override-defaults/ (superseded.json included)', () => {
+  const res = prdtCoreFilter().map(globRe)
+  const files = fs.readdirSync(path.join(PAYLOAD, 'override-defaults'))
+  expect(files).toContain('superseded.json')
+  for (const f of files) expect(res.some((re) => re.test(`override-defaults/${f}`)), f).toBe(true)
+})
+
+test('T-719: GUI-path upgrade over the shipped payload → po.md holds the new 199 B default line only', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-t719-gui-'))
+  try {
+    const payload = path.join(fixture, 'payload')
+    shippedPayload(payload)
+    expect(fs.existsSync(path.join(payload, 'override-defaults', 'superseded.json'))).toBe(true)
+    const h = path.join(fixture, 'h')
+    fs.mkdirSync(h)
+    expect(runBootstrap({ payloadRoot: payload, homeDir: h, appVersion: '0.4.0', checkPython: () => true }).ok).toBe(true)
+    const sup = JSON.parse(fs.readFileSync(path.join(PAYLOAD, 'override-defaults', 'superseded.json'), 'utf-8'))
+    const [[oldLine, newLine]] = Object.entries(sup.po as Record<string, string>)
+    // the home an earlier app version left: the old wording, package-added
+    const po = path.join(h, '.prdt', 'overrides', 'po.md')
+    fs.writeFileSync(po, `# PO overrides — this machine.\n${oldLine}\n`)
+    fs.writeFileSync(path.join(h, '.prdt', 'override-defaults.json'),
+      JSON.stringify({ lines: { po: [{ line: oldLine, added: true }] } }))
+    expect(decideBootstrap({ payloadRoot: payload, homeDir: h, appVersion: APP_V })).toEqual({ action: 'provision', reason: 'gui-stale' })
+    expect(runBootstrap({ payloadRoot: payload, homeDir: h, appVersion: APP_V, checkPython: () => true }).ok).toBe(true)
+    const body = fs.readFileSync(po, 'utf-8')
+    expect(body).toBe(`# PO overrides — this machine.\n${newLine}\n`)
+    expect(Buffer.byteLength(newLine)).toBe(199)
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+}, 2 * INSTALL_SH_TEST_TIMEOUT_MS)
