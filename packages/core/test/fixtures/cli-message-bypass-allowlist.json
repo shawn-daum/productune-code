@@ -584,6 +584,7 @@
       " Adopting applied nothing — record it in docs/wiki/inbox.md or a ticket.",
       " The trace refuses the same line being sent again.",
       "(no candidate — no chunk in either wiki shares wording with these files/flags/slug)",
+      "(no candidate — no page shares two rare terms with these files/flags/slug; {})",
       "(no hits)",
       "(no open recommendation addressed to {})",
       "(no recorded persona feedback)",
