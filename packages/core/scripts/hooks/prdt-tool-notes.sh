@@ -13,6 +13,12 @@
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
 #
+# kill-scope threat model (T-1753 A): a worker's ACCIDENTAL kill outside its own
+# dispatch — a pattern or port kill, a PID 0 / 1 / -1, a variable name reused for
+# another value. Out of scope, allowed when spelled so: deliberately hidden forms —
+# zsh precommands (`repeat`, `coproc`, `nocorrect`), zsh globs as targets (`<1-1>`,
+# `(1|2)`, `1(N)`), `env -S`, `eval`, `bash -c` · `sh -c` strings, a script file.
+#
 # Decision table: docs/productune/artifacts/v1.18/wiki-rule-moves-1.md §8.2
 # (deny / allow shapes per rule) + §8.5 (pgrep live check).
 # WORDING lives in ONE place: $PRDT_HOME/discipline/tool-notes/bash.md — the
@@ -726,7 +732,9 @@ def literal_ppids_ok(v):
         return False
 
 
-PIDS_CAT = r"\s*cat\s+[\"']?[^\s;&|()`]*/pids[\"']?\s*"
+# A read of a pid file the worker wrote: `cat <path>/pids` · `cat <path>.pid`, or zsh's `< <path>` (T-1753 A).
+PID_FILE = r"[\"']?[^\s;&|()`<>]*(?:/pids|\.pid)[\"']?"
+PIDS_CAT = r"\s*(?:cat\s+|<\s*)" + PID_FILE + r"\s*"
 
 
 def blank_quotes(s):
@@ -1110,6 +1118,9 @@ for c in "$@"; do
   print -rn -- $'\1\0\1\0'
 done"""
 ZSH_TIMEOUT = 3.0
+# zsh is on PATH but did not read the command (size cap, timeout, error, a NUL byte): a kill-word command is
+# denied, never judged by the fallback reader (T-1753 A, QA qa3 F4). None stays "no zsh on this machine".
+UNREAD = "unread"
 ZSH_ARG_MAX = 200000
 ZSH_DEPTH = 8
 # A kill or pgrep word, its letters possibly split by quotes or backslashes (`'pkill'`, `p"kill"`, `\kill`: one
@@ -1132,17 +1143,19 @@ REDIR = re.compile(r"(?:\{[A-Za-z_]\w*\}|\d*)(?:<<<|<<-|<<|<>|<&|<|>>\||>>!|>>|>
 
 
 def zsh_lex(strs):
-    """One token list [(raw, unquoted)] per string in `strs`, or None."""
+    """One token list [(raw, unquoted)] per string in `strs`; None: no zsh; UNREAD: zsh did not read them."""
     zsh = shutil.which("zsh")
-    if not zsh or ZSH_ARG_MAX < sum(len(x) for x in strs):
+    if not zsh:
         return None
+    if ZSH_ARG_MAX < sum(len(x) for x in strs):
+        return UNREAD
     try:
         r = subprocess.run([zsh, "-f", "-c", ZSH_LEX, "zsh"] + list(strs), capture_output=True, timeout=ZSH_TIMEOUT,
                            stdin=subprocess.DEVNULL)
     except Exception:
-        return None
+        return UNREAD
     if r.returncode != 0:
-        return None
+        return UNREAD
     parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
     out, cur = [], []
     for k in range(0, len(parts) - 1, 2):
@@ -1151,7 +1164,7 @@ def zsh_lex(strs):
             cur = []
         else:
             cur.append((parts[k], parts[k + 1]))
-    return out if len(out) == len(strs) else None
+    return out if len(out) == len(strs) else UNREAD
 
 
 def subst_bodies(w, here=False):
@@ -1215,19 +1228,19 @@ TOO_DEEP = "too-deep"
 
 def shell_token_lists(cmd):
     """Every command list the shell reads in `cmd` — the top level, then each substitution body — as zsh token
-    lists, or None. Heredoc bodies are data: dropped (blank_comments · strip_heredocs) only when zsh saw a `<<`;
-    an unquoted one's substitutions are read like the top level's (QA qa2 F6).
+    lists; None (no zsh) or UNREAD. Heredoc bodies are data: dropped (blank_comments · strip_heredocs) only when
+    zsh saw a `<<`; an unquoted one's substitutions are read like the top level's (QA qa2 F6).
     Bodies still unread after ZSH_DEPTH rounds → TOO_DEEP: a partial read never judges (QA qa1 F2)."""
     lists = zsh_lex([cmd])
-    if lists is None:
-        return None
+    if not isinstance(lists, list):
+        return lists
     here = []
     if any(raw in ("<<", "<<-") for raw, _ in lists[0]):
         src = blank_comments(cmd)
         here = [b for body in heredoc_bodies(src) for b in subst_bodies(body, here=True)]
         lists = zsh_lex([strip_heredocs(src)])
-        if lists is None:
-            return None
+        if not isinstance(lists, list):
+            return lists
     found, queue = list(lists), lists
     for depth in range(ZSH_DEPTH + 1):
         subs = [b for b in here if b.strip()] + [b for toks in queue for raw, _ in toks for b in subst_bodies(raw)
@@ -1238,8 +1251,8 @@ def shell_token_lists(cmd):
         if depth == ZSH_DEPTH:
             return TOO_DEEP
         queue = zsh_lex(subs)
-        if queue is None:
-            return None
+        if not isinstance(queue, list):
+            return queue
         found += queue
     return found
 
@@ -1303,19 +1316,84 @@ def unresolved(w):
     return False
 
 
-def recorded_loop_vars(lists):
-    """Names v of every `for v in W…; do` whose words are all recorded PID sources."""
-    out = set()
-    for toks in lists:
-        for i in range(len(toks) - 3):
-            if toks[i][0] != "for" or toks[i + 2][0] != "in":
-                continue
-            j, ws = i + 3, []
+def _at_command(toks, i):
+    """toks[i] stands where the shell reads a command word: first, after an operator, a keyword or an assignment."""
+    return i == 0 or is_op(toks[i - 1][0]) or toks[i - 1][0] in KEYWORDS or bool(ASSIGN.match(toks[i - 1][0]))
+
+
+def _matching_done(toks, d):
+    """Index of the `done` closing the `do` at toks[d], or None."""
+    depth = 0
+    for k in range(d, len(toks)):
+        if toks[k][0] in ("do", "done") and _at_command(toks, k):
+            depth += 1 if toks[k][0] == "do" else -1
+            if depth == 0:
+                return k
+    return None
+
+
+def _loop_scopes(toks):
+    """(name, do, done) of every loop whose variable holds recorded PIDs in its body: `for v in W…; do` with every
+    W a recorded source, `while read [-opts] v; do … done < <pid file>`."""
+    out = []
+    for i in range(len(toks) - 3):
+        t = toks[i][0]
+        if t == "for" and toks[i + 2][0] == "in":
+            name, j, ws = toks[i + 1][1], i + 3, []
             while j < len(toks) and not is_op(toks[j][0]) and toks[j][0] != "do":
                 ws.append(toks[j][1])
                 j += 1
-            if ws and all(recorded(w, set()) for w in ws):
-                out.add(toks[i + 1][1])
+            ok = bool(ws) and all(recorded(w, set()) for w in ws)
+        elif t == "while" and toks[i + 1][1] == "read":
+            j = i + 2
+            while j < len(toks) and toks[j][1].startswith("-"):
+                j += 1
+            name, j = (toks[j][1] if j < len(toks) else ""), j + 1
+            ok = True
+        else:
+            continue
+        while j < len(toks) and toks[j][0] in (";", "\n"):
+            j += 1
+        if not ok or not re.fullmatch(r"[A-Za-z_]\w*", name) or j >= len(toks) or toks[j][0] != "do":
+            continue
+        e = _matching_done(toks, j)
+        if e is None:
+            continue
+        if t == "while" and not (e + 2 < len(toks) and toks[e + 1][0] == "<"
+                                 and re.fullmatch(PID_FILE, toks[e + 2][1])):
+            continue
+        out.append((name, j, e))
+    return out
+
+
+def _mentions(raw, name):
+    """raw names `name` other than as a `$name` · `${name}` read: `name=…`, `read name`, `let name=1`,
+    `(( name = 1 ))`, a nested `for name`, any other bare use."""
+    raw = re.sub(r"\$(?:\{" + name + r"\}|" + name + r"(?!\w))", "", raw)
+    return re.search(r"(?<![\w$])" + name + r"(?!\w)", raw) is not None
+
+
+def recorded_names(toks):
+    """[names at toks[i]] per token: the names whose value there is a recorded PID source (T-1753 A). A loop
+    variable (_loop_scopes) inside its own body; `NAME=W` at a command's start with W recorded, from there on.
+    Any other mention of the name (a reassignment of any form) ends it; so does the loop's `done`."""
+    scopes = _loop_scopes(toks)
+    starts = {d: n for n, d, _ in scopes}
+    ends = {e: n for n, _, e in scopes}
+    state, out = {}, []
+    for i, (raw, q) in enumerate(toks):
+        out.append({n for n, v in state.items() if v})
+        m = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", q, re.S) if _at_command(toks, i) else None
+        if m:
+            state[m.group(1)] = bool(m.group(2)) and recorded(m.group(2), out[-1])
+        else:
+            for n in [n for n, v in state.items() if v]:
+                if _mentions(raw, n):
+                    state[n] = False
+        if i in ends:
+            state[ends[i]] = False
+        if i in starts:
+            state[starts[i]] = True
     return out
 
 
@@ -1354,32 +1432,32 @@ def kill_calls(toks, i):
 
 def kill_scope(cmd, ev):
     # Basis: the incident shapes are direct commands (2026-09-23 `pkill -f "$S/mut"`, 2026-12-02 `pkill -P 0`), so
-    # only the command's own words are read. Known misses, left by PO decision (T-1460 log, QA qa1): `bash -c` ·
-    # `sh -c` · `eval` strings, a script file, `P=$(pgrep …); kill $P`, a `while read` loop into kill, `fuser -k`,
-    # python `os.kill`, a direct `prdt_cli.py resource kill` naming another dispatch, a command name built by an
-    # expansion that does not spell a kill word in the command's own text.
+    # only the command's own words are read; the threat is accident, not evasion (T-1753 A, header). Known misses:
+    # the header's out-of-scope forms, `fuser -k`, python `os.kill`, a direct `prdt_cli.py resource kill` naming
+    # another dispatch, a command name built by an expansion that does not spell a kill word in the command's own
+    # text, a PID recorded by an earlier Bash call (`kill $PID` with no `PID=$!` in this command is denied).
     if ev.get("agent_type") not in KILL_WORKERS:
         return False
     if not (KILL_WORD.search(cmd) or KILL_WORD.search(cmd.replace("\\\n", "")) or ANSI_LETTER.search(cmd)):
         return False
     body = shell_body(cmd)
     lists = shell_token_lists(cmd)
-    if lists is TOO_DEEP:
+    if lists is TOO_DEEP or lists is UNREAD:
         return True
     if lists is None:
         if kill_words_fallback(body, ev):
             return True
     else:
-        loop_vars = recorded_loop_vars(lists)
         for toks in lists:
             raw = [t[0] for t in toks]
+            names = recorded_names(toks)
             for i in command_words(raw):
                 # a command name filled in at run time that spells a kill word (`"$(echo kill)" 1`, `K=kill; $K 1`)
                 if unresolved(toks[i][0]) and (KILL_LETTERS.search(toks[i][0]) or os.path.basename(
                         resolve_word(toks[i][0], body) or "").lower() in KILL_NAMES):
                     return True
                 call = kill_calls(toks, i)
-                if call and kill_call(call[0], call[1], body, ev, loop_vars, call[2]):
+                if call and kill_call(call[0], call[1], body, ev, names[i], call[2]):
                     return True
                 if os.path.basename(toks[i][1]) == "prdt" \
                         and prdt_kill([toks[j][1] for j in call_args(toks, i)], body, ev):

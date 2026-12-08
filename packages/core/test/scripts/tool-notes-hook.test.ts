@@ -54,12 +54,13 @@ beforeAll(() => {
   }
 })
 
-interface Run { shell?: string; pathPrefix?: string; prdtHome?: string }
+interface Run { shell?: string; pathPrefix?: string; pathOnly?: string; prdtHome?: string }
 
 function run(payload: unknown, o: Run = {}): { status: number | null; out: any; raw: string } {
   const env: NodeJS.ProcessEnv = { ...process.env, PRDT_HOME: o.prdtHome ?? CORE_ROOT, SHELL: o.shell ?? '/bin/zsh' }
   delete env.CLAUDE_CODE_SHELL
   if (o.pathPrefix) env.PATH = `${o.pathPrefix}:${process.env.PATH}`
+  if (o.pathOnly) env.PATH = o.pathOnly
   const res = spawnSync('bash', [HOOK], {
     input: typeof payload === 'string' ? payload : JSON.stringify(payload),
     env, encoding: 'utf8', timeout: subprocessTimeout('hook'),
@@ -751,18 +752,83 @@ describe('kill-scope (T-1460)', () => {
     ['pkill -P $$ -f "a b"'],
   ])('unread is denied: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
-  test('zsh failing or missing: the current reader judges, never an allow', () => {
+  // T-1753 A: a command holding a kill word that zsh cannot read (error, timeout, size cap, NUL byte) is denied;
+  // the fallback reader judges only on a machine with no zsh at all.
+  const asWorker = (command: string, o: Run) => run(JSON.stringify({
+    session_id: 'sess', transcript_path: tp, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+    agent_id: 'a1', agent_type: 'prdt-developer', tool_input: { command, description: 'x' },
+  }), o)
+  test('zsh failing: every kill-word command is denied, a scoped one too', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-nozsh-'))
     fs.writeFileSync(path.join(bin, 'zsh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-    const viaStub = (command: string) => run(JSON.stringify({
-      session_id: 'sess', transcript_path: tp, hook_event_name: 'PreToolUse', tool_name: 'Bash',
-      agent_id: 'a1', agent_type: 'prdt-developer', tool_input: { command, description: 'x' },
-    }), { pathPrefix: bin })
-    for (const cmd of ['pkill -f x', 'pkill -P $$ -fP 1', 'killall node', 'kill 1']) {
-      expect(viaStub(cmd).out?.hookSpecificOutput?.permissionDecision, cmd).toBe('deny')
+    for (const cmd of ['pkill -f x', 'pkill -P $$ -fP 1', 'killall node', 'kill 1', 'kill -9 $X', 'pkill -P $$ -f x']) {
+      expect(asWorker(cmd, { pathPrefix: bin }).out?.hookSpecificOutput?.permissionDecision, cmd).toBe('deny')
     }
-    expect(viaStub('pkill -P $$ -f x').raw).toBe('')
+    expect(asWorker('ls', { pathPrefix: bin }).raw).toBe('')
   })
+  test('zsh too slow (past ZSH_TIMEOUT): denied', () => {
+    const bin = fs.realpathSync(tmpDir('tool-notes-slowzsh-'))
+    fs.writeFileSync(path.join(bin, 'zsh'), '#!/bin/sh\nexec sleep 10\n', { mode: 0o755 })
+    expect(asWorker('kill -9 $X', { pathPrefix: bin }).out?.hookSpecificOutput?.permissionDecision).toBe('deny')
+  })
+  test('past the size cap (200000 chars): denied', () =>
+    expect(denied('kill -9 $X # ' + 'a'.repeat(200001))).toBe(true))
+  test('a NUL byte zsh cannot take as an argument: denied', () => expect(denied('kill -9 $X\u0000')).toBe(true))
+  test('no zsh on PATH: the fallback reader judges (a scoped pkill allowed, kill 1 denied)', () => {
+    const bin = fs.realpathSync(tmpDir('tool-notes-nozshpath-'))
+    for (const b of ['bash', 'cat', 'sed', 'python3']) {
+      const real = spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf8' }).stdout.trim()
+      fs.symlinkSync(real, path.join(bin, b))
+    }
+    const o = { pathOnly: bin }
+    expect(asWorker('kill 1', o).out?.hookSpecificOutput?.permissionDecision).toBe('deny')
+    expect(asWorker('pkill -P $$ -f x', o).raw).toBe('')
+  })
+
+  // T-1753 A: a recorded name stays recorded only where it still holds the recorded value: a loop variable inside
+  // its own loop body until reassigned, `NAME=$!` (or a pid-file read) until reassigned. QA qa3 F2 repros.
+  test.each([
+    ['for p in $(cat /tmp/x/pids); do kill $p; done; p=$(lsof -ti :3000); kill -9 $p'],
+    ['for p in $(cat /tmp/x/pids); do p=-1; kill -9 $p; done'],
+    ['for p in $$; do :; done; p=1; kill -9 $p'],
+    ['for p in $$; do :; done; kill -9 $p'],
+    ['for p in $$; do :; done; let p=1; kill -9 $p'],
+    ['for p in $$; do :; done; (( p = 1 )); kill -9 $p'],
+    ['for p in $$; do :; done; read p <<< 1; kill -9 $p'],
+    ['for p in $(cat /tmp/x/pids); do let p=1; kill -9 $p; done'],
+    ['for p in $(cat /tmp/x/pids); do (( p = 1 )); kill -9 $p; done'],
+    ['for p in $(cat /tmp/x/pids); do read p <<< 1; kill -9 $p; done'],
+    ['for p in $(cat /tmp/x/pids); do for p in 1; do :; done; kill -9 $p; done'],
+    ['npm run dev & PID=$!; PID=1; kill -9 $PID'],
+    ['PID=$!; read PID <<< 1; kill -9 "$PID"'],
+    ['kill $PID'],
+    ['kill $(jobs -p)'],
+    ['kill ${pids[@]}'],
+    ['p=$(lsof -ti :3000); kill $p'],
+    ['P=$(pgrep -f vitest); kill $P'],
+    ['kill $(cat /etc/hosts)'],
+    ['while read p; do kill $p; done < /etc/hosts'],
+    ['while read p; do p=1; kill $p; done < /tmp/x/pids'],
+    ['while read p; do kill $p; done'],
+    ['cat /tmp/x/pids | while read p; do kill $p; done'],
+  ])('recorded name, scoped: deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['npm run dev & PID=$!; sleep 3; kill $PID'],
+    ['npm run dev & PID=$!; sleep 3; kill "$PID"'],
+    ['npm run dev & SERVER_PID=$!\nsleep 3\nkill ${SERVER_PID} 2>/dev/null'],
+    ['PID=$(cat /tmp/x/server.pid); kill -TERM "$PID"'],
+    ['kill $(cat /tmp/x/server.pid)'],
+    ['kill "$(cat /tmp/x/server.pid)"'],
+    ['kill $(< /tmp/x/pids)'],
+    ['pkill -P $(cat /tmp/x/server.pid) -f x'],
+    ['while read p; do kill $p; done < /tmp/x/pids'],
+    ['while read -r p; do kill -TERM "$p" 2>/dev/null; done < /tmp/x/server.pid'],
+    ['for p in $(cat /tmp/x/pids); do kill $p; done; for p in $(cat /tmp/x/pids); do kill -9 $p; done'],
+    ['for p in $(cat /tmp/x/pids); do echo $p; kill $p; done'],
+  ])('recorded name, scoped: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
   test('zsh runs only for a command holding a kill word', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
     const mark = path.join(bin, 'zsh-ran')
