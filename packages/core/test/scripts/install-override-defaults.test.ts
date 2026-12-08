@@ -171,6 +171,24 @@ test('upgrade keeps the file mode of po.md', () => {
   expect(fs.statSync(poFile(home)).mode & 0o777).toBe(0o600)
 })
 
+test('upgrade keeps the file\'s line endings: a CRLF po.md stays CRLF, the swapped line included', () => {
+  const crlf = (t: string) => t.replace(/\n/g, '\r\n')
+  const user = '- A rule of my own, after the default.\n- And one more.'   // last line without a break
+  const home = upgradeHome(crlf(OLD_PO_MD + user), true)
+  expect(apply(home)).toEqual(['override: replaced 1 superseded package-default line(s) in po.md with the new wording'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(crlf(TODAY_PO_MD + user))
+  expect(record(home)).toEqual({ lines: { po: [{ line: PO_LINE, added: true }] } })
+  expect(apply(home)).toEqual([])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(crlf(TODAY_PO_MD + user))
+})
+
+test('upgrade keeps mixed line endings and a lone CR inside a user line byte-for-byte', () => {
+  const tail = '- mine\r\n- also mine\rwith a CR\n- last\r\n'
+  const home = upgradeHome(`# PO overrides — this machine.\n${OLD_PO_LINE}\r\n${tail}`, true)
+  apply(home)
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(`# PO overrides — this machine.\n${PO_LINE}\r\n${tail}`)
+})
+
 test('upgrade: the user edited the package-added old line by hand → kept as written, the new wording not added', () => {
   const edited = OLD_PO_LINE.replace('one ask per turn', 'one ask per turn (always)')
   const po = `# PO overrides — this machine.\n${edited}\n`

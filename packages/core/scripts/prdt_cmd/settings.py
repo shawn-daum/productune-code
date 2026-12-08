@@ -576,12 +576,14 @@ def read_superseded_defaults(src_dir):
 
 def _replace_superseded(text, swaps):
     """(new text, the old lines it replaced): every line byte-identical to a key of `swaps` becomes
-    its new wording, or is dropped when that wording is already in the file (or already written)."""
-    parts = text.splitlines(keepends=True)
-    present = {normalize_rule_line(p.rstrip("\n")) for p in parts}
+    its new wording, or is dropped when that wording is already in the file (or already written).
+    Split on LF only and each line's own break kept (CRLF stays CRLF, a lone CR stays inside its
+    line), so every byte but the swapped line's wording comes back as it was (T-719)."""
+    parts = re.split(r"(?<=\n)(?=.)", text, flags=re.S)
+    present = {normalize_rule_line(p.rstrip("\r\n")) for p in parts}
     out, hit = [], []
     for p in parts:
-        eol = "\n" if p.endswith("\n") else ""
+        eol = "\r\n" if p.endswith("\r\n") else "\n" if p.endswith("\n") else ""
         new = swaps.get(p[:len(p) - len(eol)])
         if new is None:
             out.append(p)
@@ -635,7 +637,7 @@ def _write_new_file(path, text, mode=0o644):
     note_home_write(path)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:   # bytes as given, no newline mapping
             fh.write(text)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
@@ -714,7 +716,8 @@ def apply_override_defaults(src_dir):
             continue
         if is_file:
             try:
-                text = target.read_text(encoding="utf-8")
+                # bytes, not read_text: universal newlines would turn CRLF into LF on rewrite (T-719)
+                text = target.read_bytes().decode("utf-8")
             except UnicodeDecodeError:
                 # not UTF-8 text: the inject hook withholds such a body with a notice; install leaves
                 # it byte-identical, records nothing for it and goes on — a note, never an abort
