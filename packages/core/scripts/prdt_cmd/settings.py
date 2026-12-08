@@ -473,6 +473,16 @@ def statusline_warnings(root):
     return warns
 
 
+def override_line_byte_warnings(f, label):
+    """T-719: every physical line of one override file over `CAPS['override_line_bytes']`,
+    each named by file:line with its byte count. Measured on the raw bytes as written
+    (`- ` prefix included, line break excluded) — never on decoded characters."""
+    cap = CAPS["override_line_bytes"]
+    return [f"override: {label}:{n} is {len(raw)} B (budget {cap} B, CAPS['override_line_bytes']) "
+            f"— redraft the line shorter"
+            for n, raw in enumerate(f.read_bytes().splitlines(), 1) if len(raw) > cap]
+
+
 def override_warnings(root):
     """Override files are injected once per session start (and after a compaction)
     as their own hook output — NOT on every turn (T-586: the "every turn" this
@@ -494,6 +504,7 @@ def override_warnings(root):
             if len(lines) > CAPS["override"]:
                 warns.append(f"override: {label} {persona}.md is {len(lines)} lines "
                              f"(cap {CAPS['override']}) — curate down")
+            warns += override_line_byte_warnings(f, f"{label} {persona}.md")
             for n, raw in enumerate(lines, 1):
                 key = normalize_rule_line(raw)
                 if not is_rule_line(raw, key):
@@ -519,6 +530,7 @@ def override_warnings(root):
             if len(lines) > CAPS["override"]:
                 warns.append(f"override: machine playbooks/{name}.md is {len(lines)} lines "
                              f"(cap {CAPS['override']}) — curate down")
+            warns += override_line_byte_warnings(f, f"machine playbooks/{name}.md")
             owners = [p for p in PERSONAS
                       if droot is not None and (droot / p / "playbooks" / f"{name}.md").is_file()]
             if not owners:

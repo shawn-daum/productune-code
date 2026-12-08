@@ -251,11 +251,17 @@ PO_STATE_OPTIONAL_KEYS = {"checks", "products", "lines"}
 # session start, several may be in force at once, and the delivery gate is
 # ≤8,000 B per hook output — two bodies at 2,000 B stay under half of it.
 CAPS = {"doctrine.md": 20, "contracts.md": 80, "po_habit": 64, "worker_habit": 40,
-        "playbook_body": 80, "menu": 15, "override": 20, "machine_wiki_pages": 15,
+        "playbook_body": 80, "menu": 15, "override": 20, "override_line_bytes": 200,
+        "machine_wiki_pages": 15,
         "register_body_bytes": 2000, "agent_stub_bytes": 2000,
         "doctrine_bytes": 1400, "contracts_bytes": 15700, "po_habit_bytes": 16800,
         "worker_habit_bytes": 5800, "menu_bytes": 1400,
         "persona_total_bytes": {"po": 38000, "designer": 21500, "developer": 20700, "qa": 23500}}
+# T-719: `override_line_bytes` caps each physical line of an override file (machine ·
+# project · playbook-scoped), measured as written, `- ` prefix included. Basis: the
+# naro-proto rewrite carried its rule in 162 B against a ~500 B first draft; 20 lines
+# (`override`) × 200 B = 4,000 B per file per layer = half the 8,000 B hook-output gate.
+# A GATE like the T-701 byte caps (counted as violations), not advisory.
 # T-701: a BYTE budget beside every line cap above that the session-start hook
 # actually injects (doctrine.md · contracts.md · each persona's habit.md · each
 # persona's playbook menu) — `discipline_byte_caps` GATES on these (a real
