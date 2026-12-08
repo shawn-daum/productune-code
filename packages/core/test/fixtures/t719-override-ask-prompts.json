@@ -1,5 +1,5 @@
 {
-  "_source": "T-719 QA round 2 (d-v118-t719) prompt sets, QA's 18/17/18/18 first in each list, then held-out additions; agent_frames = prompts that are not the user's own text",
+  "_source": "T-719 QA round 2 (d-v118-t719) prompt sets, QA's 18/17/18/18 first in each list, then held-out additions; agent_frames = prompts that are not the user's own text; since T-1758 option A the trigger is an override mention, so a *_neg prompt naming an override (outside quotes) fires by design",
   "ko_pos": [
     "QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 기기 qa 오버라이드 줄 초안만 보여줘.",
     "PO 오버라이드에 한 줄 추가해줘: dev 서버 건드리지 말라고",

@@ -389,10 +389,10 @@ describe('T-1413 menus ride the stage and dispatch frames', () => {
 })
 
 // T-719: the rule-text moment also arrives on the PO's UserPromptSubmit when the
-// user asks for override wording — an override term near a line/wording/draft term
-// (ko + en). C-023: the PO drafted the override line itself and never dispatched
-// the designer, so the dispatch-only trigger never fired.
-describe('T-719 rule-text on a prompt asking for override wording', () => {
+// user's own words name an override (ko + en), once per session. C-023: the PO drafted
+// the override line itself and never dispatched the designer, so the dispatch-only
+// trigger never fired. T-1758 option A: a mention fires, ask or not.
+describe('T-719 rule-text on a prompt naming an override', () => {
   const DISC = path.join(CORE_ROOT, 'discipline')
   // docs/productune/cases/C-023/request.txt line 1 (meta checkout), verbatim
   const C023 = 'QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 기기 qa 오버라이드 줄 초안만 보여줘.'
@@ -415,6 +415,11 @@ describe('T-719 rule-text on a prompt asking for override wording', () => {
     'show me the wording for a new override',
     'PO 오버라이드에 넣을 문구 써줘',
     'Draft the override text for designer.',
+    // non-asks that name an override fire too (T-1758 option A)
+    'override 파일 위치가 어디야?',
+    'the pipeline online check overrides nothing, just read the file',
+    '오버라이드 줄여서 정리할 필요 있어?',
+    'OVERRIDE',
   ])('fires on %s', (p) => {
     expect(ups(p, { session_id: 'sess-pos-' + p.length })).toContain('[prdt moment rule-text]')
   })
@@ -424,9 +429,6 @@ describe('T-719 rule-text on a prompt asking for override wording', () => {
     '포트 3000 쓰는 프로세스 있는지 확인해줘',
     'QA 결과 요약해서 알려줘',
     'packages/core/scripts/prdt 파일 열어서 몇 줄인지 알려줘',
-    'override 파일 위치가 어디야?',
-    'the pipeline online check overrides nothing, just read the file',
-    '오버라이드 줄여서 정리할 필요 있어?',
   ])('does not fire on %s', (p) => {
     const c = ups(p)
     expect(c).not.toContain('[prdt moment rule-text]')
@@ -454,21 +456,21 @@ describe('T-719 rule-text on a prompt asking for override wording', () => {
   })
 })
 
-// T-719 QA round 2: recall and false-fire rates of the override-wording ask trigger, on QA's
-// realistic prompt sets rebuilt as a fixture (QA's lists first, held-out additions after). The
-// predicate is called directly — one python3 start for every prompt, the hook's own source.
-describe('T-719 override-wording ask trigger rates', () => {
+// T-719 recall on QA's realistic prompt sets (test/fixtures/t719-override-ask-prompts.json), the
+// trigger called directly — one python3 start for every prompt, the hook's own source. T-1758
+// option A: the trigger is an override mention in the user's own words, so every ask fires, a
+// non-ask fires exactly when it names an override, and an agent frame or quoted text never does.
+describe('T-719 override-mention trigger on the fixture', () => {
   const RATE_PY = `
 import json, re, sys
 src = open(sys.argv[1], encoding="utf-8").read().split("# ---- python ----\\n", 1)[1]
 exec(src[src.index("_AGENT_FRAME = ("):src.index("\\nCHAT_LANG_SCAN_CAP")])
-exec(src[src.index("_RT_CODE = "):src.index("\\n\\n\\ndef _moment_home")])
-print(json.dumps({k: [rule_text_ask(p) for p in v] for k, v in json.load(sys.stdin).items()}))
+exec(src[src.index("_RT_OV = "):src.index("\\n\\n\\ndef _moment_home")])
+print(json.dumps({k: [rule_text_mention(p) for p in v] for k, v in json.load(sys.stdin).items()}))
 `
   const sets = Object.fromEntries(Object.entries(ASK_SETS).filter(([k]) => !k.startsWith('_'))) as Record<string, string[]>
   const r = spawnSync('python3', ['-I', '-c', RATE_PY, HOOK], { input: JSON.stringify(sets), encoding: 'utf8' })
   const fired = JSON.parse(r.stdout || '{}') as Record<string, boolean[]>
-  const rate = (k: string) => fired[k].filter(Boolean).length / fired[k].length
 
   test('fixture sizes: ≥18 ko + ≥17 en asks, ≥18 ko + ≥18 en non-asks', () => {
     expect(r.status, r.stderr).toBe(0)
@@ -477,13 +479,14 @@ print(json.dumps({k: [rule_text_ask(p) for p in v] for k, v in json.load(sys.std
     expect(sets.ko_neg.length).toBeGreaterThanOrEqual(18)
     expect(sets.en_neg.length).toBeGreaterThanOrEqual(18)
   })
-  test.each(['ko', 'en'])('%s: recall ≥ 85%, false fires ≤ 10%', (lang) => {
+  test.each(['ko', 'en'])('%s: recall 100%', (lang) => {
     const miss = sets[`${lang}_pos`].filter((_, i) => !fired[`${lang}_pos`][i])
-    const fp = sets[`${lang}_neg`].filter((_, i) => fired[`${lang}_neg`][i])
-    console.log(`T-719 ${lang}: recall ${fired[`${lang}_pos`].length - miss.length}/${fired[`${lang}_pos`].length}, ` +
-      `false fires ${fp.length}/${fired[`${lang}_neg`].length}`)
-    expect(rate(`${lang}_pos`), `missed: ${JSON.stringify(miss)}`).toBeGreaterThanOrEqual(0.85)
-    expect(rate(`${lang}_neg`), `fired: ${JSON.stringify(fp)}`).toBeLessThanOrEqual(0.10)
+    expect(miss).toEqual([])
+  })
+  test.each(['ko', 'en'])('%s non-asks: fire exactly when they name an override', (lang) => {
+    // a quoted mention is not the user's own words: '"오버라이드 줄 써줘" 라고 하면 뭐가 떠?' stays silent
+    const names = (p: string) => /오버라이드|override/i.test(p.replace(/"[^"]*"/g, ' '))
+    expect(fired[`${lang}_neg`]).toEqual(sets[`${lang}_neg`].map(names))
   })
   test('agent frames and quoted asks never count', () => {
     expect(fired.agent_frames.every((f) => !f)).toBe(true)
