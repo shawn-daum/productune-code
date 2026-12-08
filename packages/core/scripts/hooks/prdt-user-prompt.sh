@@ -1394,6 +1394,16 @@ MOMENT_DISPATCH_CMD = re.compile(
 MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
 MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
 MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
+# T-719: a user prompt asking for override WORDING carries rule-text too — an
+# override term and a line · wording · draft term within 24 chars of each other on
+# one line, either order. C-023: the PO drafted the line itself, never dispatched,
+# so the dispatch-only trigger never fired. `줄` followed by 이 · 여 · 었 · 일 · 인
+# is the verb 줄이다 (shorten), not a line.
+_MOMENT_OV_TERM = r"(?:오버라이드|\boverrides?\b)"
+_MOMENT_WD_TERM = r"(?:줄(?![이여었일인])|문구|초안|문장|\b(?:lines?|wording|draft(?:s|ed)?|phrasing|text)\b)"
+MOMENT_RULE_PROMPT = re.compile(
+    r"%s[^\n]{0,24}?%s|%s[^\n]{0,24}?%s" % (_MOMENT_OV_TERM, _MOMENT_WD_TERM, _MOMENT_WD_TERM, _MOMENT_OV_TERM),
+    re.I)
 
 
 def _moment_home():
@@ -1661,7 +1671,10 @@ def _moment_candidates(evname):
     out = []
     if evname == "UserPromptSubmit":
         out.append("stage")
-        out.append("return" if _moment_is_handback(ev.get("prompt")) else "return?")
+        hb = _moment_is_handback(ev.get("prompt"))
+        out.append("return" if hb else "return?")
+        if not hb and isinstance(ev.get("prompt"), str) and MOMENT_RULE_PROMPT.search(ev["prompt"][:8192]):
+            out.append("rule-text")
         return out
     tool = ev.get("tool_name")
     if tool == "Agent":
@@ -1749,7 +1762,7 @@ def moment_ctx(evname):
                     continue
                 if queued and not _moment_return_queued(sid, deadline):
                     continue
-                if name == "rule-text":
+                if name == "rule-text" and evname != "UserPromptSubmit":
                     tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
                     if not (re.search(r"^feature:\s*discipline\s*$", tt[:1500], re.M)
                             or MOMENT_RULE_BODY.search(tt)):

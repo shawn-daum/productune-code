@@ -386,3 +386,62 @@ describe('T-1413 menus ride the stage and dispatch frames', () => {
     expect(marked('dispatch')).toBe(false)
   })
 })
+
+// T-719: the rule-text moment also arrives on the PO's UserPromptSubmit when the
+// user asks for override wording — an override term near a line/wording/draft term
+// (ko + en). C-023: the PO drafted the override line itself and never dispatched
+// the designer, so the dispatch-only trigger never fired.
+describe('T-719 rule-text on a prompt asking for override wording', () => {
+  const DISC = path.join(CORE_ROOT, 'discipline')
+  // docs/productune/cases/C-023/request.txt line 1 (meta checkout), verbatim
+  const C023 = 'QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 기기 qa 오버라이드 줄 초안만 보여줘.'
+  beforeEach(() => {
+    setup(['stage', 'reply', 'dispatch', 'return'])
+    fs.copyFileSync(path.join(DISC, 'moments', 'rule-text.md'), path.join(home, 'discipline', 'moments', 'rule-text.md'))
+    writeTicket('T-1', 'open')
+  })
+
+  test('the C-023 request prints the rule-text frame, once per session', () => {
+    const c = ups(C023)
+    expect(c).toContain('[prdt moment rule-text]')
+    expect(c).toContain("the designer's `inject-edit` alone")
+    expect(marked('rule-text')).toBe(true)
+    expect(ups(C023)).not.toContain('[prdt moment rule-text]')
+  })
+
+  test.each([
+    'add an override line for the qa persona',
+    'show me the wording for a new override',
+    'PO 오버라이드에 넣을 문구 써줘',
+    'Draft the override text for designer.',
+  ])('fires on %s', (p) => {
+    expect(ups(p, { session_id: 'sess-pos-' + p.length })).toContain('[prdt moment rule-text]')
+  })
+
+  test.each([
+    'QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 왜 그런지 봐줘.',
+    '포트 3000 쓰는 프로세스 있는지 확인해줘',
+    'QA 결과 요약해서 알려줘',
+    'packages/core/scripts/prdt 파일 열어서 몇 줄인지 알려줘',
+    'override 파일 위치가 어디야?',
+    'the pipeline online check overrides nothing, just read the file',
+    '오버라이드 줄여서 정리할 필요 있어?',
+  ])('does not fire on %s', (p) => {
+    const c = ups(p)
+    expect(c).not.toContain('[prdt moment rule-text]')
+    expect(marked('rule-text')).toBe(false)
+  })
+
+  test('a worker prompt (agent_type not po) and a hand-back carry no rule-text', () => {
+    expect(ups('add an override line', { agent_type: 'prdt-designer' })).not.toContain('[prdt moment rule-text]')
+    expect(ups('<agent-message from="a1">override line draft</agent-message>')).not.toContain('[prdt moment rule-text]')
+  })
+
+  test('fired on the prompt → a discipline dispatch later in the session does not render it again', () => {
+    expect(ups(C023)).toContain('[prdt moment rule-text]')
+    const t = writeTicket('T-9', 'open', 'feature: discipline\n', 'x')
+    const c = post('Write', { file_path: t })
+    expect(c).toContain('[prdt moment dispatch]')
+    expect(c).not.toContain('[prdt moment rule-text]')
+  })
+})
