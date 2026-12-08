@@ -25,6 +25,12 @@ const FIX = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-m1')
 const BASE_REF = 'defbce20'
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const RELAY = 'Another Claude session sent a message:\n'
+// The hook's own rule_text_mention source, loaded into a python3 -c script (argv[1] = HOOK).
+const TRIGGER_PY = `
+import json, re, sys, time
+src = open(sys.argv[1], encoding="utf-8").read().split("# ---- python ----\\n", 1)[1]
+exec(src[src.index("_AGENT_FRAME = ("):src.index("\\nCHAT_LANG_SCAN_CAP")])
+exec(src[src.index("_RT_OV = "):src.index("\\n\\n\\ndef _moment_home")])`
 const SID = 'sess-m3-0001'
 
 const MARKERS: Record<string, string> = {
@@ -438,15 +444,35 @@ describe('T-719 rule-text on a prompt naming an override', () => {
   // QA round 4: a pasted log, then the ask — the mention sits past any head-only scan window
   const LOG_LINE = `2026-12-08 10:00:00 INFO worker[12] request 'GET /api/items' took 12 ms status="ok" user's cache hit\n`
   const pastedLog = (bytes: number) => LOG_LINE.repeat(Math.ceil(bytes / LOG_LINE.length)) + '\n이거 qa 오버라이드에 넣어줘'
-  test.each([[9 * 1024], [1024 * 1024]])('a %i-byte pasted log, then the ask → fires once, the hook ≤ 1 s', (bytes) => {
+  // Two bounds (T-719 merge, 2026-12-08): the old single "hook ≤ 1 s" wall-clock bound covered
+  // spawning bash + python3 and failed at 1013 ms inside the full ~300-file run.
+  // - the hook run: fires once end to end, wall clock ≤ 5 s — load-free it takes well under
+  //   1 s, so 5 s fails only on a real slowdown anywhere in the hook's prompt path.
+  // - the trigger itself: CPU time (process_time, so a busy machine does not count) ≤ 250 ms on
+  //   1 MB. Measured 35 ms/MB, linear (4 MB = 140 ms); a quadratic regex on 1 MB runs for
+  //   minutes, and even a 7x slower scan fails it.
+  test.each([[9 * 1024], [1024 * 1024]])('a %i-byte pasted log, then the ask → fires once, the hook ≤ 5 s', (bytes) => {
     const p = pastedLog(bytes)
     const t0 = Date.now()
     const c = ups(p)
     const took = Date.now() - t0
     expect(c).toContain('[prdt moment rule-text]')
     expect(c.split('[prdt moment rule-text]').length - 1).toBe(1)
-    expect(took).toBeLessThanOrEqual(1000)
+    expect(took).toBeLessThanOrEqual(5000)
     expect(ups(p)).not.toContain('[prdt moment rule-text]')   // once per session
+  })
+  test('rule_text_mention on a 1 MB pasted log, then the ask → true, ≤ 250 ms CPU', () => {
+    const py = `${TRIGGER_PY}
+p = sys.stdin.read()
+t = time.process_time()
+hit = rule_text_mention(p)
+print(json.dumps({"hit": hit, "ms": (time.process_time() - t) * 1000}))
+`
+    const r = spawnSync('python3', ['-I', '-c', py, HOOK], { input: pastedLog(1024 * 1024), encoding: 'utf8' })
+    expect(r.status, r.stderr).toBe(0)
+    const { hit, ms } = JSON.parse(r.stdout) as { hit: boolean, ms: number }
+    expect(hit).toBe(true)
+    expect(ms).toBeLessThanOrEqual(250)
   })
 
   test('a worker prompt (agent_type not po) and a hand-back carry no rule-text', () => {
@@ -475,11 +501,7 @@ describe('T-719 rule-text on a prompt naming an override', () => {
 // option A: the trigger is an override mention in the user's own words, so every ask fires, a
 // non-ask fires exactly when it names an override, and an agent frame or quoted text never does.
 describe('T-719 override-mention trigger on the fixture', () => {
-  const RATE_PY = `
-import json, re, sys
-src = open(sys.argv[1], encoding="utf-8").read().split("# ---- python ----\\n", 1)[1]
-exec(src[src.index("_AGENT_FRAME = ("):src.index("\\nCHAT_LANG_SCAN_CAP")])
-exec(src[src.index("_RT_OV = "):src.index("\\n\\n\\ndef _moment_home")])
+  const RATE_PY = `${TRIGGER_PY}
 print(json.dumps({k: [rule_text_mention(p) for p in v] for k, v in json.load(sys.stdin).items()}))
 `
   const sets = Object.fromEntries(Object.entries(ASK_SETS).filter(([k]) => !k.startsWith('_'))) as Record<string, string[]>
