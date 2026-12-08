@@ -1475,9 +1475,15 @@ def recorded_names(toks, body):
         if i in skip:
             continue
         if i + 1 < n and ">" in raw and REDIR.fullmatch(raw):
-            if not (raw in PID_REDIR and _truncation(toks, i)):
-                (written if raw in PID_REDIR and _echo_pid(toks, i, out[-1], body) else foreign).add(
-                    pid_key(toks[i + 1][1], body))
+            comp = _compound(toks, i)
+            if comp is not None:
+                own_write = raw in PID_REDIR and _compound_echo_pid(toks, comp, out, body)
+            elif raw in PID_REDIR and _truncation(toks, i):
+                own_write = None
+            else:
+                own_write = raw in PID_REDIR and _echo_pid(toks, i, out[-1], body)
+            if own_write is not None:
+                (written if own_write else foreign).add(pid_key(toks[i + 1][1], body))
         at = _cmd_start(toks, i)
         if i in loops and i not in own:
             name, d, e, (kind, x) = loops[i]
@@ -1584,6 +1590,67 @@ def _truncation(toks, r):
     return words in ([], [":"])
 
 
+CLOSERS = {"done": ("for", "while", "until", "select", "repeat"), "fi": ("if",), "esac": ("case",)}
+
+
+def _compound(toks, r):
+    """(open, close) indexes of the compound command the redirection at toks[r] belongs to (`( … ) > F`,
+    `{ …; } > F`, `if … fi > F`, `for|while … done > F`, `case … esac > F`), other redirections between the close and
+    toks[r] allowed; None for a simple command (T-1754 round 3, QA qa2 F5)."""
+    s = _simple_start(toks, r)
+    j = s
+    if j < r and toks[j][0] in CLOSERS and _at_command(toks, j):
+        c, j = j, j + 1
+    elif s > 0 and toks[s - 1][0] in (")", "}"):
+        c = s - 1
+    else:
+        return None
+    while j < r:
+        if not REDIR.fullmatch(toks[j][0]):
+            return None
+        j += 2
+    close = toks[c][0]
+    depth = 0
+    for k in range(c, -1, -1):
+        t = toks[k][0]
+        if close == ")":
+            depth += t.count(")") - t.count("(") if is_op(t) else 0
+        elif not _at_command(toks, k):
+            continue
+        elif t == close:
+            depth += 1
+        elif t in CLOSERS.get(close, ("{",)):
+            depth -= 1
+        if depth <= 0:
+            return (k, c)
+    return None
+
+
+def _compound_echo_pid(toks, comp, out, body):
+    """Every simple command inside the compound comp = (open, close) is an own-pid write (`echo|printf W…`, every W
+    recorded where it stands), and there is at least one: anything else writes other output into the file."""
+    o, c = comp
+    reserved = KEYWORDS | set(CLOSERS) | {"for", "select", "case", "repeat", "function", "in"}
+    seen = False
+    for k in range(o + 1, c):
+        t = toks[k][0]
+        if is_op(t) or t in reserved or _simple_start(toks, k) != k:
+            continue
+        if REDIR.fullmatch(t) or ASSIGN.match(t):
+            e = k
+            while e < c and not is_op(toks[e][0]) and (REDIR.fullmatch(toks[e][0]) or ASSIGN.match(toks[e][0])):
+                e += 2 if REDIR.fullmatch(toks[e][0]) else 1
+            if e >= c or is_op(toks[e][0]):
+                continue
+        e = k
+        while e < c and not is_op(toks[e][0]) and toks[e][0] not in ("}",):
+            e += 1
+        if not _echo_pid(toks, e, out[k], body):
+            return False
+        seen = True
+    return seen
+
+
 def _echo_pid(toks, r, ctx, body):
     """The simple command ending at or holding toks[r] is `echo [-n…] W…` or `printf [FORMAT] W…`, every W a recorded
     PID source at that point (`$!`, `$PID` after `PID=$!`, T-1754 round 2)."""
@@ -1604,28 +1671,51 @@ def _echo_pid(toks, r, ctx, body):
     return bool(a) and all(recorded(w, ctx, body) for w in a)
 
 
-def xargs_file(toks, i):
-    """The file an `xargs … kill` started by command toks[i] reads its PIDs from (quotes removed): `xargs kill < F`
-    or `cat F | xargs kill`; None for any other input (T-1754 round 2, judged like `while read … < F`)."""
+def _stdin_files(toks, s):
+    """Targets (quotes removed) of the `<` · `0<` redirections of the simple command starting at toks[s]."""
+    out, j = [], s
+    while j < len(toks) and not is_op(toks[j][0]):
+        if toks[j][0] in ("<", "0<") and j + 1 < len(toks):
+            out.append(toks[j + 1][1])
+            j += 2
+            continue
+        j += 2 if REDIR.fullmatch(toks[j][0]) else 1
+    return out
+
+
+def _past_redirs(toks, i):
+    """Index of the first word of the simple command at toks[i] that is no redirection or its target (`< F xargs`)."""
+    while i + 1 < len(toks) and REDIR.fullmatch(toks[i][0]):
+        i += 2
+    return i if i < len(toks) else len(toks) - 1
+
+
+def xargs_files(toks, i):
+    """The files an `xargs … kill` started by command toks[i] reads its PIDs from (quotes removed), in every
+    spelling: `xargs kill < F`, `< F xargs kill`, `0< F`, `cat F … |`, `cat < F |`, `cat -- F |` (every file of the
+    cat); [] for any other input (T-1754 rounds 2-3, judged like `while read … < F`)."""
     idx = [i] + call_args(toks, i)
     names = [os.path.basename(toks[k][1]).lower() for k in idx]
     if "xargs" not in names or not any(n in ("kill", "pkill") for n in names[names.index("xargs") + 1:]):
-        return None
-    j = i
-    while j < len(toks) and not is_op(toks[j][0]):
-        if toks[j][0] in ("<", "0<") and j + 1 < len(toks):
-            return toks[j + 1][1]
-        j += 1
+        return []
     s = _simple_start(toks, i)
-    if s < 2 or toks[s - 1][0] != "|":
-        return None
-    p = _simple_start(toks, s - 2)
+    files = _stdin_files(toks, s)
+    if files or s < 2 or toks[s - 1][0] != "|":
+        return files
+    p0 = _simple_start(toks, s - 2)
+    p = _past_redirs(toks, p0)
     while p < s - 1 and ASSIGN.match(toks[p][0]):
-        p += 1
-    a = [toks[k][1] for k in call_args(toks, p)] if p < s - 1 else []
-    if os.path.basename(toks[p][1]) == "cat" and len(a) == 1 and not a[0].startswith("-"):
-        return a[0]
-    return None
+        p = _past_redirs(toks, p + 1)
+    if p >= s - 1 or os.path.basename(toks[p][1]) != "cat":
+        return []
+    a, dd = [], False
+    for k in call_args(toks, p):
+        w = toks[k][1]
+        if not dd and w == "--":
+            dd = True
+        elif dd or not w.startswith("-") or w == "-":
+            a.append(w)
+    return [w for w in a if w != "-"] + _stdin_files(toks, p0)
 
 
 def kill_calls(toks, i):
@@ -1683,6 +1773,7 @@ def kill_scope(cmd, ev):
             raw = [t[0] for t in toks]
             names = recorded_names(toks, body)
             for i in command_words(raw):
+                i = _past_redirs(toks, i)  # `< F xargs kill`: the command word follows its redirections
                 # a command name filled in at run time that spells a kill word (`"$(echo kill)" 1`, `K=kill; $K 1`)
                 if unresolved(toks[i][0]) and (KILL_LETTERS.search(toks[i][0]) or os.path.basename(
                         resolve_word(toks[i][0], body) or "").lower() in KILL_NAMES):
@@ -1690,8 +1781,7 @@ def kill_scope(cmd, ev):
                 call = kill_calls(toks, i)
                 if call and kill_call(call[0], call[1], body, ev, names[i], call[2]):
                     return True
-                f = xargs_file(toks, i) if call else None
-                if f is not None and not pid_file_ok(f, names[i], body):
+                if call and any(not pid_file_ok(f, names[i], body) for f in xargs_files(toks, i)):
                     return True
                 if os.path.basename(toks[i][1]) == "prdt" \
                         and prdt_kill([toks[j][1] for j in call_args(toks, i)], body, ev):

@@ -951,6 +951,47 @@ describe('kill-scope (T-1460)', () => {
     ['npm run dev & echo $! > $D/dev.pid; xargs kill < $D/dev.pid'],
     ['npm run dev & echo $! > s.pid; cat s.pid | xargs kill'],
   ])('pid-file round 2 (T-1754): allow: %s', (cmd) => expect(denied(cmd)).toBe(false))
+  // T-1754 round 3 (QA qa2 on af0251c0): a redirection after a compound close (`( … ) > F`, `{ …; } > F`,
+  // `if … fi > F`, `for|while … done > F`, `case … esac > F`) taints F unless every command inside is an own-pid
+  // write; only an empty `: > F` · `> F` is a truncation. An xargs kill is judged in every spelling of its input
+  // (`< F xargs kill`, `0< F`, `cat F |`, `cat < F |`, `cat -- F |`, every file of a `cat F G |`).
+  test.each([
+    ['(lsof -ti:3000) > $D/pids; kill $(cat $D/pids)'],
+    ['{ lsof -ti:3000; } > $D/pids; kill $(cat $D/pids)'],
+    ['(lsof -ti:3000) > $D/pids; while read p; do kill $p; done < $D/pids'],
+    ['{ lsof -ti:3000; } > $D/pids; for p in $(cat $D/pids); do kill $p; done'],
+    ['(lsof -ti:3000) > $D/pids; xargs kill < $D/pids'],
+    ['{ lsof -ti:3000; } > $D/pids; cat $D/pids | xargs kill'],
+    ['(lsof -ti:3000) 2>/dev/null > $D/pids; kill $(cat $D/pids)'],
+    ['if true; then lsof -ti:3000; fi > $D/pids; kill $(cat $D/pids)'],
+    ['for x in 3000; do lsof -ti:$x; done > $D/pids; kill $(cat $D/pids)'],
+    ['while true; do lsof -ti:3000; break; done > $D/pids; kill $(cat $D/pids)'],
+    ['case a in a) lsof -ti:3000;; esac > $D/pids; kill $(cat $D/pids)'],
+    ['{ npm run dev & echo $!; } > $D/pids; kill $(cat $D/pids)'],
+    ['(:) > $D/pids; kill $(cat $D/pids)'],
+    ['npm run dev & echo $! > $D/pids; (lsof -ti:3000) >> $D/pids; kill $(cat $D/pids)'],
+    ['lsof -ti:3000 > $D/pids; < $D/pids xargs kill'],
+    ['lsof -ti:3000 > $D/pids; xargs kill 0< $D/pids'],
+    ['lsof -ti:3000 > $D/pids; cat < $D/pids | xargs kill'],
+    ['lsof -ti:3000 > $D/pids; cat -- $D/pids | xargs kill'],
+    ['< /tmp/p xargs kill'],
+    ['cat < /tmp/p | xargs kill'],
+    ['cat -- /tmp/p | xargs kill'],
+    ['npm run dev & echo $! > $D/dev.pid; cat $D/dev.pid /tmp/p | xargs kill'],
+  ])('pid-file round 3 (T-1754): deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['npm run dev & { echo $!; } > $D/pids; kill $(cat $D/pids)'],
+    ['npm run dev & (echo $!) > $D/pids; kill $(cat $D/pids)'],
+    ['npm run dev & PID=$!; { echo $PID; } > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    ['npm run dev & echo $! > $D/pids; < $D/pids xargs kill'],
+    ['npm run dev & echo $! > $D/pids; cat < $D/pids | xargs kill'],
+    ['npm run dev & echo $! > $D/pids; cat -- $D/pids | xargs kill'],
+    [`xargs kill 0< ${SP}/x/pids`],
+    ['> $D/pids; npm run dev & echo $! > $D/pids; < $D/pids xargs kill'],
+  ])('pid-file round 3 (T-1754): allow: %s', (cmd) => expect(denied(cmd)).toBe(false))
   test('zsh runs only for a command holding a kill word', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
     const mark = path.join(bin, 'zsh-ran')
