@@ -1400,6 +1400,8 @@ MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
 # and the once-per-session mark caps a false fire. Only the user's own words count: an agent
 # frame (AGENT_PROMPT_RE, behind a BOM or system-reminder too) is skipped whole and spends no
 # mark; pasted, quoted, fenced and blockquoted text is removed first (user_own_text).
+# The whole prompt is scanned, no length cap: a pasted log puts the ask at the END (QA round 4:
+# 9 KB · 50 KB · 1 MB missed under an 8 KB head cap; uncapped, a 1 MB hook run stays ≤ 1 s).
 _RT_OV = re.compile(r"오버라이드|override", re.I)
 
 
@@ -1407,7 +1409,7 @@ def rule_text_mention(prompt):
     """True when the user's own words name an override (오버라이드 · override, any case)."""
     if not isinstance(prompt, str):
         return False
-    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():][:8192]
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
     return bool(rest) and not AGENT_PROMPT_RE.match(rest) and bool(_RT_OV.search(user_own_text(rest)))
 
 

@@ -435,6 +435,20 @@ describe('T-719 rule-text on a prompt naming an override', () => {
     expect(marked('rule-text')).toBe(false)
   })
 
+  // QA round 4: a pasted log, then the ask — the mention sits past any head-only scan window
+  const LOG_LINE = `2026-12-08 10:00:00 INFO worker[12] request 'GET /api/items' took 12 ms status="ok" user's cache hit\n`
+  const pastedLog = (bytes: number) => LOG_LINE.repeat(Math.ceil(bytes / LOG_LINE.length)) + '\n이거 qa 오버라이드에 넣어줘'
+  test.each([[9 * 1024], [1024 * 1024]])('a %i-byte pasted log, then the ask → fires once, the hook ≤ 1 s', (bytes) => {
+    const p = pastedLog(bytes)
+    const t0 = Date.now()
+    const c = ups(p)
+    const took = Date.now() - t0
+    expect(c).toContain('[prdt moment rule-text]')
+    expect(c.split('[prdt moment rule-text]').length - 1).toBe(1)
+    expect(took).toBeLessThanOrEqual(1000)
+    expect(ups(p)).not.toContain('[prdt moment rule-text]')   // once per session
+  })
+
   test('a worker prompt (agent_type not po) and a hand-back carry no rule-text', () => {
     expect(ups('add an override line', { agent_type: 'prdt-designer' })).not.toContain('[prdt moment rule-text]')
     expect(ups('<agent-message from="a1">override line draft</agent-message>')).not.toContain('[prdt moment rule-text]')
