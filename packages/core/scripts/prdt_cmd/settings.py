@@ -553,7 +553,44 @@ def override_warnings(root):
 # (`{"lines": {persona: [{"line", "added"}]}}`); a line in that record is never offered again,
 # so one the user deleted stays deleted. `added: false` = the file already held that rule
 # (normalized) when install met it — the user wrote it; doctor names it so.
+# A reworded shipped line (T-719): `override-defaults/superseded.json` maps {persona: {old: new}}.
+# A recorded old line makes its new wording known (never appended beside it); the old line is
+# rewritten to the new one in place only when the record says the package added it AND the file
+# still holds those exact bytes — a line the user wrote, edited or removed stays as it is.
 OVERRIDE_DEFAULTS_RECORD = "override-defaults.json"
+OVERRIDE_DEFAULTS_SUPERSEDED = "superseded.json"
+
+
+def read_superseded_defaults(src_dir):
+    """{persona: {old line: new line}} from the package's superseded map; {} when absent or not
+    that shape (an unusable map only means no in-place rewrite, never a lost user line)."""
+    try:
+        data = json.loads((Path(src_dir) / OVERRIDE_DEFAULTS_SUPERSEDED).read_bytes().decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {p: {o: n for o, n in m.items() if isinstance(o, str) and isinstance(n, str)}
+            for p, m in data.items() if p in PERSONAS and isinstance(m, dict)}
+
+
+def _replace_superseded(text, swaps):
+    """(new text, the old lines it replaced): every line byte-identical to a key of `swaps` becomes
+    its new wording, or is dropped when that wording is already in the file (or already written)."""
+    parts = text.splitlines(keepends=True)
+    present = {normalize_rule_line(p.rstrip("\n")) for p in parts}
+    out, hit = [], []
+    for p in parts:
+        eol = "\n" if p.endswith("\n") else ""
+        new = swaps.get(p[:len(p) - len(eol)])
+        if new is None:
+            out.append(p)
+            continue
+        hit.append(p[:len(p) - len(eol)])
+        if normalize_rule_line(new) not in present:
+            out.append(new + eol)
+            present.add(normalize_rule_line(new))
+    return "".join(out), hit
 
 
 def read_override_defaults_record():
@@ -640,6 +677,7 @@ def apply_override_defaults(src_dir):
         # the record is the only thing that knows which defaults the user removed: add nothing,
         # leave it byte-identical, one note (T-1736)
         return [msg(mt, "override_defaults.record_not_readable")]
+    superseded = read_superseded_defaults(src_dir)
     notes, present_notes, changed = [], [], False
     for f in sorted(Path(src_dir).glob("*.md")):
         persona = f.stem
@@ -648,8 +686,11 @@ def apply_override_defaults(src_dir):
         header, defaults = parse_override_defaults(f)
         rows = record.setdefault(persona, [])
         known = {normalize_rule_line(r["line"]) for r in rows}
+        sup = superseded.get(persona, {})
+        known |= {normalize_rule_line(new) for old, new in sup.items() if normalize_rule_line(old) in known}
+        swaps = {old: new for old, new in sup.items() if any(r["added"] and r["line"] == old for r in rows)}
         todo = [ln for ln in defaults if normalize_rule_line(ln) not in known]
-        if not todo:
+        if not todo and not swaps:
             continue
         target = odir / f"{persona}.md"
         # Every way this machine file can fail (not a regular file, not UTF-8, unreadable, unwritable)
@@ -683,6 +724,26 @@ def apply_override_defaults(src_dir):
                 # unreadable (no read permission, I/O error, …): same skip — untouched, unrecorded, a note
                 notes.append(msg(mt, "override_defaults.not_readable", persona=persona))
                 continue
+            if swaps:
+                new_text, hit = _replace_superseded(text, swaps)
+                if hit:
+                    try:
+                        if not os.access(target, os.W_OK):
+                            raise PermissionError(str(target))
+                        _write_new_file(target, new_text, mode=os.stat(target).st_mode & 0o7777)
+                    except OSError:
+                        notes.append(msg(mt, "override_defaults.not_writable", persona=persona))
+                        continue
+                    text = new_text
+                    for old in set(hit):
+                        new = swaps[old]
+                        i = next(i for i, r in enumerate(rows) if r["added"] and r["line"] == old)
+                        if any(r["line"] == new for r in rows):
+                            del rows[i]
+                        else:
+                            rows[i] = {"line": new, "added": True}
+                    notes.append(msg(mt, "override_defaults.replaced", persona=persona, n=len(set(hit))))
+                    changed = True
             existing = text.splitlines()
         else:
             text, existing = None, ([header] if header else [])

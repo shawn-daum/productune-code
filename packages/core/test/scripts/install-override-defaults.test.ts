@@ -28,9 +28,11 @@ const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const DEFAULTS = path.join(CORE_ROOT, 'override-defaults')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-overrides-inject.sh')
 
-/** This machine's `~/.prdt/overrides/po.md` on 2026-12-03, byte for byte (read once, read-only, when
- *  T-1736 was built) — the block a fresh install must render. */
-const PO_LINE = '- Handing the user something to observe, review or do by hand → one ask per turn: its entry point (link or screen) · what to look at there · what to report back; a page holding many items → name the one item this ask is about.'
+/** The 232 B wording T-1736 shipped first — over the 200 B doctor check (T-719), superseded by PO_LINE. */
+const OLD_PO_LINE = '- Handing the user something to observe, review or do by hand → one ask per turn: its entry point (link or screen) · what to look at there · what to report back; a page holding many items → name the one item this ask is about.'
+/** T-719: the shipped line, redrafted to 199 B under the 200 B override-line check. */
+const PO_LINE = '- Asking the user to observe, review or act by hand → one ask per turn: entry point (link or screen) · what to look at · what to report back; a many-item page → name the one item it asks about.'
+const OLD_PO_MD = `# PO overrides — this machine.\n${OLD_PO_LINE}\n`
 const TODAY_PO_MD = `# PO overrides — this machine.\n${PO_LINE}\n`
 
 const LOADER = `
@@ -120,6 +122,76 @@ test('user-removed default is not re-added on the next install', () => {
   fs.rmSync(poFile(home))
   expect(apply(home)).toEqual([])
   expect(fs.existsSync(poFile(home))).toBe(false)
+})
+
+// T-719 (QA d-v118-t719): an install that put the 232 B wording in must, on upgrade, end with the
+// 199 B wording only — never both. A line is replaced only when the record says the package added
+// it AND the file still holds those exact bytes; anything the user touched stays as written.
+const OLD_RECORD = (added: boolean) => JSON.stringify({ lines: { po: [{ line: OLD_PO_LINE, added }] } }, null, 2) + '\n'
+function upgradeHome(po: string, added: boolean): string {
+  const home = scratchHome(po)
+  fs.writeFileSync(path.join(home, 'override-defaults.json'), OLD_RECORD(added))
+  return home
+}
+const capLines = (home: string): string[] =>
+  (call(home, `override_warnings(Path(${JSON.stringify(home)}))`) as string[]).filter((w) => w.includes(' B (budget '))
+
+test('upgrade: a package-added old wording, still byte-identical → replaced in place by the new one; no doctor byte line', () => {
+  const user = '- A rule of my own, after the default.\n'
+  const home = upgradeHome(OLD_PO_MD + user, true)
+  expect(capLines(home)).toHaveLength(1)   // the 232 B line, before
+  expect(apply(home)).toEqual(['override: replaced 1 superseded package-default line(s) in po.md with the new wording'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD + user)
+  expect(record(home)).toEqual({ lines: { po: [{ line: PO_LINE, added: true }] } })
+  expect(capLines(home)).toEqual([])
+  expect(call(home, 'override_origin_lines()')).toEqual([
+    'override: machine po.md: lines from the package default L2 · lines the user wrote L3',
+  ])
+  // idempotent from here on
+  const before = [fs.readFileSync(poFile(home), 'utf8'), fs.readFileSync(path.join(home, 'override-defaults.json'), 'utf8')]
+  expect(apply(home)).toEqual([])
+  expect([fs.readFileSync(poFile(home), 'utf8'), fs.readFileSync(path.join(home, 'override-defaults.json'), 'utf8')]).toEqual(before)
+})
+
+test('upgrade from a home that already holds both wordings, both package-added → the old one dropped, the new one kept once', () => {
+  const home = scratchHome(`${OLD_PO_MD}${PO_LINE}\n`)
+  fs.writeFileSync(path.join(home, 'override-defaults.json'),
+    JSON.stringify({ lines: { po: [{ line: OLD_PO_LINE, added: true }, { line: PO_LINE, added: true }] } }))
+  expect(apply(home)).toEqual(['override: replaced 1 superseded package-default line(s) in po.md with the new wording'])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+  expect(record(home)).toEqual({ lines: { po: [{ line: PO_LINE, added: true }] } })
+  expect(capLines(home)).toEqual([])
+})
+
+test('upgrade keeps the file mode of po.md', () => {
+  const home = upgradeHome(OLD_PO_MD, true)
+  fs.chmodSync(poFile(home), 0o600)
+  apply(home)
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(TODAY_PO_MD)
+  expect(fs.statSync(poFile(home)).mode & 0o777).toBe(0o600)
+})
+
+test('upgrade: the user edited the package-added old line by hand → kept as written, the new wording not added', () => {
+  const edited = OLD_PO_LINE.replace('one ask per turn', 'one ask per turn (always)')
+  const po = `# PO overrides — this machine.\n${edited}\n`
+  const home = upgradeHome(po, true)
+  expect(apply(home)).toEqual([])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(po)
+  expect(record(home)).toEqual({ lines: { po: [{ line: OLD_PO_LINE, added: true }] } })
+})
+
+test('upgrade: the old wording recorded as the user\'s own (added: false) → kept as written, the new wording not added', () => {
+  const home = upgradeHome(OLD_PO_MD, false)
+  expect(apply(home)).toEqual([])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(OLD_PO_MD)
+  expect(record(home)).toEqual({ lines: { po: [{ line: OLD_PO_LINE, added: false }] } })
+})
+
+test('upgrade: the user removed the package-added old line → the new wording is not added either', () => {
+  const po = '# PO overrides — this machine.\n- My own line instead.\n'
+  const home = upgradeHome(po, true)
+  expect(apply(home)).toEqual([])
+  expect(fs.readFileSync(poFile(home), 'utf8')).toBe(po)
 })
 
 test('a po.md that is not UTF-8 text → skip note, file byte-identical, no record line for it', () => {
