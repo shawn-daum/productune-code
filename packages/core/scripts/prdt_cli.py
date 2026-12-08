@@ -3231,7 +3231,9 @@ def main():
                                      "use a given home instead; as-is = the installed ~/.prdt; --dry-run shows each arm's "
                                      "source; replay each run in a "
                                      "session isolated per arm (scratch HOME), replies + grading input under "
-                                     "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
+                                     "cases/<id>/runs/<date>-<arm>/ — one dir per run (campaign): the day's next run of a case and arm lands in "
+                                     "<date>-<arm>-2, -3, …, and record grades the latest; one run per --work dir at a time (a second is "
+                                     "refused), runs on separate work dirs may share the VM; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
                                      "project .env.local or the machine store (prdt env set; T-1675), child env = an "
                                      "allowlist (+ CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 on the host), tools = --allowedTools of the PO tool list; "
                                      "a non-as-is arm's prdt home = the as-is home's user settings (register, overrides, …) + "
@@ -3260,7 +3262,8 @@ def main():
                                      "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
                                      "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
                                      "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
-                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines · "
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines; a campaign dir graded before "
+                                     "keeps its grade.json (k, date, commit) — a different --k for it is refused · "
                                      "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
                                      "waits as `ID · 후보` and runs nowhere until accepted; this clears the mark")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
