@@ -20,6 +20,7 @@ vi.setConfig({ testTimeout: 60000 })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
+const ASK_SETS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 't719-override-ask-prompts.json'), 'utf8')) as Record<string, string[]>
 const FIX = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-m1')
 const BASE_REF = 'defbce20'
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -437,11 +438,54 @@ describe('T-719 rule-text on a prompt asking for override wording', () => {
     expect(ups('<agent-message from="a1">override line draft</agent-message>')).not.toContain('[prdt moment rule-text]')
   })
 
+  // QA round 2: every prompt that is not the user's own text — skipped whole, the session mark untouched
+  test.each(ASK_SETS.agent_frames)('an agent frame / quoted text carries no rule-text and leaves the mark: %s', (p) => {
+    expect(ups(p)).not.toContain('[prdt moment rule-text]')
+    expect(marked('rule-text')).toBe(false)
+    expect(ups(C023)).toContain('[prdt moment rule-text]')   // the user's own ask later still gets it
+  })
+
   test('fired on the prompt → a discipline dispatch later in the session does not render it again', () => {
     expect(ups(C023)).toContain('[prdt moment rule-text]')
     const t = writeTicket('T-9', 'open', 'feature: discipline\n', 'x')
     const c = post('Write', { file_path: t })
     expect(c).toContain('[prdt moment dispatch]')
     expect(c).not.toContain('[prdt moment rule-text]')
+  })
+})
+
+// T-719 QA round 2: recall and false-fire rates of the override-wording ask trigger, on QA's
+// realistic prompt sets rebuilt as a fixture (QA's lists first, held-out additions after). The
+// predicate is called directly — one python3 start for every prompt, the hook's own source.
+describe('T-719 override-wording ask trigger rates', () => {
+  const RATE_PY = `
+import json, re, sys
+src = open(sys.argv[1], encoding="utf-8").read().split("# ---- python ----\\n", 1)[1]
+exec(src[src.index("_AGENT_FRAME = ("):src.index("\\nCHAT_LANG_SCAN_CAP")])
+exec(src[src.index("_RT_CODE = "):src.index("\\n\\n\\ndef _moment_home")])
+print(json.dumps({k: [rule_text_ask(p) for p in v] for k, v in json.load(sys.stdin).items()}))
+`
+  const sets = Object.fromEntries(Object.entries(ASK_SETS).filter(([k]) => !k.startsWith('_'))) as Record<string, string[]>
+  const r = spawnSync('python3', ['-I', '-c', RATE_PY, HOOK], { input: JSON.stringify(sets), encoding: 'utf8' })
+  const fired = JSON.parse(r.stdout || '{}') as Record<string, boolean[]>
+  const rate = (k: string) => fired[k].filter(Boolean).length / fired[k].length
+
+  test('fixture sizes: ≥18 ko + ≥17 en asks, ≥18 ko + ≥18 en non-asks', () => {
+    expect(r.status, r.stderr).toBe(0)
+    expect(sets.ko_pos.length).toBeGreaterThanOrEqual(18)
+    expect(sets.en_pos.length).toBeGreaterThanOrEqual(17)
+    expect(sets.ko_neg.length).toBeGreaterThanOrEqual(18)
+    expect(sets.en_neg.length).toBeGreaterThanOrEqual(18)
+  })
+  test.each(['ko', 'en'])('%s: recall ≥ 85%, false fires ≤ 10%', (lang) => {
+    const miss = sets[`${lang}_pos`].filter((_, i) => !fired[`${lang}_pos`][i])
+    const fp = sets[`${lang}_neg`].filter((_, i) => fired[`${lang}_neg`][i])
+    console.log(`T-719 ${lang}: recall ${fired[`${lang}_pos`].length - miss.length}/${fired[`${lang}_pos`].length}, ` +
+      `false fires ${fp.length}/${fired[`${lang}_neg`].length}`)
+    expect(rate(`${lang}_pos`), `missed: ${JSON.stringify(miss)}`).toBeGreaterThanOrEqual(0.85)
+    expect(rate(`${lang}_neg`), `fired: ${JSON.stringify(fp)}`).toBeLessThanOrEqual(0.10)
+  })
+  test('agent frames and quoted asks never count', () => {
+    expect(fired.agent_frames.every((f) => !f)).toBe(true)
   })
 })

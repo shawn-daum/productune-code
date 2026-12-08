@@ -1394,16 +1394,70 @@ MOMENT_DISPATCH_CMD = re.compile(
 MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
 MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
 MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
-# T-719: a user prompt asking for override WORDING carries rule-text too — an
-# override term and a line · wording · draft term within 24 chars of each other on
-# one line, either order. C-023: the PO drafted the line itself, never dispatched,
-# so the dispatch-only trigger never fired. `줄` followed by 이 · 여 · 었 · 일 · 인
-# is the verb 줄이다 (shorten), not a line.
-_MOMENT_OV_TERM = r"(?:오버라이드|\boverrides?\b)"
-_MOMENT_WD_TERM = r"(?:줄(?![이여었일인])|문구|초안|문장|\b(?:lines?|wording|draft(?:s|ed)?|phrasing|text)\b)"
-MOMENT_RULE_PROMPT = re.compile(
-    r"%s[^\n]{0,24}?%s|%s[^\n]{0,24}?%s" % (_MOMENT_OV_TERM, _MOMENT_WD_TERM, _MOMENT_WD_TERM, _MOMENT_OV_TERM),
-    re.I)
+# T-719: a user prompt asking for override WORDING carries rule-text too. C-023: the PO
+# drafted the line itself, never dispatched, so the dispatch-only trigger never fired.
+# QA round 2 (d-v118-t719): a term-proximity match (override + line/wording) missed half the
+# real asks and fired on questions about lines ("how many lines…", "two override lines").
+# The trigger is an ASK: an override term (not CSS/env/config, not the verb "override the …",
+# not "override test/hook/script/code") and, within _RT_NEAR chars of the same paragraph, a
+# write/add/edit request (ko request ending · en imperative after a clause start, please,
+# can you …) or a show-me request when a line · wording · draft term is present. Only the
+# user's own words count: an agent frame (AGENT_PROMPT_RE, behind a BOM or system-reminder
+# too) is skipped whole and spends no once-per-session mark; quoted, fenced, blockquoted
+# and pasted text is removed first. Rates on the fixture: test/fixtures/t719-override-ask-prompts.json.
+# ---- T-719 rule-text ask ----
+_RT_CODE = r"(?!\s*(?:\S+\s+)?(?:(?:tests?|hooks?|scripts?|code|injection)\b|테스트|훅|스크립트|코드|주입))"
+_RT_OV = re.compile(
+    r"(?:오버라이드|(?<![\w.-])(?<!css )(?<!env )(?<!style )(?<!config )(?<!method )(?<!default )"
+    r"overrides?\b(?!\s+(?:the|a|an|this|these|those|its|it|my|your|default|nothing)\b))" + _RT_CODE, re.I)
+_RT_WD = r"(?:줄|문구|초안|문장|문안|규칙|lines?|wording|draft|phrasing|text|sentence|rule)"
+_RT_KO_ASK = re.compile(
+    r"(?:써|적어|넣어|다듬어|박아|남겨|만들어|바꿔|고쳐|걸어|줄여|작성해|수정해|추가해|등록해|반영해)\s*(?:줘|주세요|줄래|주라|줄\s*수|봐)"
+    r"|(?:쓰|적|넣|추가하|만들|바꾸|고치|박)자(?![가-힣])"
+    r"|(?:추가|작성|수정)\s*(?:부탁|좀\s*해|하고\s*싶)")
+_RT_KO_SHOW = re.compile(r"보여\s*(?:줘|주세요|줄래)")
+_RT_EN_LEAD = (r"(?:\A|[.!?;:,\n]|\s[-–—]|\b(?:please|pls|just|now|then|and|so|also|let['’]?s|"
+               r"(?:can|could|would|will)\s+you|I\s+(?:want|need)\s+you\s+to))\s*")
+_RT_EN_ASK = re.compile(_RT_EN_LEAD +
+    r"(?:write|draft|add|put|reword|rewrite|re-?phrase|shorten|tighten|trim|update|propose|suggest|"
+    r"make|fix|edit|tweak|change|insert|append|record|create|compose|polish|word)\b(?!\s+sure\b)", re.I)
+_RT_EN_SHOW = re.compile(_RT_EN_LEAD + r"(?:show|give)\s+me\b", re.I)
+_RT_WD_RE = re.compile(_RT_WD, re.I)
+_RT_NEAR = 120
+
+
+def _rt_own_text(prompt):
+    """The user's own words of a prompt (quotes · inline code → ` _ `, frames · fences →
+    a paragraph break), None when the prompt is an agent's message."""
+    if not isinstance(prompt, str):
+        return None
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():][:8192]
+    if not rest or AGENT_PROMPT_RE.match(rest):
+        return None
+    for i, rx in enumerate(_NOT_OWN_TEXT_RES):
+        rest = rx.sub(" _ " if i >= len(_NOT_OWN_TEXT_RES) - 3 else "\n\n", rest)
+    return rest
+
+
+def rule_text_ask(prompt):
+    """True when the user's own words ask for override wording: an override term and, within
+    _RT_NEAR chars in the same paragraph, a write/add/edit ask (ko request ending · en imperative)
+    or a show-me ask next to a line · wording · draft term."""
+    text = _rt_own_text(prompt)
+    if not text:
+        return False
+    ov = [m.start() for m in _RT_OV.finditer(text)]
+    if not ov:
+        return False
+    asks = [m.end() for m in _RT_KO_ASK.finditer(text)] + [m.end() for m in _RT_EN_ASK.finditer(text)]
+    if _RT_WD_RE.search(text):
+        asks += [m.end() for m in _RT_KO_SHOW.finditer(text)] + [m.end() for m in _RT_EN_SHOW.finditer(text)]
+    for o in ov:
+        for a in asks:
+            lo, hi = min(o, a), max(o, a)
+            if hi - lo <= _RT_NEAR and "\n\n" not in text[lo:hi]:
+                return True
+    return False
 
 
 def _moment_home():
@@ -1673,7 +1727,7 @@ def _moment_candidates(evname):
         out.append("stage")
         hb = _moment_is_handback(ev.get("prompt"))
         out.append("return" if hb else "return?")
-        if not hb and isinstance(ev.get("prompt"), str) and MOMENT_RULE_PROMPT.search(ev["prompt"][:8192]):
+        if not hb and rule_text_ask(ev.get("prompt")):
             out.append("rule-text")
         return out
     tool = ev.get("tool_name")
