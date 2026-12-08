@@ -1,9 +1,9 @@
 ---
 moment: rule-text
 persona: po
-event: PostToolUse · PreToolUse (backstop)
+event: UserPromptSubmit · PostToolUse · PreToolUse (backstop)
 hook: prdt-user-prompt.sh · prdt-dispatch-gate.sh
-fires_on: "the `dispatch` moment, ticket `feature: discipline` or its body naming `discipline/**` · `agents/*.md` · `scripts/hooks/*.sh` · `overrides/**`; backstop: designer dispatch of such a ticket lacking `### 확인` → deny"
+fires_on: "PO prompt, not a hand-back: override term ≤24 chars from a wording term, one line, once/session; the `dispatch` moment, ticket `feature: discipline` or its body naming `discipline/**` · `agents/*.md` · `scripts/hooks/*.sh` · `overrides/**`; backstop: designer dispatch of such a ticket lacking `### 확인` → deny"
 hot_for: {shared: [designer, developer, qa]}
 ---
 ## Skill
