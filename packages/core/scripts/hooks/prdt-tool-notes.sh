@@ -16,7 +16,8 @@
 # kill-scope threat model (T-1753 A): a worker's ACCIDENTAL kill outside its own
 # dispatch — a pattern or port kill, a PID 0 / 1 / -1, a variable name reused for
 # another value, another program's pid file (`tmp/pids/server.pid`; a recorded pid
-# file lies under a scratchpad dir or was written by `… $! > F` in the same command).
+# file lies under a scratchpad dir or was written by `echo $! > F` in the same command,
+# and no other writer — `lsof … > F`, `tee F` — wrote it earlier in that command, T-1754).
 # Out of scope, allowed when spelled so: deliberately hidden forms —
 # zsh precommands (`repeat`, `coproc`, `nocorrect`), zsh globs as targets (`<1-1>`,
 # `(1|2)`, `1(N)`), `env -S`, `eval`, `bash -c` · `sh -c` strings, a script file.
@@ -1276,17 +1277,36 @@ def pid_file_ok(path, ctx, body):
     """A pid file the worker wrote (T-1753 A, QA qa4): `path` (quotes removed) holds no glob and lies under a
     scratchpad dir (a path segment `scratchpad`, after the command's own `VAR=` values), or `… $! > path` wrote it
     earlier in the command. A path led by a parameter this command never sets (`$D/pids`: the dispatch dir from an
-    earlier call, C-015 l6) counts unless the parameter is a system one ($HOME, $TMPDIR, …)."""
-    if "\0file:" + path in ctx:
+    earlier call, C-015 l6) counts unless the parameter is a system one ($HOME, $TMPDIR, …), a `..` follows it, or
+    the rest names another program's pid file (FOREIGN_PID). A file any other writer (`>` · `>>` · `tee`) wrote
+    earlier in the command never counts (T-1754)."""
+    key = pid_key(path, body)
+    if "\0foreign:" + key in ctx:
+        return False
+    if "\0file:" + key in ctx:
         return True
     if re.search(r"[*?\[]|\{[^{}]*(?:,|\.\.)", path):
         return False
     r = resolve_word(path, body)
     if r is None:
         m = re.match(r"\$\{?([A-Za-z_]\w*)\}?/", path)
+        rest = path[m.end():].split("/") if m else []
         return bool(m) and "$" not in path[m.end():] and "\x60" not in path and m.group(1) not in SYS_VARS \
-            and not m.group(1).startswith("XDG_") and not re.search(r"(?:^|[\s;&|(])" + m.group(1) + r"\+?=", body)
+            and not m.group(1).startswith("XDG_") and not re.search(r"(?:^|[\s;&|(])" + m.group(1) + r"\+?=", body) \
+            and ".." not in rest and not FOREIGN_PID.search("/" + "/".join(rest))
     return "scratchpad" in os.path.normpath(r).split("/")
+
+
+# Another program's pid file under a parameter-led dir (T-1754): Postgres `$PGDATA/postmaster.pid`, a `pids/` dir
+# (Rails · Puma `tmp/pids/server.pid`).
+FOREIGN_PID = re.compile(r"/postmaster\.pid$|/pids/")
+
+
+def pid_key(path, body):
+    """One spelling per pid file path (quotes removed): the command's own `VAR=` values filled in, `${V}` as `$V`,
+    `.` · `//` segments dropped."""
+    r = resolve_word(path, body)
+    return os.path.normpath(r if r is not None else re.sub(r"\$\{([A-Za-z_]\w*)\}", r"$\1", path))
 
 
 SYS_VARS = {"HOME", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD", "USER", "LOGNAME", "SHELL", "PATH", "ZDOTDIR",
@@ -1421,19 +1441,22 @@ ARITH_SET = re.compile(r"([A-Za-z_]\w*)\s*(?:\*\*|<<|>>|[-+*/%&|^])?=(?!=)|(?:\+
 
 def recorded_names(toks, body):
     """[context at toks[i]] per token (T-1753 A, QA qa4): the names whose value there is a recorded PID source,
-    plus "\0file:F" per pid file `… $! > F` wrote before i, plus "\0jobs" after a background start. Read in token
-    order; only words in command position set a name: `NAME=W` · `NAME+=(W…)` · `export NAME=W` record NAME when
-    every W is recorded; any other value, `read` · `let` · `(( ))` · `for` · `unset` · `local` / `typeset` of NAME,
-    or a prefix assignment (`NAME=W cmd`) of another value taints NAME: never recorded again in this command. A loop
-    variable is recorded inside its own body only; a recording inside `( … )` or a function body ends there."""
+    plus "\0file:F" per pid file `echo|printf $! > F` wrote before i, "\0foreign:F" per file any other writer (a
+    `>` · `>>` redirection, `tee F`) wrote before i (never a recorded file after that, T-1754), plus "\0jobs" after a
+    background start. Read in token order; only words in command position set a name: `NAME=W` · `NAME+=(W…)` ·
+    `export NAME=W` record NAME when every W is recorded; any other value, `read` · `let` · `(( ))` · `for` ·
+    `unset`, `local` / `typeset` with an option, or a prefix assignment (`NAME=W cmd`) of another value taints NAME:
+    never recorded again in this command. `NAME=` · `NAME=""`, a bare `unset NAME` and a bare `local|typeset NAME`
+    clear NAME (not recorded there, no taint; an earlier taint stays, T-1754). A loop variable is recorded inside its
+    own body only; a recording inside `( … )` or a function body ends there."""
     loops = _loop_scopes(toks)
     starts, ends, own = {}, {}, set()
-    state, tainted, written, bg, stack, skip, out = {}, set(), set(), False, [], set(), []
+    state, tainted, written, foreign, bg, stack, skip, out = {}, set(), set(), set(), False, [], set(), []
     n = len(toks)
 
     def ctx():
         c = {k for k, v in state.items() if v and k not in tainted}
-        c |= {"\0file:" + f for f in written}
+        c |= {"\0file:" + f for f in written} | {"\0foreign:" + f for f in foreign}
         return c | {"\0jobs"} if bg else c
 
     def setv(name, ok, append=False):
@@ -1450,6 +1473,8 @@ def recorded_names(toks, body):
             state[ends[i]] = False
         if i in skip:
             continue
+        if i + 1 < n and ">" in raw and REDIR.fullmatch(raw):
+            (written if raw in PID_REDIR and _echo_pid(toks, i) else foreign).add(pid_key(toks[i + 1][1], body))
         at = _cmd_start(toks, i)
         if i in loops and i not in own:
             name, d, e, (kind, x) = loops[i]
@@ -1491,6 +1516,8 @@ def recorded_names(toks, body):
             if prefix:
                 if not ok:
                     tainted.add(name)
+            elif q == name + "=":
+                state[name] = False
             else:
                 setv(name, ok, append)
             continue
@@ -1500,6 +1527,8 @@ def recorded_names(toks, body):
         args = [toks[x][1] for x in call_args(toks, i)]
         if word == "read" and not any(w0 < i < loops[w0][1] for w0 in own):
             tainted.update(a for a in args if IDENT.fullmatch(a))
+        elif word == "unset" and args and all(IDENT.fullmatch(a) for a in args):
+            state.update((a, False) for a in args)
         elif word in ("let", "unset"):
             tainted.update(x for a in args for x in IDENT.findall(a.split("=", 1)[0] if word == "let" else a))
         elif raw.startswith("((") and raw != "((":
@@ -1510,19 +1539,44 @@ def recorded_names(toks, body):
                 tainted.add(toks[k][1])
                 k += 1
         elif word in DECL:
+            bare = word in ("local", "typeset") and not any(a.startswith(("-", "+")) for a in args)
             for a in args:
                 am = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", a, re.S)
-                if am:
+                if am and am.group(2) == "" and bare:
+                    state[am.group(1)] = False
+                elif am:
                     setv(am.group(1), bool(am.group(2)) and recorded(am.group(2), out[-1], body))
+                elif IDENT.fullmatch(a) and bare:
+                    state[a] = False
                 elif IDENT.fullmatch(a) and word != "export":
                     tainted.add(a)
-        if "$!" in args or "${!}" in args:
-            for k in range(i + 1, n):
-                if is_op(toks[k][0]):
-                    break
-                if toks[k][0] in (">", ">>", ">|", ">!", "1>", "1>>") and k + 1 < n:
-                    written.add(toks[k + 1][1])
+        elif word == "tee":
+            foreign.update(pid_key(a, body) for a in args if not a.startswith("-"))
     return out
+
+
+PID_REDIR = {">", ">>", ">|", ">!", "1>", "1>>", "1>|", "1>!"}
+
+
+def _echo_pid(toks, r):
+    """The simple command holding the redirection at toks[r] is `echo [-n…] $!` or `printf [FORMAT] $!` (T-1754)."""
+    j = r
+    while j > 0 and not is_op(toks[j - 1][0]) and not (toks[j - 1][0] in KEYWORDS and _at_command(toks, j - 1)):
+        j -= 1
+    while j < r and ASSIGN.match(toks[j][0]):
+        j += 1
+    if j >= r:
+        return False
+    word, a = toks[j][1], [toks[x][1] for x in call_args(toks, j)]
+    if word == "echo":
+        while a and re.fullmatch(r"-[neE]+", a[0]):
+            a = a[1:]
+    elif word == "printf":
+        if len(a) == 2 and "$" not in a[0] and "\x60" not in a[0]:
+            a = a[1:]
+    else:
+        return False
+    return a in (["$!"], ["${!}"])
 
 
 def kill_calls(toks, i):

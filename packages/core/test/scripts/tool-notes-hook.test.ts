@@ -877,6 +877,50 @@ describe('kill-scope (T-1460)', () => {
     expect(denied('npm run dev & sleep 3; kill $(jobs -p)')).toBe(false)
     expect(worker('npm run dev & sleep 3; kill $(jobs -p)').out?.hookSpecificOutput?.permissionDecision).toBeUndefined()
   })
+  // T-1754 (QA qa5 on 0f460d21): a pid file written in the command by anything but `echo|printf $!` (`>` · `>>` ·
+  // `tee`) is never a recorded file after that write; an empty assignment, a bare `unset NAME` and a bare
+  // `local|typeset NAME` clear a name (no taint; an earlier taint stays); a parameter-led pid path takes no `..`
+  // after the parameter and no other program's pid file (`postmaster.pid`, a `pids/` dir as in `tmp/pids/server.pid`).
+  test.each([
+    ['lsof -ti:3000 > $D/pids; [ -s $D/pids ] || { npm run dev & echo $! > $D/pids; }; kill $(cat $D/pids)'],
+    ['sleep 9 & echo $! > s.pid; lsof -ti:3000 > s.pid; kill $(cat s.pid)'],
+    ['sleep 9 & echo $! > s.pid; pgrep node >> s.pid; kill $(cat s.pid)'],
+    ['pgrep -f "next dev" > $D/pids; kill $(cat $D/pids)'],
+    ['lsof -ti:3000 > $SCRATCH/pids; kill $(cat $SCRATCH/pids)'],
+    ['lsof -ti:3000 | tee $D/pids; kill $(cat $D/pids)'],
+    ['lsof -ti:3000 | tee -a s.pid >/dev/null; sleep 9 & echo $! >> s.pid; kill $(cat s.pid)'],
+    [`S=${SP}/x; lsof -ti:3000 > $S/pids; kill $(cat $S/pids)`],
+    ['lsof -ti:3000 > "${D}/pids"; kill $(cat $D/pids)'],
+    ['lsof -ti:3000 > $D/pids; while read p; do kill $p; done < $D/pids'],
+    ['lsof -ti:3000 > $D/pids; for p in $(cat $D/pids); do kill $p; done'],
+    ['sleep 9 & echo $! $(lsof -ti:3000) > s.pid; kill $(cat s.pid)'],
+    ['PID=$(lsof -ti:3000); PID=""; npm run dev & PID=$!; kill $PID'],
+    ['PID=$(lsof -ti:3000); unset PID; npm run dev & PID=$!; kill $PID'],
+    ['PID=0; npm run dev & PID=$!; kill $PID'],
+    ['kill $(cat $PGDATA/postmaster.pid)'],
+    ['kill $(cat $APP_DIR/tmp/pids/server.pid)'],
+    ['kill $(cat $D/../other/pids)'],
+    ['while read p; do kill $p; done < $D/../other/pids'],
+  ])('pid-file taint, empty init (T-1754): deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['PID=""; npm run dev & PID=$!; kill $PID'],
+    ['PID=; npm run dev & PID=$!; kill $PID'],
+    ["PID=''; npm run dev & PID=$!; kill $PID"],
+    ['unset PID; npm run dev & PID=$!; kill $PID'],
+    ['f() { local pid; sleep 9 & pid=$!; kill $pid; }'],
+    ['f() { typeset pid; sleep 9 & pid=$!; kill $pid; }'],
+    ['f() { local pid=""; sleep 9 & pid=$!; kill $pid; }'],
+    ['npm run a & PID=$!; kill $PID; PID=; npm run b & PID=$!; kill $PID'],
+    ['npm run dev & echo $! > $D/pids; kill $(cat $D/pids)'],
+    ['npm run dev & echo $! >> $D/pids; sleep 3; kill $(cat $D/pids)'],
+    ["npm run dev & printf '%s\\n' $! > s.pid; kill $(cat s.pid)"],
+    ['npm run dev & echo -n $! > s.pid; kill $(cat s.pid)'],
+    ['kill $(cat $D/pids)'],
+    ['kill $(cat $D/srv.pid)'],
+  ])('pid-file taint, empty init (T-1754): allow: %s', (cmd) => expect(denied(cmd)).toBe(false))
   test('zsh runs only for a command holding a kill word', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
     const mark = path.join(bin, 'zsh-ran')
