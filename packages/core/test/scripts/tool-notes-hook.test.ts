@@ -921,6 +921,36 @@ describe('kill-scope (T-1460)', () => {
     ['kill $(cat $D/pids)'],
     ['kill $(cat $D/srv.pid)'],
   ])('pid-file taint, empty init (T-1754): allow: %s', (cmd) => expect(denied(cmd)).toBe(false))
+  // T-1754 round 2 (QA qa1 on e024702b): a pid file written with a recorded name (`echo $PID > F`, `… | tee F`)
+  // is the worker's own; a bare truncation (`: > F`, `> F`) writes no PID; FOREIGN_PID is `/tmp/pids/` and
+  // `postmaster.pid` only; an xargs kill reading a file (`xargs kill < F`, `cat F | xargs kill`) is judged like
+  // `while read … < F`.
+  test.each([
+    ['lsof -ti:3000 > $D/pids; xargs kill < $D/pids'],
+    ['lsof -ti:3000 > $D/pids; cat $D/pids | xargs kill'],
+    ['xargs kill < /tmp/p'],
+    ['cat /tmp/p | xargs kill'],
+    ['xargs kill -9 < $APP/tmp/pids/puma.pid'],
+    ['sudo xargs kill < /tmp/p'],
+    ['kill $(cat $APP/tmp/pids/puma.pid)'],
+    ['PID=$(lsof -ti:3000); echo $PID > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    ['lsof -ti:3000 | tee $D/dev.pid; xargs kill < $D/dev.pid'],
+  ])('pid-file round 2 (T-1754): deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['npm run dev & PID=$!; echo $PID > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    ['npm run dev & PID=$!; echo "$PID" > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    [`npm run dev & PID=$!; printf '%s\\n' "$PID" > $D/dev.pid; kill $(cat $D/dev.pid)`],
+    ['npm run dev & echo $! | tee $D/dev.pid; kill $(cat $D/dev.pid)'],
+    [': > $D/dev.pid; npm run dev & echo $! > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    ['> $D/dev.pid; npm run dev & echo $! > $D/dev.pid; kill $(cat $D/dev.pid)'],
+    ['kill $(cat $D/pids/srv.pid)'],
+    [`xargs kill < ${SP}/x/pids`],
+    ['npm run dev & echo $! > $D/dev.pid; xargs kill < $D/dev.pid'],
+    ['npm run dev & echo $! > s.pid; cat s.pid | xargs kill'],
+  ])('pid-file round 2 (T-1754): allow: %s', (cmd) => expect(denied(cmd)).toBe(false))
   test('zsh runs only for a command holding a kill word', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-spyzsh-'))
     const mark = path.join(bin, 'zsh-ran')

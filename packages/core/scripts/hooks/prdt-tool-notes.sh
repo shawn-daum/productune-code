@@ -16,8 +16,9 @@
 # kill-scope threat model (T-1753 A): a worker's ACCIDENTAL kill outside its own
 # dispatch — a pattern or port kill, a PID 0 / 1 / -1, a variable name reused for
 # another value, another program's pid file (`tmp/pids/server.pid`; a recorded pid
-# file lies under a scratchpad dir or was written by `echo $! > F` in the same command,
-# and no other writer — `lsof … > F`, `tee F` — wrote it earlier in that command, T-1754).
+# file lies under a scratchpad dir or was written by `echo $! > F` · `echo $PID | tee F` in the
+# same command, and no other writer — `lsof … > F`, `tee F` — wrote it earlier in that command;
+# `xargs kill < F` · `cat F | xargs kill` read F like `while read … < F`, T-1754).
 # Out of scope, allowed when spelled so: deliberately hidden forms —
 # zsh precommands (`repeat`, `coproc`, `nocorrect`), zsh globs as targets (`<1-1>`,
 # `(1|2)`, `1(N)`), `env -S`, `eval`, `bash -c` · `sh -c` strings, a script file.
@@ -1297,9 +1298,9 @@ def pid_file_ok(path, ctx, body):
     return "scratchpad" in os.path.normpath(r).split("/")
 
 
-# Another program's pid file under a parameter-led dir (T-1754): Postgres `$PGDATA/postmaster.pid`, a `pids/` dir
-# (Rails · Puma `tmp/pids/server.pid`).
-FOREIGN_PID = re.compile(r"/postmaster\.pid$|/pids/")
+# Another program's pid file under a parameter-led dir (T-1754): Postgres `$PGDATA/postmaster.pid`, a `tmp/pids/`
+# dir (Rails · Puma `tmp/pids/server.pid`); a worker's own `$D/pids/srv.pid` stays allowed (round 2).
+FOREIGN_PID = re.compile(r"/postmaster\.pid$|/tmp/pids/")
 
 
 def pid_key(path, body):
@@ -1474,7 +1475,9 @@ def recorded_names(toks, body):
         if i in skip:
             continue
         if i + 1 < n and ">" in raw and REDIR.fullmatch(raw):
-            (written if raw in PID_REDIR and _echo_pid(toks, i) else foreign).add(pid_key(toks[i + 1][1], body))
+            if not (raw in PID_REDIR and _truncation(toks, i)):
+                (written if raw in PID_REDIR and _echo_pid(toks, i, out[-1], body) else foreign).add(
+                    pid_key(toks[i + 1][1], body))
         at = _cmd_start(toks, i)
         if i in loops and i not in own:
             name, d, e, (kind, x) = loops[i]
@@ -1551,18 +1554,40 @@ def recorded_names(toks, body):
                 elif IDENT.fullmatch(a) and word != "export":
                     tainted.add(a)
         elif word == "tee":
-            foreign.update(pid_key(a, body) for a in args if not a.startswith("-"))
+            own_pid = i > 1 and toks[i - 1][0] == "|" and _echo_pid(toks, i - 1, out[-1], body)
+            (written if own_pid else foreign).update(pid_key(a, body) for a in args if not a.startswith("-"))
     return out
 
 
 PID_REDIR = {">", ">>", ">|", ">!", "1>", "1>>", "1>|", "1>!"}
 
 
-def _echo_pid(toks, r):
-    """The simple command holding the redirection at toks[r] is `echo [-n…] $!` or `printf [FORMAT] $!` (T-1754)."""
+def _simple_start(toks, r):
+    """Index of the first token of the simple command holding toks[r]."""
     j = r
     while j > 0 and not is_op(toks[j - 1][0]) and not (toks[j - 1][0] in KEYWORDS and _at_command(toks, j - 1)):
         j -= 1
+    return j
+
+
+def _truncation(toks, r):
+    """The simple command holding the redirection at toks[r] runs nothing but `:` (`: > F`, `> F`): it writes no PID
+    into F (T-1754 round 2)."""
+    j, words = _simple_start(toks, r), []
+    while j < len(toks) and not is_op(toks[j][0]):
+        if REDIR.fullmatch(toks[j][0]):
+            j += 2
+            continue
+        if not ASSIGN.match(toks[j][0]):
+            words.append(toks[j][1])
+        j += 1
+    return words in ([], [":"])
+
+
+def _echo_pid(toks, r, ctx, body):
+    """The simple command ending at or holding toks[r] is `echo [-n…] W…` or `printf [FORMAT] W…`, every W a recorded
+    PID source at that point (`$!`, `$PID` after `PID=$!`, T-1754 round 2)."""
+    j = _simple_start(toks, r)
     while j < r and ASSIGN.match(toks[j][0]):
         j += 1
     if j >= r:
@@ -1576,7 +1601,31 @@ def _echo_pid(toks, r):
             a = a[1:]
     else:
         return False
-    return a in (["$!"], ["${!}"])
+    return bool(a) and all(recorded(w, ctx, body) for w in a)
+
+
+def xargs_file(toks, i):
+    """The file an `xargs … kill` started by command toks[i] reads its PIDs from (quotes removed): `xargs kill < F`
+    or `cat F | xargs kill`; None for any other input (T-1754 round 2, judged like `while read … < F`)."""
+    idx = [i] + call_args(toks, i)
+    names = [os.path.basename(toks[k][1]).lower() for k in idx]
+    if "xargs" not in names or not any(n in ("kill", "pkill") for n in names[names.index("xargs") + 1:]):
+        return None
+    j = i
+    while j < len(toks) and not is_op(toks[j][0]):
+        if toks[j][0] in ("<", "0<") and j + 1 < len(toks):
+            return toks[j + 1][1]
+        j += 1
+    s = _simple_start(toks, i)
+    if s < 2 or toks[s - 1][0] != "|":
+        return None
+    p = _simple_start(toks, s - 2)
+    while p < s - 1 and ASSIGN.match(toks[p][0]):
+        p += 1
+    a = [toks[k][1] for k in call_args(toks, p)] if p < s - 1 else []
+    if os.path.basename(toks[p][1]) == "cat" and len(a) == 1 and not a[0].startswith("-"):
+        return a[0]
+    return None
 
 
 def kill_calls(toks, i):
@@ -1640,6 +1689,9 @@ def kill_scope(cmd, ev):
                     return True
                 call = kill_calls(toks, i)
                 if call and kill_call(call[0], call[1], body, ev, names[i], call[2]):
+                    return True
+                f = xargs_file(toks, i) if call else None
+                if f is not None and not pid_file_ok(f, names[i], body):
                     return True
                 if os.path.basename(toks[i][1]) == "prdt" \
                         and prdt_kill([toks[j][1] for j in call_args(toks, i)], body, ev):
