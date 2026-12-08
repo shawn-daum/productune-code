@@ -495,8 +495,6 @@ describe('kill-scope (T-1460)', () => {
     [`S=${SP}/${ID}; kill $(cat $S/pids); sleep 2; kill -0 $(cat $S/pids) 2>&1 | head -1`],
     ['kill 52862 52839 2>/dev/null'],
     ['kill -TERM 4242'],
-    ['kill -s TERM $P'],
-    ['kill -- -$PGID'],
     ['while kill -0 1600 2>/dev/null; do sleep 15; done; echo done'],
     ['until ! kill -0 $P 2>/dev/null; do sleep 5; done'],
     ['kill -0 $(pgrep -f "[w]orker")'],
@@ -662,6 +660,96 @@ describe('kill-scope (T-1460)', () => {
     ["cat <<'EOF'\npkill -f x\nEOF"],
     ['x="$(kill 4242)"'],
   ])('bash construct: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
+
+  // T-1752 A: unread is denied. In a kill-family call a word zsh expands at run time (parameter, $(…), backtick,
+  // arithmetic, glob, brace list) is denied unless it is a recorded PID source ($$, $!, $(cat …/pids), a loop over
+  // them). Names match in any case and through $'…'; targets compare as numbers; exec prefixes are read through.
+  // Rows: QA qa2 repros F1-F7 on 316a5a43.
+  const bq = (inner: string) => '`' + inner.replace(/\\/g, '\\\\').replace(/`/g, '\\`') + '`'
+  const mixed = (n: number, inner: string) => {
+    let s = inner
+    for (let k = 0; k < n; k++) {
+      const b = k ? `echo ${s}` : s
+      s = k % 3 === 0 ? `$(${b})` : k % 3 === 1 ? `<(${b})` : bq(b)
+    }
+    return `echo ${s}`
+  }
+  test.each([
+    // F1 nested backticks: read one level unescaped, counted toward the depth bound
+    ['echo `echo \\`kill 1\\``'],
+    [`echo ${bq(`echo ${bq(`echo ${bq('kill 1')}`)}`)}`],
+    [mixed(9, 'kill -0 $$')],
+    [mixed(8, 'kill 1')],
+    // F2 an expansion in a pkill option or pattern
+    ['F=-v; pkill -P $$ $F'],
+    ['pkill -P $$ $(printf -- -v)'],
+    ['pkill -P $$ "$(echo -v)"'],
+    ['pkill -P $$ -f "$pat"'],
+    // F3 a command name built by $'…'
+    ["$'\\x6bill' 1"],
+    ["$'\\160kill' -f x"],
+    // F4 a command name in another case; a pgrep whose argv[0] is not exactly `pgrep` (BSD: pkill mode)
+    ['PKILL -f x'],
+    ['Kill 1'],
+    ['KILLALL node'],
+    ['PGREP -x zsh'],
+    ['ARGV0=x pgrep -x zsh'],
+    ['exec -a x pgrep -x zsh'],
+    // F5 targets compared as numbers; arithmetic and parameters unread
+    ['kill 01'],
+    ['kill -9 -01'],
+    ['kill -9 +1'],
+    ['kill $((2-1))'],
+    ['kill -9 $((-1))'],
+    ['P=1; kill $P'],
+    ['kill {0..1}'],
+    ['kill -$SIG 4242'],
+    // a command name filled in at run time that spells a kill word
+    ['"$(echo kill)" 1'],
+    ['K=kill; $K 1'],
+    // moved from the allow table by T-1752 A: a parameter target nobody recorded in this command is unread
+    ['kill -s TERM $P'],
+    ['kill -- -$PGID'],
+    // F6 an unquoted heredoc body's substitutions run
+    ['cat <<EOF\n$(pkill -f x)\nEOF'],
+    ['cat <<EOF\n`kill 1`\nEOF'],
+    ['cat <<-EOF\n\tit\'s $(kill 1)\n\tEOF'],
+    // F7 exec prefixes
+    ['find . -name x -exec pkill -f x \\;'],
+    ['find . -execdir kill 1 {} +'],
+    ['cat =(pkill -f x)'],
+    ['caffeinate pkill -f x'],
+    ['sudo -u me pkill -f x'],
+    ['timeout 5 kill 1'],
+    ['nice -n 5 kill 1'],
+    // GNU --in: the unique abbreviation of --inverse
+    ['pkill -P 4242 --in x'],
+  ])('unread is denied: deny: %s', (cmd) => {
+    expect(denied(cmd)).toBe(true)
+    expect(denied(cmd, 'prdt-qa')).toBe(true)
+  })
+  test.each([
+    ['kill $!'],
+    ['kill "$!"'],
+    ['kill %1'],
+    ['kill -0 $$'],
+    ['kill -0 $P'],
+    ['for p in $(cat $D/pids); do kill $p; done'],
+    ['for p in $! $$; do kill -TERM $p; done'],
+    ['Kill 4242'],
+    ['sudo -u me kill 4242'],
+    ['caffeinate pkill -P $$ -f x'],
+    ['find . -name kill -print'],
+    ['echo `echo \\`kill 4242\\``'],
+    [mixed(8, 'kill 4242')],
+    ["cat <<'EOF'\n$(pkill -f x)\nEOF"],
+    ['cat <<EOF\nkill 1 is text here\nEOF'],
+    ["kill '$x'"],
+    ['pgrep -x zsh'],
+    ['"$S/run.sh" & sleep 1; kill $!'],
+    ['$PY run.py; kill 4242'],
+    ['pkill -P $$ -f "a b"'],
+  ])('unread is denied: allow: %s', (cmd) => expect(worker(cmd).raw).toBe(''))
 
   test('zsh failing or missing: the current reader judges, never an allow', () => {
     const bin = fs.realpathSync(tmpDir('tool-notes-nozsh-'))
