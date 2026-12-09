@@ -19,4 +19,4 @@ hot_for: {skill: [po], think: [po], answer: [po]}
 ## Answer
 - Body = WHAT · WHY · acceptance; steps, order and tools stay with the worker's playbooks. User-read report page · slide deck: WHY = the decision it serves + comparison axes (model · prompt · dataset), stated.
 - Each factual claim in the body marked OBSERVED BY RUNNING something or DERIVED BY READING something.
-- `wiki_refs` = derived, from a run: `prdt wiki refs '<change_meta>'` (both stores); recall excluded. Start from its output; ADD the page it says it cannot see (relevant by concept, sharing no wording), DROP any line that does not fit this task.
+- `wiki_refs` = from a run of `prdt wiki refs '<change_meta>'` (both stores), never recall. Start from its output; ADD a chunk relevant by concept, sharing no wording; DROP any line not fitting this task. Entry = chunk address `[<store>:]<page>[/<chunk>]` (`/<chunk>` whenever the page is a dir), never a path.
