@@ -18,7 +18,6 @@ menu_rows: [dispatch-failure, spare-capacity]
 - Next dispatch = `prdt schedule`'s top row; another ticket → `[ctx].schedule_reason`.
 - Governor-stopped worker (early return, `unresolved[]`) = not failed: re-dispatch the remainder as a smaller slice, in place of "keep going".
 - Worker-reported compromise touching user-facing behavior → an explicit acceptance item on the follow-up QA dispatch, beyond a relay.
-- QA return whose evidence is weaker than its dispatch asked (CSS read for a render · user-browser shot or fixture for a headless build run), haiku `smoke` included → re-run at the asked level; never pass on it.
 
 ## Answer
 - `needs_info` → relay its single question + 1–3 lines of context (ask form: `moments/reply.md`); each question you surface stands alone.
