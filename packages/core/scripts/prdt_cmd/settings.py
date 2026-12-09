@@ -1590,18 +1590,39 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
+HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
+
+
+def hook_conf_text(path):
+    """The text of one hooks.conf, or None when absent. Only a regular file (after resolving links) is opened,
+    non-blocking, and at most HOOK_CONF_MAX bytes are read: a FIFO, a device (`-> /dev/zero`) or a directory
+    at the path counts as absent and never blocks the reader."""
+    import stat
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the stat and the open
+            return None
+        data = os.read(fd, HOOK_CONF_MAX)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data.decode("utf-8", errors="replace")
+
+
 def hook_conf_lines(path):
     """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
     out = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for n, line in enumerate(f, 1):
-                line = line.split("#", 1)[0].strip()
-                if line:
-                    k, eq, v = line.partition("=")
-                    out.append((n, k.strip(), v.strip() if eq else None))
-    except (OSError, ValueError):
-        pass
+    for n, line in enumerate((hook_conf_text(path) or "").splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            k, eq, v = line.partition("=")
+            out.append((n, k.strip(), v.strip() if eq else None))
     return out
 
 
@@ -1679,10 +1700,7 @@ def hook_conf_warnings(root):
 def hook_conf_put(key, value, layer, root):
     """Write (value) or remove (None) `key` in the machine or project hooks.conf; other lines stay."""
     path = Path(dict(hook_conf_paths(root))[layer])
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    except OSError:
-        lines = []
+    lines = (hook_conf_text(path) or "").splitlines(keepends=True)
     keep = [ln for ln in lines if ln.split("#", 1)[0].partition("=")[0].strip() != key
             or not ln.split("#", 1)[0].strip()]
     if keep and not keep[-1].endswith("\n"):
@@ -1693,8 +1711,8 @@ def hook_conf_put(key, value, layer, root):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, "".join(keep), mode=0o644)
+    # the link-refusing state writer, anchored at the project root or the machine home (`<home>/overrides/hooks.conf`)
+    state_write(root if layer == "project" else path.parent.parent, path, "".join(keep), mode=0o644)
 
 
 def settings_entries(droot):
@@ -1846,8 +1864,8 @@ def cmd_settings(args):
             print()
             print(msg(m, "settings.list.ignored"))
             for lay, n, k, v, reason in ignored:
-                print(f"  {lay} hooks.conf L{n}  {k} = {v if v is not None else ''}   "
-                      + msg(m, f"settings.ignored.{reason}"))
+                print(msg(m, "settings.list.ignored.row", layer=lay, n=n, key=k, value=v if v is not None else "",
+                          reason=msg(m, f"settings.ignored.{reason}")))
         print()
         print(msg(m, "settings.list.hint"))
         return

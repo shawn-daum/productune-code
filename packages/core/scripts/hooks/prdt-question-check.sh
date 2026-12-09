@@ -2363,18 +2363,39 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
+HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
+
+
+def hook_conf_text(path):
+    """The text of one hooks.conf, or None when absent. Only a regular file (after resolving links) is opened,
+    non-blocking, and at most HOOK_CONF_MAX bytes are read: a FIFO, a device (`-> /dev/zero`) or a directory
+    at the path counts as absent and never blocks the reader."""
+    import stat
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the stat and the open
+            return None
+        data = os.read(fd, HOOK_CONF_MAX)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data.decode("utf-8", errors="replace")
+
+
 def hook_conf_lines(path):
     """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
     out = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for n, line in enumerate(f, 1):
-                line = line.split("#", 1)[0].strip()
-                if line:
-                    k, eq, v = line.partition("=")
-                    out.append((n, k.strip(), v.strip() if eq else None))
-    except (OSError, ValueError):
-        pass
+    for n, line in enumerate((hook_conf_text(path) or "").splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            k, eq, v = line.partition("=")
+            out.append((n, k.strip(), v.strip() if eq else None))
     return out
 
 

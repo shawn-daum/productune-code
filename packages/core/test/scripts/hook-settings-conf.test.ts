@@ -237,3 +237,90 @@ describe('worktree guard: no direct write of either hooks.conf', () => {
     expect(run(sb, 'Write', { file_path: path.join(sb.home, 'overrides', 'po.md'), content: 'x' })).not.toContain('deny')
   })
 })
+
+describe('worktree guard: hooks.conf bypass shapes (QA grill of 884af2e3)', () => {
+  const GUARD = path.join(HOOKS, 'prdt-worktree-guard.sh')
+  const HC = 'hooks.conf turns hooks on and off'
+  /** One sandbox for the file: both hooks.conf present, plus a source tree holding hooks.conf files. */
+  const sb = sandbox('hook.lane-check = on\n', 'hook.lane-check = on\n')
+  const src = path.join(sb.base, 'src')
+  fs.mkdirSync(path.join(src, 'd', 'overrides'), { recursive: true })
+  for (const f of ['hooks.conf', 'd/hooks.conf', 'd/overrides/hooks.conf']) fs.writeFileSync(path.join(src, f), 'x\n')
+  const run = (who: 'po' | 'worker', command: string) => {
+    const ev: Record<string, unknown> = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: sb.proj, tool_input: { command } }
+    if (who === 'po') ev.agent_type = 'prdt-po'
+    else Object.assign(ev, { agent_type: 'prdt-developer', agent_id: 'a1' })
+    return spawnSync('bash', [GUARD], {
+      input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home },
+    }).stdout
+  }
+  const denied: Array<[string, string]> = [
+    ['cp into the project overrides dir', `cp ${src}/hooks.conf .prdt/overrides/`],
+    ['mv into the project overrides dir (no slash)', `mv ${src}/hooks.conf .prdt/overrides`],
+    ['cp -t into the project overrides dir', `cp -t .prdt/overrides ${src}/hooks.conf`],
+    ['cp a glob holding hooks.conf', `cp ${src}/* .prdt/overrides/`],
+    ['cp -r a dir holding overrides/hooks.conf into .prdt', `cp -r ${src}/d/overrides .prdt/`],
+    ['rsync a dir holding hooks.conf into overrides', `rsync -a ${src}/d/ .prdt/overrides/`],
+    ['ln into the project overrides dir', `ln -s ${src}/hooks.conf .prdt/overrides/`],
+    ['cp into the machine overrides dir', `cp ${src}/hooks.conf $PRDT_HOME/overrides/`],
+    ['mv into the machine overrides dir', `mv ${src}/hooks.conf $PRDT_HOME/overrides`],
+    ['rm -rf the project overrides dir', 'rm -rf .prdt/overrides'],
+    ['rm -rf the machine overrides dir', 'rm -rf $PRDT_HOME/overrides'],
+    ['mv the project overrides dir away', 'mv .prdt/overrides /tmp/elsewhere'],
+    ['mv the machine overrides dir away', 'mv $PRDT_HOME/overrides /tmp/elsewhere'],
+    ['rm -rf the project dir by a name without .prdt', 'rm -rf ../proj'],
+    ['redirect through .prd?', 'echo x > .prd?/overrides/hooks.conf'],
+    ['redirect through .p*', 'echo x > .p*/overrides/hooks.conf'],
+    ['redirect through .prd[t]', 'echo x > .prd[t]/overrides/hooks.conf'],
+    ['cd through a glob, then a relative write', 'cd .p*/overrides && echo x > hooks.conf'],
+    ['cp into a globbed overrides dir', `cp ${src}/hooks.conf .p*/overrides`],
+    ['rm -rf .p*', 'rm -rf .p*'],
+    ['rm -rf .prd?/overrides', 'rm -rf .prd?/overrides'],
+    ['mkfifo at the project hooks.conf', 'mkfifo .prdt/overrides/hooks.conf'],
+    ['mkfifo -m at the machine hooks.conf', 'mkfifo -m 600 $PRDT_HOME/overrides/hooks.conf'],
+    ['mknod at the project hooks.conf', 'mknod .prdt/overrides/hooks.conf p'],
+  ]
+  for (const [name, cmd] of denied) {
+    test(`denied for PO and worker: ${name}`, () => {
+      expect(run('po', cmd), cmd).toContain(HC)
+      expect(run('worker', cmd), cmd).toContain('"permissionDecision": "deny"')
+    })
+  }
+  test('the PO still writes its other override files; unrelated globs and removals pass', () => {
+    for (const cmd of ['echo x > .prdt/overrides/po.md', `cp ${src}/hooks.conf .prdt/overrides/po.md`,
+      'rm -f .prdt/overrides/x.md', 'mv .prdt/overrides/a.md .prdt/overrides/b.md', 'echo x > $PRDT_HOME/overrides/po.md',
+      'ls .p*', "jq '.[0]' x.json", 'rm -rf /tmp/elsewhere']) {
+      expect(run('po', cmd), cmd).not.toContain('deny')
+    }
+  })
+})
+
+describe('readers: a FIFO or a /dev/zero link at a hooks.conf path counts as absent, promptly', () => {
+  const specials = (sb: { home: string; proj: string }) => {
+    spawnSync('mkfifo', [path.join(sb.home, 'overrides', 'hooks.conf')])
+    fs.symlinkSync('/dev/zero', path.join(sb.proj, '.prdt', 'overrides', 'hooks.conf'))
+  }
+  test('python reader (all 4 copies are this block), question-check, prdt settings', () => {
+    const sb = sandbox()
+    specials(sb)
+    let t = Date.now()
+    expect(pyRead('hook.lane-check', sb)).toBe('on default')
+    expect(pyRead('hook.auto-open-debounce-secs', sb)).toBe('30 default')
+    expect(Date.now() - t).toBeLessThan(5000)
+    t = Date.now()
+    expect(runQc(sb)).toContain('"permissionDecision": "deny"')
+    expect(Date.now() - t).toBeLessThan(5000)
+    t = Date.now()
+    const r = prdt(sb, 'settings', '--json')
+    expect(r.status, r.err).toBe(0)
+    const row = JSON.parse(r.out).find((e: any) => e.key === 'hook.lane-check')
+    expect([row.value, row.layer]).toEqual(['on', 'default'])
+    expect(Date.now() - t).toBeLessThan(subprocessTimeout('cli'))
+  })
+  test('a regular file over the cap is read up to the cap only', () => {
+    const sb = sandbox('hook.lane-check = off\n' + '#'.repeat(70000) + '\nhook.question-check = off\n')
+    expect(pyRead('hook.lane-check', sb)).toBe('off machine')
+    expect(pyRead('hook.question-check', sb)).toBe('on default')
+  })
+})
