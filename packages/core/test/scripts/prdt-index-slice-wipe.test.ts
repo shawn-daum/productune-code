@@ -297,23 +297,116 @@ describe.skipIf(!PYTHON3)('a freshly cloned project searches its own wiki (T-488
       { cwd: clone, encoding: 'utf-8' }).trim()).toBe('')
   })
 
-  test('the derive is paid once — a warm index is not re-derived by a query', () => {
-    // The other half of the acceptance, and the guard that keeps the T-480 tests
-    // above meaningful: only a MISSING index is derived. Editing a page after the
-    // index exists must NOT show up, because an implementation that re-scanned
-    // docs/wiki on every search would also silently repair a wiped slice.
+  test('the derive is paid once — a warm index is not re-derived while the md is unchanged', () => {
+    // Only a MISSING index is derived; an existing one is re-indexed only when the
+    // wiki md changed since it was stamped (T-489, below). A repeated search over
+    // unchanged md must not touch the slice: an implementation that re-scanned on
+    // every search would also silently repair a wiped slice.
     seedProject()
     const clone = cloneProject()
     runPrdtAt(clone, ['wiki', 'search', PROBE])
-
-    writePage(path.join(clone, 'docs', 'wiki'), 'decision--isolation',
-      { title: 'isolation decision', type: 'decision' }, 'REWRITTENSINCEINDEXING body')
+    const db = path.join(clone, '.prdt', 'index.db')
+    const m0 = fs.statSync(db).mtimeMs
 
     expect(runPrdtAt(clone, ['wiki', 'search', PROBE])).toMatch(/^decision--isolation/m)
-    expect(runPrdtAt(clone, ['wiki', 'search', 'REWRITTENSINCEINDEXING'])).toMatch(/no hits/)
-    // and the documented way to pick it up
-    runPrdtAt(clone, ['wiki', 'reindex'])
-    expect(runPrdtAt(clone, ['wiki', 'search', 'REWRITTENSINCEINDEXING']))
-      .toMatch(/^decision--isolation/m)
+    expect(fs.statSync(db).mtimeMs).toBeGreaterThanOrEqual(m0)  // machine slice refresh may write; rows below are the proof
+    expect(projectRows(clone, 'wiki_pages')).toBe(6)
+  })
+})
+
+/** Wipe ONE slice's rows and leave everything else — the T-480 defect shape, made
+ *  directly so the test does not depend on which command would cause it today. */
+function wipeProjectSlice(dir: string) {
+  execFileSync('python3', ['-c',
+    'import sqlite3,sys\n' +
+    'c=sqlite3.connect(sys.argv[1])\n' +
+    "c.execute(\"DELETE FROM wiki_pages WHERE name NOT LIKE 'machine:%'\")\n" +
+    "c.execute(\"DELETE FROM wiki_fts WHERE name NOT LIKE 'machine:%'\")\n" +
+    'c.commit()', path.join(dir, '.prdt', 'index.db')])
+}
+
+describe.skipIf(!PYTHON3)('a search sees wiki md a pull brought, without a reindex (T-489)', () => {
+  const PROBE = 'isolation rule that belongs'
+
+  /** Teammate's side: commit a changed + a new page in the source, `git pull` in the clone. */
+  function pullNewMd(clone: string) {
+    writePage(path.join(projectDir, 'docs', 'wiki'), 'decision--isolation',
+      { title: 'isolation decision', type: 'decision' }, 'REWRITTENSINCEINDEXING body')
+    writePage(path.join(projectDir, 'docs', 'wiki'), 'fact--newcomer',
+      { title: 'newcomer', type: 'fact' }, 'BRANDNEWPAGEFROMPULL arrived with the merge')
+    metaGit(['add', '-A', '--', 'docs'])
+    metaGit(['commit', '-q', '-m', 'wiki: new + changed'])
+    execFileSync('git', ['pull', '--quiet', '--no-rebase'], { cwd: clone, encoding: 'utf-8' })
+  }
+
+  test('after a real `git pull`, a search finds the new page and the changed body', () => {
+    seedProject()
+    const clone = cloneProject()
+    runPrdtAt(clone, ['wiki', 'search', PROBE])            // warm, stamped index
+    expect(runPrdtAt(clone, ['wiki', 'search', 'BRANDNEWPAGEFROMPULL'])).toMatch(/no hits/)
+
+    pullNewMd(clone)
+
+    expect(runPrdtAt(clone, ['wiki', 'search', 'BRANDNEWPAGEFROMPULL'])).toMatch(/^fact--newcomer/m)
+    expect(runPrdtAt(clone, ['wiki', 'search', 'REWRITTENSINCEINDEXING'])).toMatch(/^decision--isolation/m)
+    expect(projectRows(clone, 'wiki_pages')).toBe(7)
+  })
+
+  test('a wiped slice whose md did NOT change stays wiped — T-480 is not healed', () => {
+    seedProject()
+    const clone = cloneProject()
+    runPrdtAt(clone, ['wiki', 'search', PROBE])
+    wipeProjectSlice(clone)
+    expect(projectRows(clone, 'wiki_pages')).toBe(0)
+
+    // the very sequence T-480's tests run: queries after the wipe, md untouched
+    const out = runPrdtAt(clone, ['wiki', 'search', PROBE])
+    expect(out).not.toMatch(/^decision--isolation/m)
+    expect(out).toMatch(/machine:fact--qa-vm/)
+    expect(projectRows(clone, 'wiki_pages')).toBe(0)
+    expect(projectRows(clone, 'wiki_fts')).toBe(0)
+  })
+
+  test('an index with no stamp (wiped file re-created, or built before T-489) is not healed either', () => {
+    seedProject()
+    const clone = cloneProject()
+    runPrdtAt(clone, ['wiki', 'search', PROBE])
+    execFileSync('python3', ['-c',
+      'import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nc.execute("DELETE FROM index_stamp")\n' +
+      "c.execute(\"DELETE FROM wiki_pages WHERE name NOT LIKE 'machine:%'\")\n" +
+      "c.execute(\"DELETE FROM wiki_fts WHERE name NOT LIKE 'machine:%'\")\nc.commit()",
+      path.join(clone, '.prdt', 'index.db')])
+    pullNewMd(clone)
+
+    expect(runPrdtAt(clone, ['wiki', 'search', 'BRANDNEWPAGEFROMPULL'])).toMatch(/no hits/)
+    expect(projectRows(clone, 'wiki_pages')).toBe(0)
+  })
+
+  test('the refreshing search writes nothing into docs/ — index.md stays as committed', () => {
+    seedProject()
+    const clone = cloneProject()
+    runPrdtAt(clone, ['wiki', 'search', PROBE])
+    pullNewMd(clone)
+    const idx = path.join(clone, 'docs', 'wiki', 'index.md')
+    const before = fs.readFileSync(idx, 'utf-8')
+
+    expect(runPrdtAt(clone, ['wiki', 'search', 'BRANDNEWPAGEFROMPULL'])).toMatch(/^fact--newcomer/m)
+
+    expect(fs.readFileSync(idx, 'utf-8')).toBe(before)
+    expect(execFileSync('git', ['status', '--porcelain', '--', 'docs'],
+      { cwd: clone, encoding: 'utf-8' }).trim()).toBe('')
+  })
+
+  test('a search with nothing changed does not re-index the slice (nudge only when needed)', () => {
+    seedProject()
+    const clone = cloneProject()
+    runPrdtAt(clone, ['wiki', 'search', PROBE])
+    // plant a sentinel row; a re-index would replace the slice and drop it
+    execFileSync('python3', ['-c',
+      'import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\n' +
+      "c.execute(\"INSERT INTO wiki_pages VALUES ('SENTINEL','s','fact','live',NULL,'[]','x')\")\nc.commit()",
+      path.join(clone, '.prdt', 'index.db')])
+    runPrdtAt(clone, ['wiki', 'search', PROBE])
+    expect(projectRows(clone, 'wiki_pages')).toBe(7)  // 6 pages + sentinel survived
   })
 })

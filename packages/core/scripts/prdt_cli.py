@@ -608,6 +608,9 @@ CREATE TABLE IF NOT EXISTS ticket_records (id TEXT PRIMARY KEY, bundles TEXT, ca
 CREATE TABLE IF NOT EXISTS wiki_pages (
   name TEXT PRIMARY KEY, title TEXT, type TEXT, status TEXT, version TEXT,
   links TEXT, path TEXT);
+-- T-489: what the project wiki md looked like when its slice was last indexed. A side
+-- table, never a `wiki_pages` column (older prdt binds 7 positional values there).
+CREATE TABLE IF NOT EXISTS index_stamp (slice TEXT PRIMARY KEY, fp TEXT);
 CREATE TABLE IF NOT EXISTS edges (
   src TEXT, rel TEXT CHECK(rel IN ('feature','ticket','version','prd_item','deps',
                                    'artifact_ticket','cites')),
@@ -1177,13 +1180,56 @@ def index_wiki_rows(con, pages, machine):
     con.commit()
 
 
+def wiki_fingerprint(root):
+    """Digest of (path, mtime_ns, size) over every project wiki md — the same dirs
+    scan_wiki reads, walked by stat alone (T-489). A `git pull` rewrites exactly the
+    files it changes, so the digest moves when new or changed wiki md arrives and
+    only then."""
+    root = Path(root)
+    dirs = [shared_docs_dir(root) / "wiki"] + [root / "docs" / p / "wiki" for p in project_products(root)]
+    rows = []
+    for d in dirs:
+        for base, _ds, fs in os.walk(d):
+            for f in fs:
+                if f.endswith(".md"):
+                    fp = os.path.join(base, f)
+                    try:
+                        st = os.stat(fp)
+                    except OSError:
+                        continue
+                    rows.append(f"{fp}\0{st.st_mtime_ns}\0{st.st_size}")
+    return hashlib.sha1("\n".join(sorted(rows)).encode("utf-8", "surrogateescape")).hexdigest()
+
+
 def index_project_wiki(root, con):
     """Refresh the project slice of the index from docs/wiki md. Index only — the
     generated `docs/wiki/index.md` page is deliberately NOT written here, so this
-    is safe to run from a read-only command (T-488); `reindex_wiki` adds it."""
+    is safe to run from a read-only command (T-488); `reindex_wiki` adds it.
+    The md fingerprint is taken BEFORE the scan and stamped with the rows (T-489):
+    a file changing mid-scan leaves the stamp behind, so the next check re-indexes."""
+    fp = wiki_fingerprint(root)
     pages = scan_wiki(root)
     index_wiki_rows(con, pages, machine=False)
+    con.execute("INSERT OR REPLACE INTO index_stamp VALUES ('project_wiki', ?)", (fp,))
+    con.commit()
     return pages
+
+
+def refresh_project_wiki_if_stale(root, con):
+    """Re-index the project wiki slice ONLY when its md changed since the slice was
+    last indexed (T-489: a pull brought new or changed pages). True when it did.
+
+    The trigger is "md differs from the stamp", never "rows look missing": a slice
+    that was wiped while its md stayed put has an unchanged fingerprint and stays
+    wiped — healing it here would turn T-480's regression tests green over the very
+    defect they catch (see open_db). No stamp (an index built before T-489, or one a
+    wipe re-created) is unknown, not stale: nothing happens until the next
+    `wiki reindex` / cold derive stamps it. Writes index.db only, never docs/."""
+    row = con.execute("SELECT fp FROM index_stamp WHERE slice='project_wiki'").fetchone()
+    if row is None or row[0] == wiki_fingerprint(root):
+        return False
+    index_project_wiki(root, con)
+    return True
 
 
 def reindex_wiki(root, con):

@@ -19,6 +19,7 @@ def cmd_wiki(args):
             sys.exit("usage: prdt wiki search <query>")
         q = " ".join(args.query)
         con = open_db(root)
+        refresh_project_wiki_if_stale(root, con)   # T-489: only when wiki md changed since indexed
         index_machine_wiki(con)
         rows = []
         if all(len(t) >= 3 for t in q.split()):
