@@ -312,6 +312,21 @@ describe('worktree guard: simple direct-write denies only (enforcement is the fi
       expect(run('worker', cmd), cmd).toContain('"permissionDecision": "deny"')
     }
   })
+  test('ln whose source is under $PRDT_HOME/run is denied, hard or soft (PO and worker)', () => {
+    for (const cmd of [`ln $PRDT_HOME/run/hooks-conf.sha256 ${scratch}/h`, `ln -s ~/.prdt/run/hooks-conf.sha256 ${scratch}/h`,
+      `ln -sf $PRDT_HOME/run ${scratch}/r`, `ln -t ${scratch} ${sb.home}/run/hooks-conf.sha256`,
+      `cd $PRDT_HOME/run && ln hooks-conf.sha256 ${scratch}/h`, `ln ~/.prdt/run/*.sha256 ${scratch}/`]) {
+      expect(run('po', cmd), cmd).toContain('"permissionDecision": "deny"')
+      expect(run('worker', cmd), cmd).toContain('"permissionDecision": "deny"')
+    }
+  })
+  test('ln of anything outside $PRDT_HOME/run still passes (PO and worker)', () => {
+    for (const cmd of [`ln -s ${src}/hooks.conf ${scratch}/x`, `ln ${src}/hooks.conf ${scratch}/y`,
+      `ln -s ~/.prdt/overrides ${scratch}/o`]) {
+      expect(run('po', cmd), cmd).not.toContain('deny')
+      expect(run('worker', cmd), cmd).not.toContain('deny')
+    }
+  })
   test('the PO still writes its other override files', () => {
     for (const cmd of ['echo x > .prdt/overrides/po.md', 'echo x > $PRDT_HOME/overrides/po.md']) {
       expect(run('po', cmd), cmd).not.toContain('deny')
@@ -371,6 +386,48 @@ describe('fingerprint: a hooks.conf applies only while its bytes match what prdt
       expect(both(sb)).toEqual([want, want])
     })
   }
+  const recFile = (sb: { home: string }) => path.join(sb.home, ...RECORD)
+  test('ignored: a record that is not a single-link regular file (hardlink + forged line, symlink, FIFO)', () => {
+    const sb = sandbox(undefined, ON)
+    expect(both(sb)).toEqual(['on project', 'on project'])
+    const evil = path.join(sb.base, 'evil')
+    fs.mkdirSync(evil)
+    fs.writeFileSync(path.join(evil, 'hooks.conf'), OFF)
+    const h = path.join(sb.base, 'outside-h')
+    fs.linkSync(recFile(sb), h)
+    fs.renameSync(pdir(sb), path.join(sb.base, 'old-overrides'))
+    fs.symlinkSync(evil, pdir(sb))
+    const digest = crypto.createHash('sha256').update(OFF).digest('hex')
+    fs.appendFileSync(h, `${digest}  ${path.join(fs.realpathSync(evil), 'hooks.conf')}\n`)
+    expect(both(sb)).toEqual(['on default', 'on default'])
+    // the record as a symlink to a forged copy, or a FIFO, counts as absent too
+    const sb2 = sandbox('hook.lane-check = off\n')
+    const copy = path.join(sb2.base, 'copy')
+    fs.copyFileSync(recFile(sb2), copy)
+    fs.rmSync(recFile(sb2))
+    fs.symlinkSync(copy, recFile(sb2))
+    expect(both(sb2)).toEqual(['on default', 'on default'])
+    fs.rmSync(recFile(sb2))
+    spawnSync('mkfifo', [recFile(sb2)])
+    expect(both(sb2)).toEqual(['on default', 'on default'])
+  })
+  test('ignored: another project\'s overrides dir symlinked in; that project still applies its own', () => {
+    const a = sandbox(undefined, OFF)
+    const d = path.join(a.base, 'projD')
+    fs.mkdirSync(path.join(d, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(d, '.prdt', 'po-state.json'), '{}')
+    fs.symlinkSync(pdir(a), path.join(d, '.prdt', 'overrides'))
+    expect(both({ home: a.home, proj: d })).toEqual(['on default', 'on default'])
+    expect(both(a)).toEqual(['off project', 'off project'])
+    // a project dir reached through a symlinked root still applies (the key is the root's real path)
+    const alias = path.join(a.base, 'alias')
+    fs.symlinkSync(a.proj, alias)
+    expect(both({ home: a.home, proj: alias })).toEqual(['off project', 'off project'])
+    // the machine overrides dir symlinked to a recorded project dir counts as absent for the machine layer
+    fs.rmSync(path.join(a.home, 'overrides'), { recursive: true })
+    fs.symlinkSync(pdir(a), path.join(a.home, 'overrides'))
+    expect(both({ home: a.home, proj: d })).toEqual(['on default', 'on default'])
+  })
   test('ignored: a cloned project file with no record; list and doctor name it and the fix', () => {
     const sb = sandbox(undefined, 'hook.lane-check = off\nhook.question-check = off\n', false)
     expect(both(sb)).toEqual(['on default', 'on default'])

@@ -170,18 +170,23 @@ find_proj() {
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
-# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
-# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) whose
-# sha256 is the one recorded for its real path; else returns 1 with HS_BODY empty.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
+# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
+# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
+# real path (<file> is built on the real anchor) whose sha256 is the one recorded for it; else returns 1, HS_BODY empty.
 hook_conf_body() {
   local hs_rec hs_key hs_r hs_want="" hs_got
   HS_BODY=""
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   hs_rec="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
   [ -f "$hs_rec" ] && [ ! -L "$hs_rec" ] || return 1
+  [ -n "$(find "$hs_rec" -prune -type f -links 1 2>/dev/null)" ] || return 1
   hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
   hs_key="$hs_key/${1##*/}"
+  [ "$hs_key" = "$1" ] || return 1
   while IFS= read -r hs_r || [ -n "$hs_r" ]; do
     [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
   done < "$hs_rec"
@@ -208,10 +213,12 @@ hook_setting() {
   fi
   for hs_lay in machine project; do
     if [ "$hs_lay" = machine ]; then
-      hs_f="${PRDT_HOME:-$HOME/.prdt}/overrides/hooks.conf"
+      hs_f="$(cd -P -- "${PRDT_HOME:-$HOME/.prdt}" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/overrides/hooks.conf"
     else
       [ -n "$5" ] || continue
-      hs_f="$5/.prdt/overrides/hooks.conf"
+      hs_f="$(cd -P -- "$5" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/.prdt/overrides/hooks.conf"
     fi
     hook_conf_body "$hs_f" || continue
     while IFS= read -r hs_line || [ -n "$hs_line" ]; do

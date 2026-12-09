@@ -938,6 +938,32 @@ def deny_hooks_conf(rp, how):
     sys.exit(0)
 
 
+def run_link_source(path, base, env):
+    """realpath (or pattern) of an `ln` source under $PRDT_HOME/run (T-1439), else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    for alt in brace_expand(path):
+        r = _resolve_target(alt, base, env)
+        if r is None:
+            continue
+        if r[0] == "glob":
+            if under_ci(r[1], run_abs) or glob_reaches_dir(r[2], run_abs):
+                return r[2]
+        elif under_ci(r[1], run_abs):
+            return r[1]
+    return None
+
+
+def deny_run_link(rp):
+    msg = (f"[prdt write guard] denied Bash ln: {rp} — $PRDT_HOME/run/ is tooling-owned, and a link to a record "
+           "there is a second way to write it (T-1439). Read it in place (cat, ls); copy it with `cp` when you "
+           "need a scratch copy.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
 def deny_home(rp, how):
     msg = f"[prdt write guard] denied {how}: {rp} — {prdt_home_abs} is read-only"
     if is_main:
@@ -2896,6 +2922,10 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # same as real bash — leaving ecwd unchanged let a later relative
             # write resolve against the OLD cwd and false-deny inside it.
             nd = os.path.expanduser(sub_var(ops[0], lv)) if ops else os.path.expanduser("~")
+            if nd.startswith(("$PRDT_HOME", "${PRDT_HOME}", "$HOME", "${HOME}")):
+                # T-1439: `cd $PRDT_HOME/run && ln hooks-conf.sha256 …` — the home prefix as bash expands it
+                r = _resolve_target(nd, ecwd, sh)
+                nd = r[1] if r and r[0] == "path" else nd
             ecwd = nd if nd.startswith("/") else (os.path.join(ecwd, nd) if ecwd else None)
             continue
         if name == "pushd":
@@ -3065,6 +3095,20 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     check(s, "Bash mv (source)", removal=True, purge=True)
                 if dest is not None:
                     shipped_move_gate([sub_var(s, lv) for s in srcs], sub_var(dest, lv), ecwd, "Bash mv")  # T-1566
+            if name == "ln":
+                # T-1439: a link to anything under $PRDT_HOME/run (a hardlink of the hooks.conf record is a
+                # writable copy of it) — source operands, resolved from the cwd; `ln SRC` alone included
+                # (`ln -s` also from the link's own directory, where a relative source resolves)
+                srcs = ops if uses_target_flag or len(ops) == 1 else ops[:-1]
+                bases = [ecwd]
+                dr = _resolve_target(sub_var(dest, lv), ecwd, sh) if dest is not None else None
+                if dr and dr[0] == "path":
+                    bases += [dr[1], os.path.dirname(dr[1])]
+                for s in srcs:
+                    for b in bases:
+                        rp = run_link_source(sub_var(s, lv), b, sh)
+                        if rp:
+                            deny_run_link(rp)
         elif name in ("sed", "gsed", "perl"):
             # T-783: perl's arg-taking flags (-m/-M module, -I include path, …)
             # swallow the rest of that token as their OWN argument — a plain

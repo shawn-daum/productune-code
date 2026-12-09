@@ -1566,8 +1566,11 @@ def _priority_report(m, key, before, now):
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
-# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
+# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
+# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
 HOOK_SETTINGS = (
     ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
     ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
@@ -1594,9 +1597,10 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
-def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
-    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None), read
-    non-blocking: nothing at the path ever blocks the reader."""
+def hook_conf_bytes(path, cap=HOOK_CONF_MAX, single=False):
+    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None; with
+    `single`, a file with more than one hard link → None too), read non-blocking: nothing at the path
+    ever blocks the reader."""
     import stat
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -1605,7 +1609,10 @@ def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
     except (OSError, ValueError, TypeError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the lstat and the open
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):   # swapped between the lstat and the open
+            return None
+        if single and st.st_nlink != 1:
             return None
         return os.read(fd, cap)
     except OSError:
@@ -1627,7 +1634,7 @@ def hook_conf_key(path):
 def hook_conf_record():
     """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf."""
     out = {}
-    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20)
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20, single=True)
     for line in (data or b"").decode("utf-8", errors="replace").splitlines():
         digest, sep, p = line.partition("  ")
         if sep and p:
@@ -1636,9 +1643,10 @@ def hook_conf_record():
 
 
 def hook_conf_state(path):
-    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text)."""
+    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text).
+    `path` comes from hook_conf_paths (anchored at a real path): a link below the anchor → "absent"."""
     import hashlib
-    data = hook_conf_bytes(path) if path else None
+    data = hook_conf_bytes(path) if path and hook_conf_key(path) == str(path) else None
     if data is None:
         return "absent", None
     want = hook_conf_record().get(hook_conf_key(path))
@@ -1666,9 +1674,10 @@ def hook_conf_lines(path):
 
 
 def hook_conf_paths(root):
-    home = hook_conf_home()
+    """(layer, path) of each hooks.conf, anchored at the real path of $PRDT_HOME / the project root."""
+    home = os.path.realpath(hook_conf_home())
     return (("machine", os.path.join(home, "overrides", "hooks.conf")),
-            ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
+            ("project", os.path.join(os.path.realpath(str(root)), ".prdt", "overrides", "hooks.conf") if root else None))
 
 
 def hook_setting(key, root):
@@ -1768,8 +1777,9 @@ def hook_conf_put(key, value, layer, root):
         hook_conf_record_put(path, None)
         return
     text = "".join(keep)
-    # the link-refusing state writer, anchored at the project root or the machine home (`<home>/overrides/hooks.conf`)
-    state_write(root if layer == "project" else path.parent.parent, path, text, mode=0o644)
+    # the link-refusing state writer, anchored at the real project root or machine home (`<home>/overrides/hooks.conf`):
+    # a link below it (`.prdt/overrides` → another project's) is refused, so a write never lands in another key
+    state_write(path.parents[2] if layer == "project" else path.parents[1], path, text, mode=0o644)
     hook_conf_record_put(path, hashlib.sha256(text.encode("utf-8")).hexdigest())
 
 
