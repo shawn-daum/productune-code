@@ -32,20 +32,33 @@
 # in the moment code → today's output.
 #
 # T-1771 (QA grill of f3aaa315): the Bash entry judges the FILES, never the command text. A PreToolUse
-# entry (matcher Bash) touches a marker $PRDT_HOME/run/prior-tickets/bash/<tool_use_id> before the call; the
-# PostToolUse | PostToolUseFailure entry (a call that exits non-zero may still have written) runs one
-# `find -cnewer <marker>` over docs/**/tickets/**/*.md of the project and hands the changed files to the CLI
-# (PRDT_PRIOR_CHANGED). ctime, so `mv` · `git mv` · `cp -p` count; any route — sed -i, python, a heredoc,
-# xargs, bash -c, `prdt tickets new|fmt|carry` — lands the same way, and a read changes no file. No ticket
-# changed → no python. Same model as prdt-worktree-guard.sh's CLOSE WATCH (T-1634), with its own marker:
+# entry (matcher Bash) creates an empty marker $PRDT_HOME/run/prior-tickets/bash/<tool_use_id> before the call
+# (`set -C`: O_EXCL, never through a planted link); the PostToolUse | PostToolUseFailure entry (a call that
+# exits non-zero may still have written) runs one `find -H -cnewer <marker>` over the ticket dirs only —
+# docs/tickets, docs/*/tickets and their symlinked direct children (version folders) — and hands the changed
+# files to the CLI (PRDT_PRIOR_CHANGED). QA round 2 (bd3a6131): `find -L` over the whole docs tree cost +78 ms
+# a PO Bash call; a symlink deeper than a version folder is no longer followed. ctime, so `mv` · `git mv` ·
+# `cp -p` count; any route — sed -i, python, a heredoc, xargs, bash -c, `prdt tickets new|fmt|carry` — lands
+# the same way, and a read changes no file. No ticket changed → no python. Same model as prdt-worktree-guard.sh's CLOSE WATCH (T-1634), with its own marker:
 # that watch's snapshot is rewritten by its own PostToolUse running in parallel with this one, so it cannot
 # tell what changed during THIS call. Accepted gaps: a ticket another session changes during the call is
 # counted; a background Bash (its PostToolUse fires at launch); a write outside the session's project root.
+# Markers: a finished call marks its own with one byte (bash builtin, no fork); the same `find` deletes every
+# marked one and any marker over 60 min old. Claude Code 2.1.340 fires neither PostToolUse nor
+# PostToolUseFailure after a PreToolUse or permission deny (~0.5% of PO calls); those markers stay empty and
+# go at 60 min (a foreground Bash ends within 10). Left at any time: the calls in flight, the denials of the
+# last hour, the last finished marker. A call held over 60 min at a permission prompt prints nothing.
 #
 # T-1440: the same entry carries the effect-check notices E3 · E1 after a close write of ANY ticket type
 # (`_effect_notice_lines`, run before the impl|decision filter); with prior rows they share one
 # additionalContext, one line each.
-payload="$(cat 2>/dev/null)" || exit 0
+# the first 4096 bytes by the read builtin (no fork: a PreToolUse payload and most PostToolUse Bash ones fit;
+# -9 ms a PO Bash call, measured); read returns 0 only when it stopped at 4096 before EOF → the rest by cat.
+# (bash 3.2's -n counts bytes, ${#payload} characters: the exit status, never the length, decides.)
+if IFS= read -r -d '' -n 4096 payload 2>/dev/null; then
+  rest="$(cat 2>/dev/null)" || exit 0
+  payload="$payload$rest"
+fi
 case "$payload" in
   *'prdt-po'*) ;;
   *) exit 0 ;;
@@ -63,14 +76,21 @@ case "$payload" in
     [ -n "${key//[._]/}" ] || exit 0
     mdir="${PRDT_HOME:-$HOME/.prdt}/run/prior-tickets/bash"
     marker="$mdir/$key"
+    # a finished call's marker: one byte appended (builtin), so the next sweep deletes it
+    mark_done() { { printf x >> "$1"; } 2>/dev/null; }
     case "$payload" in
       *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*)
         [ -d "$mdir" ] || mkdir -p "$mdir" 2>/dev/null || exit 0
-        [ -L "$marker" ] && exit 0
-        : > "$marker" 2>/dev/null
+        set -C
+        { : > "$marker"; } 2>/dev/null
         exit 0 ;;
     esac
-    [ -f "$marker" ] && [ ! -L "$marker" ] || exit 0
+    # a marked (one byte) or 60-min-old marker goes; the call's own empty marker stays until it is marked
+    sweep=( "$mdir" '(' -path "$mdir/*" '(' -size +0c -o -mmin +60 ')' -delete ')' )
+    if [ ! -f "$marker" ] || [ -L "$marker" ] || [ -s "$marker" ]; then
+      [ -d "$mdir" ] && find "${sweep[@]}" 2>/dev/null
+      exit 0
+    fi
     # the project root: the OUTERMOST dir holding .prdt/po-state.json above CLAUDE_PROJECT_DIR (else the hook's
     # cwd) — the CLI's find_root rule, walked in bash (no fork), as the CLOSE WATCH does
     root=""
@@ -82,11 +102,18 @@ case "$payload" in
       done
       [ -n "$root" ] && break
     done
-    changed=""
-    [ -n "$root" ] && [ -d "$root/docs" ] &&
-      changed=$(find -L "$root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$marker" -print 2>/dev/null)
+    # the ticket dirs only (fixed paths), plus a symlinked version folder directly under one — bash globs, no fork
+    tdirs=()
+    if [ -n "$root" ]; then
+      for t in "$root"/docs/tickets "$root"/docs/*/tickets; do
+        [ -d "$t" ] || continue
+        tdirs+=("$t")
+        for v in "$t"/*; do [ -L "$v" ] && [ -d "$v" ] && tdirs+=("$v"); done
+      done
+    fi
+    changed=$(find -H "${tdirs[@]}" "${sweep[@]}" -o '(' -name '*.md' -cnewer "$marker" -print ')' 2>/dev/null)
     if [ -z "$changed" ]; then
-      rm -f "$marker" 2>/dev/null
+      mark_done "$marker"
       exit 0
     fi
     export PRDT_PRIOR_CHANGED="$changed" PRDT_PRIOR_MARKER="$marker" PRDT_PRIOR_ROOT="$root" ;;
@@ -96,7 +123,7 @@ case "$payload" in
       *) exit 0 ;;
     esac ;;
 esac
-here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || { [ -n "$PRDT_PRIOR_MARKER" ] && rm -f "$PRDT_PRIOR_MARKER"; exit 0; }
+here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || { [ -n "$PRDT_PRIOR_MARKER" ] && mark_done "$PRDT_PRIOR_MARKER"; exit 0; }
 export PRDT_PRIOR_HOOK_DIR="$here"
 prdt=""
 for c in "$here/../bin/prdt" "$here/../prdt" "${PRDT_HOME:-$HOME/.prdt}/bin/prdt"; do
@@ -105,5 +132,5 @@ done
 if [ -n "$prdt" ] && command -v python3 >/dev/null 2>&1; then
   printf '%s' "$payload" | python3 "$prdt" tickets prior --hook 2>/dev/null
 fi
-[ -n "$PRDT_PRIOR_MARKER" ] && rm -f "$PRDT_PRIOR_MARKER" 2>/dev/null
+[ -n "$PRDT_PRIOR_MARKER" ] && mark_done "$PRDT_PRIOR_MARKER"
 exit 0

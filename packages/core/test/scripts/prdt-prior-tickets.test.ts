@@ -146,6 +146,18 @@ describe('prdt-prior-tickets.sh', () => {
     expect(context(run(payload(f, { session_id: 'sess-2' })).out)).toContain('T-2 · ')
   })
 
+  // QA round 2: the payload's first 4096 bytes come by the read builtin, the rest by cat
+  test('a payload past 4096 bytes (multibyte, a character split at the cut) prints the same line as a short one', () => {
+    const f = ticket('T-14', { slug: 'long', type: 'impl', status: 'open', assignee: 'developer' },
+      '## problem\n\n`foo_subject` 가 id 위치로 주제를 정한다.')
+    const short = run(payload(f, { session_id: 'sess-long-1' })).out
+    expect(short).toContain('[prdt fix history]')
+    for (const n of [1300, 1340, 1341, 1342, 1343, 4097]) {
+      const long = run(payload(f, { session_id: `sess-long-${n}`, tool_input: { file_path: f, content: '가'.repeat(n) } })).out
+      expect(long).toBe(short)
+    }
+  })
+
   test('a hook tag names the file that prints it', () => {
     const f = ticket('T-11', { slug: 'tag', type: 'impl', status: 'open', assignee: 'developer' },
       '## problem\n\n`[prdt foo check]` 가 오탐한다.')
@@ -240,13 +252,59 @@ describe('T-1556 · T-1771 Bash write: the [prdt fix history] rows', () => {
       tool_input: { command: `echo x >> ${relp(f)}` }, tool_use_id: 'toolu_never_marked', tool_response: {} }).out).toBe('')
   })
 
-  test('the marker is removed after the call; a worker\'s PreToolUse writes none', () => {
-    const before = fs.existsSync(markerDir()) ? fs.readdirSync(markerDir()).length : 0
+  test('a finished call marks its marker; the next PO Bash call deletes it; a worker\'s PreToolUse writes none', () => {
     sh('true', 'sess-b4')
     const f = ticket('T-25', { slug: 'mk', type: 'qa', status: 'open', assignee: 'qa' }, '## problem\n\n화면.')
+    const id1 = `toolu_t1771_${tuN + 1}`
     sh(`echo x >> ${relp(f)}`, 'sess-b4')
+    expect(fs.readFileSync(path.join(markerDir(), id1), 'utf-8')).toBe('x')
+    sh('true', 'sess-b4')
+    const id3 = `toolu_t1771_${tuN + 1}`
     sh(`echo x >> ${relp(f)}`, 'sess-b4', { agent_type: 'prdt-qa' })
-    expect(fs.existsSync(markerDir()) ? fs.readdirSync(markerDir()).length : 0).toBe(before)
+    expect(fs.existsSync(path.join(markerDir(), id3))).toBe(false)
+    expect(fs.readdirSync(markerDir())).toEqual([`toolu_t1771_${tuN - 1}`])
+  })
+
+  // QA round 2 (bd3a6131): Claude Code fires no PostToolUse(Failure) after a PreToolUse/permission deny — the
+  // marker of such a call is never removed by its own Post; any later PO Bash Post sweeps the old ones
+  test('20 denied calls leave markers; the next PO Bash call removes those over an hour old, keeps young ones', () => {
+    const denied = (sid: string, n: number) => Array.from({ length: n }, (_, i) => {
+      const id = `toolu_denied_${sid}_${i}`
+      run({ hook_event_name: 'PreToolUse', session_id: sid, cwd: project, agent_type: 'prdt-po', tool_name: 'Bash',
+        tool_input: { command: 'rm -rf /' }, tool_use_id: id })
+      return path.join(markerDir(), id)
+    })
+    const old = denied('sess-d1', 20)
+    for (const m of old) expect(fs.statSync(m).size).toBe(0)
+    const t = new Date(Date.now() - 2 * 3600_000)
+    for (const m of old) fs.utimesSync(m, t, t)
+    const young = denied('sess-d2', 3)
+    sh('true', 'sess-d3')
+    for (const m of old) expect(fs.existsSync(m)).toBe(false)
+    for (const m of young) expect(fs.existsSync(m)).toBe(true)
+    // left: the 3 young denials (or calls still in flight) and the one finished call's marked marker
+    expect(fs.readdirSync(markerDir()).length).toBe(4)
+    for (const m of young) fs.rmSync(m)
+  })
+
+  test('a symlinked version folder under a ticket dir is read; a planted marker link is never written through', () => {
+    const real = path.join(project, 'archive', 'tickets', 'v9')
+    fs.mkdirSync(real, { recursive: true })
+    const link = path.join(project, 'docs', 'tickets', 'vlink')
+    fs.symlinkSync(real, link)
+    try {
+      const f = path.join(link, 'T-26.md')
+      fs.writeFileSync(f, '---\nid: T-26\nslug: lk\ntype: impl\nstatus: open\nassignee: developer\n---\n\n## problem\n\n`foo_subject` 가 문제다.\n')
+      expect(context(sh(`echo >> docs/tickets/vlink/T-26.md`, 'sess-l1').out)).toContain('T-3 · foo-scope · done')
+    } finally { fs.rmSync(link); fs.rmSync(path.join(project, 'archive'), { recursive: true, force: true }) }
+    // a link planted at the marker path: PreToolUse writes nothing through it
+    const target = path.join(sandbox, 'marker-target')
+    fs.mkdirSync(markerDir(), { recursive: true })
+    fs.symlinkSync(target, path.join(markerDir(), 'toolu_planted'))
+    run({ hook_event_name: 'PreToolUse', session_id: 'sess-l2', cwd: project, agent_type: 'prdt-po', tool_name: 'Bash',
+      tool_input: { command: 'true' }, tool_use_id: 'toolu_planted' })
+    expect(fs.existsSync(target)).toBe(false)
+    fs.rmSync(path.join(markerDir(), 'toolu_planted'))
   })
 })
 
