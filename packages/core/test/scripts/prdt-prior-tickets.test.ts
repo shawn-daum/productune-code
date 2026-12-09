@@ -395,6 +395,111 @@ hot_for: {shared: [po]}
   })
 })
 
+// T-1771: QA (T-1767 replays) — the PO wrote and closed tickets through Bash (python · sed -i · cat >>) and
+// the ticket moment frame never arrived. Each write shape now carries it; a read of a ticket carries nothing.
+describe('T-1771 Bash write of a ticket file by hand', () => {
+  const BODY = `---
+moment: ticket
+persona: po
+event: PostToolUse
+hook: prdt-prior-tickets.sh
+fires_on: "Write/Edit tickets · Bash"
+hot_for: {shared: [po]}
+---
+## Shared
+- SHARED-LINE already at session start
+
+## Skill
+- SKILL-LINE ticket body
+
+## Done
+- DONE-LINE close frame
+`
+  const mdir = () => path.join(prdtHome, 'discipline', 'moments')
+  beforeAll(() => { fs.mkdirSync(mdir(), { recursive: true }); fs.writeFileSync(path.join(mdir(), 'ticket.md'), BODY) })
+  afterAll(() => fs.rmSync(mdir(), { recursive: true, force: true }))
+  const sidN = (() => { let n = 0; return () => `sess-w${++n}` })()
+  let n = 60
+  const fresh = (fm: Record<string, string> = {}) => {
+    const id = `T-${n++}`
+    return { id, f: ticket(id, { slug: `w${id}`, type: 'qa', status: 'open', assignee: 'qa', ...fm }, '## problem\n\n화면.') }
+  }
+  const rel = (f: string) => path.relative(project, f)
+  const bash = (cmd: string, sid = sidN()) => run(bashPayload(cmd, '', { session_id: sid })).out
+
+  const SHAPES: Record<string, (f: string, id: string) => string> = {
+    'python -c': (f) => `python3 -c "from pathlib import Path; p=Path('${rel(f)}'); p.write_text(p.read_text().replace('open','done'))"`,
+    'python heredoc': (f) => `python3 - <<'EOF'\nimport re\np = '${f}'\ns = open(p).read()\nopen(p, 'w').write(s)\nEOF`,
+    'python heredoc, id only': (_f, id) => `python3 <<'EOF'\nfrom pathlib import Path\nfor t in ['${id}']:\n    p = next(Path('docs/tickets').rglob(t + '.md'))\n    p.write_text(p.read_text())\nEOF`,
+    'sed -i (BSD)': (f) => `sed -i '' 's/^status: open/status: open/' ${rel(f)}`,
+    'sed -i (GNU)': (f) => `sed -i -e 's/x/y/' "${f}"`,
+    'perl -pi': (f) => `perl -pi -e 's/x/y/' ${rel(f)}`,
+    'cat >>': (f) => `cat >> ${rel(f)} <<'EOF'\n\n## log\n- 2026-12-09 PO: 닫음\nEOF`,
+    'cat > heredoc': (f) => `cat <<EOF > '${f}'\n---\nid: x\n---\nEOF`,
+    'tee -a': (f) => `printf '%s\\n' '- line' | tee -a ${rel(f)} >/dev/null`,
+    'printf >>': (f) => `printf -- '- 2026-12-09 PO: note\\n' >> ${rel(f)}`,
+    'echo > after cd': (f, id) => `cd ${path.dirname(rel(f))} && echo x >> ${id}.md`,
+    'mv tmp into place': (f) => `cp ${rel(f)} /tmp/x.md && mv /tmp/x.md ${rel(f)}`,
+  }
+  for (const [shape, mk] of Object.entries(SHAPES)) {
+    test(`${shape}: the same moment frame a Write of the ticket carries`, () => {
+      const { id, f } = fresh()
+      const ctx = context(bash(mk(f, id)))
+      const viaWrite = context(run(payload(f, { session_id: sidN() })).out)
+      expect(ctx).toBe(viaWrite)
+      expect(ctx).toBe('[prdt moment ticket]\n## Skill\n- SKILL-LINE ticket body')
+    })
+  }
+
+  test('a read of a ticket, or a mention of one, carries nothing', () => {
+    const { id, f } = fresh()
+    const reads = [
+      `cat ${rel(f)}`, `grep -n status ${rel(f)}`, `sed -n '1,10p' ${rel(f)}`, `head -5 "${f}"`,
+      `cat ${rel(f)} > /tmp/copy.md`, `cp ${rel(f)} /tmp/copy.md`, `diff ${rel(f)} /tmp/copy.md`,
+      `python3 -c "print(open('${rel(f)}').read())"`, `echo "edit ${rel(f)} > later"`,
+      `git commit -m "docs: close ${id} (sed -i ${rel(f)})"`, `ls docs/tickets && wc -l ${rel(f)}`,
+      `grep -c x ${rel(f)} 2>/dev/null >/dev/null`,
+    ]
+    for (const cmd of reads) expect(bash(cmd), cmd).toBe('')
+  })
+
+  test('an interpreter naming a ticket file it did not just write carries nothing (mtime check)', () => {
+    const { f } = fresh()
+    const old = new Date(Date.now() - 3600_000)
+    fs.utimesSync(f, old, old)
+    expect(bash(`python3 -c "open('/tmp/o.md','w').write(open('${rel(f)}').read())"`)).toBe('')
+  })
+
+  test('a Bash close (sed to status: done) adds the Done section, once per ticket per session', () => {
+    const sid = sidN()
+    const { f } = fresh({ status: 'done' })
+    const close = `sed -i '' 's/^status: open$/status: done/' ${rel(f)}`
+    const first = context(bash(close, sid))
+    expect(first).toContain('SKILL-LINE ticket body')
+    expect(first).toContain('DONE-LINE close frame')
+    expect(bash(close, sid)).toBe('')
+    // python close of another ticket in the same session: Done alone
+    const g = fresh({ status: 'done' }).f
+    const second = context(bash(`python3 -c "import pathlib; p=pathlib.Path('${g}'); p.write_text(p.read_text().replace('status: open', 'status: done'))"`, sid))
+    expect(second).toBe('[prdt moment ticket]\n## Done\n- DONE-LINE close frame')
+  })
+
+  test('once per session across paths: a Bash write after a Write carries no second body', () => {
+    const sid = sidN()
+    const { f } = fresh()
+    expect(context(run(payload(f, { session_id: sid })).out)).toContain('SKILL-LINE')
+    expect(bash(`echo x >> ${rel(f)}`, sid)).toBe('')
+  })
+
+  test('a worker session and a non-ticket file stay silent', () => {
+    const { f } = fresh()
+    expect(run(bashPayload(`echo x >> ${rel(f)}`, '', { session_id: sidN(), agent_type: 'prdt-developer' })).out).toBe('')
+    fs.mkdirSync(path.join(project, 'docs', 'cases'), { recursive: true })
+    fs.writeFileSync(path.join(project, 'docs', 'cases', 'T-999.md'), 'x\n')
+    expect(bash('echo x >> docs/cases/T-999.md')).toBe('')
+  })
+})
+
 // (3) of T-1556: with no moment file, a Write/Edit payload prints exactly what dev bcdb4229 printed.
 const BASE_REF = 'bcdb4229'
 function baseFile(rel: string): string | null {

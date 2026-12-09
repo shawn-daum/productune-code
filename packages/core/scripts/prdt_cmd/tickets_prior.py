@@ -182,7 +182,7 @@ def _prior_one(ev, f, root, with_notes):
         text = f.read_text(encoding="utf-8", errors="replace")
         fm, _ = parse_frontmatter_text(text)
         tid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else f.stem
-        closing = bool(fm.get("status") == "done" and _EFFECT_DONE_RE.search(_effect_written_text(ev)))
+        closing = _prior_is_closing(ev, fm)   # T-1771: a Bash close (`sed -i 's/…/status: done/'`) too
         if with_notes:
             notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
         if fm.get("type") not in _PRIOR_TYPES:
@@ -253,6 +253,155 @@ def _prior_bash_files(ev, root):
                 files.append(c)
                 break
     return files
+
+
+# ── T-1771: a Bash call that writes a ticket file by hand ─────────────────────
+# QA (T-1767 replays, 2026-12-09): the PO writes or closes tickets through Bash — python, sed -i,
+# cat >>, tee, printf >>, heredoc — and the ticket moment frame never arrived (only Write/Edit and
+# `prdt tickets new|fmt` were read). A write is judged from the command's shape, never from its
+# mere mention of a ticket path, so a read (cat · grep · sed -n · head) prints nothing:
+#   redirect   `>` `>>` `>|` `&>` whose target is a ticket file (heredoc bodies dropped first)
+#   tee        its file arguments
+#   in-place   `sed|gsed|perl` with `-i…` / `--in-place`: its ticket-file arguments
+#   cp|mv|install   the destination is a ticket file or a tickets/ directory
+#   interpreter   python · node · ruby · perl … whose command text (inline code, heredoc) names a
+#              ticket file and a write call; confirmed by the file's mtime (the run just wrote it).
+_PRIOR_TFILE_RE = re.compile(r"(?<![\w-])((?:[^\s'\"<>|;&()=`]*/)?([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+)\.md)(?![\w.-])")
+_PRIOR_SEP = {";", "&", "&&", "|", "||", "|&", "(", ")", ";;", "{", "}"}
+_PRIOR_WRAP = {"env", "command", "exec", "time", "nohup", "sudo", "builtin", "then", "do", "else", "elif",
+               "if", "while", "until", "!", "{", "xargs"}
+_PRIOR_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|node|nodejs|ruby|perl|bun|deno|php|osascript)$")
+_PRIOR_INTERP_WRITE_RE = re.compile(
+    r"\.write(?:_text|_bytes|lines)?\s*\(|\bopen\s*\([^)]*['\"][rwa]?[wa+]b?['\"]|writeFileSync|appendFileSync|"
+    r"writeFile\s*\(|appendFile\s*\(|File\.write|os\.replace|os\.rename|shutil\.|\.rename\s*\(|\.replace\s*\(\s*\w*\s*\)|"
+    r"print\s*\([^)]*\bfile\s*=")
+# the heredoc body goes, the rest of its marker line (`cat <<EOF > file`) stays
+_PRIOR_HEREDOC_KEEP_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
+_PRIOR_DONE_BASH_RE = re.compile(r"status:[ \t]*['\"]?done(?![\w-])")
+_PRIOR_INTERP_FRESH_S = 120
+
+
+def _prior_written_text(ev):
+    """The text a write set — the Write/Edit content, or a Bash call's whole command."""
+    if ev.get("tool_name") == "Bash":
+        tin = ev.get("tool_input") or {}
+        return tin.get("command") if isinstance(tin.get("command"), str) else ""
+    return _effect_written_text(ev)
+
+
+def _prior_is_closing(ev, fm):
+    if fm.get("status") != "done":
+        return False
+    if ev.get("tool_name") == "Bash":
+        return bool(_PRIOR_DONE_BASH_RE.search(_prior_written_text(ev)))
+    return bool(_EFFECT_DONE_RE.search(_effect_written_text(ev)))
+
+
+def _prior_resolve(tok, cwd, root, by_id_only=False):
+    """A path token (or a bare ticket id) → the ticket file it names under `root`, else None. The path
+    itself when it exists; a path that does not (a `cd` earlier in the command) → the id's ticket file."""
+    m = _PRIOR_TFILE_RE.fullmatch(tok) if not by_id_only else None
+    tid = m.group(2) if m else (tok if by_id_only and _PRIOR_TID_RE.match(tok) else None)
+    if not tid:
+        return None
+    if m and "$" not in tok:
+        p = Path(os.path.expanduser(tok))
+        p = p if p.is_absolute() else Path(cwd) / p
+        if p.exists():
+            try:
+                rel = p.resolve().relative_to(root)
+            except ValueError:
+                return None
+            return p if p.is_file() and "tickets" in rel.parts[:-1] else None
+    for c in sorted(root.glob(f"docs/**/{tid}.md")):
+        try:
+            if c.is_file() and "tickets" in c.resolve().relative_to(root).parts[:-1]:
+                return c
+        except ValueError:
+            continue
+    return None
+
+
+def _prior_shell_segments(cmd):
+    """Simple commands of `cmd` → [(words, redirect_targets)]; heredoc bodies dropped. None when the
+    command does not tokenize."""
+    cmd = _PRIOR_HEREDOC_KEEP_RE.sub(r" \3", cmd).replace("\\\n", " ").replace("\n", " ; ")
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lx.whitespace_split = True
+        toks = list(lx)
+    except ValueError:
+        return None
+    segs, words, targets, i = [], [], [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t and set(t) <= set("();<>|&"):
+            if ">" in t or "<" in t:
+                if i + 1 < len(toks) and not set(toks[i + 1]) <= set("();<>|&"):
+                    if ">" in t:
+                        targets.append(toks[i + 1])
+                    i += 1
+            else:
+                if words or targets:
+                    segs.append((words, targets))
+                words, targets = [], []
+        else:
+            words.append(t)
+        i += 1
+    if words or targets:
+        segs.append((words, targets))
+    return segs
+
+
+def _prior_bash_write_files(ev, root):
+    """A completed Bash call that writes ticket files by hand → those files (≤ _PRIOR_BASH_MAX_IDS)."""
+    tin = ev.get("tool_input") or {}
+    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
+    if "tickets" not in cmd and not _PRIOR_TFILE_RE.search(cmd):
+        return []
+    cwd = ev.get("cwd") or os.getcwd()
+    segs = _prior_shell_segments(cmd) or []
+    toks, interp = [], False
+    for words, targets in segs:
+        toks += targets
+        k = 0
+        while k < len(words) and (re.match(r"^\w+=", words[k]) or words[k] in _PRIOR_WRAP):
+            k += 1
+        if k >= len(words):
+            continue
+        name, args = os.path.basename(words[k]), words[k + 1:]
+        if name == "tee":
+            toks += [a for a in args if not a.startswith("-")]
+        elif name in ("sed", "gsed", "perl") and any(re.match(r"^-[A-Za-z]*i", a) or a.startswith("--in-place") for a in args):
+            toks += [a for a in args if _PRIOR_TFILE_RE.fullmatch(a)]
+        elif name in ("cp", "mv", "install"):
+            plain = [a for a in args if not a.startswith("-")]
+            if len(plain) >= 2:
+                dest = plain[-1]
+                if _PRIOR_TFILE_RE.fullmatch(dest):
+                    toks.append(dest)
+                elif "tickets" in dest:
+                    toks += [os.path.join(dest, os.path.basename(a)) for a in plain[:-1] if _PRIOR_TFILE_RE.fullmatch(a)]
+        if _PRIOR_INTERP_RE.match(name) or (name == "uv" and "python" in args[:3]):
+            interp = True
+    files = []
+    for t in toks:
+        f = _prior_resolve(t, cwd, root)
+        if f is not None and f not in files:
+            files.append(f)
+    if interp and not files and _PRIOR_INTERP_WRITE_RE.search(cmd):
+        names = [m.group(1) for m in _PRIOR_TFILE_RE.finditer(cmd)]
+        ids = [] if names else (_PRIOR_ID_RE.findall(cmd) if "tickets" in cmd else [])
+        now = datetime.now(timezone.utc).timestamp()
+        for t, by_id in [(n, False) for n in names] + [(i, True) for i in ids]:
+            f = _prior_resolve(t, cwd, root, by_id_only=by_id)
+            try:
+                fresh = f is not None and now - f.stat().st_mtime <= _PRIOR_INTERP_FRESH_S
+            except OSError:
+                fresh = False
+            if fresh and f not in files:
+                files.append(f)
+    return files[:_PRIOR_BASH_MAX_IDS]
 
 
 _PRIOR_MOMENT = "ticket"
@@ -366,6 +515,8 @@ def _prior_hook():
             if not root:
                 return
             files, with_notes = _prior_bash_files(ev, root), False
+            if not files:   # T-1771: python · sed -i · cat >> · tee · printf >> · heredoc on a ticket file
+                files = _prior_bash_write_files(ev, root)
         else:
             return
         for f in files:

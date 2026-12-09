@@ -30,6 +30,10 @@
 # hook's `--plan` JSON (this hook's own directory, PRDT_PRIOR_HOOK_DIR). No moment file, or any failure
 # in the moment code → today's output.
 #
+# T-1771: the Bash entry also reads a ticket file written by hand — redirect (`>` `>>`, heredoc), tee,
+# sed|perl -i, cp|mv into tickets/, an interpreter naming the file and a write call — so the moment frame
+# (and its `## Done` on a `status: done` close) arrives as it does for Write/Edit; reads print nothing.
+#
 # T-1440: the same entry carries the effect-check notices E3 · E1 after a close write of ANY ticket type
 # (`_effect_notice_lines`, run before the impl|decision filter); with prior rows they share one
 # additionalContext, one line each.
@@ -41,6 +45,12 @@ esac
 case "$payload" in
   *'/tickets/'*'.md"'*) ;;
   *'tickets'*'new'*|*'tickets'*'fmt'*) ;;   # a Bash `prdt tickets new|fmt` (the CLI judges the command itself)
+  *'"Bash"'*)   # T-1771: a Bash write by hand — sed -i · cat >> · tee · mv · python (the CLI judges the shape)
+    case "$payload" in *'tickets'*) ;; *) exit 0 ;; esac
+    case "$payload" in
+      *'>'*|*'tee'*|*'-i'*|*'-pi'*|*'in-place'*|*'mv '*|*'cp '*|*'install '*|*'write'*|*'rename'*|*'replace'*|*'appendFile'*|*'open('*) ;;
+      *) exit 0 ;;
+    esac ;;
   *) exit 0 ;;
 esac
 here="$(cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || exit 0
