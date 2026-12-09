@@ -154,7 +154,8 @@
 # DEFAULT ON (T-1260; user approval T-1245 1, reverses T-996/T-1001/T-1003).
 # Decision tickets stay, and a PO ask with no open decision ticket blocks once.
 # `PRDT_QUESTION_CHECK=off` in the hook's environment disables it; any other
-# value or none = on.
+# value = on. Unset → `hook.question-check` in hooks.conf (project, then machine — T-1439), default on;
+# the python body reads it once the project root is known (the AskUserQuestion deny included).
 #
 # THE EVENT REACHES PYTHON ON STDIN, NEVER THROUGH AN ENVIRONMENT VARIABLE
 # (T-688 개정 1: a large `last_assistant_message` in execve's environment hits
@@ -2334,6 +2335,73 @@ def post_tool_main(ev, root):
             "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(parts)}}))
 
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
+# key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+HOOK_SETTINGS = (
+    ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
+    ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
+    ("hook.meta-backup", "PRDT_META_BACKUP", "0", "on"),
+    ("hook.viewer-ensure", "PRDT_VIEWER_ENSURE", "0", "on"),
+    ("hook.layout-proposal", "PRDT_LAYOUT_PROPOSAL", "0", "on"),
+    ("hook.auto-open-debounce-secs", "PRDT_AUTO_OPEN_DEBOUNCE_SECS", None, "30"),
+    ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
+)
+HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+
+
+def hook_conf_value(key, value):
+    """`value` when a hooks.conf line may set `key` to it, else None (such a line counts as absent)."""
+    spec = [s for s in HOOK_SETTINGS if s[0] == key]
+    if not spec or value is None:
+        return None
+    if spec[0][2] is None:
+        ok = value.isascii() and value.isdigit() and len(value) <= 5 and int(value) <= 86400
+    else:
+        ok = value in ("on", "off")
+    return value if ok else None
+
+
+def hook_conf_lines(path):
+    """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    k, eq, v = line.partition("=")
+                    out.append((n, k.strip(), v.strip() if eq else None))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def hook_conf_paths(root):
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    return (("machine", os.path.join(home, "overrides", "hooks.conf")),
+            ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
+
+
+def hook_setting(key, root):
+    """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
+    _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
+    if var in os.environ:
+        env = os.environ[var]
+        if off is None:
+            return (env or default), "env"
+        return ("off" if env == off else "on"), "env"
+    value, layer = default, "default"
+    for lay, path in hook_conf_paths(root):
+        for _n, k, v in (hook_conf_lines(path) if path else ()):
+            got = hook_conf_value(k, v) if k == key else None
+            if got is not None and not (lay == "project" and key in HOOK_PROJECT_OFF_ONLY and got != "off"):
+                value, layer = got, lay
+    return value, layer
+# ---- end hook settings ----
+
+
 def main():
     ev = read_event()
     if ev is None:
@@ -2341,7 +2409,8 @@ def main():
     event = ev.get("hook_event_name")
     if event == "PreToolUse":
         # T-1558: no persona calls AskUserQuestion — deny with the rule, inside a prdt project only
-        if ev.get("tool_name") == "AskUserQuestion" and project_root(ev.get("cwd"), cross_tracks=True):
+        ask_root = project_root(ev.get("cwd"), cross_tracks=True) if ev.get("tool_name") == "AskUserQuestion" else None
+        if ask_root and hook_setting("hook.question-check", ask_root)[0] != "off":   # T-1439
             sys.stdout.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": ASK_TOOL_DENY}}))
@@ -2349,7 +2418,7 @@ def main():
     if event not in ("Stop", "PostToolUse") or ev.get("agent_type") != "prdt-po":
         return
     root = project_root(ev.get("cwd"))
-    if not root:
+    if not root or hook_setting("hook.question-check", root)[0] == "off":   # T-1439
         return
     if event == "PostToolUse":
         post_tool_main(ev, root)

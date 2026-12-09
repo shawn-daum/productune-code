@@ -95,7 +95,8 @@
 #    every intermediate save. Tracked via an epoch marker file per path under
 #    $PRDT_HOME/.auto-open-debounce (content = last-fire epoch, compared
 #    instead of relying on mtime so tests can seed exact ages without
-#    sleeping). Window is $PRDT_AUTO_OPEN_DEBOUNCE_SECS, default 30s.
+#    sleeping). Window is $PRDT_AUTO_OPEN_DEBOUNCE_SECS, else `hook.auto-open-debounce-secs`
+#    in hooks.conf (project, then machine — T-1439), default 30s.
 
 # T-746 — the static viewer instead of the raw file:
 #  - A PO Write of a document the viewer shows (docs/prd/PRD.md, a top-level
@@ -180,6 +181,51 @@ find_proj() {
   return 0
 }
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
+# hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
+# sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+hook_setting() {
+  local hs_lay hs_f hs_line hs_k hs_v
+  HOOK_VAL="$4"; HOOK_LAYER=default
+  if [ -n "${!2+x}" ]; then
+    HOOK_LAYER=env
+    if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
+    elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
+    else HOOK_VAL=on
+    fi
+    return 0
+  fi
+  for hs_lay in machine project; do
+    if [ "$hs_lay" = machine ]; then
+      hs_f="${PRDT_HOME:-$HOME/.prdt}/overrides/hooks.conf"
+    else
+      [ -n "$5" ] || continue
+      hs_f="$5/.prdt/overrides/hooks.conf"
+    fi
+    [ -f "$hs_f" ] || continue
+    while IFS= read -r hs_line || [ -n "$hs_line" ]; do
+      hs_line="${hs_line%%#*}"
+      case "$hs_line" in *=*) ;; *) continue ;; esac
+      hs_k="${hs_line%%=*}"; hs_v="${hs_line#*=}"
+      hs_k="${hs_k#"${hs_k%%[![:space:]]*}"}"; hs_k="${hs_k%"${hs_k##*[![:space:]]}"}"
+      hs_v="${hs_v#"${hs_v%%[![:space:]]*}"}"; hs_v="${hs_v%"${hs_v##*[![:space:]]}"}"
+      [ "$hs_k" = "$1" ] || continue
+      if [ "$3" = - ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      else
+        case "$hs_v" in on|off) ;; *) continue ;; esac
+        [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
+      fi
+      HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
+    done < "$hs_f"
+  done
+  return 0
+}
+# ---- end hook settings ----
+
 # Schedule a background `prdt viewer --no-open` for the project root holding
 # $1 (a just-written docs/**/*.md file). Never blocks the caller: this
 # function only launches a detached python3 and returns — a bare `&` would
@@ -200,7 +246,8 @@ find_proj() {
 # whichever of the two paths asked. Failure stamp (T-831 QA finding: a failing
 # regen was retried by every call): the worker touches `.regen-failed` when the
 # generator exits non-zero and removes it on success; while that stamp is
-# younger than $PRDT_VIEWER_REGEN_BACKOFF_SECS (default 60) a worker that wins
+# younger than $PRDT_VIEWER_REGEN_BACKOFF_SECS (else hook.viewer-regen-backoff-secs in hooks.conf,
+# T-1439; default 60) a worker that wins
 # the lock runs nothing, so a burst of writes against a broken generator costs
 # one attempt per window, not one per write. The check sits AFTER the lock, so
 # a worker spawned before the previous run failed still sees its stamp.
@@ -277,8 +324,74 @@ def unlink(name):
     except OSError:
         pass
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
+# key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+HOOK_SETTINGS = (
+    ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
+    ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
+    ("hook.meta-backup", "PRDT_META_BACKUP", "0", "on"),
+    ("hook.viewer-ensure", "PRDT_VIEWER_ENSURE", "0", "on"),
+    ("hook.layout-proposal", "PRDT_LAYOUT_PROPOSAL", "0", "on"),
+    ("hook.auto-open-debounce-secs", "PRDT_AUTO_OPEN_DEBOUNCE_SECS", None, "30"),
+    ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
+)
+HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+
+
+def hook_conf_value(key, value):
+    """`value` when a hooks.conf line may set `key` to it, else None (such a line counts as absent)."""
+    spec = [s for s in HOOK_SETTINGS if s[0] == key]
+    if not spec or value is None:
+        return None
+    if spec[0][2] is None:
+        ok = value.isascii() and value.isdigit() and len(value) <= 5 and int(value) <= 86400
+    else:
+        ok = value in ("on", "off")
+    return value if ok else None
+
+
+def hook_conf_lines(path):
+    """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    k, eq, v = line.partition("=")
+                    out.append((n, k.strip(), v.strip() if eq else None))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def hook_conf_paths(root):
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    return (("machine", os.path.join(home, "overrides", "hooks.conf")),
+            ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
+
+
+def hook_setting(key, root):
+    """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
+    _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
+    if var in os.environ:
+        env = os.environ[var]
+        if off is None:
+            return (env or default), "env"
+        return ("off" if env == off else "on"), "env"
+    value, layer = default, "default"
+    for lay, path in hook_conf_paths(root):
+        for _n, k, v in (hook_conf_lines(path) if path else ()):
+            got = hook_conf_value(k, v) if k == key else None
+            if got is not None and not (lay == "project" and key in HOOK_PROJECT_OFF_ONLY and got != "off"):
+                value, layer = got, lay
+    return value, layer
+# ---- end hook settings ----
+
 try:
-    backoff = float(os.environ.get("PRDT_VIEWER_REGEN_BACKOFF_SECS", "60"))
+    backoff = float(hook_setting("hook.viewer-regen-backoff-secs", root)[0])   # T-1439
 except ValueError:
     backoff = 60.0
 write_flag(DIRTY, "1")
@@ -468,7 +581,6 @@ command -v open >/dev/null 2>&1 || { printf '{}'; exit 0; }
 # viewer-routed `prdt viewer --no-open` call (~1.2s per Write) and the handler
 # lookup — a debounced Write exits before paying for either. The marker is
 # still stamped only once an open is actually decided, below.
-DEBOUNCE_SECS="${PRDT_AUTO_OPEN_DEBOUNCE_SECS:-30}"
 DEBOUNCE_DIR="$PRDT_HOME/.auto-open-debounce"
 KEY="$(printf '%s' "$FILE_PATH" | cksum 2>/dev/null | tr -s ' ' '-')"
 [ -n "$OPEN_MODE" ] && KEY=""
@@ -477,7 +589,10 @@ if [ -n "$KEY" ] && [ -f "$DEBOUNCE_DIR/$KEY" ] && [ -n "$NOW" ]; then
   LAST="$(cat "$DEBOUNCE_DIR/$KEY" 2>/dev/null | tr -d '[:space:]')"
   if [ -n "$LAST" ] && [ "$LAST" -eq "$LAST" ] 2>/dev/null; then
     AGE=$((NOW - LAST))
-    if [ "$AGE" -lt "$DEBOUNCE_SECS" ] 2>/dev/null; then
+    # T-1439: the window (env > project hooks.conf > machine > 30 s), read only when a record exists;
+    # the project = the one holding the written file
+    hook_setting hook.auto-open-debounce-secs PRDT_AUTO_OPEN_DEBOUNCE_SECS - 30 "$(find_proj "${FILE_PATH%/*}" 2>/dev/null)"
+    if [ "$AGE" -lt "$HOOK_VAL" ] 2>/dev/null; then
       printf '{}'
       exit 0
     fi

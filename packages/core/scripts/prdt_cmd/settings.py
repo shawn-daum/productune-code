@@ -1561,6 +1561,142 @@ def _priority_report(m, key, before, now):
             msg(m, "settings.priority.order", order=order)]
 
 
+
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
+# key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+HOOK_SETTINGS = (
+    ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
+    ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
+    ("hook.meta-backup", "PRDT_META_BACKUP", "0", "on"),
+    ("hook.viewer-ensure", "PRDT_VIEWER_ENSURE", "0", "on"),
+    ("hook.layout-proposal", "PRDT_LAYOUT_PROPOSAL", "0", "on"),
+    ("hook.auto-open-debounce-secs", "PRDT_AUTO_OPEN_DEBOUNCE_SECS", None, "30"),
+    ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
+)
+HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+
+
+def hook_conf_value(key, value):
+    """`value` when a hooks.conf line may set `key` to it, else None (such a line counts as absent)."""
+    spec = [s for s in HOOK_SETTINGS if s[0] == key]
+    if not spec or value is None:
+        return None
+    if spec[0][2] is None:
+        ok = value.isascii() and value.isdigit() and len(value) <= 5 and int(value) <= 86400
+    else:
+        ok = value in ("on", "off")
+    return value if ok else None
+
+
+def hook_conf_lines(path):
+    """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    k, eq, v = line.partition("=")
+                    out.append((n, k.strip(), v.strip() if eq else None))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def hook_conf_paths(root):
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    return (("machine", os.path.join(home, "overrides", "hooks.conf")),
+            ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
+
+
+def hook_setting(key, root):
+    """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
+    _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
+    if var in os.environ:
+        env = os.environ[var]
+        if off is None:
+            return (env or default), "env"
+        return ("off" if env == off else "on"), "env"
+    value, layer = default, "default"
+    for lay, path in hook_conf_paths(root):
+        for _n, k, v in (hook_conf_lines(path) if path else ()):
+            got = hook_conf_value(k, v) if k == key else None
+            if got is not None and not (lay == "project" and key in HOOK_PROJECT_OFF_ONLY and got != "off"):
+                value, layer = got, lay
+    return value, layer
+# ---- end hook settings ----
+
+
+# T-1439: the hooks that may never be switched by a file (contracts §Overrides floor). They read no hooks.conf;
+# a line naming one is reported by `prdt settings` and `prdt doctor`, never obeyed.
+HOOK_FLOOR_NAMES = ("secret-guard", "identity-guard", "worktree-guard", "tool-notes", "return-check",
+                    "call-governor", "dispatch-gate", "session-start")
+
+
+def hook_conf_ignored(root):
+    """[(layer, line no, key, value, reason)] — every hooks.conf line no hook obeys:
+    floor · unknown · value · project-on."""
+    out, keys = [], {s[0] for s in HOOK_SETTINGS}
+    for lay, path in hook_conf_paths(root):
+        for n, k, v in (hook_conf_lines(path) if path else ()):
+            name = k[5:].split(".", 1)[0] if k.startswith("hook.") else ""
+            name = name[5:] if name.startswith("prdt-") else name
+            if name in HOOK_FLOOR_NAMES:
+                reason = "floor"
+            elif k not in keys:
+                reason = "unknown"
+            elif hook_conf_value(k, v) is None:
+                reason = "value"
+            elif lay == "project" and k in HOOK_PROJECT_OFF_ONLY and v != "off":
+                reason = "project-on"
+            else:
+                continue
+            out.append((lay, n, k, v, reason))
+    return out
+
+
+HOOK_IGNORED_DOCTOR = {
+    "floor": "names floor hook {name} — ignored (contracts §Overrides)",
+    "unknown": "key {key} is not a hook setting — ignored",
+    "value": "{key} = {value} is not a legal value — ignored",
+    "project-on": "{key} = {value}: a project file only turns it off — ignored",
+}
+
+
+def hook_conf_warnings(root):
+    """doctor: one line per ignored hooks.conf line (T-1439)."""
+    warns = []
+    for lay, n, k, v, reason in hook_conf_ignored(str(root) if root else None):
+        name = k[5:].split(".", 1)[0] if k.startswith("hook.") else k
+        name = name[5:] if name.startswith("prdt-") else name
+        warns.append(f"hooks: {lay} hooks.conf L{n} "
+                     + HOOK_IGNORED_DOCTOR[reason].format(name=name, key=k, value=v if v is not None else ""))
+    return warns
+
+
+def hook_conf_put(key, value, layer, root):
+    """Write (value) or remove (None) `key` in the machine or project hooks.conf; other lines stay."""
+    path = Path(dict(hook_conf_paths(root))[layer])
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    except OSError:
+        lines = []
+    keep = [ln for ln in lines if ln.split("#", 1)[0].partition("=")[0].strip() != key
+            or not ln.split("#", 1)[0].strip()]
+    if keep and not keep[-1].endswith("\n"):
+        keep[-1] += "\n"
+    if value is not None:
+        keep.append(f"{key} = {value}\n")
+    if not keep:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, "".join(keep), mode=0o644)
+
+
 def settings_entries(droot):
     """Every machine setting: key · kind (enum|text) · domain/shape · get() ·
     put(value or None to reset). None when the register resolver is absent."""
@@ -1640,6 +1776,19 @@ def settings_entries(droot):
         "get": lambda: _rider_stages_canon(_read_token("rider-stages")) or RIDER_STAGES_DEFAULT,
         "put": lambda v: _write_token("rider-stages", v if v is None else _rider_stages_canon(v)),
     })
+    # T-1439: hook settings — env > project hooks.conf > machine hooks.conf > default, for the cwd's project
+    proot = find_project_root()
+    proot = str(proot) if proot else None
+    for hk, _var, off, _default in HOOK_SETTINGS:
+        entries.append({
+            "key": hk, "kind": "enum" if off else "number", "domain": ["on", "off"] if off else None,
+            "shape": None if off else "a whole number of seconds, 0 to 86400", "hook": True, "root": proot,
+            "check": (lambda v, hk=hk, off=off: None if hook_conf_value(hk, v) is not None else ("domain" if off else "shape")),
+            "get": (lambda hk=hk: hook_setting(hk, proot)[0]),
+            "layer": (lambda hk=hk: hook_setting(hk, proot)[1]),
+            "put": (lambda v, hk=hk: hook_conf_put(hk, v, "machine", proot)),
+            "put_project": (lambda v, hk=hk: hook_conf_put(hk, v, "project", proot)),
+        })
     for ck in DISPATCH_CAP_KEYS:
         entries.append({
             "key": f"dispatch.{ck}", "kind": "number", "domain": None,
@@ -1678,17 +1827,27 @@ def cmd_settings(args):
     if action == "list":
         if rest:
             sys.exit(msg(m, "settings.error.usage"))
-        rows = [(e["key"], shown(e["get"](), e), msg(m, f"settings.list.desc.{e['key']}")) for e in entries]
+        layer = lambda e: e["layer"]() if e.get("layer") else None
+        rows = [(e["key"], shown(e["get"](), e), layer(e) or "", msg(m, f"settings.list.desc.{e['key']}"))
+                for e in entries]
         if args.json:
             print(json.dumps([{"key": e["key"], "value": e["get"](), "domain": e.get("domain"),
-                               "shape": e.get("shape")} for e in entries], ensure_ascii=False))
+                               "shape": e.get("shape"), "layer": layer(e)} for e in entries], ensure_ascii=False))
             return
         head = (msg(m, "settings.list.header.key"), msg(m, "settings.list.header.value"),
-                msg(m, "settings.list.header.desc"))
+                msg(m, "settings.list.header.layer"), msg(m, "settings.list.header.desc"))
         kw = max(_display_width(r[0]) for r in [head, *rows]) + 5
         vw = max(17, max(_display_width(r[1]) for r in [head, *rows]) + 3)
+        lw = max(_display_width(r[2]) for r in [head, *rows]) + 3
         for r in [head, *rows]:
-            print(f"{_pad(r[0], kw)}{_pad(r[1], vw)}{r[2]}")
+            print(f"{_pad(r[0], kw)}{_pad(r[1], vw)}{_pad(r[2], lw)}{r[3]}")
+        ignored = hook_conf_ignored(next((e["root"] for e in entries if e.get("hook")), None))
+        if ignored:   # T-1439: hooks.conf lines no hook obeys
+            print()
+            print(msg(m, "settings.list.ignored"))
+            for lay, n, k, v, reason in ignored:
+                print(f"  {lay} hooks.conf L{n}  {k} = {v if v is not None else ''}   "
+                      + msg(m, f"settings.ignored.{reason}"))
         print()
         print(msg(m, "settings.list.hint"))
         return
@@ -1698,9 +1857,19 @@ def cmd_settings(args):
     entry = next((e for e in entries if e["key"] == key), None)
     if entry is None:
         sys.exit(msg(m, "settings.error.badkey", key=key, keys=", ".join(e["key"] for e in entries)))
+    project = bool(getattr(args, "project", False))
+    if project and not entry.get("hook"):
+        sys.exit(msg(m, "settings.error.project_only", key=key))
+    if project and not entry.get("root"):
+        sys.exit(msg(m, "settings.error.no_project", key=key))
+    if project:   # T-1439: `--project` writes this project's hooks.conf
+        entry = dict(entry, put=entry["put_project"])
     current = shown(entry["get"](), entry)
     if action == "unset":
         entry["put"](None)
+        if entry.get("hook"):
+            print(msg(m, "settings.change.hook_unset", key=key, value=entry["get"](), layer=entry["layer"]()))
+            return
         print(msg(m, "settings.change.unset", key=key, value=shown(entry["get"](), entry)))
         return
     value = _ascii_strip(rest[1])
@@ -1716,7 +1885,13 @@ def cmd_settings(args):
     refuse = entry.get("refuse") and entry["refuse"](value)
     if refuse:
         sys.exit(msg(m, refuse[0], **refuse[1]))
+    if project and key in HOOK_PROJECT_OFF_ONLY and value != "off":
+        sys.exit(msg(m, "settings.error.project_on", key=key, value=value))
     entry["put"](value)
+    if entry.get("hook"):
+        print(msg(m, "settings.change.hook", key=key, value=value, scope="project" if project else "machine",
+                  now=entry["get"](), layer=entry["layer"]()))
+        return
     now = shown(entry["get"](), entry)
     if entry.get("report"):
         for line in entry["report"](m, key, current, now):

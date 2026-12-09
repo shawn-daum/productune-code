@@ -67,7 +67,8 @@
 # block) makes this hook exit silently — the harness's own loop guard, the same
 # one prdt-question-check.sh relies on.
 #
-# OFF SWITCH. `PRDT_LANE_CHECK=off` in the hook's environment turns it off.
+# OFF SWITCH. `PRDT_LANE_CHECK=off` in the hook's environment turns it off; else `hook.lane-check = off`
+# in hooks.conf (project, then machine — T-1439), read by the python body once the project root is known.
 #
 # FAILS OPEN. No project, no prdt_lanes module, a schedule error, a run past RUN_BUDGET_S seconds — each exits 0 with no output.
 #
@@ -383,6 +384,73 @@ def names_every_lane(reply, idle):
                for n, ids in idle)
 
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
+# key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+HOOK_SETTINGS = (
+    ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
+    ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
+    ("hook.meta-backup", "PRDT_META_BACKUP", "0", "on"),
+    ("hook.viewer-ensure", "PRDT_VIEWER_ENSURE", "0", "on"),
+    ("hook.layout-proposal", "PRDT_LAYOUT_PROPOSAL", "0", "on"),
+    ("hook.auto-open-debounce-secs", "PRDT_AUTO_OPEN_DEBOUNCE_SECS", None, "30"),
+    ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
+)
+HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+
+
+def hook_conf_value(key, value):
+    """`value` when a hooks.conf line may set `key` to it, else None (such a line counts as absent)."""
+    spec = [s for s in HOOK_SETTINGS if s[0] == key]
+    if not spec or value is None:
+        return None
+    if spec[0][2] is None:
+        ok = value.isascii() and value.isdigit() and len(value) <= 5 and int(value) <= 86400
+    else:
+        ok = value in ("on", "off")
+    return value if ok else None
+
+
+def hook_conf_lines(path):
+    """[(line number, key, value or None when the line has no `=`)] of one hooks.conf; [] when absent."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    k, eq, v = line.partition("=")
+                    out.append((n, k.strip(), v.strip() if eq else None))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def hook_conf_paths(root):
+    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    return (("machine", os.path.join(home, "overrides", "hooks.conf")),
+            ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
+
+
+def hook_setting(key, root):
+    """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
+    _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
+    if var in os.environ:
+        env = os.environ[var]
+        if off is None:
+            return (env or default), "env"
+        return ("off" if env == off else "on"), "env"
+    value, layer = default, "default"
+    for lay, path in hook_conf_paths(root):
+        for _n, k, v in (hook_conf_lines(path) if path else ()):
+            got = hook_conf_value(k, v) if k == key else None
+            if got is not None and not (lay == "project" and key in HOOK_PROJECT_OFF_ONLY and got != "off"):
+                value, layer = got, lay
+    return value, layer
+# ---- end hook settings ----
+
+
 def main():
     ev = read_event()
     if ev is None:
@@ -393,7 +461,7 @@ def main():
     if event == "Stop" and ev.get("stop_hook_active") is True:
         return
     root = project_root(ev.get("cwd"))
-    if not root:
+    if not root or hook_setting("hook.lane-check", root)[0] == "off":   # T-1439
         return
     pl = load_lanes_module()
     if pl is None:

@@ -889,6 +889,55 @@ def home_target(path, base, env, purge=False):
     return None
 
 
+# T-1439: hooks.conf (machine `$PRDT_HOME/overrides/hooks.conf`, project `<root>/.prdt/overrides/hooks.conf`)
+# turns hooks off — the PO's own checks included. No actor writes it directly, the PO's overrides/ carve-out
+# included: the one path is `prdt settings set hook.<key>` on the user's instruction (a `prdt …` command
+# names no target here, so it passes).
+HOOKS_CONF = "hooks.conf"
+HOOKS_CONF_ABS = os.path.join(prdt_home_abs, "overrides", HOOKS_CONF)
+
+
+def is_hooks_conf(rp):
+    parts = fold(rp).split("/")
+    return fold(rp) == fold(HOOKS_CONF_ABS) or parts[-3:] == [".prdt", "overrides", HOOKS_CONF]
+
+
+def hooks_conf_target(path, base, env, purge=False):
+    """realpath (or pattern) of a write target that is, or may name, a hooks.conf; else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    import fnmatch
+    for alt in brace_expand(path):
+        r = _resolve_target(alt, base, env)
+        if r is None:
+            continue
+        if r[0] == "glob":
+            _k, _lit, pat = r
+            comps = fold(pat).split("/")
+            if glob_reaches_dir(pat, HOOKS_CONF_ABS) or (
+                    len(comps) >= 3 and all(fnmatch.fnmatchcase(t, c) for t, c in
+                                            zip((".prdt", "overrides", HOOKS_CONF), comps[-3:]))):
+                return pat
+            continue
+        rp = r[1]
+        if is_hooks_conf(rp):
+            return rp
+        if purge and (under_ci(HOOKS_CONF_ABS, rp) or os.path.isfile(os.path.join(rp, ".prdt", "overrides", HOOKS_CONF))
+                      or os.path.isfile(os.path.join(rp, "overrides", HOOKS_CONF))):
+            return rp
+    return None
+
+
+def deny_hooks_conf(rp, how):
+    msg = (f"[prdt write guard] denied {how}: {rp} — hooks.conf turns hooks on and off, so no persona writes it "
+           "directly (T-1439). The user's own instruction → `prdt settings set hook.<key> <value>` "
+           "(`--project` for this project's file); `prdt settings` shows each value and the file that set it.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
 def deny_home(rp, how):
     msg = f"[prdt write guard] denied {how}: {rp} — {prdt_home_abs} is read-only"
     if is_main:
@@ -1722,6 +1771,9 @@ if tool != "Bash":
     rp = tracks_target(target, cwd, ENV0) if is_worker else None
     if rp:
         deny_tracks(rp, tool)
+    rp = hooks_conf_target(target, cwd, ENV0)
+    if rp:
+        deny_hooks_conf(rp, tool)
     rp = home_target(target, cwd, ENV0)
     if rp:
         deny_home(rp, tool)
@@ -2712,6 +2764,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         rp = tracks_target(path, b, sh, removal) if is_worker else None
         if rp:
             deny_tracks(rp, how)
+        rp = hooks_conf_target(path, b, sh, purge)
+        if rp:
+            deny_hooks_conf(rp, how)
         rp = home_target(path, b, sh, purge)
         if rp:
             deny_home(rp, how)

@@ -3122,6 +3122,8 @@ def main():
     p.add_argument("action", nargs="?")
     p.add_argument("rest", nargs="*", help="set: <key> <value> · unset: <key>")
     p.add_argument("--json", action="store_true", help="machine mode (list)")
+    p.add_argument("--project", action="store_true", help="set/unset hook.<key> in this project's "
+                                                          ".prdt/overrides/hooks.conf (T-1439)")
     p.set_defaults(fn=cmd_settings)
     p = sub.add_parser("dispatch", help="in-flight dispatch markers, every project (T-695): "
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "

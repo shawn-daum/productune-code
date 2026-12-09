@@ -165,6 +165,51 @@ find_proj() {
   return 0
 }
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
+# hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
+# sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+hook_setting() {
+  local hs_lay hs_f hs_line hs_k hs_v
+  HOOK_VAL="$4"; HOOK_LAYER=default
+  if [ -n "${!2+x}" ]; then
+    HOOK_LAYER=env
+    if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
+    elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
+    else HOOK_VAL=on
+    fi
+    return 0
+  fi
+  for hs_lay in machine project; do
+    if [ "$hs_lay" = machine ]; then
+      hs_f="${PRDT_HOME:-$HOME/.prdt}/overrides/hooks.conf"
+    else
+      [ -n "$5" ] || continue
+      hs_f="$5/.prdt/overrides/hooks.conf"
+    fi
+    [ -f "$hs_f" ] || continue
+    while IFS= read -r hs_line || [ -n "$hs_line" ]; do
+      hs_line="${hs_line%%#*}"
+      case "$hs_line" in *=*) ;; *) continue ;; esac
+      hs_k="${hs_line%%=*}"; hs_v="${hs_line#*=}"
+      hs_k="${hs_k#"${hs_k%%[![:space:]]*}"}"; hs_k="${hs_k%"${hs_k##*[![:space:]]}"}"
+      hs_v="${hs_v#"${hs_v%%[![:space:]]*}"}"; hs_v="${hs_v%"${hs_v##*[![:space:]]}"}"
+      [ "$hs_k" = "$1" ] || continue
+      if [ "$3" = - ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      else
+        case "$hs_v" in on|off) ;; *) continue ;; esac
+        [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
+      fi
+      HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
+    done < "$hs_f"
+  done
+  return 0
+}
+# ---- end hook settings ----
+
 PERSONA=""
 case "$AGENT_TYPE" in
   prdt-po)        PERSONA="po" ;;
@@ -193,9 +238,10 @@ esac
 # hook's process group, and a push is seconds of network the harness may reap
 # with the hook; macOS ships no setsid(1), python3 is already this hook's dependency.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_META_BACKUP:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   BK_ROOT="$(find_proj "$EVENT_CWD")"
-  if [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
+  hook_setting hook.meta-backup PRDT_META_BACKUP 0 on "$BK_ROOT"   # T-1439: env > project (off only) > machine
+  if [ "$HOOK_VAL" = on ] && [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
     BK_REPO="$(sed -n 's/^PRDT_REPO=//p' "$PRDT_HOME/prdt.env" 2>/dev/null | head -1 | tr -d '[:space:]')"
     BK_BRIDGE="$BK_REPO/dist/bin/meta-cli.cjs"
     if [ -n "$BK_REPO" ] && [ -f "$BK_BRIDGE" ] && command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -220,10 +266,12 @@ fi
 # the session start never waits on an install or a build, and a failure just
 # leaves the viewer missing, so the NEXT PO session start tries again.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_VIEWER_ENSURE:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   # Reuse the backup tick's root (no second walk); skip the spawn when the page
   # and the deps are already in place — pure-bash checks, no subprocess.
   VE_ROOT="${BK_ROOT:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.viewer-ensure PRDT_VIEWER_ENSURE 0 on "$VE_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && VE_ROOT=""
   VE_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
   VE_READY=""
   if [ -n "$VE_ROOT" ] && [ -f "$VE_ROOT/.prdt/scratch/viewer/viewer.html" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
@@ -992,8 +1040,10 @@ fi
 # whole (the next session proposes again), never allowed to push part 1 over budget.
 LAYOUT_BLOCK=""
 if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ "${PRDT_LAYOUT_PROPOSAL:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ]; then
   LP_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.layout-proposal PRDT_LAYOUT_PROPOSAL 0 on "$LP_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && LP_ROOT=""
   LP_ASK=""
   if [ -n "$LP_ROOT" ] && [ -f "$LP_ROOT/.prdt/config.json" ] && [ -d "$LP_ROOT/docs" ]; then
     LP_ASK=1
