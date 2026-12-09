@@ -62,6 +62,9 @@ test('prdt-prior-tickets.sh is registered for Write|Edit|MultiEdit and, T-1556, 
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
   const regs = (m.registrations as any[]).filter((r) => r.event === 'PostToolUse' && r.hooks.includes('prdt-prior-tickets.sh'))
   expect(regs.map((r) => r.matcher)).toEqual(['Write|Edit|MultiEdit', 'Bash'])
+  // T-1771: the changed-file marker before a Bash call, and the check after one that exits non-zero
+  const other = (m.registrations as any[]).filter((r) => r.event !== 'PostToolUse' && r.hooks.includes('prdt-prior-tickets.sh'))
+  expect(other.map((r) => `${r.event} ${r.matcher}`)).toEqual(['PreToolUse Bash', 'PostToolUseFailure Bash'])
   expect((m.basenames as string[]).filter((b) => b === 'prdt-prior-tickets.sh').length).toBe(1)
 })
 
