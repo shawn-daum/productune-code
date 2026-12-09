@@ -14,7 +14,7 @@
 # Matching is LEXICAL and nothing more: terms taken out of the file paths, the risk
 # flags and the slug, kept only when they are rare across the wiki. Rarity is the
 # whole precision mechanism — a term carried by most pages describes the project,
-# not this change. What that cannot see (a page relevant by concept while sharing
+# not this change. What that cannot see (a chunk relevant by concept while sharing
 # no wording) is a defined class, printed under every run, and is exactly the job
 # left to the PO's judgment.
 REFS_DF_CAP = 0.30        # term in >30% of pages → about the project, not the change
@@ -22,9 +22,9 @@ REFS_PHRASE_W = 1.0       # a whole path/flag ("po/habit.md", "test isolation") 
 REFS_WORD_W = 0.6         # … outranks a fragment of one ("habit", "test")
 REFS_TOP, REFS_RATIO, REFS_MIN_TERMS = 3, 0.5, 2
 REFS_WORD = re.compile(r"[a-z0-9]+")
-REFS_NOTE = ("matched on wording only (file paths · risk flags · slug). A page relevant by "
-             "concept while sharing no wording — process/decision pages above all — cannot "
-             "appear here; adding that one is your judgment, as is dropping any line above.")
+REFS_NOTE = ("matched on wording only (file paths · risk flags · slug). A chunk relevant by "
+             "concept while sharing no wording — process/decision chunks above all — cannot "
+             "appear here; adding its address is your judgment, as is dropping any line above.")
 
 
 # T-1723: a `files` entry naming a wiki STORE directory (`docs/_shared/wiki`,
