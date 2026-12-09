@@ -3,7 +3,7 @@ moment: ticket
 persona: po
 event: PostToolUse
 hook: prdt-prior-tickets.sh
-fires_on: "Write/Edit `docs/*/tickets/**` · Bash `prdt tickets new|fmt`; the `## Done` part also on a write setting `status: done`"
+fires_on: "Write/Edit `docs/*/tickets/**` · any PO Bash call that changed a ticket file (PreToolUse marker; PostToolUse or PostToolUseFailure); the `## Done` part also on a write setting `status: done`"
 hot_for: {shared: [designer, developer, qa], done: [designer, developer, qa]}
 menu_rows: [resource-sweep]
 ---
