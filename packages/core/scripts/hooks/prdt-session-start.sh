@@ -170,6 +170,31 @@ find_proj() {
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) whose
+# sha256 is the one recorded for its real path; else returns 1 with HS_BODY empty.
+hook_conf_body() {
+  local hs_rec hs_key hs_r hs_want="" hs_got
+  HS_BODY=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  hs_rec="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
+  [ -f "$hs_rec" ] && [ ! -L "$hs_rec" ] || return 1
+  hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  hs_key="$hs_key/${1##*/}"
+  while IFS= read -r hs_r || [ -n "$hs_r" ]; do
+    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+  done < "$hs_rec"
+  [ -n "$hs_want" ] || return 1
+  HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
+  if command -v sha256sum >/dev/null 2>&1; then hs_got="$(printf '%s' "$HS_BODY" | sha256sum)"
+  elif [ -x /sbin/sha256sum ]; then hs_got="$(printf '%s' "$HS_BODY" | /sbin/sha256sum)"
+  else hs_got="$(printf '%s' "$HS_BODY" | shasum -a 256 2>/dev/null)"
+  fi
+  [ "${hs_got%% *}" = "$hs_want" ] && return 0
+  HS_BODY=""
+  return 1
+}
 hook_setting() {
   local hs_lay hs_f hs_line hs_k hs_v
   HOOK_VAL="$4"; HOOK_LAYER=default
@@ -188,7 +213,7 @@ hook_setting() {
       [ -n "$5" ] || continue
       hs_f="$5/.prdt/overrides/hooks.conf"
     fi
-    [ -f "$hs_f" ] || continue
+    hook_conf_body "$hs_f" || continue
     while IFS= read -r hs_line || [ -n "$hs_line" ]; do
       hs_line="${hs_line%%#*}"
       case "$hs_line" in *=*) ;; *) continue ;; esac
@@ -204,7 +229,9 @@ hook_setting() {
         [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
       fi
       HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
-    done < "$hs_f"
+    done <<HS_EOF
+$HS_BODY
+HS_EOF
   done
   return 0
 }

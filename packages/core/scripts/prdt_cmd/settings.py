@@ -1566,6 +1566,8 @@ def _priority_report(m, key, before, now):
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
 HOOK_SETTINGS = (
     ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
     ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
@@ -1576,6 +1578,8 @@ HOOK_SETTINGS = (
     ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
 )
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
+HOOK_CONF_RECORD = ("run", "hooks-conf.sha256")
 
 
 def hook_conf_value(key, value):
@@ -1590,29 +1594,64 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
-HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
-
-
-def hook_conf_text(path):
-    """The text of one hooks.conf, or None when absent. Only a regular file (after resolving links) is opened,
-    non-blocking, and at most HOOK_CONF_MAX bytes are read: a FIFO, a device (`-> /dev/zero`) or a directory
-    at the path counts as absent and never blocks the reader."""
+def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
+    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None), read
+    non-blocking: nothing at the path ever blocks the reader."""
     import stat
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except (OSError, ValueError, TypeError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the stat and the open
+        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the lstat and the open
             return None
-        data = os.read(fd, HOOK_CONF_MAX)
+        return os.read(fd, cap)
     except OSError:
         return None
     finally:
         os.close(fd)
-    return data.decode("utf-8", errors="replace")
+
+
+def hook_conf_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def hook_conf_key(path):
+    """The record key of a hooks.conf: its directory's real path + its name."""
+    path = os.path.abspath(str(path))
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def hook_conf_record():
+    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf."""
+    out = {}
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20)
+    for line in (data or b"").decode("utf-8", errors="replace").splitlines():
+        digest, sep, p = line.partition("  ")
+        if sep and p:
+            out[p] = digest
+    return out
+
+
+def hook_conf_state(path):
+    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text)."""
+    import hashlib
+    data = hook_conf_bytes(path) if path else None
+    if data is None:
+        return "absent", None
+    want = hook_conf_record().get(hook_conf_key(path))
+    if want is None:
+        return "norecord", None
+    if hashlib.sha256(data).hexdigest() != want:
+        return "mismatch", None
+    return "ok", data.decode("utf-8", errors="replace")
+
+
+def hook_conf_text(path):
+    """The text of one hooks.conf `prdt settings` wrote, or None (absent, no record, or changed since)."""
+    return hook_conf_state(path)[1]
 
 
 def hook_conf_lines(path):
@@ -1627,7 +1666,7 @@ def hook_conf_lines(path):
 
 
 def hook_conf_paths(root):
-    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    home = hook_conf_home()
     return (("machine", os.path.join(home, "overrides", "hooks.conf")),
             ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
 
@@ -1686,10 +1725,24 @@ HOOK_IGNORED_DOCTOR = {
 }
 
 
+def hook_conf_unapplied(root):
+    """[(layer, state)] — every hooks.conf present but not applied: "norecord" (no `prdt settings` write
+    recorded for its path) or "mismatch" (its bytes changed since that write)."""
+    return [(lay, st) for lay, path in hook_conf_paths(root) if path
+            for st in [hook_conf_state(path)[0]] if st in ("norecord", "mismatch")]
+
+
+def hook_conf_unapplied_lines(root, m):
+    """The catalogued line per unapplied hooks.conf, naming the fix (`prdt settings set`)."""
+    return [msg(m, f"settings.hooks-conf.{st}", layer=lay, flag=" --project" if lay == "project" else "")
+            for lay, st in hook_conf_unapplied(root)]
+
+
 def hook_conf_warnings(root):
-    """doctor: one line per ignored hooks.conf line (T-1439)."""
-    warns = []
-    for lay, n, k, v, reason in hook_conf_ignored(str(root) if root else None):
+    """doctor: one line per unapplied hooks.conf and per ignored hooks.conf line (T-1439)."""
+    root = str(root) if root else None
+    warns = ["hooks: " + line for line in hook_conf_unapplied_lines(root, load_messages())]
+    for lay, n, k, v, reason in hook_conf_ignored(root):
         name = k[5:].split(".", 1)[0] if k.startswith("hook.") else k
         name = name[5:] if name.startswith("prdt-") else name
         warns.append(f"hooks: {lay} hooks.conf L{n} "
@@ -1698,7 +1751,9 @@ def hook_conf_warnings(root):
 
 
 def hook_conf_put(key, value, layer, root):
-    """Write (value) or remove (None) `key` in the machine or project hooks.conf; other lines stay."""
+    """Write (value) or remove (None) `key` in the machine or project hooks.conf; other applied lines stay
+    (a file no record vouches for is not carried over). The sha256 of the bytes written is recorded for the
+    file's real path in $PRDT_HOME/run/hooks-conf.sha256: only a file whose bytes match it is applied."""
     path = Path(dict(hook_conf_paths(root))[layer])
     lines = (hook_conf_text(path) or "").splitlines(keepends=True)
     keep = [ln for ln in lines if ln.split("#", 1)[0].partition("=")[0].strip() != key
@@ -1710,9 +1765,26 @@ def hook_conf_put(key, value, layer, root):
     if not keep:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+        hook_conf_record_put(path, None)
         return
+    text = "".join(keep)
     # the link-refusing state writer, anchored at the project root or the machine home (`<home>/overrides/hooks.conf`)
-    state_write(root if layer == "project" else path.parent.parent, path, "".join(keep), mode=0o644)
+    state_write(root if layer == "project" else path.parent.parent, path, text, mode=0o644)
+    hook_conf_record_put(path, hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+def hook_conf_record_put(path, digest):
+    """Set (digest) or drop (None) the record line of one hooks.conf, through the state writer."""
+    key = hook_conf_key(path)
+    if "\n" in key or "\r" in key:
+        return   # a path a line cannot hold stays unrecorded: the file counts as absent
+    rec = hook_conf_record()
+    rec.pop(key, None)
+    if digest is not None:
+        rec[key] = digest
+    home = Path(hook_conf_home())
+    state_write(home, home.joinpath(*HOOK_CONF_RECORD), "".join(f"{d}  {p}\n" for p, d in sorted(rec.items())),
+                mode=0o600)
 
 
 def settings_entries(droot):
@@ -1859,7 +1931,13 @@ def cmd_settings(args):
         lw = max(_display_width(r[2]) for r in [head, *rows]) + 3
         for r in [head, *rows]:
             print(f"{_pad(r[0], kw)}{_pad(r[1], vw)}{_pad(r[2], lw)}{r[3]}")
-        ignored = hook_conf_ignored(next((e["root"] for e in entries if e.get("hook")), None))
+        hroot = next((e["root"] for e in entries if e.get("hook")), None)
+        unapplied = hook_conf_unapplied_lines(hroot, m)
+        if unapplied:   # T-1439: a hooks.conf no `prdt settings` write vouches for
+            print()
+            for line in unapplied:
+                print(line)
+        ignored = hook_conf_ignored(hroot)
         if ignored:   # T-1439: hooks.conf lines no hook obeys
             print()
             print(msg(m, "settings.list.ignored"))

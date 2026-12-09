@@ -310,20 +310,8 @@ route=0
 case "$EV" in
   *'"agent_type":"prdt-developer"'*|*'"agent_type": "prdt-developer"'*|*'"agent_type":"prdt-qa"'*|*'"agent_type": "prdt-qa"'*) route=1 ;;
   *'"agent_type":"prdt-designer"'*|*'"agent_type": "prdt-designer"'*) route=1 ;;
-  *.prdt*|*PRDT_HOME*|*hooks.conf*) route=1 ;;
+  *.prdt*|*PRDT_HOME*) route=1 ;;
 esac
-# T-1439: a Bash glob that can reach `.prdt` (bash matches a leading dot only when the pattern spells it: `.p*`,
-# `.prd?`, `.prd[t]`, `.[p]rdt`, `.{p,x}rdt`), or a removal / move (`rm -rf .prdt/overrides` from a name that
-# does not spell it — the project dir, `..`) may reach a hooks.conf: python decides from the resolved operands.
-if [ "$route" = 0 ]; then
-  case "$EV" in
-    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in
-        *.[\*\?\[\{]*|*.p[\*\?\[\{]*|*.pr[\*\?\[\{]*|*.prd[\*\?\[\{]*) route=1 ;;
-        *rm[\ \	]*|*rmdir*|*mv[\ \	]*|*unlink*|*shred*) route=1 ;;
-      esac ;;
-  esac
-fi
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
@@ -914,30 +902,8 @@ def is_hooks_conf(rp):
     return fold(rp) == fold(HOOKS_CONF_ABS) or parts[-3:] == [".prdt", "overrides", HOOKS_CONF]
 
 
-HOOKS_CONF_TAIL = (".prdt", "overrides", HOOKS_CONF)
-
-
-def _hooks_confs(base):
-    """The hooks.conf paths a removal could take: the machine one and the project one of `base`'s project."""
-    out = [HOOKS_CONF_ABS]
-    root = find_root(base) if base else None
-    if root:
-        out.append(os.path.join(root, *HOOKS_CONF_TAIL))
-    return out
-
-
-def _glob_names_ancestor(pat, target):
-    """Can the absolute glob `pat` name `target` or a directory above it?"""
-    import fnmatch
-    pc = [c for c in fold(pat).split("/") if c]
-    tc = [c for c in fold(target).split("/") if c]
-    return len(pc) <= len(tc) and all(fnmatch.fnmatchcase(tc[i], pc[i]) for i in range(len(pc)))
-
-
 def hooks_conf_target(path, base, env, purge=False):
-    """realpath (or pattern) of a write target that is, or may name, a hooks.conf; else None.
-    `purge` (rm -r · mv source): also a directory that holds one — machine, this project's, or `<dir>/hooks.conf`,
-    `<dir>/overrides/hooks.conf`, `<dir>/.prdt/overrides/hooks.conf`."""
+    """realpath (or pattern) of a write target that is, or may name, a hooks.conf; else None."""
     if not isinstance(path, str) or not path:
         return None
     import fnmatch
@@ -947,48 +913,19 @@ def hooks_conf_target(path, base, env, purge=False):
             continue
         if r[0] == "glob":
             _k, _lit, pat = r
-            comps = [c for c in fold(pat).split("/") if c]
+            comps = fold(pat).split("/")
             if glob_reaches_dir(pat, HOOKS_CONF_ABS) or (
-                    len(comps) >= 3 and all(fnmatch.fnmatchcase(t, c) for t, c in zip(HOOKS_CONF_TAIL, comps[-3:]))):
+                    len(comps) >= 3 and all(fnmatch.fnmatchcase(t, c) for t, c in
+                                            zip((".prdt", "overrides", HOOKS_CONF), comps[-3:]))):
                 return pat
-            if purge:
-                if any(_glob_names_ancestor(pat, c) for c in _hooks_confs(base)):
-                    return pat
-                for n in (1, 2):   # `…/.p*` · `…/.prd?/o*` hold a hooks.conf of whichever project they sit in
-                    if len(comps) >= n and all(fnmatch.fnmatchcase(t, c)
-                                               for t, c in zip(HOOKS_CONF_TAIL[:n], comps[-n:])):
-                        return pat
             continue
         rp = r[1]
         if is_hooks_conf(rp):
             return rp
-        if purge and (any(under_ci(c, rp) and os.path.lexists(c) for c in _hooks_confs(base))
-                      or under_ci(HOOKS_CONF_ABS, rp)
-                      or any(os.path.lexists(os.path.join(rp, *HOOKS_CONF_TAIL[k:])) for k in range(3))):
+        if purge and (under_ci(HOOKS_CONF_ABS, rp) or os.path.isfile(os.path.join(rp, ".prdt", "overrides", HOOKS_CONF))
+                      or os.path.isfile(os.path.join(rp, "overrides", HOOKS_CONF))):
             return rp
     return None
-
-
-def hooks_conf_landings(srcs, dest, lv):
-    """T-1439: where a cp/mv/ln/install/rsync/ditto of `srcs` into `dest` puts a hooks.conf — `dest/<name>` for a
-    source named (or globbed to) hooks.conf, and `dest[/<name>]/<rel>` for a source directory holding one."""
-    import fnmatch
-    out, d = [], dest.rstrip("/") or dest
-    for s in srcs:
-        for alt in brace_expand(sub_var(s, lv)):
-            name = os.path.basename(alt.rstrip("/"))
-            if not name:
-                continue
-            if fnmatch.fnmatchcase(fold(HOOKS_CONF), fold(name)):
-                out.append(d + "/" + HOOKS_CONF)
-            sp = os.path.expanduser(alt)
-            if not os.path.isdir(sp):
-                continue
-            for k in range(3):
-                rel = "/".join(HOOKS_CONF_TAIL[k:])
-                if os.path.lexists(os.path.join(sp, rel)):
-                    out += [d + "/" + rel, d + "/" + name + "/" + rel]
-    return out
 
 
 def deny_hooks_conf(rp, how):
@@ -3092,19 +3029,6 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if name == "truncate" and j > 0 and args[j - 1] in ("-s", "--size", "-r", "--reference"):
                     continue
                 check(a, f"Bash {name}", removal=name in REMOVERS, purge=name in REMOVERS)
-        elif name in ("mkfifo", "mknod"):
-            # T-1439: a FIFO or device node created at a path (`mkfifo .prdt/overrides/hooks.conf`)
-            nodes, j = [], 0
-            while j < len(args):
-                a = args[j]
-                if a in ("-m", "--mode", "-Z", "--context"):
-                    j += 2
-                    continue
-                if not a.startswith("-") or a == "-":
-                    nodes.append(a)
-                j += 1
-            for a in (nodes[:1] if name == "mknod" else nodes):
-                check(a, f"Bash {name}")
         elif name in ("chmod", "chown", "chgrp"):
             for a in ops[1:]:
                 check(a, f"Bash {name}")
@@ -3133,11 +3057,6 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 # T-834 grill [D]: a destination DIRECTORY holding run/tracks
                 # (run/, $PRDT_HOME) receives a copied-in tracks/ tree
                 check(dest, f"Bash {name}", removal=name != "ln")
-                # T-1439: a destination directory receiving a hooks.conf (`cp x/hooks.conf .prdt/overrides/`)
-                for land in hooks_conf_landings(ops if uses_target_flag else ops[:-1], sub_var(dest, lv), lv):
-                    rp = hooks_conf_target(land, ecwd, sh)
-                    if rp:
-                        deny_hooks_conf(rp, f"Bash {name}")
             if name == "mv":
                 # T-783: mv also WRITES its source (removes it) — a worker
                 # moving a file OUT of the shared checkout is still a write

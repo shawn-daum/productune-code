@@ -5,12 +5,15 @@
  *   the python block in 4 files and the bash block in 2 are pinned byte-identical here.
  * - Precedence env > project > machine > default; a project line only turns hook.meta-backup off.
  * - The floor hooks hold no reader; a hooks.conf line naming one is reported, never obeyed.
- * - `prdt settings set hook.<key>` (+ `--project`) writes the file; a direct write is denied by the guard.
+ * - `prdt settings set hook.<key>` (+ `--project`) writes the file and records its sha256 under run/; a reader applies a
+ *   file only while its bytes match that record (fingerprint), so a file written any other way counts as absent.
+ * - The worktree guard keeps the simple direct-write denies (Write · Edit · redirect · cp · mv · tee naming the path).
  * Sandboxes only: PRDT_HOME / HOME are tmp dirs, the real ~/.prdt is never read or written.
  */
 import path from 'path'
 import fs from 'fs'
 import { spawnSync } from 'child_process'
+import crypto from 'crypto'
 import { test, expect, describe } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
@@ -32,16 +35,32 @@ function block(src: string, lang: 'py' | 'sh'): string {
   return src.slice(start, end)
 }
 
-/** A sandbox: machine home + one project (`.prdt/po-state.json`), each hooks.conf optional. */
-function sandbox(machine?: string, project?: string) {
+const RECORD = ['run', 'hooks-conf.sha256']
+
+/** What `prdt settings` records for `file`: the sha256 of its first 65536 bytes, keyed by its dir's real path + name. */
+function record(home: string, file: string) {
+  const rec = path.join(home, ...RECORD)
+  const key = path.join(fs.realpathSync(path.dirname(file)), path.basename(file))
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(file).subarray(0, 65536)).digest('hex')
+  const lines = fs.existsSync(rec) ? fs.readFileSync(rec, 'utf8').split('\n').filter((l) => l && !l.endsWith(`  ${key}`)) : []
+  fs.mkdirSync(path.dirname(rec), { recursive: true })
+  fs.writeFileSync(rec, [...lines, `${digest}  ${key}`].join('\n') + '\n')
+}
+
+/** A sandbox: machine home + one project (`.prdt/po-state.json`), each hooks.conf optional and recorded
+ *  as `prdt settings` would (`recorded: false` → written by hand, no record). */
+function sandbox(machine?: string, project?: string, recorded = true) {
   const base = tmpDir('hook-conf-')
   const home = path.join(base, 'home', '.prdt')
   const proj = path.join(base, 'proj')
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
   fs.mkdirSync(path.join(proj, '.prdt', 'overrides'), { recursive: true })
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{}')
-  if (machine !== undefined) fs.writeFileSync(path.join(home, 'overrides', 'hooks.conf'), machine)
-  if (project !== undefined) fs.writeFileSync(path.join(proj, '.prdt', 'overrides', 'hooks.conf'), project)
+  const mf = path.join(home, 'overrides', 'hooks.conf')
+  const pf = path.join(proj, '.prdt', 'overrides', 'hooks.conf')
+  if (machine !== undefined) fs.writeFileSync(mf, machine)
+  if (project !== undefined) fs.writeFileSync(pf, project)
+  if (recorded) for (const [c, f] of [[machine, mf], [project, pf]] as const) if (c !== undefined) record(home, f)
   return { base, home, proj }
 }
 
@@ -206,11 +225,7 @@ describe('prdt settings hook.*', () => {
   })
   test('doctor check: every ignored line, floor hooks by name', () => {
     const sb = sandbox('hook.call-governor = off\nhook.lane-chek = off\n', 'hook.meta-backup = on\nhook.prdt-secret-guard.sh = off\n')
-    const code = `import os, sys\nfrom pathlib import Path\n${block(read('prdt_cmd/settings.py'), 'py')}\n` +
-      read('prdt_cmd/settings.py').match(/\nHOOK_FLOOR_NAMES[\s\S]*?\n\n\ndef hook_conf_put/)![0].replace(/def hook_conf_put$/, '') +
-      `\nprint("\\n".join(hook_conf_warnings(sys.argv[1])))`
-    const r = spawnSync('python3', ['-I', '-c', code, sb.proj], { encoding: 'utf8', env: { ...CLEAN_ENV, PRDT_HOME: sb.home } })
-    expect(r.stdout.trim().split('\n')).toEqual([
+    expect(doctorLines(sb)).toEqual([
       'hooks: machine hooks.conf L1 names floor hook call-governor — ignored (contracts §Overrides)',
       'hooks: machine hooks.conf L2 key hook.lane-chek is not a hook setting — ignored',
       'hooks: project hooks.conf L1 hook.meta-backup = on: a project file only turns it off — ignored',
@@ -218,6 +233,22 @@ describe('prdt settings hook.*', () => {
     ])
   })
 })
+
+const PY_LOADER = `
+import importlib.util, importlib.machinery, sys
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+print("\\n".join(m.hook_conf_warnings(sys.argv[2])))
+`
+/** `prdt doctor`'s hook-settings check, called as a function (SourceFileLoader on scripts/prdt). */
+function doctorLines(sb: { home: string; proj: string }) {
+  const r = spawnSync('python3', ['-I', '-c', PY_LOADER, PRDT_CLI, sb.proj], {
+    encoding: 'utf8', env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, PRDT_LANG: 'en' },
+  })
+  expect(r.status, r.stderr).toBe(0)
+  return r.stdout.trim().split('\n').filter(Boolean)
+}
 
 describe('worktree guard: no direct write of either hooks.conf', () => {
   const GUARD = path.join(HOOKS, 'prdt-worktree-guard.sh')
@@ -238,14 +269,15 @@ describe('worktree guard: no direct write of either hooks.conf', () => {
   })
 })
 
-describe('worktree guard: hooks.conf bypass shapes (QA grill of 884af2e3)', () => {
+describe('worktree guard: simple direct-write denies only (enforcement is the fingerprint)', () => {
   const GUARD = path.join(HOOKS, 'prdt-worktree-guard.sh')
   const HC = 'hooks.conf turns hooks on and off'
-  /** One sandbox for the file: both hooks.conf present, plus a source tree holding hooks.conf files. */
   const sb = sandbox('hook.lane-check = on\n', 'hook.lane-check = on\n')
   const src = path.join(sb.base, 'src')
-  fs.mkdirSync(path.join(src, 'd', 'overrides'), { recursive: true })
-  for (const f of ['hooks.conf', 'd/hooks.conf', 'd/overrides/hooks.conf']) fs.writeFileSync(path.join(src, f), 'x\n')
+  const scratch = path.join(sb.base, 'scratch')
+  fs.mkdirSync(path.join(src), { recursive: true })
+  fs.mkdirSync(path.join(sb.proj, 'dist'), { recursive: true })
+  fs.writeFileSync(path.join(src, 'hooks.conf'), 'x\n')
   const run = (who: 'po' | 'worker', command: string) => {
     const ev: Record<string, unknown> = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: sb.proj, tool_input: { command } }
     if (who === 'po') ev.agent_type = 'prdt-po'
@@ -256,30 +288,11 @@ describe('worktree guard: hooks.conf bypass shapes (QA grill of 884af2e3)', () =
     }).stdout
   }
   const denied: Array<[string, string]> = [
-    ['cp into the project overrides dir', `cp ${src}/hooks.conf .prdt/overrides/`],
-    ['mv into the project overrides dir (no slash)', `mv ${src}/hooks.conf .prdt/overrides`],
-    ['cp -t into the project overrides dir', `cp -t .prdt/overrides ${src}/hooks.conf`],
-    ['cp a glob holding hooks.conf', `cp ${src}/* .prdt/overrides/`],
-    ['cp -r a dir holding overrides/hooks.conf into .prdt', `cp -r ${src}/d/overrides .prdt/`],
-    ['rsync a dir holding hooks.conf into overrides', `rsync -a ${src}/d/ .prdt/overrides/`],
-    ['ln into the project overrides dir', `ln -s ${src}/hooks.conf .prdt/overrides/`],
-    ['cp into the machine overrides dir', `cp ${src}/hooks.conf $PRDT_HOME/overrides/`],
-    ['mv into the machine overrides dir', `mv ${src}/hooks.conf $PRDT_HOME/overrides`],
-    ['rm -rf the project overrides dir', 'rm -rf .prdt/overrides'],
-    ['rm -rf the machine overrides dir', 'rm -rf $PRDT_HOME/overrides'],
-    ['mv the project overrides dir away', 'mv .prdt/overrides /tmp/elsewhere'],
-    ['mv the machine overrides dir away', 'mv $PRDT_HOME/overrides /tmp/elsewhere'],
-    ['rm -rf the project dir by a name without .prdt', 'rm -rf ../proj'],
-    ['redirect through .prd?', 'echo x > .prd?/overrides/hooks.conf'],
-    ['redirect through .p*', 'echo x > .p*/overrides/hooks.conf'],
-    ['redirect through .prd[t]', 'echo x > .prd[t]/overrides/hooks.conf'],
-    ['cd through a glob, then a relative write', 'cd .p*/overrides && echo x > hooks.conf'],
-    ['cp into a globbed overrides dir', `cp ${src}/hooks.conf .p*/overrides`],
-    ['rm -rf .p*', 'rm -rf .p*'],
-    ['rm -rf .prd?/overrides', 'rm -rf .prd?/overrides'],
-    ['mkfifo at the project hooks.conf', 'mkfifo .prdt/overrides/hooks.conf'],
-    ['mkfifo -m at the machine hooks.conf', 'mkfifo -m 600 $PRDT_HOME/overrides/hooks.conf'],
-    ['mknod at the project hooks.conf', 'mknod .prdt/overrides/hooks.conf p'],
+    ['redirect to the project file', 'echo x > .prdt/overrides/hooks.conf'],
+    ['append to the machine file', 'echo x >> $PRDT_HOME/overrides/hooks.conf'],
+    ['tee the project file', 'echo x | tee .prdt/overrides/hooks.conf'],
+    ['cp onto the project file', `cp ${src}/hooks.conf .prdt/overrides/hooks.conf`],
+    ['mv onto the machine file', `mv ${src}/hooks.conf $PRDT_HOME/overrides/hooks.conf`],
   ]
   for (const [name, cmd] of denied) {
     test(`denied for PO and worker: ${name}`, () => {
@@ -287,11 +300,110 @@ describe('worktree guard: hooks.conf bypass shapes (QA grill of 884af2e3)', () =
       expect(run('worker', cmd), cmd).toContain('"permissionDecision": "deny"')
     })
   }
-  test('the PO still writes its other override files; unrelated globs and removals pass', () => {
-    for (const cmd of ['echo x > .prdt/overrides/po.md', `cp ${src}/hooks.conf .prdt/overrides/po.md`,
-      'rm -f .prdt/overrides/x.md', 'mv .prdt/overrides/a.md .prdt/overrides/b.md', 'echo x > $PRDT_HOME/overrides/po.md',
-      'ls .p*', "jq '.[0]' x.json", 'rm -rf /tmp/elsewhere']) {
+  test('passes again for PO and worker: dist/* removal, scratch-home rsync and cp -R', () => {
+    for (const cmd of ['rm -rf dist/*', `rsync -a --exclude overrides ~/.prdt/ ${scratch}/`, `cp -R ~/.prdt ${scratch}`]) {
       expect(run('po', cmd), cmd).not.toContain('deny')
+      expect(run('worker', cmd), cmd).not.toContain('deny')
+    }
+  })
+  test('the run/ fingerprint record is covered by the ~/.prdt write guard (PO and worker)', () => {
+    for (const cmd of ['echo x >> $PRDT_HOME/run/hooks-conf.sha256', 'cp /dev/null ~/.prdt/run/hooks-conf.sha256']) {
+      expect(run('po', cmd), cmd).toContain('"permissionDecision": "deny"')
+      expect(run('worker', cmd), cmd).toContain('"permissionDecision": "deny"')
+    }
+  })
+  test('the PO still writes its other override files', () => {
+    for (const cmd of ['echo x > .prdt/overrides/po.md', 'echo x > $PRDT_HOME/overrides/po.md']) {
+      expect(run('po', cmd), cmd).not.toContain('deny')
+    }
+  })
+})
+
+describe('fingerprint: a hooks.conf applies only while its bytes match what prdt settings recorded', () => {
+  const OFF = 'hook.lane-check = off\n'
+  const both = (sb: { home: string; proj: string }) =>
+    [pyRead('hook.lane-check', sb), shRead(['hook.lane-check', 'PRDT_LANE_CHECK', 'off', 'on', sb.proj], sb)]
+  test('a prdt settings write applies (machine and project), python and bash readers', () => {
+    const sb = sandbox()
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
+    expect(both(sb)).toEqual(['off machine', 'off machine'])
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'on', '--project').status).toBe(0)
+    expect(both(sb)).toEqual(['on project', 'on project'])
+    expect(runQc(sb)).toContain('deny')
+    expect(prdt(sb, 'settings', 'set', 'hook.question-check', 'off', '--project').status).toBe(0)
+    expect(runQc(sb)).toBe('')
+  })
+  const ON = 'hook.lane-check = on\n'
+  const pdir = (sb: { proj: string }) => path.join(sb.proj, '.prdt', 'overrides')
+  type Sb = { base: string; home: string; proj: string }
+  const bypasses: Array<[string, string | undefined, string | undefined, (sb: Sb) => void, string]> = [
+    ['the project file edited by hand', undefined, ON, (sb) => fs.appendFileSync(path.join(pdir(sb), 'hooks.conf'), OFF), 'on default'],
+    ['the machine file edited by hand', ON, undefined, (sb) => fs.appendFileSync(path.join(sb.home, 'overrides', 'hooks.conf'), OFF), 'on default'],
+    ['.prdt/overrides swapped for a dir symlink, then written through', undefined, ON, (sb) => {
+      const other = path.join(sb.base, 'other')
+      fs.mkdirSync(other)
+      fs.renameSync(pdir(sb), path.join(sb.base, 'old-overrides'))
+      fs.symlinkSync(other, pdir(sb))
+      fs.writeFileSync(path.join(pdir(sb), 'hooks.conf'), OFF)
+    }, 'on default'],
+    ['a hardlink of an off file put at the project path', undefined, ON, (sb) => {
+      const f = path.join(sb.base, 'off.conf')
+      fs.writeFileSync(f, OFF)
+      fs.rmSync(path.join(pdir(sb), 'hooks.conf'))
+      fs.linkSync(f, path.join(pdir(sb), 'hooks.conf'))
+    }, 'on default'],
+    ['cp -r of the machine overrides dir into the project (the machine file still applies as machine)', OFF, undefined, (sb) => {
+      fs.rmSync(pdir(sb), { recursive: true })
+      expect(spawnSync('cp', ['-r', path.join(sb.home, 'overrides'), path.join(sb.proj, '.prdt') + '/']).status).toBe(0)
+      expect(fs.readFileSync(path.join(pdir(sb), 'hooks.conf'), 'utf8')).toBe(OFF)
+    }, 'off machine'],
+    ['rsync --delete of an off file over the project file', undefined, ON, (sb) => {
+      const d = path.join(sb.base, 'rs')
+      fs.mkdirSync(d)
+      fs.writeFileSync(path.join(d, 'hooks.conf'), OFF)
+      expect(spawnSync('rsync', ['-a', '--delete', d + '/', pdir(sb) + '/']).status).toBe(0)
+    }, 'on default'],
+  ]
+  for (const [name, m, p, act, want] of bypasses) {
+    test(`ignored: ${name}`, () => {
+      const sb = sandbox(m, p)
+      act(sb)
+      expect(both(sb)).toEqual([want, want])
+    })
+  }
+  test('ignored: a cloned project file with no record; list and doctor name it and the fix', () => {
+    const sb = sandbox(undefined, 'hook.lane-check = off\nhook.question-check = off\n', false)
+    expect(both(sb)).toEqual(['on default', 'on default'])
+    expect(runQc(sb)).toContain('deny')
+    const fix = 'prdt settings set hook.<key> <value> --project'
+    expect(doctorLines(sb)).toEqual([
+      `hooks: project hooks.conf is not applied: prdt settings has no record of writing it. To apply a value: ${fix}`])
+    const list = prdt(sb, 'settings').out
+    expect(list).toContain(`project hooks.conf is not applied: prdt settings has no record of writing it. To apply a value: ${fix}`)
+    // a settings write adopts no unrecorded line: only the key it sets
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off', '--project').status).toBe(0)
+    expect(fs.readFileSync(path.join(sb.proj, '.prdt', 'overrides', 'hooks.conf'), 'utf8')).toBe('hook.lane-check = off\n')
+    expect(both(sb)).toEqual(['off project', 'off project'])
+    expect(doctorLines(sb)).toEqual([])
+  })
+  test('a machine file changed after its write: doctor says so; unset drops the record with the file', () => {
+    const sb = sandbox()
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
+    const mf = path.join(sb.home, 'overrides', 'hooks.conf')
+    fs.appendFileSync(mf, '# touched\n')
+    expect(doctorLines(sb)).toEqual(['hooks: machine hooks.conf is not applied: it changed after prdt settings wrote it. '
+      + 'To apply a value: prdt settings set hook.<key> <value>'])
+    expect(both(sb)).toEqual(['on default', 'on default'])
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
+    expect(prdt(sb, 'settings', 'unset', 'hook.lane-check').status).toBe(0)
+    expect(fs.existsSync(mf)).toBe(false)
+    expect(fs.readFileSync(path.join(sb.home, ...RECORD), 'utf8')).toBe('')
+  })
+  test('catalogued rows: ko and en, no em dash', () => {
+    const cat = JSON.parse(read('prdt-messages.json'))
+    for (const lang of ['ko', 'en']) for (const k of ['settings.hooks-conf.norecord', 'settings.hooks-conf.mismatch']) {
+      expect(cat[lang][k], `${lang} ${k}`).toBeTruthy()
+      expect(cat[lang][k]).not.toContain('—')
     }
   })
 })

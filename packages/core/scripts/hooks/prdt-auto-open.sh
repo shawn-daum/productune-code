@@ -186,6 +186,31 @@ find_proj() {
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) whose
+# sha256 is the one recorded for its real path; else returns 1 with HS_BODY empty.
+hook_conf_body() {
+  local hs_rec hs_key hs_r hs_want="" hs_got
+  HS_BODY=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  hs_rec="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
+  [ -f "$hs_rec" ] && [ ! -L "$hs_rec" ] || return 1
+  hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  hs_key="$hs_key/${1##*/}"
+  while IFS= read -r hs_r || [ -n "$hs_r" ]; do
+    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+  done < "$hs_rec"
+  [ -n "$hs_want" ] || return 1
+  HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
+  if command -v sha256sum >/dev/null 2>&1; then hs_got="$(printf '%s' "$HS_BODY" | sha256sum)"
+  elif [ -x /sbin/sha256sum ]; then hs_got="$(printf '%s' "$HS_BODY" | /sbin/sha256sum)"
+  else hs_got="$(printf '%s' "$HS_BODY" | shasum -a 256 2>/dev/null)"
+  fi
+  [ "${hs_got%% *}" = "$hs_want" ] && return 0
+  HS_BODY=""
+  return 1
+}
 hook_setting() {
   local hs_lay hs_f hs_line hs_k hs_v
   HOOK_VAL="$4"; HOOK_LAYER=default
@@ -204,7 +229,7 @@ hook_setting() {
       [ -n "$5" ] || continue
       hs_f="$5/.prdt/overrides/hooks.conf"
     fi
-    [ -f "$hs_f" ] || continue
+    hook_conf_body "$hs_f" || continue
     while IFS= read -r hs_line || [ -n "$hs_line" ]; do
       hs_line="${hs_line%%#*}"
       case "$hs_line" in *=*) ;; *) continue ;; esac
@@ -220,7 +245,9 @@ hook_setting() {
         [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
       fi
       HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
-    done < "$hs_f"
+    done <<HS_EOF
+$HS_BODY
+HS_EOF
   done
   return 0
 }
@@ -328,6 +355,8 @@ def unlink(name):
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its real path
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <path>` lines); no record or another sha256 → it counts as absent.
 HOOK_SETTINGS = (
     ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
     ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
@@ -338,6 +367,8 @@ HOOK_SETTINGS = (
     ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
 )
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
+HOOK_CONF_RECORD = ("run", "hooks-conf.sha256")
 
 
 def hook_conf_value(key, value):
@@ -352,29 +383,64 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
-HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
-
-
-def hook_conf_text(path):
-    """The text of one hooks.conf, or None when absent. Only a regular file (after resolving links) is opened,
-    non-blocking, and at most HOOK_CONF_MAX bytes are read: a FIFO, a device (`-> /dev/zero`) or a directory
-    at the path counts as absent and never blocks the reader."""
+def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
+    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None), read
+    non-blocking: nothing at the path ever blocks the reader."""
     import stat
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except (OSError, ValueError, TypeError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the stat and the open
+        if not stat.S_ISREG(os.fstat(fd).st_mode):   # swapped between the lstat and the open
             return None
-        data = os.read(fd, HOOK_CONF_MAX)
+        return os.read(fd, cap)
     except OSError:
         return None
     finally:
         os.close(fd)
-    return data.decode("utf-8", errors="replace")
+
+
+def hook_conf_home():
+    return os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+
+
+def hook_conf_key(path):
+    """The record key of a hooks.conf: its directory's real path + its name."""
+    path = os.path.abspath(str(path))
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def hook_conf_record():
+    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf."""
+    out = {}
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20)
+    for line in (data or b"").decode("utf-8", errors="replace").splitlines():
+        digest, sep, p = line.partition("  ")
+        if sep and p:
+            out[p] = digest
+    return out
+
+
+def hook_conf_state(path):
+    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text)."""
+    import hashlib
+    data = hook_conf_bytes(path) if path else None
+    if data is None:
+        return "absent", None
+    want = hook_conf_record().get(hook_conf_key(path))
+    if want is None:
+        return "norecord", None
+    if hashlib.sha256(data).hexdigest() != want:
+        return "mismatch", None
+    return "ok", data.decode("utf-8", errors="replace")
+
+
+def hook_conf_text(path):
+    """The text of one hooks.conf `prdt settings` wrote, or None (absent, no record, or changed since)."""
+    return hook_conf_state(path)[1]
 
 
 def hook_conf_lines(path):
@@ -389,7 +455,7 @@ def hook_conf_lines(path):
 
 
 def hook_conf_paths(root):
-    home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+    home = hook_conf_home()
     return (("machine", os.path.join(home, "overrides", "hooks.conf")),
             ("project", os.path.join(str(root), ".prdt", "overrides", "hooks.conf") if root else None))
 
