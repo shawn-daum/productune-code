@@ -365,6 +365,55 @@
           { "text": "「단추」 표기는 쓰지 않는다" }
         ]
       }
+    },
+    {
+      "concept": "워커 · 작업자",
+      "say": [
+        "페르소나",
+        "PO 를 뺀 페르소나"
+      ],
+      "avoid": [
+        {
+          "pattern": "(?<!「)(?:워커|작업자)(?!」)"
+        }
+      ],
+      "note": "term--persona. English `worker` in contract bodies stays. T-1767.",
+      "cases": {
+        "hit": [
+          { "text": "워커 반환" },
+          { "text": "작업자 세 명" }
+        ],
+        "miss": [
+          { "text": "페르소나 반환" },
+          { "text": "worker 반환" },
+          { "text": "「워커」 는 쓰지 않는다" }
+        ]
+      }
+    },
+    {
+      "concept": "라운드",
+      "say": [
+        "버전"
+      ],
+      "avoid": [
+        {
+          "pattern": "(?<!「)(?<!그)라운드(?!」)"
+        }
+      ],
+      "note": "term--version. `round` is left out: it overlaps English prose and code. T-1767.",
+      "cases": {
+        "hit": [
+          { "text": "다음 라운드에서" },
+          { "text": "라운드 회고" }
+        ],
+        "miss": [
+          { "text": "다음 버전에서" },
+          { "text": "round trip" },
+          { "text": "「라운드」 는 쓰지 않는다" },
+          { "text": "백그라운드 작업" },
+          { "text": "플레이그라운드" }
+        ]
+      }
     }
   ]
 }
