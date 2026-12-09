@@ -171,31 +171,63 @@ find_proj() {
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<hmac>  <sha256>  <key>` lines, the last line per key counts); no record,
+# another sha256, or an hmac that is not HMAC-SHA256(`<sha256>  <key>`) under the 32-byte key (64 hex) in
+# $PRDT_HOME/env/hooks-conf.key → it counts as absent; no usable key file → every file counts as absent (T-1773 A).
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
-# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
-# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
+# below that anchor (another project's overrides dir) → absent. A record or key file that is a link → absent.
+# The key moves only through bash builtins (read, printf) into a pipe: never an argv, never printed.
+hs_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif [ -x /sbin/sha256sum ]; then /sbin/sha256sum
+  else shasum -a 256 2>/dev/null
+  fi
+}
+# hook_conf_mac <message>: HS_MAC = hex HMAC-SHA256 of <message> under the key file; returns 1 without a usable key.
+hook_conf_mac() {
+  local hs_kf hs_hex="" hs_i hs_b hs_x hs_ip="" hs_op="" hs_in
+  HS_MAC=""
+  hs_kf="${PRDT_HOME:-$HOME/.prdt}/env/hooks-conf.key"
+  [ -f "$hs_kf" ] && [ ! -L "$hs_kf" ] || return 1
+  { IFS= read -r hs_hex || :; } < "$hs_kf" 2>/dev/null || return 1
+  hs_hex="${hs_hex%$'\r'}"
+  case "$hs_hex" in *[!0-9a-fA-F]*|'') return 1 ;; esac
+  [ "${#hs_hex}" -eq 64 ] || return 1
+  hs_hex="${hs_hex}0000000000000000000000000000000000000000000000000000000000000000"
+  for ((hs_i = 0; hs_i < 128; hs_i += 2)); do
+    hs_b=$((16#${hs_hex:hs_i:2}))
+    printf -v hs_x '\\x%02x' $((hs_b ^ 0x36)); hs_ip="$hs_ip$hs_x"
+    printf -v hs_x '\\x%02x' $((hs_b ^ 0x5c)); hs_op="$hs_op$hs_x"
+  done
+  hs_in="$( { printf "$hs_ip"; printf '%s' "$1"; } | hs_sha256)"; hs_in="${hs_in%% *}"
+  [ "${#hs_in}" -eq 64 ] || return 1
+  hs_x=""
+  for ((hs_i = 0; hs_i < 64; hs_i += 2)); do hs_x="$hs_x\\x${hs_in:hs_i:2}"; done
+  HS_MAC="$( { printf "$hs_op"; printf "$hs_x"; } | hs_sha256)"; HS_MAC="${HS_MAC%% *}"
+  [ "${#HS_MAC}" -eq 64 ]
+}
 # hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
-# real path (<file> is built on the real anchor) whose sha256 is the one recorded for it; else returns 1, HS_BODY empty.
+# real path (<file> is built on the real anchor) whose sha256 is the one the last record line for it carries, and
+# that line's hmac verifies; else returns 1, HS_BODY empty.
 hook_conf_body() {
-  local hs_rec hs_key hs_r hs_want="" hs_got
+  local hs_rec hs_key hs_r hs_line="" hs_want hs_mac hs_got
   HS_BODY=""
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   hs_rec="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
   [ -f "$hs_rec" ] && [ ! -L "$hs_rec" ] || return 1
-  [ -n "$(find "$hs_rec" -prune -type f -links 1 2>/dev/null)" ] || return 1
   hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
   hs_key="$hs_key/${1##*/}"
   [ "$hs_key" = "$1" ] || return 1
   while IFS= read -r hs_r || [ -n "$hs_r" ]; do
-    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+    case "$hs_r" in *"  "*"  "*) ;; *) continue ;; esac
+    [ "${hs_r#*  *  }" = "$hs_key" ] && hs_line="$hs_r"
   done < "$hs_rec"
-  [ -n "$hs_want" ] || return 1
+  [ -n "$hs_line" ] || return 1
+  hs_mac="${hs_line%%  *}"; hs_want="${hs_line#*  }"; hs_want="${hs_want%%  *}"
+  hook_conf_mac "$hs_want  $hs_key" || return 1
+  [ "$HS_MAC" = "$hs_mac" ] || return 1
   HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
-  if command -v sha256sum >/dev/null 2>&1; then hs_got="$(printf '%s' "$HS_BODY" | sha256sum)"
-  elif [ -x /sbin/sha256sum ]; then hs_got="$(printf '%s' "$HS_BODY" | /sbin/sha256sum)"
-  else hs_got="$(printf '%s' "$HS_BODY" | shasum -a 256 2>/dev/null)"
-  fi
+  hs_got="$(printf '%s' "$HS_BODY" | hs_sha256)"
   [ "${hs_got%% *}" = "$hs_want" ] && return 0
   HS_BODY=""
   return 1

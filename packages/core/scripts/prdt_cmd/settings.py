@@ -1567,10 +1567,11 @@ def _priority_report(m, key, before, now):
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<hmac>  <sha256>  <key>` lines, the last line per key counts); no record,
+# another sha256, or an hmac that is not HMAC-SHA256(`<sha256>  <key>`) under the 32-byte key (64 hex) in
+# $PRDT_HOME/env/hooks-conf.key → it counts as absent; no usable key file → every file counts as absent (T-1773 A).
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
-# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
-# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
+# below that anchor (another project's overrides dir) → absent. A record or key file that is a link → absent.
 HOOK_SETTINGS = (
     ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
     ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
@@ -1583,6 +1584,7 @@ HOOK_SETTINGS = (
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
 HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
 HOOK_CONF_RECORD = ("run", "hooks-conf.sha256")
+HOOK_CONF_MAC_KEY = ("env", "hooks-conf.key")
 
 
 def hook_conf_value(key, value):
@@ -1597,10 +1599,9 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
-def hook_conf_bytes(path, cap=HOOK_CONF_MAX, single=False):
-    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None; with
-    `single`, a file with more than one hard link → None too), read non-blocking: nothing at the path
-    ever blocks the reader."""
+def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
+    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None), read
+    non-blocking: nothing at the path ever blocks the reader."""
     import stat
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -1611,8 +1612,6 @@ def hook_conf_bytes(path, cap=HOOK_CONF_MAX, single=False):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):   # swapped between the lstat and the open
-            return None
-        if single and st.st_nlink != 1:
             return None
         return os.read(fd, cap)
     except OSError:
@@ -1631,24 +1630,48 @@ def hook_conf_key(path):
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
+def hook_conf_mac_key():
+    """The HMAC key (32 bytes, 64 hex in the key file), or None when the file is absent, a link or malformed."""
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_MAC_KEY), 256)
+    try:
+        key = bytes.fromhex((data or b"").decode("ascii").strip())
+    except ValueError:
+        return None
+    return key if len(key) == 32 else None
+
+
+def hook_conf_mac(key, digest, path):
+    """HMAC-SHA256 (hex) of `<sha256>  <real path>` — what a record line carries first."""
+    import hashlib
+    import hmac
+    return hmac.new(key, ("%s  %s" % (digest, path)).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def hook_conf_record():
-    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf."""
-    out = {}
-    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20, single=True)
+    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf, from the record lines whose
+    HMAC verifies under the key ({} without a usable key; a key whose last line fails maps to None)."""
+    import hmac
+    out, key = {}, hook_conf_mac_key()
+    if key is None:
+        return out
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20)
     for line in (data or b"").decode("utf-8", errors="replace").splitlines():
-        digest, sep, p = line.partition("  ")
-        if sep and p:
-            out[p] = digest
+        mac, sep, rest = line.partition("  ")
+        digest, sep2, p = rest.partition("  ")
+        if sep and sep2 and p:
+            out[p] = digest if hmac.compare_digest(mac, hook_conf_mac(key, digest, p)) else None
     return out
 
 
 def hook_conf_state(path):
-    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text).
+    """(state, text) of one hooks.conf: ("absent" | "nokey" | "norecord" | "mismatch", None) or ("ok", text).
     `path` comes from hook_conf_paths (anchored at a real path): a link below the anchor → "absent"."""
     import hashlib
     data = hook_conf_bytes(path) if path and hook_conf_key(path) == str(path) else None
     if data is None:
         return "absent", None
+    if hook_conf_mac_key() is None:
+        return "nokey", None
     want = hook_conf_record().get(hook_conf_key(path))
     if want is None:
         return "norecord", None
@@ -1735,10 +1758,11 @@ HOOK_IGNORED_DOCTOR = {
 
 
 def hook_conf_unapplied(root):
-    """[(layer, state)] — every hooks.conf present but not applied: "norecord" (no `prdt settings` write
-    recorded for its path) or "mismatch" (its bytes changed since that write)."""
+    """[(layer, state)] — every hooks.conf present but not applied: "nokey" (no usable signing key),
+    "norecord" (no `prdt settings` write recorded, with a valid HMAC, for its path) or "mismatch" (its
+    bytes changed since that write)."""
     return [(lay, st) for lay, path in hook_conf_paths(root) if path
-            for st in [hook_conf_state(path)[0]] if st in ("norecord", "mismatch")]
+            for st in [hook_conf_state(path)[0]] if st in ("nokey", "norecord", "mismatch")]
 
 
 def hook_conf_unapplied_lines(root, m):
@@ -1762,7 +1786,9 @@ def hook_conf_warnings(root):
 def hook_conf_put(key, value, layer, root):
     """Write (value) or remove (None) `key` in the machine or project hooks.conf; other applied lines stay
     (a file no record vouches for is not carried over). The sha256 of the bytes written is recorded for the
-    file's real path in $PRDT_HOME/run/hooks-conf.sha256: only a file whose bytes match it is applied."""
+    file's real path in $PRDT_HOME/run/hooks-conf.sha256, signed with the key in $PRDT_HOME/env/hooks-conf.key
+    (created first when absent or unusable): only a file whose bytes match a signed line is applied."""
+    hook_conf_mac_key_ensure()
     path = Path(dict(hook_conf_paths(root))[layer])
     lines = (hook_conf_text(path) or "").splitlines(keepends=True)
     keep = [ln for ln in lines if ln.split("#", 1)[0].partition("=")[0].strip() != key
@@ -1784,17 +1810,46 @@ def hook_conf_put(key, value, layer, root):
 
 
 def hook_conf_record_put(path, digest):
-    """Set (digest) or drop (None) the record line of one hooks.conf, through the state writer."""
+    """Set (digest) or drop (None) the record line of one hooks.conf, through the state writer. Every line
+    kept is one that verified; each is (re)signed with the current key."""
     key = hook_conf_key(path)
     if "\n" in key or "\r" in key:
         return   # a path a line cannot hold stays unrecorded: the file counts as absent
-    rec = hook_conf_record()
+    mac_key = hook_conf_mac_key_ensure()
+    rec = {p: d for p, d in hook_conf_record().items() if d}
     rec.pop(key, None)
     if digest is not None:
         rec[key] = digest
     home = Path(hook_conf_home())
-    state_write(home, home.joinpath(*HOOK_CONF_RECORD), "".join(f"{d}  {p}\n" for p, d in sorted(rec.items())),
-                mode=0o600)
+    state_write(home, home.joinpath(*HOOK_CONF_RECORD),
+                "".join(f"{hook_conf_mac(mac_key, d, p)}  {d}  {p}\n" for p, d in sorted(rec.items())), mode=0o600)
+
+
+def hook_conf_mac_key_ensure():
+    """The signing key; absent or unusable → a fresh random 32-byte key written (64 hex, mode 600) to
+    $PRDT_HOME/env/hooks-conf.key first (T-1773 A). Its value is never printed. A fresh key leaves every
+    line signed with the old one unverified: those files count as absent until set again."""
+    key = hook_conf_mac_key()
+    if key is not None:
+        return key
+    home = Path(hook_conf_home())
+    env_dir = home / HOOK_CONF_MAC_KEY[0]
+    fresh_dir = not env_dir.exists()
+    key = os.urandom(32)
+    state_write(home, home.joinpath(*HOOK_CONF_MAC_KEY), key.hex() + "\n", mode=0o600, sync=True)
+    if fresh_dir:
+        with contextlib.suppress(OSError):
+            os.chmod(env_dir, 0o700)
+    return key
+
+
+def cmd_hooks_conf_key(args):
+    """`prdt _hooks-conf-key` — install.sh's seam: make the hooks.conf signing key when absent (T-1773 A).
+    Prints presence only, never the value."""
+    path = Path(hook_conf_home()).joinpath(*HOOK_CONF_MAC_KEY)
+    had = hook_conf_mac_key() is not None
+    hook_conf_mac_key_ensure()
+    print(f"hooks.conf signing key {path}: {'present' if had else 'created'} (mode 600)")
 
 
 def settings_entries(droot):

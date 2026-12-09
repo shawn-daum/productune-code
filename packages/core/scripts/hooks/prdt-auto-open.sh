@@ -187,31 +187,63 @@ find_proj() {
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<hmac>  <sha256>  <key>` lines, the last line per key counts); no record,
+# another sha256, or an hmac that is not HMAC-SHA256(`<sha256>  <key>`) under the 32-byte key (64 hex) in
+# $PRDT_HOME/env/hooks-conf.key → it counts as absent; no usable key file → every file counts as absent (T-1773 A).
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
-# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
-# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
+# below that anchor (another project's overrides dir) → absent. A record or key file that is a link → absent.
+# The key moves only through bash builtins (read, printf) into a pipe: never an argv, never printed.
+hs_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif [ -x /sbin/sha256sum ]; then /sbin/sha256sum
+  else shasum -a 256 2>/dev/null
+  fi
+}
+# hook_conf_mac <message>: HS_MAC = hex HMAC-SHA256 of <message> under the key file; returns 1 without a usable key.
+hook_conf_mac() {
+  local hs_kf hs_hex="" hs_i hs_b hs_x hs_ip="" hs_op="" hs_in
+  HS_MAC=""
+  hs_kf="${PRDT_HOME:-$HOME/.prdt}/env/hooks-conf.key"
+  [ -f "$hs_kf" ] && [ ! -L "$hs_kf" ] || return 1
+  { IFS= read -r hs_hex || :; } < "$hs_kf" 2>/dev/null || return 1
+  hs_hex="${hs_hex%$'\r'}"
+  case "$hs_hex" in *[!0-9a-fA-F]*|'') return 1 ;; esac
+  [ "${#hs_hex}" -eq 64 ] || return 1
+  hs_hex="${hs_hex}0000000000000000000000000000000000000000000000000000000000000000"
+  for ((hs_i = 0; hs_i < 128; hs_i += 2)); do
+    hs_b=$((16#${hs_hex:hs_i:2}))
+    printf -v hs_x '\\x%02x' $((hs_b ^ 0x36)); hs_ip="$hs_ip$hs_x"
+    printf -v hs_x '\\x%02x' $((hs_b ^ 0x5c)); hs_op="$hs_op$hs_x"
+  done
+  hs_in="$( { printf "$hs_ip"; printf '%s' "$1"; } | hs_sha256)"; hs_in="${hs_in%% *}"
+  [ "${#hs_in}" -eq 64 ] || return 1
+  hs_x=""
+  for ((hs_i = 0; hs_i < 64; hs_i += 2)); do hs_x="$hs_x\\x${hs_in:hs_i:2}"; done
+  HS_MAC="$( { printf "$hs_op"; printf "$hs_x"; } | hs_sha256)"; HS_MAC="${HS_MAC%% *}"
+  [ "${#HS_MAC}" -eq 64 ]
+}
 # hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
-# real path (<file> is built on the real anchor) whose sha256 is the one recorded for it; else returns 1, HS_BODY empty.
+# real path (<file> is built on the real anchor) whose sha256 is the one the last record line for it carries, and
+# that line's hmac verifies; else returns 1, HS_BODY empty.
 hook_conf_body() {
-  local hs_rec hs_key hs_r hs_want="" hs_got
+  local hs_rec hs_key hs_r hs_line="" hs_want hs_mac hs_got
   HS_BODY=""
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   hs_rec="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
   [ -f "$hs_rec" ] && [ ! -L "$hs_rec" ] || return 1
-  [ -n "$(find "$hs_rec" -prune -type f -links 1 2>/dev/null)" ] || return 1
   hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
   hs_key="$hs_key/${1##*/}"
   [ "$hs_key" = "$1" ] || return 1
   while IFS= read -r hs_r || [ -n "$hs_r" ]; do
-    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+    case "$hs_r" in *"  "*"  "*) ;; *) continue ;; esac
+    [ "${hs_r#*  *  }" = "$hs_key" ] && hs_line="$hs_r"
   done < "$hs_rec"
-  [ -n "$hs_want" ] || return 1
+  [ -n "$hs_line" ] || return 1
+  hs_mac="${hs_line%%  *}"; hs_want="${hs_line#*  }"; hs_want="${hs_want%%  *}"
+  hook_conf_mac "$hs_want  $hs_key" || return 1
+  [ "$HS_MAC" = "$hs_mac" ] || return 1
   HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
-  if command -v sha256sum >/dev/null 2>&1; then hs_got="$(printf '%s' "$HS_BODY" | sha256sum)"
-  elif [ -x /sbin/sha256sum ]; then hs_got="$(printf '%s' "$HS_BODY" | /sbin/sha256sum)"
-  else hs_got="$(printf '%s' "$HS_BODY" | shasum -a 256 2>/dev/null)"
-  fi
+  hs_got="$(printf '%s' "$HS_BODY" | hs_sha256)"
   [ "${hs_got%% *}" = "$hs_want" ] && return 0
   HS_BODY=""
   return 1
@@ -363,10 +395,11 @@ def unlink(name):
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
-# in $PRDT_HOME/run/hooks-conf.sha256 (`<sha256>  <key>` lines); no record or another sha256 → it counts as absent.
+# in $PRDT_HOME/run/hooks-conf.sha256 (`<hmac>  <sha256>  <key>` lines, the last line per key counts); no record,
+# another sha256, or an hmac that is not HMAC-SHA256(`<sha256>  <key>`) under the 32-byte key (64 hex) in
+# $PRDT_HOME/env/hooks-conf.key → it counts as absent; no usable key file → every file counts as absent (T-1773 A).
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
-# below that anchor (another project's overrides dir) → absent. A record that is not a regular file with one
-# link (a hardlink made elsewhere, a symlink, a FIFO) → every file counts as absent.
+# below that anchor (another project's overrides dir) → absent. A record or key file that is a link → absent.
 HOOK_SETTINGS = (
     ("hook.lane-check", "PRDT_LANE_CHECK", "off", "on"),
     ("hook.question-check", "PRDT_QUESTION_CHECK", "off", "on"),
@@ -379,6 +412,7 @@ HOOK_SETTINGS = (
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
 HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
 HOOK_CONF_RECORD = ("run", "hooks-conf.sha256")
+HOOK_CONF_MAC_KEY = ("env", "hooks-conf.key")
 
 
 def hook_conf_value(key, value):
@@ -393,10 +427,9 @@ def hook_conf_value(key, value):
     return value if ok else None
 
 
-def hook_conf_bytes(path, cap=HOOK_CONF_MAX, single=False):
-    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None; with
-    `single`, a file with more than one hard link → None too), read non-blocking: nothing at the path
-    ever blocks the reader."""
+def hook_conf_bytes(path, cap=HOOK_CONF_MAX):
+    """The first `cap` bytes of a regular file at `path` (a link, FIFO, device or directory → None), read
+    non-blocking: nothing at the path ever blocks the reader."""
     import stat
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -407,8 +440,6 @@ def hook_conf_bytes(path, cap=HOOK_CONF_MAX, single=False):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):   # swapped between the lstat and the open
-            return None
-        if single and st.st_nlink != 1:
             return None
         return os.read(fd, cap)
     except OSError:
@@ -427,24 +458,48 @@ def hook_conf_key(path):
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
+def hook_conf_mac_key():
+    """The HMAC key (32 bytes, 64 hex in the key file), or None when the file is absent, a link or malformed."""
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_MAC_KEY), 256)
+    try:
+        key = bytes.fromhex((data or b"").decode("ascii").strip())
+    except ValueError:
+        return None
+    return key if len(key) == 32 else None
+
+
+def hook_conf_mac(key, digest, path):
+    """HMAC-SHA256 (hex) of `<sha256>  <real path>` — what a record line carries first."""
+    import hashlib
+    import hmac
+    return hmac.new(key, ("%s  %s" % (digest, path)).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def hook_conf_record():
-    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf."""
-    out = {}
-    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20, single=True)
+    """{real path: sha256} — what `prdt settings` last wrote to each hooks.conf, from the record lines whose
+    HMAC verifies under the key ({} without a usable key; a key whose last line fails maps to None)."""
+    import hmac
+    out, key = {}, hook_conf_mac_key()
+    if key is None:
+        return out
+    data = hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20)
     for line in (data or b"").decode("utf-8", errors="replace").splitlines():
-        digest, sep, p = line.partition("  ")
-        if sep and p:
-            out[p] = digest
+        mac, sep, rest = line.partition("  ")
+        digest, sep2, p = rest.partition("  ")
+        if sep and sep2 and p:
+            out[p] = digest if hmac.compare_digest(mac, hook_conf_mac(key, digest, p)) else None
     return out
 
 
 def hook_conf_state(path):
-    """(state, text) of one hooks.conf: ("absent" | "norecord" | "mismatch", None) or ("ok", text).
+    """(state, text) of one hooks.conf: ("absent" | "nokey" | "norecord" | "mismatch", None) or ("ok", text).
     `path` comes from hook_conf_paths (anchored at a real path): a link below the anchor → "absent"."""
     import hashlib
     data = hook_conf_bytes(path) if path and hook_conf_key(path) == str(path) else None
     if data is None:
         return "absent", None
+    if hook_conf_mac_key() is None:
+        return "nokey", None
     want = hook_conf_record().get(hook_conf_key(path))
     if want is None:
         return "norecord", None

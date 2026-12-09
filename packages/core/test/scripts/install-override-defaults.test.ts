@@ -453,8 +453,14 @@ test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-i
 
   const snap = () => [fs.readFileSync(poFile(sb.prdtHome), 'utf8'), fs.readFileSync(path.join(sb.prdtHome, 'override-defaults.json'), 'utf8')]
   const first = snap()
+  // T-1773 A (install.sh §1e, same run): the hooks.conf signing key, 64 hex, mode 600 — compared, never printed
+  const keyFile = path.join(sb.prdtHome, 'env', 'hooks-conf.key')
+  expect(fs.statSync(keyFile).mode & 0o777).toBe(0o600)
+  const key = fs.readFileSync(keyFile)
+  expect(/^[0-9a-f]{64}\n$/.test(key.toString('utf8'))).toBe(true)
   runInstall(sb)
   expect(snap()).toEqual(first)
+  expect(fs.readFileSync(keyFile).equals(key)).toBe(true)   // a re-install keeps a present key
 
   const edited = '# PO overrides — this machine.\n- The user replaced the default with this.\n'
   fs.writeFileSync(poFile(sb.prdtHome), edited)
