@@ -48,6 +48,10 @@
 # PostToolUseFailure after a PreToolUse or permission deny (~0.5% of PO calls); those markers stay empty and
 # go at 60 min (a foreground Bash ends within 10). Left at any time: the calls in flight, the denials of the
 # last hour, the last finished marker. A call held over 60 min at a permission prompt prints nothing.
+# QA round 3 (6c255e89): `find -H` followed a symlinked marker dir and deleted its target's files. Now every
+# dir from run/ down to the marker dir must be a real directory, never a link — else Pre creates nothing and
+# Post sweeps nothing (fail closed, silent); `find` runs without -H (a ticket dir is followed by its trailing
+# `/`, the marker dir never). A name that already exists (a FIFO would block the open) gets no marker.
 #
 # T-1440: the same entry carries the effect-check notices E3 · E1 after a close write of ANY ticket type
 # (`_effect_notice_lines`, run before the impl|decision filter); with prior rows they share one
@@ -74,13 +78,26 @@ case "$payload" in
     [ "$key" != "$payload" ] || key=${payload#*'"session_id":'}
     key=${key#' '}; key=${key#'"'}; key=${key%%'"'*}; key=${key//[^A-Za-z0-9_.-]/_}; key=${key:0:120}
     [ -n "${key//[._]/}" ] || exit 0
-    mdir="${PRDT_HOME:-$HOME/.prdt}/run/prior-tickets/bash"
+    run="${PRDT_HOME:-$HOME/.prdt}/run"
+    mdir="$run/prior-tickets/bash"
     marker="$mdir/$key"
+    # true when run/, run/prior-tickets or the marker dir is a link, or exists and is not a directory
+    mdir_bad() {
+      local p
+      for p in "$run" "$run/prior-tickets" "$mdir"; do
+        [ -L "$p" ] && return 0
+        [ -e "$p" ] && [ ! -d "$p" ] && return 0
+      done
+      return 1
+    }
+    mdir_bad && exit 0
     # a finished call's marker: one byte appended (builtin), so the next sweep deletes it
     mark_done() { { printf x >> "$1"; } 2>/dev/null; }
     case "$payload" in
       *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*)
-        [ -d "$mdir" ] || mkdir -p "$mdir" 2>/dev/null || exit 0
+        [ -d "$mdir" ] || { mkdir -p "$mdir" 2>/dev/null && ! mdir_bad; } || exit 0
+        # an existing name (a FIFO, a link, a file) gets no marker; set -C still refuses one planted after this test
+        [ -e "$marker" ] || [ -L "$marker" ] && exit 0
         set -C
         { : > "$marker"; } 2>/dev/null
         exit 0 ;;
@@ -102,16 +119,17 @@ case "$payload" in
       done
       [ -n "$root" ] && break
     done
-    # the ticket dirs only (fixed paths), plus a symlinked version folder directly under one — bash globs, no fork
+    # the ticket dirs only (fixed paths), plus a symlinked version folder directly under one — bash globs, no fork;
+    # each with a trailing `/`, so `find` (no -H) follows that one link and never the marker dir
     tdirs=()
     if [ -n "$root" ]; then
       for t in "$root"/docs/tickets "$root"/docs/*/tickets; do
         [ -d "$t" ] || continue
-        tdirs+=("$t")
-        for v in "$t"/*; do [ -L "$v" ] && [ -d "$v" ] && tdirs+=("$v"); done
+        tdirs+=("$t/")
+        for v in "$t"/*; do [ -L "$v" ] && [ -d "$v" ] && tdirs+=("$v/"); done
       done
     fi
-    changed=$(find -H "${tdirs[@]}" "${sweep[@]}" -o '(' -name '*.md' -cnewer "$marker" -print ')' 2>/dev/null)
+    changed=$(find "${tdirs[@]}" "${sweep[@]}" -o '(' -name '*.md' -cnewer "$marker" -print ')' 2>/dev/null)
     if [ -z "$changed" ]; then
       mark_done "$marker"
       exit 0

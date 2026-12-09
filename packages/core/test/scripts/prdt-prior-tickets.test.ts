@@ -306,6 +306,72 @@ describe('T-1556 · T-1771 Bash write: the [prdt fix history] rows', () => {
     expect(fs.existsSync(target)).toBe(false)
     fs.rmSync(path.join(markerDir(), 'toolu_planted'))
   })
+
+  // QA round 3 (6c255e89): Post's `find -H` followed a symlinked marker dir and deleted the link target's
+  // marked (non-empty) and 60-min-old files; a FIFO at a marker name blocked Pre's `set -C; : >`
+  const victimTree = () => {
+    const victim = path.join(sandbox, 'victim')
+    fs.mkdirSync(path.join(victim, 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(victim, 'a.txt'), 'keep')
+    fs.writeFileSync(path.join(victim, 'sub', 'b.txt'), 'keep')
+    fs.writeFileSync(path.join(victim, 'empty.txt'), '')
+    const t = new Date(Date.now() - 2 * 3600_000)
+    for (const f of ['a.txt', 'sub/b.txt', 'empty.txt', 'sub']) fs.utimesSync(path.join(victim, f), t, t)
+    return victim
+  }
+  const listTree = (d: string): string[] => fs.readdirSync(d, { recursive: true }).map(String).sort()
+  const preAndPost = (sid: string) =>
+    sh(`echo x >> ${relp(ticket('T-27', { slug: 'vt', type: 'impl', status: 'open', assignee: 'developer' }, '## problem\n\n`foo_subject`.'))}`, sid)
+
+  test('a marker dir (or run/ parent) that is a symlink or not a directory: no marker, nothing deleted, silent', () => {
+    const runDir = path.join(prdtHome, 'run')
+    const saved = path.join(sandbox, 'run-saved')
+    if (fs.existsSync(runDir)) fs.renameSync(runDir, saved)
+    try {
+      for (const plant of ['mdir-link', 'parent-link', 'mdir-file'] as const) {
+        const victim = victimTree()
+        fs.mkdirSync(path.join(runDir, 'prior-tickets'), { recursive: true })
+        if (plant === 'mdir-link') fs.symlinkSync(victim, markerDir())
+        if (plant === 'parent-link') {
+          fs.rmSync(path.join(runDir, 'prior-tickets'), { recursive: true })
+          fs.mkdirSync(path.join(victim, 'bash'))
+          fs.symlinkSync(victim, path.join(runDir, 'prior-tickets'))
+        }
+        if (plant === 'mdir-file') fs.writeFileSync(markerDir(), '')
+        const before2 = listTree(victim)
+        const r = preAndPost(`sess-v-${plant}`)
+        expect(r.pre).toBe('')
+        expect(r.out).toBe('')
+        expect(listTree(victim)).toEqual(before2)
+        for (const f of ['a.txt', 'sub/b.txt']) expect(fs.readFileSync(path.join(victim, f), 'utf-8')).toBe('keep')
+        fs.rmSync(runDir, { recursive: true, force: true })
+        fs.rmSync(victim, { recursive: true, force: true })
+      }
+    } finally {
+      fs.rmSync(runDir, { recursive: true, force: true })
+      if (fs.existsSync(saved)) fs.renameSync(saved, runDir)
+    }
+  })
+
+  test('a FIFO at a marker name never blocks PreToolUse: it returns promptly and prints nothing', () => {
+    fs.mkdirSync(markerDir(), { recursive: true })
+    const fifo = path.join(markerDir(), 'toolu_fifo')
+    expect(spawnSync('mkfifo', [fifo]).status).toBe(0)
+    try {
+      const t0 = Date.now()
+      const r = spawnSync('bash', [hook], {
+        cwd: project, encoding: 'utf-8', timeout: 5000,
+        input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'sess-f1', cwd: project, agent_type: 'prdt-po',
+          tool_name: 'Bash', tool_input: { command: 'true' }, tool_use_id: 'toolu_fifo' }),
+        env: { ...process.env, HOME: home, PRDT_HOME: prdtHome, CI: '1', CLAUDE_PROJECT_DIR: project },
+      })
+      expect(r.error).toBeUndefined()
+      expect(r.status).toBe(0)
+      expect(r.stdout).toBe('')
+      expect(Date.now() - t0).toBeLessThan(5000)
+      expect(fs.lstatSync(fifo).isFIFO()).toBe(true)
+    } finally { fs.rmSync(fifo) }
+  })
 })
 
 describe('T-1556 ticket moment', () => {
