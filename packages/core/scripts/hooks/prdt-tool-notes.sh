@@ -122,10 +122,50 @@ if [ "$ev" = pre ]; then
       || [[ $cj =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]]; }; then
     hit=1
   fi
-  # T-1768: wiki rules moved to denies — probe-home (#15) · run-all-fg (#21) · derive-busy (#12)
+  # T-1768: wiki rules moved to denies — probe-home (#15) · run-all-fg (#21) · derive-busy (#12).
+  # Each regex passes only the shape its rule judges (measured: a pass costs python, ~300 ms):
+  # probe-home a `claude` word with `-p`/`--print` and `--agent prdt-`; run-all-fg `run-all.sh` or an
+  # npm/pnpm script call starting a command, never with `run_in_background: true`, the script call
+  # only when a `cd` moves it or the nearest package.json names `run-all.sh`; derive-busy `prdt
+  # [flags] wiki reindex|artifacts sync`.
   if [ -z "$hit" ]; then
-    re_wr='run-all\.sh|claude[^;&|]*--agent|prdt[[:space:]]+(wiki[[:space:]]+reindex|artifacts[[:space:]]+sync)'
-    [[ $c =~ $re_wr ]] && hit=1
+    qq='[\\"'"'"']*'
+    re_ph_a="(^|[^[:alnum:]_.-])claude[[:space:]][^;&|]*--agent(=|[[:space:]]+)${qq}prdt-"
+    re_ph_p="(^|[^[:alnum:]_.-])claude[[:space:]]([^;&|]*[[:space:]])?${qq}(-p|--print)${qq}([[:space:]]|\$)"
+    re_db='(^|[^[:alnum:]_.-])prdt[[:space:]]+(-[^[:space:]]*[[:space:]]+)*(wiki[[:space:]]+reindex|artifacts[[:space:]]+sync)'
+    cs='(^|[;&|(]|then|do|else)[[:space:]]*([[:alnum:]_]+=[^[:space:]]*[[:space:]]+)*'
+    re_ra="${cs}(([^[:space:];&|]*/)?(bash|sh|zsh|dash|ksh|timeout|gtimeout|caffeinate|nice|stdbuf|arch|env|sudo|nohup|exec|command|time)[[:space:]]+([^;&|]*[[:space:]])?)?[^[:space:];&|]*run-all\.sh"
+    re_pk="${cs}([^[:space:];&|]*/)?p?npm[[:space:]]+([^;&|]*[[:space:]])?(run|run-script|test|t|tst)([[:space:];&|)]|\$)"
+    if { [[ $c =~ $re_ph_a ]] && [[ $c =~ $re_ph_p ]]; } || [[ $c =~ $re_db ]]; then
+      hit=1
+    else
+      case "$payload" in
+        *'"run_in_background":true'*|*'"run_in_background": true'*) ;;
+        *)
+          if [[ $c =~ $re_ra ]]; then
+            hit=1
+          elif [[ $c =~ $re_pk ]]; then
+            re_cd='(^|[;&|(])[[:space:]]*cd[[:space:]]'
+            if [[ $c =~ $re_cd ]]; then
+              hit=1
+            else
+              # The nearest package.json above the event's cwd (no fork: `read`, not `$(<…)`).
+              d="${payload#*\"cwd\":}"; [ "$d" = "$payload" ] && d=""
+              d="${d#\"}"; d="${d#[[:space:]]\"}"; d="${d%%\"*}"
+              case "$d" in /*) ;; *) d="$PWD" ;; esac
+              while [ -n "$d" ]; do
+                if [ -f "$d/package.json" ]; then
+                  pj=""; IFS= read -r -d '' pj < "$d/package.json"
+                  [[ $pj =~ run-all\.sh ]] && hit=1
+                  break
+                fi
+                [ "$d" = / ] && break
+                d="${d%/*}"; [ -n "$d" ] || d=/
+              done
+            fi
+          fi ;;
+      esac
+    fi
   fi
   [ -n "$hit" ] || exit 0
 fi
@@ -2406,19 +2446,60 @@ def probe_home(toks):
             return True
     return False
 
-def run_all_fg(toks, ev):
-    if (ev.get("tool_input") or {}).get("run_in_background") is True:
-        return False
+def pkg_script(tool, a):
+    """`npm|pnpm run|run-script <s>` → s; `npm|pnpm test|t|tst` → "test"; else None."""
+    if tool not in ("npm", "pnpm"):
+        return None
+    words = [x for x in a if not x.startswith("-")]
+    if words[:1] in (["run"], ["run-script"]):
+        return words[1] if len(words) > 1 else None
+    return "test" if words[:1] in (["test"], ["t"], ["tst"]) else None
+
+def script_runs_all(cwd, name, depth):
+    """The nearest package.json above cwd: does its script `name` start run-all.sh in the foreground?"""
+    d = os.path.abspath(cwd)
+    while True:
+        f = os.path.join(d, "package.json")
+        if os.path.isfile(f):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                body = (json.load(fh).get("scripts") or {}).get(name)
+            return isinstance(body, str) and fg_run_all(tokens(strip_heredocs(body)), d, depth + 1)
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
+
+def fg_run_all(toks, cwd, depth=0):
+    """run-all.sh started in the foreground: by name, through a runner, or through a package
+    script (npm/pnpm, up to 3 script levels deep) whose body does so; a `cd` before moves cwd."""
     for i in command_words(toks):
         a = args_of(toks, i)
-        named = os.path.basename(toks[i]) == "run-all.sh" or (
-            os.path.basename(toks[i]) in RUNNERS and any(os.path.basename(x) == "run-all.sh" for x in a[:4]))
+        name = os.path.basename(toks[i])
+        if name == "cd":
+            if cwd and a and not a[0].startswith("-"):
+                cwd = os.path.join(cwd, os.path.expanduser(a[0]))
+            continue
+        named = name == "run-all.sh" or (
+            name in RUNNERS and any(os.path.basename(x) == "run-all.sh" for x in a[:4]))
+        if not named and cwd and depth < 3:
+            s = pkg_script(name, a)
+            if s:
+                try:
+                    named = script_runs_all(cwd, s, depth)
+                except Exception:
+                    named = False
         end = i + 1 + len(a)
         # a lone `&` backgrounds it; `2>&1` splits into `2>` `&` `1` (`>` is no shlex punctuation here)
         bg = end < len(toks) and toks[end] == "&" and not (a and a[-1].endswith((">", "<")))
         if named and not bg:
             return True
     return False
+
+def run_all_fg(toks, ev):
+    if (ev.get("tool_input") or {}).get("run_in_background") is True:
+        return False
+    cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd").startswith("/") else os.getcwd()
+    return fg_run_all(toks, cwd)
 
 def suite_running():
     try:

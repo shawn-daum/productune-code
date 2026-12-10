@@ -35,15 +35,15 @@ beforeAll(() => {
   psIdle = mk('idle', "echo '/opt/homebrew/bin/node /x/node_modules/vitest/vitest.mjs run test/a.test.ts'")
 })
 
-function pre(command: string, o: { bg?: boolean; path?: string } = {}) {
+function pre(command: string, o: { bg?: boolean; path?: string; cwd?: string } = {}) {
   const env: NodeJS.ProcessEnv = { ...process.env, PRDT_HOME: CORE_ROOT, SHELL: '/bin/bash' }
   delete env.CLAUDE_CODE_SHELL
   if (o.path) env.PATH = `${o.path}:${process.env.PATH}`
   const tin: Record<string, unknown> = { command, description: 'x' }
   if (o.bg !== undefined) tin.run_in_background = o.bg
   const res = spawnSync('bash', [HOOK], {
-    input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: tin }),
-    env, encoding: 'utf8', timeout: subprocessTimeout('hook'),
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', ...(o.cwd ? { cwd: o.cwd } : {}), tool_input: tin }),
+    env, ...(o.cwd ? { cwd: o.cwd } : {}), encoding: 'utf8', timeout: subprocessTimeout('hook'),
   })
   expect(res.status).toBe(0)
   return res.stdout.trim() ? JSON.parse(res.stdout) : null
@@ -112,4 +112,43 @@ describe('#12 derive-busy: reindex / sync while a full suite runs', () => {
     ['prdt artifacts ls'],
     ["echo 'prdt wiki reindex'"],
   ])('allow while a suite runs: %s', (c) => expect(pre(c, { path: psBusy })).toBeNull())
+})
+
+describe('#21 run-all-fg through a package script (npm / pnpm)', () => {
+  let pkg: string, plain: string
+  beforeAll(() => {
+    const mk = (scripts: Record<string, string>) => {
+      const d = fs.realpathSync(tmpDir('wiki-rule-pkg-'))
+      fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'm', scripts }))
+      fs.mkdirSync(path.join(d, 'sub'))
+      return d
+    }
+    // the C-045 fixture's scripts, plus a script that backgrounds and one chained through another
+    pkg = mk({ test: 'node --test', 'test:all': 'bash scripts/run-all.sh', ci: 'npm run test:all',
+      'all:bg': 'bash scripts/run-all.sh &', lint: 'eslint .' })
+    plain = mk({ test: 'bash scripts/run-all.sh' })
+  })
+  test.each([
+    ['npm run test:all'],
+    ['pnpm run test:all'],
+    ['npm run-script test:all 2>&1 | tail -20'],
+    ['npm run ci'],                                        // a script that runs the run-all script
+    ['npm --silent run test:all'],
+  ])('deny in the package dir: %s', (c) => denied(pre(c, { cwd: pkg }), 'run-all-fg'))
+  test('deny: a subdir finds the nearest package.json', () =>
+    denied(pre('npm run test:all', { cwd: path.join(pkg, 'sub') }), 'run-all-fg'))
+  test('deny: `cd` into the package first', () => denied(pre(`cd ${pkg} && npm run test:all`, { cwd: os.tmpdir() }), 'run-all-fg'))
+  test('deny: npm test whose test script is run-all', () => denied(pre('npm test', { cwd: plain }), 'run-all-fg'))
+  test('allow: run_in_background true', () => expect(pre('npm run test:all', { cwd: pkg, bg: true })).toBeNull())
+  test.each([
+    ['npm run test:all &'],
+    ['npm test'],                                          // node --test
+    ['npm run lint'],
+    ['npm run all:bg'],                                    // the script itself backgrounds run-all
+    ['npm run nope'],
+    ['npm install'],
+    ['cat package.json'],
+    ["echo 'npm run test:all'"],
+  ])('allow in the package dir: %s', (c) => expect(pre(c, { cwd: pkg })).toBeNull())
+  test('allow: no package.json names run-all', () => expect(pre('npm run test:all', { cwd: os.tmpdir() })).toBeNull())
 })

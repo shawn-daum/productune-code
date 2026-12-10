@@ -1582,7 +1582,7 @@ META_ALLOW="[]"      # T-814: config.json `meta.allowlist` — what counts as a 
 # empty result that allows: a value that does not parse, a path `co_key` cannot key, or a CLI result that
 # is missing, failing, empty or leaves out a product of the config (`PROD_BAD`).
 MULTI=""; PROD_T=""; PROD_BAD=""; MARK_PROD="{}"; WANT_PROD=""; KEYS_T=""
-if [ -n "$WANT_PERSONA" ]; then
+if [ -n "$WANT_PERSONA" ] || [ "$T_PERS" = designer ]; then   # T-1768: designer for #81 below
   CFG2="$(jq -r '((.code.dir // "") | if type == "string" and (test("[\u0000-\u001f\u007f]") | not) then . else "" end),
     ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson),
     ((if has("products") or (has("lines") | not) then .products else .lines end) // []
@@ -1590,9 +1590,64 @@ if [ -n "$WANT_PERSONA" ]; then
   CODE_DIR="${CFG2%%$'\n'*}"
   CFG2_REST="${CFG2#*$'\n'}"; [ "$CFG2_REST" = "$CFG2" ] && CFG2_REST=""
   [ -n "$CFG2_REST" ] && META_ALLOW="${CFG2_REST%%$'\n'*}"
-  case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
+  [ -n "$WANT_PERSONA" ] && case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
   case "$CODE_DIR" in ""|/*|*..*) ;; *) CODE_REL="${CODE_DIR%/}"; CODE_ABS="$PROJ_ROOT/$CODE_REL" ;; esac
 fi
+IFS= read -r -d '' META_DOC_JQ <<'JQ'
+# T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
+# names only meta documents occupies no code checkout (v1.11: a meta-only QA
+# made the gate refuse a Developer dispatch as "same checkout"). A path is a
+# meta document when, taken from the project root (an absolute one must lie
+# under it), it is not under the code checkout (`code.dir`) and falls under
+# an entry of the project's `meta.allowlist` — the list meta git tracks. A
+# relative path is ambiguous on its own (`packages/…` is code-relative, `docs/
+# tickets/…` project-relative), so anything the allowlist does not name —
+# and every path when the code checkout IS the project root, or when the
+# project persists no allowlist — counts as code: the rule only ever narrows
+# toward the pre-T-814 behaviour, never guesses a path away.
+def meta_doc($root; $code_rel; $allow):
+  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
+  | (if $p == "" then null
+     elif ($p | startswith("/")) then (if ($p | startswith($root + "/")) then $p[($root | length) + 1:] else null end)
+     else $p end
+     | if . == null then null else sub("^(\\./)+"; "") | sub("/+$"; "") end) as $r
+  | $code_rel != "" and $r != null and $r != ""
+    and (($r | split("/")) | index("..") | not)
+    and ($r != $code_rel and ($r | startswith($code_rel + "/") | not))
+    and any($allow[]; . as $a | ($a | sub("/+$"; "")) as $a | $a != "" and ($r == $a or ($r | startswith($a + "/"))));
+JQ
+
+# ── T-1768 (wiki rule #81): a ticket whose output is code goes to the developer ──
+# docs/productune/artifacts/v1.18/wiki-rule-slots.md row 81: a `type: design` ticket can
+# still be code work; the designer then edits code it does not own. DENIED: a `prdt-designer`
+# dispatch whose ONE ticket (the T-1599 lookup above) is `type: design` and whose
+# `[ctx].change_meta.files` is non-empty with every path code — none a meta document by
+# `meta_doc` (the T-814 test the checkout rule uses). Mixed doc + code, an all-docs list, a
+# `type: impl` ticket, any other persona → no judgment. FAIL OPEN: no `code.dir` or no
+# `meta.allowlist` (every path would count as code), no files, no single ticket, a jq error.
+# Nothing from the payload is echoed: the id comes from the ticket's file name.
+if [ "$T_PERS" = designer ] && [ -n "$CODE_REL" ] && [ "$META_ALLOW" != "[]" ] && [ -n "$WANT_FILES" ]; then
+  case "$T_HITS" in
+    ''|*$'\n'*) ;;
+    *)
+      D81_TYPE="$(awk 'NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
+        /^---[ \t\r]*$/ { exit }
+        /^type:/ { sub(/^type:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }' "$T_HITS" 2>/dev/null)"
+      if [ "$D81_TYPE" = design ] && [ "$(jq -rn --arg f "$WANT_FILES" --arg a "$META_ALLOW" --arg root "$PROJ_ROOT" --arg code_rel "$CODE_REL" \
+          "$META_DOC_JQ"'($f | fromjson) as $f | ($a | fromjson) as $allow
+           | if ($f | type) == "array" and ($f | length) > 0 and ($allow | type) == "array"
+               and all($f[]; meta_doc($root; $code_rel; $allow) | not) then "code" else "" end' 2>/dev/null)" = code ]; then
+        D81_ID="${T_HITS##*/}"; D81_ID="${D81_ID%.md}"
+        [[ "$D81_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || D81_ID="this ticket"
+        jq -nc --arg id "$D81_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+          permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
+            + " is `type: design`, but every `[ctx].change_meta.files` path is code (none is a meta document under `meta.allowlist`). A ticket whose output is code goes to `prdt-developer`, whatever its type."
+            + "\nNext: dispatch `prdt-developer` with the same `[ctx]`. If the designer has a document to write here, add its path to `change_meta.files` and re-dispatch.")}}'
+        exit 0
+      fi ;;
+  esac
+fi
+
 # A ticket file → its product folder (`docs/<product>/tickets/…`), else "*".
 t_product() {
   case "$1" in
@@ -1804,27 +1859,6 @@ fi
 IFS= read -r -d '' RPROG <<'JQ'
 def r2: (. * 100 | round) / 100;
 def num: try (tonumber | select(. >= 0)) catch null;
-# T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
-# names only meta documents occupies no code checkout (v1.11: a meta-only QA
-# made the gate refuse a Developer dispatch as "same checkout"). A path is a
-# meta document when, taken from the project root (an absolute one must lie
-# under it), it is not under the code checkout (`code.dir`) and falls under
-# an entry of the project's `meta.allowlist` — the list meta git tracks. A
-# relative path is ambiguous on its own (`packages/…` is code-relative, `docs/
-# tickets/…` project-relative), so anything the allowlist does not name —
-# and every path when the code checkout IS the project root, or when the
-# project persists no allowlist — counts as code: the rule only ever narrows
-# toward the pre-T-814 behaviour, never guesses a path away.
-def meta_doc($root; $code_rel; $allow):
-  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
-  | (if $p == "" then null
-     elif ($p | startswith("/")) then (if ($p | startswith($root + "/")) then $p[($root | length) + 1:] else null end)
-     else $p end
-     | if . == null then null else sub("^(\\./)+"; "") | sub("/+$"; "") end) as $r
-  | $code_rel != "" and $r != null and $r != ""
-    and (($r | split("/")) | index("..") | not)
-    and ($r != $code_rel and ($r | startswith($code_rel + "/") | not))
-    and any($allow[]; . as $a | ($a | sub("/+$"; "")) as $a | $a != "" and ($r == $a or ($r | startswith($a + "/"))));
 def meta_only($root; $code_rel; $allow):
   type == "array" and length > 0 and all(.[]; meta_doc($root; $code_rel; $allow));
 # T-1248: fill `{name}` placeholders of an injected-text template.
@@ -2062,7 +2096,7 @@ RES="$(jq -rn \
   --arg prio_me "$PRIO_ME" --arg prio_me_name "${PRIO_ME:-$(prio_label "${PROJ_ROOT##*/}")}" \
   --arg txt_held "$PRIO_TXT_HELD" --arg txt_claimed "$PRIO_TXT_CLAIMED" --arg txt_after "$PRIO_TXT_AFTER" \
   --arg txt_after_unlisted "$PRIO_TXT_AFTER_UNLISTED" --arg txt_next "$PRIO_TXT_NEXT" \
-  "$TFIELDS_JQ$RPROG" 2>/dev/null)"
+  "$TFIELDS_JQ$META_DOC_JQ$RPROG" 2>/dev/null)"
 
 if [ -n "$CAPS_REPORT" ]; then
   [ -n "$RES" ] || { echo "prdt dispatch caps: the resource program failed (jq missing or output unparsed)" >&2; exit 1; }

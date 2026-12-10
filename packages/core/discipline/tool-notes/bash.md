@@ -79,7 +79,7 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 
 ## run-all-fg
 - if: `Bash(*)` · PreToolUse · deny
-- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, or as one of the first 4 arguments of `bash` · `sh` · `zsh` · `timeout` · `caffeinate` · `nice` …; the command does not end in a lone `&`. `cat` · `grep` · an editor naming the file never qualify.
+- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, or as one of the first 4 arguments of `bash` · `sh` · `zsh` · `timeout` · `caffeinate` · `nice` …, or through `npm` · `pnpm` `run <script>` · `test` whose script in the nearest `package.json` (a `cd` before it moves the search) starts it so, up to 3 scripts deep; the command does not end in a lone `&`. `cat` · `grep` · an editor naming the file never qualify.
 > `run-all.sh` runs 15+ minutes; a foreground Bash call is cut at 10. Re-run the same command with `run_in_background: true` and wait for its exit notice.
 
 ## derive-busy
