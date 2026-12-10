@@ -573,9 +573,13 @@ if [ -f "$ROOT/package.json" ] && [ -f "$SRC_ENTRY" ]; then
           # Test-only seam (T-734): lets a test pause here, between judging
           # this lock abandoned and actually stealing it, to force a
           # deterministic interleaving with a different install recreating
-          # the lock in between. No-op unless a test sets it.
-          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" || true
+          # the lock in between. No-op unless a test sets it. Called twice:
+          # `judged` before the steal, `attempted` once it has returned
+          # (T-1781: the test's event for "A's steal has run", in place of a
+          # fixed pause that load stretched past).
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" judged || true
           steal_abandoned_lock || true   # lost the steal race — fine, retry mkdir below: either it's gone (someone else won) or it's live/being-set-up now, handed back untouched (we'll wait normally next pass)
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" attempted || true
           continue  # retry mkdir now — no reason to sit out the ceiling too
         fi
         WAITED=$((WAITED + 1))
