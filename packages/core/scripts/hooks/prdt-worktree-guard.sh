@@ -248,6 +248,16 @@
 #   and every write to an open folder pass. Accepted gaps: `cp`, a redirect, `prdt tickets new`, an
 #   interpreter writing the file.
 #
+# CLAUDE SETTINGS (T-1439, user 「1775A」): EVERY session, the PO included. A write, move, removal, link or copy-in
+#   (the shapes above, plus `ln` naming one as its SOURCE and a file or tree copied INTO a directory) whose real path
+#   is a Claude Code settings file is denied: any `.claude/settings.json` · `settings.local.json`,
+#   `$CLAUDE_CONFIG_DIR/settings*.json`, the managed dirs `/Library/Application Support/ClaudeCode/` ·
+#   `/etc/claude-code/` and the MDM plist `com.anthropic.claudecode`. An interpreter's inline program naming one
+#   with a write verb is denied too. A tmp-dir file no session root (event cwd, CLAUDE_PROJECT_DIR) reaches stays
+#   writable (QA scratch). install.sh writes ~/.claude/settings.json itself and is never a target here. Accepted
+#   gaps: a script FILE that writes one, a path built so no spelling of it appears, a link made by an interpreter
+#   then written through by Bash.
+#
 # Fails OPEN everywhere: python3 missing, unparsable JSON, no project, an
 # unreadable config — exit 0, no output.
 
@@ -346,6 +356,24 @@ if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
       case "$EV" in *mv*) case "$EV" in *tickets*|*v[0-9]*) route=1 ;; esac ;; esac ;;
+  esac
+fi
+# T-1439: a Claude Code settings file (`.claude/settings*.json`, $CLAUDE_CONFIG_DIR, the managed dirs) — routed
+# on its spelling, and a Write/Edit whose file_path (or its directory) is a symlink: the link's own name need not
+# say `settings`. Python resolves the real path.
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *.claude*|*settings*.json*|*managed-settings*|*ClaudeCode*|*claude-code*|*claudecode*) route=1 ;;
+  esac
+fi
+if [ "$route" = 0 ] && [ -n "$CLAUDE_CONFIG_DIR" ]; then
+  case "$EV" in *"$CLAUDE_CONFIG_DIR"*) route=1 ;; esac
+fi
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *'"file_path":'*|*'"file_path": '*|*'"notebook_path":'*|*'"notebook_path": '*)
+      sg_fp=${EV#*_path\":}; sg_fp=${sg_fp#' '}; sg_fp=${sg_fp#\"}; sg_fp=${sg_fp%%\"*}
+      case "$sg_fp" in /*) { [ -L "$sg_fp" ] || [ -L "${sg_fp%/*}" ]; } && route=1 ;; esac ;;
   esac
 fi
 if [ "$route" = 0 ]; then
@@ -932,6 +960,117 @@ def deny_hooks_conf(rp, how):
     msg = (f"[prdt write guard] denied {how}: {rp} — hooks.conf turns hooks on and off, so no persona writes it "
            "directly (T-1439). The user's own instruction → `prdt settings set hook.<key> <value>` "
            "(`--project` for this project's file); `prdt settings` shows each value and the file that set it.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+# T-1439 (user 「1775A」): a Claude Code settings file switches prdt hooks off in one write — an `env` block
+# `PRDT_*: off` reaches every hook, and `disableAllHooks: true` in a LOCAL file stops hooks a higher layer
+# defines (QA, real `claude -p`, 2026-12-10). No agent writes one, the PO included; the user edits it in
+# their own terminal. Files (code.claude.com/docs/en/settings · /managed-settings, read 2026-12-10):
+# `<any dir>/.claude/settings.json` · `settings.local.json` (project files sit in the launch dir or the git
+# root, a worktree's main checkout root, so ANY `.claude/` dir counts), `$CLAUDE_CONFIG_DIR/settings*.json`,
+# and the managed system dirs (`managed-settings.json`, `managed-settings.d/`, `managed-mcp.json`) plus the
+# MDM plist domain com.anthropic.claudecode. A tmp-dir file no session root reaches (QA's scratch
+# reproductions) stays writable.
+CLAUDE_SETTINGS = ("settings.json", "settings.local.json")
+_ccd = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+CLAUDE_CFG_DIRS = [os.path.realpath(os.path.join(real_home, ".claude"))] + (
+    [os.path.realpath(os.path.expanduser(_ccd))] if _ccd.startswith(("/", "~")) else [])
+MANAGED_DIRS = [os.path.realpath(d) for d in ("/Library/Application Support/ClaudeCode", "/etc/claude-code")]
+MANAGED_PREFS = os.path.realpath("/Library/Managed Preferences")
+MANAGED_PLIST = "com.anthropic.claudecode.plist"
+TMP_ROOTS = sorted({os.path.realpath(d) for d in ("/tmp", "/private/var/folders", os.environ.get("TMPDIR") or "/tmp")})
+SESSION_ROOTS = [os.path.realpath(d) for d in (cwd, os.environ.get("CLAUDE_PROJECT_DIR")) if d and d.startswith("/")]
+SETTINGS_KNOWN = [os.path.join(d, n) for d in CLAUDE_CFG_DIRS for n in CLAUDE_SETTINGS] + [
+    os.path.join(r, ".claude", n) for r in SESSION_ROOTS for n in CLAUDE_SETTINGS]
+
+
+def is_claude_settings(rp):
+    f = fold(rp)
+    parts = f.split("/")
+    if parts[-1] in (fold(n) for n in CLAUDE_SETTINGS) and (
+            parts[-2:-1] == [".claude"] or any(fold(os.path.dirname(rp)) == fold(d) for d in CLAUDE_CFG_DIRS)):
+        return True
+    if any(under_ci(rp, d) for d in MANAGED_DIRS):
+        return True
+    return parts[-1] == fold(MANAGED_PLIST) and under_ci(rp, MANAGED_PREFS)
+
+
+def holds_claude_settings(rp):
+    """Does a removal / copy destination at `rp` take a settings file with it?"""
+    if any(under_ci(d, rp) for d in CLAUDE_CFG_DIRS + MANAGED_DIRS) or any(under_ci(k, rp) for k in SETTINGS_KNOWN):
+        return True
+    for sub in ("", ".claude"):
+        if not sub and fold(os.path.basename(rp)) != ".claude":
+            continue
+        if any(os.path.isfile(os.path.join(rp, sub, n)) for n in CLAUDE_SETTINGS):
+            return True
+    return False
+
+
+def settings_exempt(rp, owner):
+    """A tmp-dir path no session root reaches, outside every config dir (QA's scratch project or HOME)."""
+    if not any(under_ci(rp, t) for t in TMP_ROOTS):
+        return False
+    if any(under_ci(rp, d) or under_ci(d, rp) for d in CLAUDE_CFG_DIRS):
+        return False
+    return not any(under_ci(rp, r) or under_ci(r, owner) for r in SESSION_ROOTS)
+
+
+def _glob_names(pat, target, ancestor=False):
+    pc = [c for c in fold(pat).split("/") if c]
+    tc = [c for c in fold(target).split("/") if c]
+    if ancestor:
+        return len(pc) <= len(tc) and all(fnmatch.fnmatchcase(tc[i], pc[i]) for i in range(len(pc)))
+    return len(pc) == len(tc) and all(fnmatch.fnmatchcase(t, p) for t, p in zip(tc, pc))
+
+
+def settings_target(path, base, env, purge=False):
+    """realpath (or pattern) of a write target that is, or may name, a Claude Code settings file; else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    for alt in brace_expand(path):
+        r = _resolve_target(alt, base, env)
+        if r is None:
+            continue
+        if r[0] == "glob":
+            _k, lit, pat = r
+            comps = fold(pat).split("/")
+            if settings_exempt(lit, lit):
+                continue
+            if (len(comps) >= 2 and fnmatch.fnmatchcase(".claude", comps[-2])
+                    and any(fnmatch.fnmatchcase(fold(n), comps[-1]) for n in CLAUDE_SETTINGS)) \
+                    or any(_glob_names(pat, k, purge) for k in SETTINGS_KNOWN) \
+                    or any(_glob_names(pat, d, True) or under_ci(lit, d) for d in MANAGED_DIRS):
+                return pat
+            continue
+        rp = r[1]
+        if is_claude_settings(rp) and not settings_exempt(rp, os.path.dirname(os.path.dirname(rp))):
+            return rp
+        if purge and holds_claude_settings(rp) and not settings_exempt(rp, rp):
+            return rp
+    return None
+
+
+SETTINGS_WORD_RE = re.compile(r"\.claude\b.*settings(\.local)?\.json|settings(\.local)?\.json.*\.claude\b|"
+                              r"managed-settings|ClaudeCode|com\.anthropic\.claudecode", re.S | re.I)
+WRITE_WORD_RE = re.compile(r"write|dump|rename|replace|unlink|remove|rmtree|symlink|truncate|copy|move|"
+                           r"""open\s*\([^)]*['"][wax]|['"]\s*>|>\s*['"]""", re.I)
+
+
+def names_settings_write(text):
+    """An interpreter's inline program that names a settings file and a write verb."""
+    return bool(SETTINGS_WORD_RE.search(text)) and bool(WRITE_WORD_RE.search(text))
+
+
+def deny_settings(rp, how):
+    msg = (f"[prdt write guard] denied {how}: {rp} — a Claude Code settings file can switch prdt hooks off "
+           "(an `env` PRDT_* value, `disableAllHooks`), so no agent writes it, the PO included (T-1439). "
+           "Only the user changes it, in their own terminal: name the key and value to them, "
+           "a worker through `needs_info`.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -1774,6 +1913,9 @@ if tool != "Bash":
     rp = hooks_conf_target(target, cwd, ENV0)
     if rp:
         deny_hooks_conf(rp, tool)
+    rp = settings_target(target, cwd, ENV0)
+    if rp:
+        deny_settings(rp, tool)
     rp = home_target(target, cwd, ENV0)
     if rp:
         deny_home(rp, tool)
@@ -2767,6 +2909,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         rp = hooks_conf_target(path, b, sh, purge)
         if rp:
             deny_hooks_conf(rp, how)
+        rp = settings_target(path, b, sh, purge)
+        if rp:
+            deny_settings(rp, how)
         rp = home_target(path, b, sh, purge)
         if rp:
             deny_home(rp, how)
@@ -2946,6 +3091,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             for pt in printed_text(*prev):   # T-1564: `echo '…' | source /dev/stdin`
                 run_command(pt, ecwd, depth + 1, sh, ch, lv)
             continue
+        if INTERP_RE.match(name) and names_settings_write(" ".join(args + stdin_texts)):
+            # T-1439: an inline program (-c/-e, heredoc, here-string) naming a Claude Code settings file + a write verb
+            deny_settings("a Claude Code settings file", f"Bash {name} program writing")
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
             if names_tracks(" ".join(args + stdin_texts)):
@@ -3061,6 +3209,44 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 # T-834 grill [D]: a destination DIRECTORY holding run/tracks
                 # (run/, $PRDT_HOME) receives a copied-in tracks/ tree
                 check(dest, f"Bash {name}", removal=name != "ln")
+            # T-1439: a link to a settings file is a second name to write it through; a file or tree copied
+            # INTO a directory lands under its own basename (`cp x/settings.json ~/.claude/`)
+            srcs0 = ops if uses_target_flag else ops[:-1]
+            if name == "ln":
+                for s0 in srcs0:
+                    rp = settings_target(sub_var(s0, lv), ecwd, sh)
+                    if rp:
+                        deny_settings(rp, "Bash ln (link to a settings file)")
+            elif dest is not None:
+                dv = sub_var(dest, lv)
+                dr = _resolve_target(dv, ecwd, sh) if not has_unresolved_ref(dv) else None
+                into = uses_target_flag or dv.endswith("/") or (dr is not None and dr[0] == "path" and os.path.isdir(dr[1]))
+                if into:
+                    for s0 in srcs0:
+                        sv = sub_var(s0, lv)
+                        tail = os.path.basename(sv.rstrip("/"))
+                        if tail and not any(ch in tail for ch in GLOB_CH):
+                            rp = settings_target(os.path.join(dv, tail), ecwd, sh, True)
+                            if rp:
+                                deny_settings(rp, f"Bash {name}")
+                        sr = _resolve_target(sv, ecwd, sh) if not has_unresolved_ref(sv) else None
+                        if (sv.endswith("/") or name in ("ditto", "rsync")) and sr and sr[0] == "path":
+                            for n in CLAUDE_SETTINGS:   # rsync `src/` · ditto copy the CONTENTS
+                                if os.path.isfile(os.path.join(sr[1], n)):
+                                    rp = settings_target(os.path.join(dv, n), ecwd, sh)
+                                    if rp:
+                                        deny_settings(rp, f"Bash {name}")
+                else:
+                    # a tree copied or moved to a NEW name (`cp -R x proj/.claude`) brings its settings files along
+                    for s0 in srcs0:
+                        sv = sub_var(s0, lv)
+                        sr = _resolve_target(sv, ecwd, sh) if not has_unresolved_ref(sv) else None
+                        if sr and sr[0] == "path" and os.path.isdir(sr[1]):
+                            for n in CLAUDE_SETTINGS:
+                                if os.path.isfile(os.path.join(sr[1], n)):
+                                    rp = settings_target(os.path.join(dv, n), ecwd, sh)
+                                    if rp:
+                                        deny_settings(rp, f"Bash {name}")
             if name == "mv":
                 # T-783: mv also WRITES its source (removes it) — a worker
                 # moving a file OUT of the shared checkout is still a write
