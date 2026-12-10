@@ -8,7 +8,10 @@
 #                                         not, by runtime data (zsh-word-split
 #                                         over a `$(…)` line list); kill-scope
 #                                         (T-1460) for prdt-developer / prdt-qa;
-#                                         note bg-pid on a background start
+#                                         note bg-pid on a background start;
+#                                         T-1768 wiki-rule denies probe-home ·
+#                                         run-all-fg · derive-busy
+#                                         (test/scripts/wiki-rule-denies.test.ts)
 #   PostToolUse         if Bash(npx *)  → additionalContext (npx-tsc)
 #   PostToolUseFailure  if Bash(*)      → additionalContext (glob-nomatch, npx-tsc)
 # Exercised by test/scripts/tool-notes-hook.test.ts spawning it.
@@ -119,6 +122,11 @@ if [ "$ev" = pre ]; then
       || [[ $cj =~ (^|[^[:alnum:]_.-])(cp|rsync)[[:space:]] ]]; }; then
     hit=1
   fi
+  # T-1768: wiki rules moved to denies — probe-home (#15) · run-all-fg (#21) · derive-busy (#12)
+  if [ -z "$hit" ]; then
+    re_wr='run-all\.sh|claude[^;&|]*--agent|prdt[[:space:]]+(wiki[[:space:]]+reindex|artifacts[[:space:]]+sync)'
+    [[ $c =~ $re_wr ]] && hit=1
+  fi
   [ -n "$hit" ] || exit 0
 fi
 
@@ -159,6 +167,10 @@ def main():
             denies, notes = judge_pre(cmd)
         except Exception:
             denies, notes = [], []
+        try:
+            denies += wiki_rule_denies(cmd, ev)
+        except Exception:
+            pass
         try:
             if kill_scope(cmd, ev):
                 denies.append("kill-scope")
@@ -2358,6 +2370,84 @@ def bg_start(cmd):
         return True
     return False
 
+
+# ---- T-1768: wiki rules #15 probe-home · #21 run-all-fg · #12 derive-busy (wiki-rule-slots.md §2)
+
+RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "timeout", "gtimeout", "caffeinate", "nice", "stdbuf", "arch"}
+VITEST_ENTRY = re.compile(r"^(\S*/)?node(js|[0-9]+)?(\s+-\S*)*\s+\S*/(vitest/vitest\.mjs|\.bin/vitest)(\s|$)")
+
+def home_assigned(toks, i):
+    """A `PRDT_HOME=<v>` this command's child sees (prefix · `env` · an earlier `export` or bare assignment),
+    with a value other than the real `~/.prdt`."""
+    real = os.path.realpath(os.path.expanduser("~/.prdt"))
+    for j in range(i):
+        t = toks[j]
+        if not t.startswith("PRDT_HOME="):
+            continue
+        k = j - 1
+        while k >= 0 and (ASSIGN.match(toks[k]) or toks[k] in ("env", "export") or toks[k].startswith("-")):
+            k -= 1
+        if k >= 0 and not is_op(toks[k]) and toks[k] not in KEYWORDS:
+            continue   # an argument (`echo PRDT_HOME=x`), not an assignment
+        v = t[len("PRDT_HOME="):]
+        v = re.sub(r"^(\$HOME|\$\{HOME\})", "~", v)
+        if v and os.path.realpath(os.path.expanduser(v)) != real:
+            return True
+    return False
+
+def probe_home(toks):
+    for i in command_words(toks):
+        if os.path.basename(toks[i]) != "claude":
+            continue
+        a = args_of(toks, i)
+        agent = next((a[k + 1] for k, x in enumerate(a[:-1]) if x == "--agent"), None) \
+            or next((x[len("--agent="):] for x in a if x.startswith("--agent=")), None)
+        if (agent or "").startswith("prdt-") and ("-p" in a or "--print" in a) and not home_assigned(toks, i):
+            return True
+    return False
+
+def run_all_fg(toks, ev):
+    if (ev.get("tool_input") or {}).get("run_in_background") is True:
+        return False
+    for i in command_words(toks):
+        a = args_of(toks, i)
+        named = os.path.basename(toks[i]) == "run-all.sh" or (
+            os.path.basename(toks[i]) in RUNNERS and any(os.path.basename(x) == "run-all.sh" for x in a[:4]))
+        end = i + 1 + len(a)
+        # a lone `&` backgrounds it; `2>&1` splits into `2>` `&` `1` (`>` is no shlex punctuation here)
+        bg = end < len(toks) and toks[end] == "&" and not (a and a[-1].endswith((">", "<")))
+        if named and not bg:
+            return True
+    return False
+
+def suite_running():
+    try:
+        ps = subprocess.run(["ps", "-axo", "args="], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return False
+    return any(VITEST_ENTRY.search(l.strip()) and not re.search(r"\.test\.[cm]?[jt]sx?", l) for l in ps.splitlines())
+
+def derive_busy(toks):
+    for i in command_words(toks):
+        if os.path.basename(toks[i]) != "prdt":
+            continue
+        a = args_of(toks, i)
+        words = [x for x in a if not x.startswith("-")]
+        if words[:2] in (["wiki", "reindex"], ["artifacts", "sync"]) and not {"-h", "--help"} & set(a) \
+                and not home_assigned(toks, i):
+            return suite_running()
+    return False
+
+def wiki_rule_denies(cmd, ev):
+    toks = tokens(strip_heredocs(cmd))
+    out = []
+    if probe_home(toks):
+        out.append("probe-home")
+    if run_all_fg(toks, ev):
+        out.append("run-all-fg")
+    if derive_busy(toks):
+        out.append("derive-busy")
+    return out
 
 def judge_pre(cmd):
     out = []

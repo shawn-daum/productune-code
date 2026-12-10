@@ -71,3 +71,18 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 - if: `Bash(cp *)` · `Bash(rsync *)` · PreToolUse · deny
 - when: the copy-credential check could not finish for a source from another repository: a FIFO, socket or device (never opened), an unreadable file, a text file over 8 MB, braces past 256 names, or the 15 s budget spent. The deny lists file names and the reason only.
 > `not checked` files below may hold a credential: do not open them or copy them unchecked; take the code in env-var form.
+
+## probe-home
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `claude` at command position with `-p` · `--print` and `--agent prdt-*` · `--agent=prdt-*`, and no `PRDT_HOME=<v>` it inherits (a prefix · `env` · an earlier `export` or bare assignment in the same call) whose `<v>` is other than the real `~/.prdt`. Quoted text and a heredoc body are never read.
+> A headless `claude -p --agent prdt-*` with no sandbox `PRDT_HOME` runs this machine's real `~/.prdt` hooks and writes there. Prefix a scratch copy: `PRDT_HOME=<scratchpad>/<dispatch_id>/prdt-home claude -p --agent prdt-po …` (with `PRDT_META_BACKUP=0 PRDT_VIEWER_ENSURE=0`).
+
+## run-all-fg
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, or as one of the first 4 arguments of `bash` · `sh` · `zsh` · `timeout` · `caffeinate` · `nice` …; the command does not end in a lone `&`. `cat` · `grep` · an editor naming the file never qualify.
+> `run-all.sh` runs 15+ minutes; a foreground Bash call is cut at 10. Re-run the same command with `run_in_background: true` and wait for its exit notice.
+
+## derive-busy
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `prdt wiki reindex` · `prdt artifacts sync` at command position (not `-h` · `--help`), no sandbox `PRDT_HOME=` as in probe-home, and at hook time `ps -axo args=` shows a full vitest suite (node running `vitest/vitest.mjs` · `.bin/vitest` with no `.test.` file argument — the dispatch gate's `suites` count).
+> A full test suite is running; `prdt wiki reindex` · `prdt artifacts sync` rewrite `~/.prdt` and shared derived files under it and trip its real-home check (one worker run lost, v1.9). Run it after the suite exits, or under a scratch `PRDT_HOME=`.
