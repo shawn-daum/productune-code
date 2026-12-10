@@ -1182,13 +1182,14 @@ _FS_DECIDE_RE = re.compile(
 # a choice SPELLED OUT in the sentence (alternatives in words, or 2+ labels each with its own gloss
 # `A(그대로 둠) · B(…)`), as against one that only points at a set (`어느 쪽` · `A · B 중`)
 _FS_INLINE_ALT_RE = re.compile(r"까요\s*[,，]?\s*아니면|까요\s*[,，]\s*\S.*까요|지\s*[,，]?\s*아니면|\bor\b", re.I)
-_FS_GLOSSED_LABEL_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-H]|[ⓐ-ⓗ]|[①-⑧])\s*\(")
+_FS_GLOSSED_LABEL_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-H]|[ⓐ-ⓗ]|[①-⑧]|[A-H1-8]안)\s*\(")
 _FS_ALT_RE = re.compile(r"까요\s*[,，]?\s*아니면|까요\s*[,，]\s*\S.*까요|지\s*[,，]?\s*아니면|\bor\b.*\?|중\s*(?:어느|무엇|뭘|어떻게|어떤)|어느\s*(?:쪽|안|것|길|방향|방식|자리)", re.I)
 # a read-back or a fact question is not a fork (T-617 false-positive bar)
 _FS_CLARIFY_RE = re.compile(r"맞나요|맞을까요|맞습니까|맞죠|맞는지|말씀이|뜻인가요|뜻이에요|"
                             r"\bdid you mean\b|\bdo you mean\b|\bis that right\b", re.I)
 _FS_COST_RE = re.compile(r"단점|비용|잃는|드는\s*것|치르는|대가|약점|손해|감수|대신|다만|"
-                         r"일이\s*(?:커지|늘)|시간이\s*(?:더\s*)?(?:들|걸리)|더\s*걸리|늦어지|늦게|밀려|느려지|다시\s*\S+야\s*해|"
+                         r"일이\s*(?:커[지져집]|늘)|시간이\s*(?:더\s*)?(?:들|걸[리려립])|더\s*걸[리려립]|늦어[지져집]|늦게|밀려|느려[지져집]|"
+                         r"다시\s*\S+야\s*해|"
                          r"\bcosts?\b|\bcons\b|downside|trade-?off|drawback", re.I)
 _FS_RECO_RE = re.compile(r"추천|권장|권해|권함|권고|권하|[✓✔☑]|\brecommend", re.I)
 _FS_RECO_LINE_RE = re.compile(r"^\s*(?:[-*+·•]\s*)?(?:\*\*)?(?:추천|권장|recommend)", re.I)
@@ -1352,10 +1353,13 @@ def fork_shape_verdicts(text):
             # fork naming its ticket spells its choice out, so it is judged.
             later = bool(_FS_TICKET_RE.search(rest)) and not _FS_INLINE_ALT_RE.search(ask) \
                 and len(_FS_GLOSSED_LABEL_RE.findall(ask)) < 2
-            near = ([blocks[bi - 1]] if bi > 0 else []) + \
+            # an ask on an earlier line of its own paragraph is a stopper: each ask line is judged on
+            # its own, so a fork right under a shaped one does not borrow that one's table
+            prior = max((k for k in range(s, li) if _fs_asks(lines[k])), default=None)
+            near = ([blocks[bi - 1]] if bi > 0 and prior is None else []) + \
                    ([blocks[bi + 1]] if li == e - 1 and bi + 1 < len(blocks) else [])
             scan = near[:]
-            if labels or alt:
+            if (labels or alt) and prior is None:
                 # an ask naming labels or a choice looks further back, never past an earlier ask
                 # the ask paragraph right before is a stopper too: an inline fork after a shaped one
                 # does not borrow that one's table
@@ -1390,8 +1394,8 @@ def fork_shape_verdicts(text):
                     continue  # yes/no · proceed-confirm · later mention (bare question + ticket id)
                 # its own paragraph and the two blocks before it (its lead-in: `**추천:** …` · reasons),
                 # never past an earlier ask
-                own, lo = " ".join(lines[s:e]), s
-                for bj in range(bi - 1, max(bi - 3, -1), -1):
+                lo = s if prior is None else prior + 1
+                for bj in (range(bi - 1, max(bi - 3, -1), -1) if prior is None else ()):
                     b = blocks[bj]
                     if b[0] == "para" and any(_fs_asks(lines[k]) for k in range(b[1], b[2])):
                         break

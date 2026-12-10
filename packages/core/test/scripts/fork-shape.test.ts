@@ -221,6 +221,39 @@ describe('QA round 1 (2026-12-10, 990 PO replies): false hits and misses', () =>
   })
 })
 
+describe('QA round 2 (2026-12-10): polite cost forms, `A안(` glosses, one ask line at a time', () => {
+  // each cost word in its -고 · -어요 · -ㅂ니다 form, as the one cost of a two-option list
+  const COSTS: [string, string, string][] = [
+    ['일이 커지고 훅이 둘이 돼요', '일이 커져요', '일이 커집니다'],
+    ['시간이 걸리고 사람이 필요해요', '시간이 걸려요', '시간이 걸립니다'],
+    ['배포가 늦어지고 문서가 밀려요', '배포가 늦어져요', '배포가 늦어집니다'],
+    ['화면이 느려지고 메모리가 늘어요', '화면이 느려져요', '화면이 느려집니다'],
+  ]
+  const forms = COSTS.flat()
+  const listWith = (cost: string) =>
+    `- A. 지금 넣기 (권장): 이번 배포에 같이 나가요. ${cost}.\n- B. 미루기: 범위가 그대로예요. 대신 한 버전 늦게 나가요.\n\nA · B 중 어느 쪽으로 할까요?`
+  test.each(forms.map((f) => [f]))('cost read: %s', (f) => {
+    expect(verdicts([listWith(f as string)])[0]).toEqual([[4, 1, []]])
+  })
+  test('the same list with no cost word in A still misses cost', () => {
+    expect(verdicts([listWith('문장을 고쳐야 해요')])[0]).toEqual([[4, 1, ['cost']]])
+  })
+
+  test('`A안(…)과 B안(…)` spells the choice out: a first-time fork naming its ticket is judged (corpus #380)', () => {
+    expect(verdicts(['T-1579는 A안(넣음)과 B안(안 넣음) 중 어느 쪽으로 할까요?'])[0])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
+    expect(verdicts(['T-1579는 1안(넣음) · 2안(안 넣음) 중 어느 쪽으로 할까요?'])[0])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
+    // one glossed label is still a later mention
+    expect(verdicts(['T-1579는 A안(넣음) · B안 중 어느 쪽으로 할까요?'])[0]).toEqual([])
+  })
+
+  test('an inline fork on the line right under a shaped ask, same paragraph, does not borrow its table', () => {
+    const t = S1_T504_WHEN_IN + '\n레인 이름은 보여 줄까요, 아니면 숨길까요?'
+    expect(verdicts([t])[0]).toEqual([[10, 1, []], [11, 1, ['options or ticket id', 'cost', 'recommendation']]])
+  })
+})
+
 describe('`prdt wordlist check -` carries it; a file path does not', () => {
   const roots: string[] = []
   afterEach(() => { while (roots.length) fs.rmSync(roots.pop() as string, { recursive: true, force: true }) })
