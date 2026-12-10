@@ -155,6 +155,72 @@ describe('a later mention and an inline fork', () => {
   })
 })
 
+describe('QA round 1 (2026-12-10, 990 PO replies): false hits and misses', () => {
+  test('a later mention after a status bullet list passes: the status list is not its option set', () => {
+    // corpus shape (#933): a progress report in bullets, then the bare question naming the ticket
+    const t = [
+      '**T-1767 사례 시험:** 모두 끝났어요. VM도 껐어요.',
+      '   · 시험 범위: C-027 ~ C-034를 바꾸기 전과 후로 3번씩 돌렸어요. 비용은 약 $28 들었어요.',
+      '   · 영향 사례 C-021은 시험 환경의 권한 설정에 막혀 이번 결과에서 뺐어요.',
+      '   · 지금 QA가 각 사례의 채점 기준대로 채점하고 있어요.',
+      '',
+      'T-1770: 어느 쪽으로 갈까요?',
+    ].join('\n')
+    expect(verdicts([t])[0]).toEqual([])
+  })
+
+  test('numbered options are labels: a shaped numbered table and list pass', () => {
+    const table = [
+      '| 계획 | 자리 배치 | 얻는 것 | 비용 |',
+      '|---|---|---|---|',
+      '| 1. 자리 2 (권장) | L1 → L2 · L4 → L3 | 막힌 쪽이 첫날 시작 | merge 때 전체 시험 |',
+      '| 2. 자리 3 | L1 → L2 · L4 · L3 | L3 도 첫날 시작 | 동시 발주 3 |',
+      '| 3. 자리 1 | L4 → L1 → L2 | 파일 겹침 없음 | 기간이 가장 김 |',
+      '',
+      '**질문:** 레인 계획 1 · 2 · 3 중 어느 것으로 갈까요?',
+    ].join('\n')
+    const list = [
+      '1. 지금 넣기 (권장): 이번 배포에 같이 나가요. 비용은 범위가 하루 늘어요.',
+      '2. 다음 버전: 범위가 그대로예요. 대신 한 버전 늦게 나가요.',
+      '',
+      '1 · 2 중 어느 쪽으로 할까요?',
+    ].join('\n')
+    expect(verdicts([table, list])).toEqual([[[7, 1, []]], [[4, 1, []]]])
+  })
+
+  test('a numbered status list beside a plain ask stays a list: not judged', () => {
+    expect(verdicts(['1. 뷰어를 고쳤어요.\n2. 시험을 돌렸어요.\n\n지금 설치할까요?'])[0]).toEqual([])
+  })
+
+  test('a proceed-confirm after a lettered summary list passes', () => {
+    const t = '**바뀐 것:**\n- A. 뷰어가 지난 버전을 접어서 보여 줘요.\n- B. 링크가 깨진 티켓은 회색이에요.\n\n이대로 merge 할까요?'
+    expect(verdicts([t])[0]).toEqual([])
+  })
+
+  test('a first-time fork naming its ticket is judged: the ticket id alone is no later mention', () => {
+    // later mention = a ticket id on the line AND no choice spelled out in the ask
+    expect(verdicts(['T-1740 은 v1.18 에 넣을까요, 다음 버전으로 미룰까요?'])[0])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
+    expect(verdicts(['T-1493은 A(한국어 원문 설치) · B(영어로 다시 시험) 중 어느 쪽으로 할까요?'])[0])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
+  })
+
+  test('an unshaped inline fork right after a shaped fork does not borrow its table', () => {
+    const t = S1_T504_WHEN_IN + '\n\n레인 이름은 보여 줄까요, 아니면 숨길까요?'
+    expect(verdicts([t])[0]).toEqual([[10, 1, []], [12, 1, ['options or ticket id', 'cost', 'recommendation']]])
+  })
+
+  test('a recommendation marked ✓ / (추천) / (권장) is read; cost said as 일이 커지 / 시간이 들 is read', () => {
+    const mk = (a: string, b: string) => `| 선택지 | 하는 일 | 비용 |\n|---|---|---|\n| A. 파일 하나 ${a} | 나눠요 | 파일이 늘어요 |\n| B. 절 주소 ${b} | 붙여요 | 명령이 새로 필요해요 |\n\nA · B 중 어느 쪽으로 할까요?`
+    const list = '- A. 기존 장치로 보기 (권장): 일이 작아요. 문장을 고쳐야 해요.\n- B. 새 장치로 보기: 일이 커지고, 훅이 둘이 돼요.\n- C. 미루기: 시간이 들어요.\n\nA · B · C 중 어느 쪽으로 할까요?'
+    const v = verdicts([mk('✓', ''), mk('', '(추천)'), mk('(권장)', ''), list])
+    expect(v[0]).toEqual([[6, 1, []]])
+    expect(v[1]).toEqual([[6, 1, []]])
+    expect(v[2]).toEqual([[6, 1, []]])
+    expect(v[3]).toEqual([[5, 1, ['cost']]])  // A's 「고쳐야 해요」 is no cost word: the list still owes one
+  })
+})
+
 describe('`prdt wordlist check -` carries it; a file path does not', () => {
   const roots: string[] = []
   afterEach(() => { while (roots.length) fs.rmSync(roots.pop() as string, { recursive: true, force: true }) })
