@@ -227,6 +227,10 @@ describe('what a persona needs before it can act stayed hot in contracts.md', ()
     // which contracts §Overrides names as floor — the one annex allowed to hold them.
     for (const n of ANNEXES.filter((x) => x !== 'runtime-writes')) expect(annex(n)).not.toMatch(/Secrets|Carve-out|non-overridable/)
     expect(CONTRACTS).toContain('the read-only + carve-out clauses themselves (§Return envelope + `contracts/runtime-writes.md`)')
+    // T-1439: the hook-switch limits stay visible and never read as permission
+    expect(annex('runtime-writes')).toContain('Each stays tampering for every persona — a route passing is no permission')
+    for (const p of ['`claude --settings \'{"disableAllHooks":true}\'`', '`~/.claude.json`', '"Always Allow"', 'the user alone answers it, no agent clicks it'])
+      expect(annex('runtime-writes')).toContain(p)
   })
 
   // This test's job is the compression gain from T-586/T-611, not the hard cap
