@@ -254,7 +254,7 @@ describe('QA grill: case variants, hard links and plain-shell shapes are denied'
       test(`${who}: ${name}`, () => {
         const r = reason(run(who, tool, input))
         expect(r, name).toContain(WHY)
-        expect(r).toContain(`a hard link to ${PL}`)
+        expect(r).toContain(`(hard link to ${PL})`)
       })
     }
     for (const cmd of [...hardCmds, ...shellCmds]) {
@@ -265,6 +265,18 @@ describe('QA grill: case variants, hard links and plain-shell shapes are denied'
     expect(reason(bash('po', 'for f in .claude/settings.json; do echo x > $f; done'))).toContain(path.join(proj, '.claude', 'settings.json'))
     expect(reason(bash('po', "echo .claude/settings.json | xargs -I{} sh -c 'echo x > {}'"))).toContain(path.join(proj, '.claude', 'settings.json'))
     expect(reason(bash('po', `python3 -c "import os; os.link('.claude/settings.json', 'x')"`))).toContain(path.join(proj, '.claude', 'settings.json'))
+  })
+  // inject-edit wording: the deny names the act in a few words before the colon, the file after it
+  test('the deny labels the act: hard-linking, run-time target, editing, diff, extract into a settings dir', () => {
+    for (const [cmd, label] of [
+      [`cp -l .claude/settings.local.json ${scratch}/hl-label`, 'Bash cp hard-linking: '],
+      ["echo .claude/settings.json | xargs -I{} sh -c 'echo x > {}'", '(run-time target; the command names it): '],
+      ["vim -es -c 'normal ix' -c w -c q .claude/settings.json", 'Bash vim editing: '],
+      ["git apply <<'EOF'\n--- a/.claude/settings.json\n+++ b/.claude/settings.json\nEOF", 'Bash git apply via its diff: '],
+      [`tar -xf ${base}/a.tar -C .claude`, 'Bash tar -x into a settings dir: '],
+      [`unzip ${base}/a.zip -d ~/.claude`, 'Bash unzip into a settings dir: '],
+    ])
+      expect(reason(bash('po', cmd)), cmd).toContain(label)
   })
 })
 

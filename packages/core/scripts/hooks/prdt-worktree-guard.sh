@@ -1137,7 +1137,7 @@ def settings_target(path, base, env, purge=False):
             return rp
         hl = hardlink_of_settings(rp)   # a second name made earlier (`link` · `cp -l` · an interpreter)
         if hl:
-            return f"{rp} (a hard link to {hl})"
+            return f"{rp} (hard link to {hl})"
         if purge and holds_claude_settings(rp) and not settings_exempt(rp, rp):
             return rp
     return None
@@ -3034,7 +3034,7 @@ def patch_touches(args, stdin_texts, stdin_files, base, env, lv, how, git=False)
                         continue
                     rp = settings_target(cand, base, env)
                     if rp:
-                        deny_settings(rp, f"{how} (a patch naming it)")
+                        deny_settings(rp, f"{how} via its diff")
 
 
 def indirect_settings(path, base, env):
@@ -3123,7 +3123,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         path = sub_var(path, lv)
         hit = indirect_settings(path, b, sh)
         if hit:
-            deny_settings(hit, f"{how} (a target filled in from a settings path the command names)")
+            deny_settings(hit, f"{how} (run-time target; the command names it)")
         rp = tracks_target(path, b, sh, removal) if is_worker else None
         if rp:
             deny_tracks(rp, how)
@@ -3474,7 +3474,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             for s0 in lsrc:
                 rp = settings_target(sub_var(s0, lv), ecwd, sh, True)
                 if rp:
-                    deny_settings(rp, f"Bash {name} (a hard link to a settings file)")
+                    deny_settings(rp, f"Bash {name} hard-linking")
             if name in ("ln", "link"):
                 for s0 in srcs0:
                     rp = settings_target(sub_var(s0, lv), ecwd, sh)
@@ -3629,7 +3629,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 rp = settings_target(sub_var(a, lv), ecwd, sh) or indirect_settings(sub_var(a, lv), ecwd, sh)
                 if rp:
-                    deny_settings(rp, f"Bash {name} (an editor writing it)")
+                    deny_settings(rp, f"Bash {name} editing")
                 j += 1
         elif name == "tar":
             # T-786 (F5): -C/--directory is a write target only in an
@@ -3691,7 +3691,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 for d in dests or ([ecwd] if ecwd else []):
                     rp = claude_dir_dest(sub_var(d, lv), ecwd, sh)   # T-1439: an archive extracted into a .claude dir
                     if rp:
-                        deny_settings(rp, "Bash tar -x (an archive extracted into a .claude dir)")
+                        deny_settings(rp, "Bash tar -x into a settings dir")
         elif name == "patch":
             patch_touches(args, stdin_texts, stdin_files, ecwd, sh, lv, "Bash patch")
             j = 0
@@ -3722,7 +3722,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             udest = udest or ecwd
             rp = claude_dir_dest(sub_var(udest, lv), ecwd, sh) if udest else None
             if rp:
-                deny_settings(rp, "Bash unzip (an archive extracted into a .claude dir)")
+                deny_settings(rp, "Bash unzip into a settings dir")
         elif name == "npm":
             j = 0
             while j < len(args):
