@@ -4,7 +4,12 @@
  *  - target naming (Write · Edit · MultiEdit · Bash redirect/tee/cp/mv/…; nested dirs; _shared; other docs paths)
  *    calls `_artifact_hook_targets` directly through SourceFileLoader (one python start for every row);
  *  - the hook script is spawned for argv wiring · exit code · output shape · the 7-file repro;
- *  - concurrency: parallel hooks and `sync` lose no entry.
+ *  - scope: only inside a prdt project (find_project_root parity) — a repo with docs/artifacts/ and no
+ *    .prdt/po-state.json gets nothing written;
+ *  - hand-set fields survive a delete in one call and a recreate in the next (the hook keeps the entry);
+ *  - prefilter: only tool_input.file_path / tool_input.command decide; python never starts otherwise
+ *    (a stub CLI that records each start);
+ *  - concurrency: parallel hooks and `sync` lose no entry; a held lock is skipped after ≤ 1 s.
  * Every subprocess runs with a sandbox HOME + PRDT_HOME and an explicit cwd.
  */
 import path from 'path'
@@ -119,6 +124,18 @@ describe('target naming — _artifact_hook_targets, every input class', () => {
       ['write elsewhere', 'Bash', { command: 'echo hi > docs/alpha/prd/PRD.md' }, multi, ''],
       ['2>&1 to /dev/null names nothing', 'Bash', { command: 'ls docs/alpha/artifacts/ > /dev/null 2>&1' }, multi, ''],
       ['unbalanced quote falls back, still names', 'Bash', { command: 'cp a "docs/alpha/artifacts/v1.0/a.md' }, multi, 'alpha'],
+      ['git mv', 'Bash', { command: 'git mv docs/alpha/artifacts/v1.0/a.md docs/alpha/artifacts/v1.0/archive/a.md' }, multi, 'alpha'],
+      ['git rm', 'Bash', { command: 'git rm -q docs/beta/artifacts/v1.0/a.md' }, multi, 'beta'],
+      ['git -C dir mv (paths read from dir)', 'Bash', { command: 'git -C docs/alpha mv artifacts/v1.0/a.md artifacts/v1.0/b.md' }, multi, 'alpha'],
+      ['git -c k=v rm', 'Bash', { command: 'git -c core.x=1 rm docs/alpha/artifacts/v1.0/a.md' }, multi, 'alpha'],
+      ['git log names nothing', 'Bash', { command: 'git log -- docs/alpha/artifacts/v1.0/a.md' }, multi, ''],
+      ['env K=V cp', 'Bash', { command: 'env LANG=C cp /tmp/a.md docs/alpha/artifacts/v1.0/' }, multi, 'alpha'],
+      ['env -u NAME rm', 'Bash', { command: 'env -u FOO rm docs/beta/artifacts/v1.0/a.md' }, multi, 'beta'],
+      ['env ls names nothing', 'Bash', { command: 'env LANG=C ls docs/alpha/artifacts/v1.0/' }, multi, ''],
+      ['sudo cp', 'Bash', { command: 'sudo cp /tmp/a.md docs/alpha/artifacts/v1.0/' }, multi, 'alpha'],
+      ['sudo -u user mv', 'Bash', { command: 'sudo -u root mv /tmp/a.md docs/beta/artifacts/v1.0/a.md' }, multi, 'beta'],
+      ['sudo env K=V git rm', 'Bash', { command: 'sudo env A=1 git rm docs/alpha/artifacts/v1.0/a.md' }, multi, 'alpha'],
+      ['K=V cmd', 'Bash', { command: 'A=1 B=2 cp /tmp/a.md docs/alpha/artifacts/v1.0/' }, multi, 'alpha'],
     ]
     const py = `
 import importlib.machinery, json, sys
@@ -133,6 +150,48 @@ print(json.dumps([[ (str(r), p) for r, p in cli._artifact_hook_targets({"tool_na
       const expected = want === '' ? [] : [[fs.realpathSync(root), want === 'LEGACY' ? null : want]]
       expect(out[i].map(([r, p]) => [fs.realpathSync(r), p]), label).toEqual(expected)
     })
+  })
+})
+
+describe('scope — a prdt project only (find_project_root parity)', () => {
+  test('no .prdt/po-state.json at the matched root → no target; a nested marker below the real root → no target', () => {
+    const bare = path.join(sandbox, 'bare-names')
+    fs.mkdirSync(path.join(bare, 'docs', 'artifacts', 'v1'), { recursive: true })
+    const dirOnly = path.join(sandbox, 'dir-only-names')
+    fs.mkdirSync(path.join(dirOnly, '.prdt'), { recursive: true })   // .prdt/ with no po-state.json
+    fs.mkdirSync(path.join(dirOnly, 'docs', 'artifacts', 'v1'), { recursive: true })
+    const outer = legacyProject('outer-names')
+    const inner = path.join(outer, 'sub')
+    fs.mkdirSync(path.join(inner, '.prdt'), { recursive: true })
+    fs.writeFileSync(path.join(inner, '.prdt', 'po-state.json'), '{}\n')
+    fs.mkdirSync(path.join(inner, 'docs', 'artifacts', 'v1'), { recursive: true })
+    const rows: Array<[string, string, string]> = [
+      ['bare repo', path.join(bare, 'docs/artifacts/v1/r.md'), bare],
+      ['.prdt dir without po-state.json', path.join(dirOnly, 'docs/artifacts/v1/r.md'), dirOnly],
+      ['inner marker under an outer project', path.join(inner, 'docs/artifacts/v1/r.md'), inner],
+    ]
+    const py = `
+import importlib.machinery, json, sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+cli = importlib.machinery.SourceFileLoader("prdt_cli_m", ${JSON.stringify(path.join(SCRIPTS, 'prdt_cli.py'))}).load_module()
+print(json.dumps([[str(r) for r, p in cli._artifact_hook_targets({"tool_name": "Write", "tool_input": {"file_path": f}, "cwd": c})] for (_, f, c) in json.loads(sys.argv[1])]))
+`
+    const out = JSON.parse(execFileSync('python3', ['-c', py, JSON.stringify(rows)], { encoding: 'utf8', env: env(), timeout: subprocessTimeout('cli') }))
+    rows.forEach(([label], i) => expect(out[i], label).toEqual([]))
+  })
+
+  test('spawned in a non-prdt repo: no manifest written, a foreign manifest untouched, nothing printed', () => {
+    const repo = path.join(sandbox, 'not-prdt')
+    put(repo, 'docs/artifacts/v1/r.md')
+    const r = runHook(payload('Write', { file_path: path.join(repo, 'docs/artifacts/v1/r.md') }, repo), repo)
+    expect([r.status, r.stdout, r.stderr]).toEqual([0, '', ''])
+    expect(fs.existsSync(path.join(repo, 'docs', 'artifacts', 'manifest.json'))).toBe(false)
+    const foreign = path.join(sandbox, 'not-prdt-foreign')
+    put(foreign, 'docs/artifacts/v1/r.md')
+    put(foreign, 'docs/artifacts/manifest.json', '{"name":"someone else\'s file"}\n')
+    const b = runHook(payload('Bash', { command: 'cp /tmp/x docs/artifacts/v1/r.md' }, foreign), foreign)
+    expect([b.status, b.stdout, b.stderr]).toEqual([0, '', ''])
+    expect(fs.readFileSync(path.join(foreign, 'docs', 'artifacts', 'manifest.json'), 'utf8')).toBe('{"name":"someone else\'s file"}\n')
   })
 })
 
@@ -196,6 +255,47 @@ print(json.dumps([cli.viewer_anchor(sys.argv[1], t) for t in json.loads(sys.argv
     expect(fs.statSync(mp).mtimeMs).toBe(t1)   // already current: no rewrite
   })
 
+  test('delete in one call, recreate in the next: ticket · status · note survive; a plain sync still drops', () => {
+    const p = project('recreate')
+    const rel = 'docs/alpha/artifacts/v0.2/ds.html'
+    const f = put(p, rel, '<title>ds</title>')
+    runHook(payload('Write', { file_path: f }, p), p)
+    const mp = path.join(p, 'docs', 'alpha', 'artifacts', 'manifest.json')
+    const m = JSON.parse(fs.readFileSync(mp, 'utf8'))
+    Object.assign(m.entries[0], { ticket: 'T-9', status: 'approved', note: 'hand-set' })
+    fs.writeFileSync(mp, JSON.stringify(m, null, 2) + '\n')
+    const handSet = { ticket: 'T-9', status: 'approved', note: 'hand-set' }
+    const entry = () => JSON.parse(fs.readFileSync(mp, 'utf8')).entries.find((e: any) => e.path === 'ds.html')
+    // call 1: mv out (rm has the same shape)
+    fs.renameSync(f, path.join(p, 'out.html'))
+    expect(runHook(payload('Bash', { command: `mv ${rel} out.html` }, p), p)).toMatchObject({ status: 0, stdout: '' })
+    expect(entry()).toMatchObject(handSet)   // kept, file gone
+    const chk = spawnSync('python3', [cli, 'artifacts', 'check'], { cwd: p, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') })
+    expect(chk.stdout).toContain('lists v0.2/ds.html, which is not on disk')   // still visible, never silent
+    // an unrelated write in between keeps it too
+    const other = put(p, 'docs/alpha/artifacts/v0.2/other.md')
+    runHook(payload('Write', { file_path: other }, p), p)
+    expect(entry()).toMatchObject(handSet)
+    // call 2: move it back
+    fs.renameSync(path.join(p, 'out.html'), f)
+    expect(runHook(payload('Bash', { command: `mv out.html ${rel}` }, p), p)).toMatchObject({ status: 0, stdout: '' })
+    expect(entry()).toMatchObject(handSet)
+    // cross-call archive: rm in one call, the file lands in archive/ in the next → carried, archived
+    fs.rmSync(f)
+    runHook(payload('Bash', { command: `rm ${rel}` }, p), p)
+    put(p, 'docs/alpha/artifacts/v0.2/archive/ds.html', '<title>ds</title>')
+    runHook(payload('Bash', { command: 'cp /tmp/ds.html docs/alpha/artifacts/v0.2/archive/ds.html' }, p), p)
+    const arch = JSON.parse(fs.readFileSync(mp, 'utf8')).entries.find((e: any) => e.path === 'archive/ds.html')
+    expect(arch).toMatchObject({ ticket: 'T-9', status: 'archived', note: 'hand-set' })
+    expect(entry()).toBeUndefined()
+    // plain manual sync: unchanged — a missing file's entry is dropped, with its line
+    fs.rmSync(other)
+    const s = spawnSync('python3', [cli, 'artifacts', 'sync'], { cwd: p, env: env(), encoding: 'utf8', timeout: subprocessTimeout('cli') })
+    expect(s.status).toBe(0)
+    expect(s.stdout).toContain('dropped v0.2/other.md — no longer on disk')
+    expect(manifest(p)).toEqual(['v0.2/archive/ds.html'])
+  })
+
   test('_shared artifacts and an unregistered product: exit 0, no manifest created, silent', () => {
     const p = project('shared')
     const f = put(p, 'docs/_shared/artifacts/v1.0/a.md')
@@ -241,6 +341,58 @@ print(json.dumps([cli.viewer_anchor(sys.argv[1], t) for t in json.loads(sys.argv
   })
 })
 
+describe('prefilter — only tool_input.file_path / tool_input.command start python', () => {
+  // A stub CLI at <dir>/bin/prdt (the hook's first candidate) appends one line per start; the hook
+  // copy at <dir>/hooks/h.sh. No line = python never started.
+  test('every payload class: started or not', () => {
+    const dir = path.join(sandbox, 'stub')
+    fs.mkdirSync(path.join(dir, 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'hooks'), { recursive: true })
+    const mark = path.join(dir, 'starts.log')
+    fs.writeFileSync(path.join(dir, 'bin', 'prdt'), `import os, sys\nsys.stdin.read()\nopen(os.environ["STUB_MARK"], "a").write("start\\n")\n`)
+    const h = path.join(dir, 'hooks', 'h.sh')
+    fs.copyFileSync(HOOK_SRC, h)
+    const cwd = path.join(sandbox, 'stub-cwd')
+    fs.mkdirSync(cwd, { recursive: true })
+    const big = (n: number) => 'mentions docs/alpha/artifacts/v1.0/x.md and "quotes" \\ back\n'.repeat(Math.ceil(n / 58)).slice(0, n)
+    const art = '/p/docs/alpha/artifacts/v1.0/a.md'
+    const tk = '/p/docs/alpha/tickets/v1.18/T-1.md'
+    const raw = (obj: Record<string, unknown>) => JSON.stringify({ hook_event_name: 'PostToolUse', cwd, ...obj })
+    const rows: Array<[string, string, boolean]> = [
+      ['Write artifacts', payload('Write', { file_path: art, content: 'x' }, cwd), true],
+      ['Edit artifacts', payload('Edit', { file_path: art, old_string: 'a', new_string: 'b' }, cwd), true],
+      ['MultiEdit artifacts', payload('MultiEdit', { file_path: art, edits: [] }, cwd), true],
+      ['Edit ticket whose text names artifacts/', payload('Edit', { file_path: tk, old_string: 'see docs/alpha/artifacts/v1.0/a.md', new_string: 'artifacts/' }, cwd), false],
+      ['Write 200 KB non-artifacts naming artifacts/', payload('Write', { file_path: tk, content: big(200_000) }, cwd), false],
+      ['Write 2 MB non-artifacts naming artifacts/', payload('Write', { file_path: tk, content: big(2_000_000) }, cwd), false],
+      ['tool_response names artifacts/', raw({ tool_name: 'Write', tool_input: { file_path: tk, content: 'x' }, tool_response: { filePath: art, content: big(5000) } }), false],
+      ['content BEFORE file_path, 200 KB, artifacts (slow path)', raw({ tool_name: 'Write', tool_input: { content: big(200_000), file_path: art } }), true],
+      ['content BEFORE file_path, 200 KB, ticket (slow path)', raw({ tool_name: 'Write', tool_input: { content: big(200_000), file_path: tk } }), false],
+      ['escaped slash in file_path', payload('Write', { file_path: art }, cwd).replace(/\//g, '\\/'), true],
+      ['Bash ls artifacts', payload('Bash', { command: 'ls docs/x/artifacts/v0.2' }, cwd), false],
+      ['Bash cat | grep artifacts', payload('Bash', { command: 'cat docs/x/artifacts/v0.2/a.md | grep y 2>/dev/null' }, cwd), false],
+      ['Bash ls >/dev/null 2>&1', payload('Bash', { command: 'ls docs/x/artifacts/ > /dev/null 2>&1' }, cwd), false],
+      ['Bash rm', payload('Bash', { command: 'rm docs/x/artifacts/v0.2/a.md' }, cwd), true],
+      ['Bash git mv', payload('Bash', { command: 'git mv docs/x/artifacts/v0.2/a.md docs/x/artifacts/v0.2/archive/a.md' }, cwd), true],
+      ['Bash sudo cp', payload('Bash', { command: 'sudo cp a docs/x/artifacts/v0.2/' }, cwd), true],
+      ['Bash /bin/mv', payload('Bash', { command: '/bin/mv a docs/x/artifacts/v0.2/' }, cwd), true],
+      ['Bash heredoc redirect', payload('Bash', { command: "cat > docs/x/artifacts/v0.2/a.md <<'EOF'\n# t\nEOF" }, cwd), true],
+      ['Bash after a newline', payload('Bash', { command: 'ls\nrm docs/x/artifacts/v0.2/a.md' }, cwd), true],
+      ['Bash stdout names artifacts/, command does not', raw({ tool_name: 'Bash', tool_input: { command: 'rm -f /tmp/x' }, tool_response: { stdout: big(3000) } }), false],
+      ['Bash command over 4 KiB, artifacts write at the end (slow path)', payload('Bash', { command: `echo ${'y'.repeat(5000)}; rm docs/x/artifacts/v0.2/a.md` }, cwd), true],
+      ['Read tool', payload('Read', { file_path: art }, cwd), false],
+      ['empty stdin', '', false],
+    ]
+    const got = rows.map(([, pl]) => {
+      fs.rmSync(mark, { force: true })
+      const r = spawnSync('bash', [h], { input: pl, cwd, env: { ...env(), STUB_MARK: mark }, encoding: 'utf8', timeout: subprocessTimeout('cli') })
+      expect(r.status).toBe(0)
+      return fs.existsSync(mark)
+    })
+    expect(Object.fromEntries(rows.map(([label], i) => [label, got[i]]))).toEqual(Object.fromEntries(rows.map(([label, , want]) => [label, want])))
+  }, 60_000)
+})
+
 describe('concurrency — no lost entry', () => {
   test('N hooks at once, each after its own write, then the manifest lists every file', async () => {
     const p = project('race')
@@ -258,26 +410,48 @@ describe('concurrency — no lost entry', () => {
     expect(manifest(p)).toEqual(Array.from({ length: N }, (_, i) => `v1.0/f${String(i).padStart(2, '0')}.md`))
   }, 60_000)
 
-  test('the sync waits for a held artifacts lock and then runs (the lock is the dir flock, shared with `sync`)', async () => {
+  test('a held artifacts lock: the hook waits ≤ 1 s, then exits quietly; the next write catches up', async () => {
     const p = project('locked')
     const f = put(p, 'docs/alpha/artifacts/v1.0/a.md')
     const dir = path.join(p, 'docs', 'alpha', 'artifacts')
     const holder = spawn('python3', ['-c', `
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX)
-print("held", flush=True); time.sleep(1.2)
+print("held", flush=True); time.sleep(8)
 `, dir], { stdio: ['ignore', 'pipe', 'inherit'] })
+    let holderDone = false
+    const holderExit = new Promise<void>((res) => holder.on('close', () => { holderDone = true; res() }))
     await new Promise<void>((res) => holder.stdout!.once('data', () => res()))
+    // the wait itself, timed inside python (no interpreter start in the number)
+    const py = `
+import importlib.machinery, contextlib, io, json, sys, time
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+cli = importlib.machinery.SourceFileLoader("prdt_cli_m", ${JSON.stringify(path.join(SCRIPTS, 'prdt_cli.py'))}).load_module()
+sys.stdin = io.StringIO(sys.argv[1]); buf = io.StringIO(); t0 = time.monotonic()
+with contextlib.redirect_stdout(buf):
+    cli.artifacts_hook()
+print(json.dumps({"ms": (time.monotonic() - t0) * 1000, "out": buf.getvalue()}))
+`
+    const direct = JSON.parse(execFileSync('python3', ['-c', py, payload('Write', { file_path: f }, p)], { cwd: p, encoding: 'utf8', env: env(), timeout: subprocessTimeout('cli') }))
+    expect(direct.out).toBe('')
+    expect(direct.ms).toBeGreaterThanOrEqual(950)
+    expect(direct.ms).toBeLessThan(1500)
+    // the spawned hook: exit 0, silent, returned while the lock was still held
     const t0 = Date.now()
-    const done = new Promise<number>((resolve) => {
-      const c = spawn('bash', [hook], { cwd: p, env: env(), stdio: ['pipe', 'ignore', 'ignore'] })
-      c.on('close', (code) => resolve(code ?? -1))
+    const r = await new Promise<{ code: number; out: string }>((resolve) => {
+      const c = spawn('bash', [hook], { cwd: p, env: env(), stdio: ['pipe', 'pipe', 'ignore'] })
+      let out = ''
+      c.stdout!.on('data', (d) => { out += d })
+      c.on('close', (code) => resolve({ code: code ?? -1, out }))
       c.stdin.end(payload('Write', { file_path: f }, p))
     })
-    await new Promise((r) => setTimeout(r, 500))
-    expect(fs.existsSync(path.join(dir, 'manifest.json'))).toBe(false)   // still waiting on the holder
-    expect(await done).toBe(0)
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(900)
+    expect(holderDone).toBe(false)
+    expect(r).toEqual({ code: 0, out: '' })
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(950)
+    expect(fs.existsSync(path.join(dir, 'manifest.json'))).toBe(false)
+    holder.kill()
+    await holderExit
+    expect(runHook(payload('Write', { file_path: f }, p), p).status).toBe(0)
     expect(manifest(p)).toEqual(['v1.0/a.md'])
   }, 30_000)
 
