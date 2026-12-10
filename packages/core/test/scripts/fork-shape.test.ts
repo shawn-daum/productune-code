@@ -136,16 +136,16 @@ describe('a later mention and an inline fork', () => {
     expect(verdicts(['A 와 B 중 어느 쪽으로 갈까요? (T-1564)'])[0]).toEqual([])
   })
 
-  test('the same choice with no ticket and no option set → hit naming the table', () => {
+  test('the same choice with no ticket and no option set → hit naming options or ticket id', () => {
     expect(verdicts(['과거 이력은 A(그대로 둠) · B(이력을 다시 써서 지움) 중 어느 쪽으로 할까요?'])[0])
-      .toEqual([[1, 1, ['option table', 'cost', 'recommendation']]])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
     expect(verdicts(['레인이 1개일 때는 이름을 보여 줄까요, 숨길까요?'])[0])
-      .toEqual([[1, 1, ['option table', 'cost', 'recommendation']]])
+      .toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
   })
 
   test('a ticket cited by ANOTHER ask on the same line does not cover this one', () => {
     const v = verdicts(['뷰어에 다시 보여 줄까요, 아니면 빠진 채로 둘까요? 그리고 T-1628 을 다음에 설치할까요?'])[0]
-    expect(v).toEqual([[1, 1, ['option table', 'cost', 'recommendation']]])
+    expect(v).toEqual([[1, 1, ['options or ticket id', 'cost', 'recommendation']]])
   })
 
   test('a list of options without a cost → hit; a table without a cost column → hit', () => {
@@ -163,8 +163,7 @@ describe('`prdt wordlist check -` carries it; a file path does not', () => {
     const r = spawnSync('python3', [PRDT_CLI, 'wordlist', 'check', '--lang', 'ko', '-'], { input: REPORT, encoding: 'utf8', timeout: 20_000 })
     expect(r.status).toBe(1)
     const hits = r.stdout.split('\n').filter((l) => l.startsWith('<stdin>:'))
-    expect(hits).toEqual(['<stdin>:14:1: fork missing cost (fork shape) → per option: what it does · gain · cost, ' +
-      'the recommended one + one-line why; a later mention: the question + its ticket id'])
+    expect(hits).toEqual(['<stdin>:14:1: fork lacks cost → reshape it per moments/reply.md §Answer'])
   })
 
   test('a file argument is not a chat reply: no fork verdict, exit 0', () => {
@@ -197,7 +196,6 @@ describe('`prdt wordlist check -` carries it; a file path does not', () => {
       env: { ...process.env, HOME: root, PRDT_HOME: home, PRDT_DISCIPLINE: DISCIPLINE, LC_ALL: '', LC_MESSAGES: '', LANG: 'C' },
     })
     const ctx: string = JSON.parse(out).hookSpecificOutput.additionalContext
-    expect(ctx.split('\n')).toContain('<stdin>:14:1: fork missing cost (fork shape) → per option: what it does · gain · cost, ' +
-      'the recommended one + one-line why; a later mention: the question + its ticket id')
+    expect(ctx.split('\n')).toContain('<stdin>:14:1: fork lacks cost → reshape it per moments/reply.md §Answer')
   })
 })

@@ -1135,17 +1135,20 @@ def rule_draft_block(ev, root_hint):
 # SHAPE. Table: a cost column (비용 · 단점 · 잃는 것 · cost …). List: a cost word in every
 #   option item. Both: a recommendation word in the set or between it and the ask (+2 lines).
 #   No option set (choice only inside the sentence): passes when the ask cites a ticket id
-#   (later mention), else a hit naming the missing table.
+#   (later mention), else a hit naming `options or ticket id`.
 # MEASURED (2026-12-10, 731 PO final replies in this machine's productune transcripts,
 #   2026-11-10 ~): 77 forks judged — 56 pass, 21 hit. Read by hand: 20 hits are forks with no
 #   cost per option, no recommendation, or no table and no ticket; 1 is a lexicon miss (a cost
 #   said as 「일이 커지고」). Stated miss: an UNLABELED prose list followed by a yes/no
 #   `…할까요?` is not judged — 47 such asks in the same corpus are proceed-confirms after a
 #   summary, so catching that form would put ~47 false hits on 731 replies.
-# Wording (FORK_SHAPE_LABEL · FORK_SHAPE_REPL) is the designer's inject-edit to give.
-FORK_SHAPE_LABEL = "fork missing %s (fork shape)"
-FORK_SHAPE_REPL = ("per option: what it does · gain · cost, the recommended one + one-line why; "
-                   "a later mention: the question + its ticket id")
+# Wording: T-617 inject-edit. The hit names the missing parts this check reads (cost ·
+# recommendation · options or ticket id); the whole shape (what it does · example result ·
+# gain · cost · recommendation + why · ticket id) stays in moments/reply.md §Answer, hot in
+# the PO's set — the hit points there, never restates it. Same line at the draft check and at
+# Stop (WORDLIST_STOP_NOTICE's "replacement after its →" = this pointer).
+FORK_SHAPE_LABEL = "fork lacks %s"
+FORK_SHAPE_REPL = "reshape it per moments/reply.md §Answer"
 _FS_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _FS_MASK_RE = re.compile(r"`[^`\n]*`|「[^」\n]*」|\"[^\"\n]*\"|“[^”\n]*”|\]\([^)\n]*\)")
 _FS_TABLE_RE = re.compile(r"^\s*\|.*\|\s*$")
@@ -1348,7 +1351,7 @@ def fork_shape_verdicts(text):
                 if not inline or _FS_TICKET_RE.search(rest):
                     continue  # yes/no · proceed-confirm · later mention (question + ticket id)
                 own = " ".join(lines[s:e])
-                missing = ["option table"] + [m for m, rx in (("cost", _FS_COST_RE), ("recommendation", _FS_RECO_RE))
+                missing = ["options or ticket id"] + [m for m, rx in (("cost", _FS_COST_RE), ("recommendation", _FS_RECO_RE))
                                               if not rx.search(own)]
             else:
                 missing = []
