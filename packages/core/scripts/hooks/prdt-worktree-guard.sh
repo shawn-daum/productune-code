@@ -386,10 +386,14 @@ if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
       # the command's JSON text only — never transcript_path (`~/.claude/projects/…`, in every event) or cwd. An
-      # unescaped `","` · `", "` cannot fall inside a JSON string, so the cut never shortens the command.
-      sg_c=${EV#*'"command":'}; sg_c=${sg_c%%'","'*}; sg_c=${sg_c%%'", "'*}
+      # unescaped `","` · `", "` · `"},"` · `"}, "` cannot fall inside a JSON string (its second quote would be
+      # escaped), so the cut never shortens the command; the last two end tool_input when `command` is its last
+      # key (the real order then has `"tool_use_id"` next — QA 9588acfb: left on, it glued onto the last word).
+      sg_c=${EV#*'"command":'}; sg_c=${sg_c%%'","'*}; sg_c=${sg_c%%'", "'*}; sg_c=${sg_c%%'"},"'*}
+      sg_c=${sg_c%%'"}, "'*}; sg_c=${sg_c%$'\n'}; sg_c=${sg_c%'"}}'}
       case "$sg_c" in
         *settings*|*claudecode*|*claude-code*|*--link*) route=1 ;;
+        *$'\xc5\xbf'*|*'\u017'[fF]*) route=1 ;;   # U+017F ſ: APFS folds it to s (`ſettings.json`)
         *cp\ *-[A-Za-z]*l*) route=1 ;;
         *patch*|*git\ apply*|*git\ am\ *) route=1 ;;   # the diff (a file) names the settings path
         *.claude*)
@@ -404,22 +408,48 @@ if [ "$route" = 0 ]; then
         case "$sg_c" in *"$CLAUDE_CONFIG_DIR"*) route=1 ;; esac
       fi
       # every word naming an existing file with a known settings file's inode (a hard link or symlink made
-      # earlier: `> h.json`, `tee h.json`, `cp x h.json`, `dd of=h.json`) — one stat each, no fork
+      # earlier: `> h.json`, `tee h.json`, `cp x h.json`, `dd of=h.json`, `f=h.json`) — one stat each, no fork.
+      # A relative word is tried against the cwd and the last `cd` dir; `h\ l.json` joins its two words.
       if [ "$route" = 0 ]; then
-        set -f; sg_n=0
+        set -f; sg_n=0; sg_base=$sg_cwd; sg_cd=""; sg_acc=""
+        sg_try() {   # $1 a word (after an operator, or before one: `f=d/h.json;`): a hard link → 0; a `cd` dir → base
+          local w=${1#*=}
+          case "$w" in "~/"*) w=$HOME/${w#\~/} ;; /*) ;; ""|-*) return 1 ;; *) w=$sg_base/$w ;; esac
+          if [ -n "$sg_cd" ]; then sg_cd=""; [ -d "$w" ] && sg_base=$w; return 1; fi
+          [ -f "$w" ] && sg_same "$w" && return 0
+          [ "$sg_base" != "$sg_cwd" ] || return 1
+          case "$w" in "$sg_base"/*) w=$sg_cwd/${w#"$sg_base"/}; [ -f "$w" ] && sg_same "$w" && return 0 ;; esac
+          return 1
+        }
         for sg_w in $sg_c; do   # per word, never `${sg_c//…}` over the whole input (quadratic, see above)
           sg_n=$((sg_n + 1)); [ "$sg_n" -gt 64 ] && break
-          sg_w=${sg_w##*[\;\&\|\<\>\(]}; sg_w=${sg_w#of=}; sg_w=${sg_w//\\\"/}; sg_w=${sg_w//[\'\"\}\)]/}
-          case "$sg_w" in "~/"*) sg_w=$HOME/${sg_w#\~/} ;; /*) ;; ""|-*) continue ;; *) sg_w=$sg_cwd/$sg_w ;; esac
-          [ -f "$sg_w" ] && sg_same "$sg_w" && { route=1; break; }
+          [ -n "$sg_acc" ] && { sg_w="$sg_acc $sg_w"; sg_acc=""; }
+          case "$sg_w" in *'\\') sg_acc=${sg_w%'\\'}; continue ;; esac   # JSON `\\` + space: an escaped space
+          sg_w=${sg_w//\\\"/}; sg_w=${sg_w//[\'\"\}\)]/}
+          sg_h=${sg_w%%[\;\&\|]*}; sg_w=${sg_w##*[\;\&\|\<\>\(]}
+          case "$sg_w" in cd|pushd) sg_cd=1; continue ;; esac
+          sg_try "$sg_w" && { route=1; break; }
+          [ "$sg_h" != "$sg_w" ] && sg_try "$sg_h" && { route=1; break; }
         done
+        # a quoted name holding a space (`> "d/h l.json"`): the pieces between quotes, those with a space only
+        case "$route$sg_c" in 0*[\'\"]*\ *)
+          IFS=\'\"; sg_n=0
+          for sg_w in $sg_c; do
+            sg_n=$((sg_n + 1)); [ "$sg_n" -gt 64 ] && break
+            sg_w=${sg_w%\\}   # JSON `\"` leaves its backslash on the piece before
+            case "$sg_w" in *\ *) ;; *) continue ;; esac
+            case "$sg_w" in "~/"*) sg_w=$HOME/${sg_w#\~/} ;; /*) ;; *) sg_w=$sg_base/$sg_w ;; esac
+            [ -f "$sg_w" ] && sg_same "$sg_w" && { route=1; break; }
+          done
+          IFS=$' \t\n' ;;
+        esac
         set +f
       fi ;;
     *'"file_path":'*|*'"notebook_path":'*)
       case "$EV" in *'"file_path":'*) sg_fp=${EV#*'"file_path":'} ;; *) sg_fp=${EV#*'"notebook_path":'} ;; esac
       sg_fp=${sg_fp:0:2048}; sg_fp=${sg_fp#' '}; sg_fp=${sg_fp#\"}; sg_fp=${sg_fp%%\"*}
       case "$sg_fp" in
-        *settings*.json|*managed-settings*|*claudecode*|*claude-code*|*\\*) route=1 ;;
+        *settings*.json|*managed-settings*|*claudecode*|*claude-code*|*\\*|*$'\xc5\xbf'*) route=1 ;;   # ſ: see Bash
         "~/"*) sg_fp=$HOME/${sg_fp#\~/} ;;
         /*) ;;
         *) sg_fp=$sg_cwd/$sg_fp ;;
@@ -617,7 +647,14 @@ IS_DARWIN = sys.platform == "darwin"
 
 
 def fold(p):
-    return p.lower() if IS_DARWIN else p
+    # T-1439: APFS lookup is also normalization-insensitive and folds by full Unicode case folding (measured
+    # 2026-12-10: `ſettings.json` opens `settings.json`, `straße` opens `strasse`) — casefold over NFD, not lower()
+    if not IS_DARWIN:
+        return p
+    if p.isascii():
+        return p.lower()
+    import unicodedata
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", p).casefold())
 
 
 def under_ci(p, d):
@@ -1167,7 +1204,7 @@ _LIT_RE = re.compile(r"'([^'\n]*)'|\"([^\"\n]*)\"")
 def settings_mention(text, base, env):
     """The settings file a command text names literally (a word resolving to one, or a `.claude` dir word plus a
     bare `settings.json` word: `find .claude -name settings.json`), as a string to name it by; else None."""
-    if not isinstance(text, str) or not re.search(r"settings|claudecode", text, re.I):
+    if not isinstance(text, str) or not re.search(r"settings|claudecode", fold(text), re.I):
         return None
     words = [m.group(1) if m.group(1) is not None else m.group(2) for m in _LIT_RE.finditer(text)]
     words += [w for w in _TOK_SPLIT.split(text) if w]
@@ -3479,7 +3516,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 for s0 in srcs0:
                     rp = settings_target(sub_var(s0, lv), ecwd, sh)
                     if rp:
-                        deny_settings(rp, "Bash ln (link to a settings file)")
+                        deny_settings(rp, f"Bash {name} (link to a settings file)")
             elif dest is not None:
                 dv = sub_var(dest, lv)
                 dr = _resolve_target(dv, ecwd, sh) if not has_unresolved_ref(dv) else None

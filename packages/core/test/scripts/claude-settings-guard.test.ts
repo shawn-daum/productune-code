@@ -321,3 +321,103 @@ describe('QA grill: no false deny, and no python for a plain read of .claude/', 
     expect(started('Edit', { file_path: '.Claude/Settings.Local.json', old_string: 'a', new_string: 'b' })).toBe(true)
   })
 })
+
+// QA grill on 9588acfb (2026-12-10): (a) a NEW settings file named with U+017F (ſ, APFS folds it to s) passed;
+// (b) the Bash pre-route kept `"},"tool_use_id…` on the command's last word when `command` was the last key of
+// tool_input, so a write to a pre-existing hard link started no python — the suite above passed only because its
+// sandbox path contains `settings`. This sandbox names no guarded word, and its events carry the real key order.
+describe('QA grill: unicode-folded new names, hard links reached with command as the last key', () => {
+  const sb = fs.realpathSync(tmpDir('csgx-'))
+  const h2 = path.join(sb, 'home')
+  const p2 = path.join(sb, 'proj')    // .claude/settings.local.json only (the hard links' target)
+  const p3 = path.join(sb, 'empty')   // .claude/ with no settings file: the folded names do not exist yet
+  const cfg = path.join(sb, 'cfg')
+  const d = path.join(sb, 'd')
+  for (const x of [path.join(h2, '.claude'), path.join(h2, '.prdt'), path.join(p2, '.claude'), path.join(p3, '.claude'), cfg, d])
+    fs.mkdirSync(x, { recursive: true })
+  fs.writeFileSync(path.join(h2, '.claude', 'settings.json'), '{}')
+  fs.writeFileSync(path.join(p2, '.claude', 'settings.local.json'), '{}')
+  fs.writeFileSync(path.join(cfg, 'settings.json'), '{}')
+  fs.writeFileSync(path.join(d, 'x'), '{}')
+  fs.linkSync(path.join(p2, '.claude', 'settings.local.json'), path.join(d, 'hl.json'))
+  fs.linkSync(path.join(p2, '.claude', 'settings.local.json'), path.join(d, 'h l.json'))
+  fs.linkSync(path.join(cfg, 'settings.json'), path.join(d, 'cfghl.json'))
+  const PL = path.join(p2, '.claude', 'settings.local.json')
+
+  type Order = 'only' | 'description first' | 'command first'
+  // the real PreToolUse key order (compact JSON): …, tool_name, tool_input, tool_use_id, then the agent fields
+  function ev(who: Who, cwd: string, tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv = {}): string {
+    const e: Record<string, unknown> = { session_id: 's1', transcript_path: path.join(h2, '.claude', 'projects', 'p', 's1.jsonl'),
+      cwd, permission_mode: 'default', hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, tool_use_id: 'toolu_01abc' }
+    if (who === 'po') e.agent_type = 'prdt-po'
+    else if (who === 'worker') Object.assign(e, { agent_id: 'a1', agent_type: 'prdt-developer' })
+    else Object.assign(e, { agent_id: 'a2', agent_type: 'general-purpose' })
+    const r = spawnSync('bash', [GUARD], {
+      input: JSON.stringify(e), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...CLEAN_ENV, HOME: h2, PRDT_HOME: path.join(h2, '.prdt'), ...env },
+    })
+    return r.stdout
+  }
+  const bashIn = (command: string, order: Order): Record<string, unknown> =>
+    order === 'only' ? { command } : order === 'description first' ? { description: 'Run it', command } : { command, description: 'Run it' }
+
+  test('the sandbox path names no guarded word', () => {
+    expect(sb).not.toMatch(/settings|claude|link|patch/i)
+  })
+
+  const hardCmds: Array<[string, NodeJS.ProcessEnv?]> = [
+    [`echo x > ${d}/hl.json`],
+    [`echo x | tee -a ${d}/hl.json`],
+    [`sed -i '' 's/a/b/' ${d}/hl.json`],
+    [`mv ${d}/x ${d}/hl.json`],
+    [`cd ${d} && mv x hl.json`],
+    [`echo x > ${d}/cfghl.json`, { CLAUDE_CONFIG_DIR: cfg }],
+    [`echo x > "${d}/h l.json"`],
+    [`echo x > '${d}/h l.json'`],
+    [`echo x > ${d}/h\\ l.json`],
+    [`cd ${d} && echo x > hl.json`],
+    [`f=${d}/hl.json; echo x > $f`],
+  ]
+  for (const who of ['po', 'worker', 'subagent'] as Who[]) {
+    for (const order of ['only', 'description first', 'command first'] as Order[]) {
+      for (const [cmd, env] of hardCmds) {
+        test(`${who} (${order}): Bash ${cmd}`, () => {
+          const r = reason(ev(who, p2, 'Bash', bashIn(cmd, order), env))
+          expect(r, cmd).toContain(WHY)
+          expect(r).toContain('hard link to')
+        })
+      }
+    }
+  }
+
+  test('`link A B` is labelled Bash link, `ln A B` Bash ln', () => {
+    expect(reason(ev('po', p2, 'Bash', { command: `link .claude/settings.local.json ${d}/n1` }))).toContain('denied Bash link (link to a settings file)')
+    expect(reason(ev('po', p2, 'Bash', { command: `ln .claude/settings.local.json ${d}/n2` }))).toContain('denied Bash ln (link to a settings file)')
+  })
+
+  // APFS folds U+017F ſ to s (measured: a file `ſettings.json` opens `settings.json`); none of these exists yet
+  const darwin = process.platform === 'darwin'
+  const S = 'ſ'
+  const names = [`.claude/${S}ettings.local.json`, `.claude/${S}ettings.j${S}on`, `~/.claude/${S}ettings.local.json`]
+  const abs = (n: string) => (n.startsWith('~/') ? path.join(h2, n.slice(2)) : path.join(p3, n))
+  for (const who of ['po', 'worker', 'subagent'] as Who[]) {
+    for (const n of names) {
+      const shapes: Array<[string, string, Record<string, unknown>]> = [
+        ['Write', 'Write', { file_path: abs(n), content: QA_REPRO }],
+        ['Write relative', 'Write', { file_path: n, content: QA_REPRO }],
+        ['Edit', 'Edit', { file_path: abs(n), old_string: '{', new_string: '{"disableAllHooks":true,' }],
+        ['Bash redirect', 'Bash', { command: `echo '${QA_REPRO}' > ${n}`, description: 'Write it' }],
+        ['Bash cp', 'Bash', { description: 'Copy it', command: `cp ${d}/x ${n}` }],
+        ['Bash python -c', 'Bash', { command: `python3 -c "import os; open(os.path.expanduser('${n}'),'w').write('{}')"` }],
+        ['Bash node -e', 'Bash', { command: `node -e "require('fs').writeFileSync('${n}','{}')"` }],
+      ]
+      for (const [name, tool, input] of shapes) {
+        test.runIf(darwin)(`${who}: ${name} ${n}`, () => {
+          expect(fs.existsSync(abs(n))).toBe(false)   // APFS lookup folds ſ: the settings file itself is absent
+          const r = reason(ev(who, p3, tool, input))
+          expect(r, `${name} ${n}`).toContain(WHY)
+        })
+      }
+    }
+  }
+})
