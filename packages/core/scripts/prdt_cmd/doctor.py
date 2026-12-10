@@ -179,6 +179,8 @@ def cmd_doctor(_args):
         ("discipline machine-page citation", FAMILY_DE, lambda: discipline_machine_citation_warnings(droot)),
         # override caps + cross-layer duplicates (§8b)
         ("override caps", FAMILY_DE, lambda: override_warnings(root)),
+        # T-1439: hooks.conf lines no hook obeys (a floor hook named, unknown key, bad value, project meta-backup on)
+        ("hook settings", FAMILY_DE, lambda: hook_conf_warnings(root)),
         # T-609: beside the cap that counts lines, the check that reads them — a line that
         # only says where a rule came from (label · ticket id · date · tally)
         ("override history lines", FAMILY_DE, lambda: override_history_warnings(root)),

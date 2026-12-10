@@ -67,6 +67,8 @@ def maybe_meta_backup(cmd):
         root = find_project_root()
         if root is None or not (meta_git_dir(root) / "HEAD").is_file():
             return
+        if hook_setting("hook.meta-backup", str(root))[0] == "off":   # T-1439: project (off only) > machine hooks.conf
+            return
         st = _meta_backup_state(root)
         if st.get("last_ok") is False:
             # the detached tick has no terminal — its last failure is said here, once per run

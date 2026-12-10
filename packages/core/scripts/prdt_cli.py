@@ -2913,6 +2913,9 @@ def main():
                         help=argparse.SUPPRESS)  # T-1736: install.sh's and the GUI bootstrap's seam, not a user command
     p.add_argument("src")
     p.set_defaults(fn=cmd_override_defaults)
+    p = sub.add_parser("_hooks-conf-key",
+                        help=argparse.SUPPRESS)  # T-1774 A: install.sh's seam, makes the keychain hooks.conf signing key when absent
+    p.set_defaults(fn=cmd_hooks_conf_key)
     p = sub.add_parser("_update-check",
                         help=argparse.SUPPRESS)  # T-1614: the detached once-a-day update check, not a user command
     p.set_defaults(fn=cmd_update_check)
@@ -3122,6 +3125,8 @@ def main():
     p.add_argument("action", nargs="?")
     p.add_argument("rest", nargs="*", help="set: <key> <value> · unset: <key>")
     p.add_argument("--json", action="store_true", help="machine mode (list)")
+    p.add_argument("--project", action="store_true", help="set/unset hook.<key> in this project's "
+                                                          ".prdt/overrides/hooks.conf (T-1439)")
     p.set_defaults(fn=cmd_settings)
     p = sub.add_parser("dispatch", help="in-flight dispatch markers, every project (T-695): "
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
@@ -3408,6 +3413,7 @@ def main():
     hook_call = hook_call or args.cmd == "_update-check"
     # T-1736: the installer's package-default override seam — machine-scoped, no project, no nudge.
     hook_call = hook_call or args.cmd == "_override-defaults"
+    hook_call = hook_call or args.cmd == "_hooks-conf-key"
     # T-785 F3 / code review #1: the update nudge must be a full no-op — no
     # daily-slot write, no network check, same as `hook_call` above — from any
     # call a hook shells out to (the auto-open hook's own `prdt viewer
