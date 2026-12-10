@@ -165,6 +165,136 @@ find_proj() {
   return 0
 }
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
+# hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
+# sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
+# in $PRDT_HOME/run/hooks-conf.sha256: `<sha256>  <key>` lines, then one last line `sig <hex>`, an ECDSA P-256 /
+# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key kept as the
+# comment of the login-keychain item prdt-hooks-conf / signing-key (an attribute read: no dialog); the private key
+# is that item's secret, which macOS hands out only through an allow dialog. No keychain item (or no macOS) →
+# every file counts as absent; no record, a signature that fails, or another sha256 → that file counts as absent.
+# The record is read and verified once per process; no hooks.conf present → no keychain or openssl call at all.
+# Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
+# below that anchor (another project's overrides dir) → absent. A record that is a link → absent.
+# Only public data passes here (the public key, the signature): `bash -x` shows no secret.
+HS_SECURITY=/usr/bin/security   # absolute: no PATH entry stands in for the keychain or the verifier
+HS_OPENSSL=/usr/bin/openssl
+HS_REC_DONE=""
+HS_REC=""
+hs_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif [ -x /sbin/sha256sum ]; then /sbin/sha256sum
+  else shasum -a 256 2>/dev/null
+  fi
+}
+# hook_conf_record: HS_REC = the record's `<sha256>  <key>` lines when its signature verifies under the keychain
+# item's public key, else empty. Runs once per process (HS_REC_DONE).
+hook_conf_record() {
+  local hs_rf hs_kc hs_all hs_sig hs_body hs_out hs_pub="" hs_l hs_esc="" hs_i hs_pem=()
+  [ -n "$HS_REC_DONE" ] && return 0
+  HS_REC_DONE=1; HS_REC=""
+  hs_rf="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
+  [ -f "$hs_rf" ] && [ ! -L "$hs_rf" ] || return 0
+  hs_all="$(head -c 1048576 -- "$hs_rf" 2>/dev/null; printf x)"; hs_all="${hs_all%x}"
+  [ "${hs_all: -1}" = $'\n' ] || return 0
+  hs_all="${hs_all%$'\n'}"
+  hs_sig="${hs_all##*$'\n'}"
+  hs_body="${hs_all%"$hs_sig"}"
+  case "$hs_sig" in "sig "*) hs_sig="${hs_sig#sig }" ;; *) return 0 ;; esac
+  case "$hs_sig" in ''|*[!0-9a-f]*) return 0 ;; esac
+  [ $((${#hs_sig} % 2)) -eq 0 ] && [ "${#hs_sig}" -ge 16 ] && [ "${#hs_sig}" -le 320 ] || return 0
+  hs_kc="$HOME/Library/Keychains/login.keychain-db"
+  [ -f "$hs_kc" ] && [ -x "$HS_SECURITY" ] && [ -x "$HS_OPENSSL" ] || return 0
+  hs_out="$("$HS_SECURITY" find-generic-password -s prdt-hooks-conf -a signing-key "$hs_kc" </dev/null 2>/dev/null)" || return 0
+  while IFS= read -r hs_l; do
+    hs_l="${hs_l#"${hs_l%%[![:space:]]*}"}"
+    case "$hs_l" in '"icmt"<blob>="'*'"') hs_pub="${hs_l#'"icmt"<blob>="'}"; hs_pub="${hs_pub%'"'}" ;; esac
+  done <<HS_EOF
+$hs_out
+HS_EOF
+  case "$hs_pub" in ''|*[!A-Za-z0-9+/=]*) return 0 ;; esac
+  [ "${#hs_pub}" -ge 40 ] && [ "${#hs_pub}" -le 400 ] || return 0
+  hs_pem=('-----BEGIN PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_pub}; hs_i += 64)); do hs_pem+=("${hs_pub:hs_i:64}"); done
+  hs_pem+=('-----END PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_sig}; hs_i += 2)); do hs_esc="$hs_esc\\x${hs_sig:hs_i:2}"; done
+  hs_out="$(printf '%s' "$hs_body" | "$HS_OPENSSL" dgst -sha256 -verify <(printf '%s\n' "${hs_pem[@]}") \
+    -signature <(printf "$hs_esc") 2>/dev/null)"
+  [ "$hs_out" = "Verified OK" ] && HS_REC="$hs_body"
+  return 0
+}
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
+# real path (<file> is built on the real anchor) whose sha256 is the one the verified record carries for it (the
+# last line for it counts); else returns 1, HS_BODY empty.
+hook_conf_body() {
+  local hs_key hs_r hs_want="" hs_got
+  HS_BODY=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  hs_key="$hs_key/${1##*/}"
+  [ "$hs_key" = "$1" ] || return 1
+  hook_conf_record
+  [ -n "$HS_REC" ] || return 1
+  while IFS= read -r hs_r; do
+    case "$hs_r" in *"  "*) ;; *) continue ;; esac
+    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+  done <<HS_EOF
+$HS_REC
+HS_EOF
+  [ -n "$hs_want" ] || return 1
+  HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
+  hs_got="$(printf '%s' "$HS_BODY" | hs_sha256)"
+  [ "${hs_got%% *}" = "$hs_want" ] && return 0
+  HS_BODY=""
+  return 1
+}
+hook_setting() {
+  local hs_lay hs_f hs_line hs_k hs_v
+  HOOK_VAL="$4"; HOOK_LAYER=default
+  if [ -n "${!2+x}" ]; then
+    HOOK_LAYER=env
+    if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
+    elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
+    else HOOK_VAL=on
+    fi
+    return 0
+  fi
+  for hs_lay in machine project; do
+    if [ "$hs_lay" = machine ]; then
+      hs_f="$(cd -P -- "${PRDT_HOME:-$HOME/.prdt}" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/overrides/hooks.conf"
+    else
+      [ -n "$5" ] || continue
+      hs_f="$(cd -P -- "$5" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/.prdt/overrides/hooks.conf"
+    fi
+    hook_conf_body "$hs_f" || continue
+    while IFS= read -r hs_line || [ -n "$hs_line" ]; do
+      hs_line="${hs_line%%#*}"
+      case "$hs_line" in *=*) ;; *) continue ;; esac
+      hs_k="${hs_line%%=*}"; hs_v="${hs_line#*=}"
+      hs_k="${hs_k#"${hs_k%%[![:space:]]*}"}"; hs_k="${hs_k%"${hs_k##*[![:space:]]}"}"
+      hs_v="${hs_v#"${hs_v%%[![:space:]]*}"}"; hs_v="${hs_v%"${hs_v##*[![:space:]]}"}"
+      [ "$hs_k" = "$1" ] || continue
+      if [ "$3" = - ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      else
+        case "$hs_v" in on|off) ;; *) continue ;; esac
+        [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
+      fi
+      HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
+    done <<HS_EOF
+$HS_BODY
+HS_EOF
+  done
+  return 0
+}
+# ---- end hook settings ----
+
 PERSONA=""
 case "$AGENT_TYPE" in
   prdt-po)        PERSONA="po" ;;
@@ -193,9 +323,10 @@ esac
 # hook's process group, and a push is seconds of network the harness may reap
 # with the hook; macOS ships no setsid(1), python3 is already this hook's dependency.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_META_BACKUP:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   BK_ROOT="$(find_proj "$EVENT_CWD")"
-  if [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
+  hook_setting hook.meta-backup PRDT_META_BACKUP 0 on "$BK_ROOT"   # T-1439: env > project (off only) > machine
+  if [ "$HOOK_VAL" = on ] && [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
     BK_REPO="$(sed -n 's/^PRDT_REPO=//p' "$PRDT_HOME/prdt.env" 2>/dev/null | head -1 | tr -d '[:space:]')"
     BK_BRIDGE="$BK_REPO/dist/bin/meta-cli.cjs"
     if [ -n "$BK_REPO" ] && [ -f "$BK_BRIDGE" ] && command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -220,10 +351,12 @@ fi
 # the session start never waits on an install or a build, and a failure just
 # leaves the viewer missing, so the NEXT PO session start tries again.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_VIEWER_ENSURE:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   # Reuse the backup tick's root (no second walk); skip the spawn when the page
   # and the deps are already in place — pure-bash checks, no subprocess.
   VE_ROOT="${BK_ROOT:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.viewer-ensure PRDT_VIEWER_ENSURE 0 on "$VE_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && VE_ROOT=""
   VE_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
   VE_READY=""
   if [ -n "$VE_ROOT" ] && [ -f "$VE_ROOT/.prdt/scratch/viewer/viewer.html" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
@@ -992,8 +1125,10 @@ fi
 # whole (the next session proposes again), never allowed to push part 1 over budget.
 LAYOUT_BLOCK=""
 if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ "${PRDT_LAYOUT_PROPOSAL:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ]; then
   LP_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.layout-proposal PRDT_LAYOUT_PROPOSAL 0 on "$LP_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && LP_ROOT=""
   LP_ASK=""
   if [ -n "$LP_ROOT" ] && [ -f "$LP_ROOT/.prdt/config.json" ] && [ -d "$LP_ROOT/docs" ]; then
     LP_ASK=1

@@ -54,7 +54,9 @@ const RESOLVER_TIMEOUT_S = String(Math.ceil(subprocessTimeout('hook') / 1000))
 const file = (name: string) => path.join(prdtHome, name)
 const read = (name: string) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8') : null)
 const CAP_KEYS = ['load_ratio', 'mem_free_pct_min', 'inflight_max', 'suites_max', 'vms_max', 'inflight_sonnet_max', 'inflight_opus_max', 'inflight_haiku_max', 'inflight_fable_max', 'inflight_default_max'].map((k) => `dispatch.${k}`)
-const KEYS = ['register.audience', 'register.form', 'register.structure', 'register.visual', 'register.address', 'viewer.auto-open', 'plan.tier', 'cli.lang', 'user.lang', 'priority.projects', 'rider.stages', ...CAP_KEYS]
+// T-1439: hook settings (hooks.conf), listed before the dispatch caps
+const HOOK_KEYS = ['lane-check', 'question-check', 'meta-backup', 'viewer-ensure', 'layout-proposal', 'auto-open-debounce-secs', 'viewer-regen-backoff-secs'].map((k) => `hook.${k}`)
+const KEYS = ['register.audience', 'register.form', 'register.structure', 'register.visual', 'register.address', 'viewer.auto-open', 'plan.tier', 'cli.lang', 'user.lang', 'priority.projects', 'rider.stages', ...HOOK_KEYS, ...CAP_KEYS]
 
 describe('message catalog', () => {
   test('ko and en carry the same keys, none empty', () => {
@@ -198,7 +200,7 @@ describe.skipIf(!READY)('prdt settings — list', () => {
     fs.writeFileSync(file('plan-tier'), 'team-premium\n')
     const r = prdt('ko', 'settings')
     expect(r.status, r.err).toBe(0)
-    expect(r.out).toMatch(/^키\s+값\s+설명$/m)
+    expect(r.out).toMatch(/^키\s+값\s+범위\s+설명$/m)
     expect(r.out).toMatch(/^register\.structure\s+planner-tables\s+PO 말투 구조$/m)
     expect(r.out).toMatch(/^viewer\.auto-open\s+off\s+PO가 건네는 파일 자동 열기$/m)
     expect(r.out).toMatch(/^plan\.tier\s+team-premium\s+요금제$/m)
@@ -206,7 +208,7 @@ describe.skipIf(!READY)('prdt settings — list', () => {
   })
   test('en table uses the en catalog', () => {
     const r = prdt('en', 'settings')
-    expect(r.out).toMatch(/^Key\s+Value\s+Description$/m)
+    expect(r.out).toMatch(/^Key\s+Value\s+Layer\s+Description$/m)
     expect(r.out).toContain('To change: prdt settings set <key> <value>')
   })
 })

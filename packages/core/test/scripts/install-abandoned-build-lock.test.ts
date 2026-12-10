@@ -43,12 +43,35 @@
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { execFileSync, spawn, spawnSync } from 'child_process'
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process'
 import { test, expect, describe, afterEach, afterAll } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+/**
+ * T-1781: every wait in this file is on an EVENT, never on a wall-clock
+ * budget. The earlier fixes (T-732, T-734, T-1225) shared one assumption —
+ * that an install reaches a given step, or finishes a given act, within a
+ * fixed time (a 10 s / 15 s poll deadline, a 500 ms / 4 s pause). Load
+ * stretches every install's preamble (mirror copy, applet build) past those
+ * numbers, and the test then fails — or, for a pause, passes without having
+ * checked anything. waitFor() instead polls until `cond` holds, and gives up
+ * early (false) only on the one event that means it never will: `child`
+ * exited first. The vitest timeout is the sole cap, a backstop for a hang.
+ */
+async function waitFor(cond: () => boolean, child?: ChildProcess): Promise<boolean> {
+  for (;;) {
+    if (cond()) return true
+    if (child && (child.exitCode !== null || child.signalCode !== null)) return cond()
+    await sleep(20)
+  }
+}
+/** Exit promise attached at spawn time, so an early exit is never missed. */
+function exitOf(child: ChildProcess): Promise<number | null> {
+  return new Promise(resolve => child.on('exit', code => resolve(code)))
+}
 
 function hasJq(): boolean {
   try { execFileSync('jq', ['--version'], { stdio: 'ignore' }); return true } catch { return false }
@@ -114,6 +137,8 @@ afterAll(() => {
 //   FAKE_NPM_LOG    — append this invocation's pid, one per line
 //   FAKE_NPM_MARKER — write this invocation's pid here the instant it starts
 //   FAKE_NPM_SLEEP  — seconds to sleep before finishing (simulates "building")
+//   FAKE_NPM_HOLD   — keep "building" until this file exists (T-1781: the
+//                     test, not a sleep length, decides when the build ends)
 //   FAKE_NPM_BRIDGE — on completion, create this file (simulates a built bridge)
 //   FAKE_NPM_EXIT   — exit code (default 0)
 
@@ -127,6 +152,7 @@ function fakeNpmPathPrefix(): string {
       '[ -z "${FAKE_NPM_LOG:-}" ] || printf \'%s\\n\' "$$" >> "$FAKE_NPM_LOG"',
       '[ -z "${FAKE_NPM_MARKER:-}" ] || printf \'%s\\n\' "$$" > "$FAKE_NPM_MARKER"',
       '[ -z "${FAKE_NPM_SLEEP:-}" ] || sleep "$FAKE_NPM_SLEEP"',
+      'if [ -n "${FAKE_NPM_HOLD:-}" ]; then while [ ! -e "$FAKE_NPM_HOLD" ]; do sleep 0.05; done; fi',
       'if [ -n "${FAKE_NPM_BRIDGE:-}" ]; then mkdir -p "$(dirname "$FAKE_NPM_BRIDGE")"; printf \'built\\n\' > "$FAKE_NPM_BRIDGE"; fi',
       'exit "${FAKE_NPM_EXIT:-0}"',
       '',
@@ -148,13 +174,17 @@ function withFakeNpm(): string {
 // its wall-clock is 150 x (sleep + per-iteration fork cost) — stretches past
 // the test timeout when the machine is loaded. A `sleep` shim that returns at
 // once keeps the real 150-iteration path (and the real message) but makes the
-// wait cost CPU only, never wall-clock. Used by the busy-line test alone; the
-// holder process is spawned from the test's own PATH, so it is unaffected.
+// wait cost CPU only, never wall-clock. Used by the installs that must run
+// into a busy or abandoned lock (T-1781); a holder spawned from the test's own PATH is unaffected.
+// T-1781: with SLEEP_LOG set, each call also appends a line there — the
+// installer's ONLY `sleep` is its busy-wait tick, so the line count is how
+// many times it waited: a count, which load cannot stretch, where a
+// wall-clock "finished fast" bound could.
 let noSleepDir: string | undefined
 function withFakeNpmNoSleep(): string {
   if (noSleepDir === undefined) {
     noSleepDir = tmpDir('core-install-lock-nosleep-')
-    fs.writeFileSync(path.join(noSleepDir, 'sleep'), '#!/bin/sh\nexit 0\n')
+    fs.writeFileSync(path.join(noSleepDir, 'sleep'), '#!/bin/sh\n[ -z "${SLEEP_LOG:-}" ] || echo "$*" >> "$SLEEP_LOG"\nexit 0\n')
     fs.chmodSync(path.join(noSleepDir, 'sleep'), 0o755)
   }
   return `${noSleepDir}:${withFakeNpm()}`
@@ -248,7 +278,10 @@ describe.skipIf(!hasJq())('T-734: breaking an abandoned lock has a single winner
     expect(fs.existsSync(bridge), 'the bridge must end up built').toBe(true)
     const invocations = fs.readFileSync(log, 'utf8').split('\n').filter(l => l.trim()).length
     expect(invocations, 'exactly one racer must have actually built — never a concurrent double build').toBe(1)
-  }, 45000)
+    // T-1781: no wait in this test is timed — it awaits every racer's exit.
+    // The cap is the cost of 8 full installs at once, which load multiplies
+    // (observed past 45 s with the file run 4× in parallel); it only bounds a hang.
+  }, 120000)
 })
 
 /**
@@ -266,6 +299,25 @@ describe.skipIf(!hasJq())('T-734: breaking an abandoned lock has a single winner
  * abandoned but before stealing it) rather than hoping real scheduling
  * happens to hit a race that would otherwise last a few CPU instructions.
  */
+/** install.sh's PRDT_TEST_STEAL_HOOK: on `judged` touch that file and park
+ *  until `go` exists; on `attempted` (the steal has returned) touch that. */
+function makeStealHook(sbx: Sandbox): { hook: string; judged: string; go: string; attempted: string } {
+  const judged = path.join(sbx.sb, 'a-judged')
+  const go = path.join(sbx.sb, 'a-go')
+  const attempted = path.join(sbx.sb, 'a-attempted')
+  const hook = path.join(sbx.sb, 'steal-hook.sh')
+  fs.writeFileSync(hook, [
+    '#!/usr/bin/env bash',
+    'case "${1:-}" in',
+    `  judged) touch '${judged}'; while [ ! -e '${go}' ]; do sleep 0.05; done ;;`,
+    `  attempted) touch '${attempted}' ;;`,
+    'esac',
+    '',
+  ].join('\n'))
+  fs.chmodSync(hook, 0o755)
+  return { hook, judged, go, attempted }
+}
+
 describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lock recreated by someone else', () => {
   test('install A pauses right after judging a dead lock abandoned; install B recreates a live one in the meantime; A must hand it back untouched', async () => {
     const sbx = makeSandbox()
@@ -277,17 +329,9 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
 
     // The hook install A calls the instant it has judged the lock above
     // abandoned: signal "judged" and block until told to proceed, so the
-    // test controls exactly when A's OWN steal attempt actually runs.
-    const judged = path.join(sbx.sb, 'a-judged')
-    const go = path.join(sbx.sb, 'a-go')
-    const hook = path.join(sbx.sb, 'steal-hook.sh')
-    fs.writeFileSync(hook, [
-      '#!/usr/bin/env bash',
-      `touch '${judged}'`,
-      `while [ ! -e '${go}' ]; do sleep 0.05; done`,
-      '',
-    ].join('\n'))
-    fs.chmodSync(hook, 0o755)
+    // test controls exactly when A's OWN steal attempt actually runs; and
+    // again once that attempt has returned ("attempted").
+    const { hook, judged, go, attempted } = makeStealHook(sbx)
 
     const markerB = path.join(sbx.sb, 'npm-started-b')
     const logB = path.join(sbx.sb, 'npm-invocations-b.log')
@@ -303,40 +347,40 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
     const childA = spawn('bash', [installSh(sbx)], {
       env: {
         ...process.env, HOME: homeA.home, PRDT_HOME: homeA.prdtHome, CLAUDE_DIR: homeA.claudeDir,
-        PATH: npmPath, PRDT_TEST_STEAL_HOOK: hook,
+        // A shares B's build log: a build by A would count too.
+        PATH: npmPath, PRDT_TEST_STEAL_HOOK: hook, FAKE_NPM_LOG: logB,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    const exitA = exitOf(childA)
     let outA = ''
     childA.stdout?.on('data', d => { outA += d }); childA.stderr?.on('data', d => { outA += d })
 
-    const deadline1 = Date.now() + 10000
-    while (!fs.existsSync(judged) && Date.now() < deadline1) await sleep(20)
-    expect(fs.existsSync(judged), 'install A never reached the steal hook').toBe(true)
+    expect(await waitFor(() => fs.existsSync(judged), childA), `install A never reached the steal hook:\n${outA}`).toBe(true)
 
     // B: a different install, unaware of A, finds the same lock still
     // sitting there (A has not stolen it yet), steals it for real, and
-    // starts a genuine (slow) build under a FRESH, live lock of its own.
+    // starts a genuine build under a FRESH, live lock of its own — held
+    // open until the test releases it (FAKE_NPM_HOLD), never a sleep length.
+    const releaseB = path.join(sbx.sb, 'b-release')
     const childB = spawn('bash', [installSh(sbx)], {
       env: {
         ...process.env, HOME: homeB.home, PRDT_HOME: homeB.prdtHome, CLAUDE_DIR: homeB.claudeDir,
-        PATH: npmPath, FAKE_NPM_MARKER: markerB, FAKE_NPM_LOG: logB, FAKE_NPM_SLEEP: '2', FAKE_NPM_BRIDGE: bridge,
+        PATH: npmPath, FAKE_NPM_MARKER: markerB, FAKE_NPM_LOG: logB, FAKE_NPM_HOLD: releaseB, FAKE_NPM_BRIDGE: bridge,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    const exitB = exitOf(childB)
     let outB = ''
     childB.stdout?.on('data', d => { outB += d }); childB.stderr?.on('data', d => { outB += d })
 
-    const deadline2 = Date.now() + 10000
-    while (!fs.existsSync(markerB) && Date.now() < deadline2) await sleep(20)
-    expect(fs.existsSync(markerB), 'install B never started its (live) build').toBe(true)
+    expect(await waitFor(() => fs.existsSync(markerB), childB), `install B never started its (live) build:\n${outB}`).toBe(true)
     // The pid install.sh's own lock actually records is the BACKGROUNDED
     // subshell's pid (`$!` on `(cd "$ROOT" && npm run build) &`), not fake
     // npm's own `$$` (a child the subshell forks to run "npm") — read it
     // from the lock itself, the exact value our fix's post-mv check reads.
     const lockPidFile = path.join(lockPath, 'pid')
-    while (!fs.existsSync(lockPidFile) && Date.now() < deadline2) await sleep(20)
-    expect(fs.existsSync(lockPidFile), 'B never wrote a pid into its fresh lock').toBe(true)
+    expect(await waitFor(() => fs.existsSync(lockPidFile), childB), 'B never wrote a pid into its fresh lock').toBe(true)
     const pidB = Number(fs.readFileSync(lockPidFile, 'utf8').trim())
     expect(isAlive(pidB), 'install B\'s build must genuinely be running').toBe(true)
     expect(fs.existsSync(lockPath), 'B must hold a fresh, live lock at this point').toBe(true)
@@ -344,22 +388,20 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
     // Release A: its stale verdict now acts on a lock that has since
     // become someone else's live build. It must hand it back untouched.
     fs.writeFileSync(go, '')
-    await sleep(500)
+    expect(await waitFor(() => fs.existsSync(attempted), childA), `install A never returned from its steal attempt:\n${outA}`).toBe(true)
     expect(isAlive(pidB), 'B\'s build must still be running — never displaced by A\'s stale steal').toBe(true)
     expect(fs.existsSync(lockPath), 'A must never have discarded B\'s live lock').toBe(true)
     expect(fs.readFileSync(path.join(lockPath, 'pid'), 'utf8').trim(),
       'the lock content must still be exactly B\'s, unchanged by A\'s failed steal').toBe(String(pidB))
 
-    const [resultA, resultB] = await Promise.all([
-      new Promise<{ code: number | null }>(resolve => childA.on('exit', code => resolve({ code }))),
-      new Promise<{ code: number | null }>(resolve => childB.on('exit', code => resolve({ code }))),
-    ])
-    expect(resultA.code, `install A aborted instead of finishing cleanly:\n${outA}`).toBe(0)
-    expect(resultB.code, `install B aborted instead of finishing cleanly:\n${outB}`).toBe(0)
+    fs.writeFileSync(releaseB, '')
+    const [codeA, codeB] = await Promise.all([exitA, exitB])
+    expect(codeA, `install A aborted instead of finishing cleanly:\n${outA}`).toBe(0)
+    expect(codeB, `install B aborted instead of finishing cleanly:\n${outB}`).toBe(0)
     expect(fs.existsSync(bridge), 'the bridge must end up built (by B)').toBe(true)
     const invocations = fs.readFileSync(logB, 'utf8').split('\n').filter(l => l.trim()).length
     expect(invocations, 'exactly one build must have happened — A never got to run one').toBe(1)
-  }, 30000)
+  }, 90000) // T-1781: a hang backstop only — every wait above is an event; two full installs under load
 
   test('install A pauses right after judging a dead lock abandoned; install B recreates the lock but has not yet written its pid; A must hand it back untouched', async () => {
     const sbx = makeSandbox()
@@ -369,16 +411,7 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
     const dead = spawnSync(process.execPath, ['-e', ''])
     fs.writeFileSync(path.join(lockPath, 'pid'), String(dead.pid))
 
-    const judged = path.join(sbx.sb, 'a-judged')
-    const go = path.join(sbx.sb, 'a-go')
-    const hook = path.join(sbx.sb, 'steal-hook.sh')
-    fs.writeFileSync(hook, [
-      '#!/usr/bin/env bash',
-      `touch '${judged}'`,
-      `while [ ! -e '${go}' ]; do sleep 0.05; done`,
-      '',
-    ].join('\n'))
-    fs.chmodSync(hook, 0o755)
+    const { hook, judged, go, attempted } = makeStealHook(sbx)
 
     const homeA = { home: path.join(sbx.sb, 'homeA'), prdtHome: path.join(sbx.sb, 'prdtA'), claudeDir: path.join(sbx.sb, 'claudeA') }
     for (const d of [homeA.home, homeA.prdtHome, homeA.claudeDir]) fs.mkdirSync(d, { recursive: true })
@@ -390,10 +423,9 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
       },
       stdio: 'ignore',
     })
+    const exitA = exitOf(childA)
 
-    const deadline1 = Date.now() + 10000
-    while (!fs.existsSync(judged) && Date.now() < deadline1) await sleep(20)
-    expect(fs.existsSync(judged), 'install A never reached the steal hook').toBe(true)
+    expect(await waitFor(() => fs.existsSync(judged), childA), 'install A never reached the steal hook').toBe(true)
 
     // Simulate B directly: it steals the same dead lock for real (rename +
     // discard, exactly what install.sh's own steal does) and mkdir's a
@@ -403,7 +435,7 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
     fs.mkdirSync(lockPath)
 
     fs.writeFileSync(go, '')
-    await sleep(500)
+    expect(await waitFor(() => fs.existsSync(attempted), childA), 'install A never returned from its steal attempt').toBe(true)
     // A's failed steal must have handed the empty (pid-not-yet-written)
     // lock back rather than discarding it out from under B.
     expect(fs.existsSync(lockPath), 'A must never have discarded B\'s not-yet-written lock').toBe(true)
@@ -415,8 +447,8 @@ describe.skipIf(!hasJq())('T-734: a stale abandoned-verdict never displaces a lo
     // its own, independent corroboration — a different, already-covered
     // path). Stop it here rather than pay that ceiling in every run.
     killTree(childA.pid!)
-    await new Promise<void>(res => childA.on('exit', () => res()))
-  }, 20000)
+    await exitA
+  }, 60000) // T-1781: a hang backstop only — every wait above is an event
 })
 
 describe.skipIf(!hasJq())('T-732: abandoned build lock', () => {
@@ -432,34 +464,43 @@ describe.skipIf(!hasJq())('T-732: abandoned build lock', () => {
       }),
       stdio: 'ignore',
     })
-    const deadline = Date.now() + 15000
-    while (!fs.existsSync(marker) && Date.now() < deadline) await sleep(20)
-    expect(fs.existsSync(marker), 'fake npm never started — the build/lock path was not reached').toBe(true)
+    const exited = exitOf(child)
+    expect(await waitFor(() => fs.existsSync(marker), child), 'fake npm never started — the build/lock path was not reached').toBe(true)
     expect(fs.existsSync(lockPath)).toBe(true)
-    expect(fs.existsSync(path.join(lockPath, 'pid')), 'the lock must record its builder\'s pid').toBe(true)
+    // The holder writes the pid right after starting the build — an event to
+    // wait on, not an instant to assume.
+    const pidFile = path.join(lockPath, 'pid')
+    expect(await waitFor(() => fs.existsSync(pidFile), child), 'the lock must record its builder\'s pid').toBe(true)
+    const holderPid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+    const npmPid = Number(fs.readFileSync(marker, 'utf8').trim())
 
     // SIGKILL the whole tree: install.sh's cleanup trap never runs for an
     // untrappable signal (this IS the reproduction — no code path releases
     // the lock), and the recorded pid dies along with everything else.
     killTree(child.pid!)
-    await new Promise<void>(res => child.on('exit', () => res()))
-    await sleep(300) // let the OS finish tearing the tree down before we probe pids
+    await exited
+    // Wait for the tree to be actually gone (the event), not a fixed pause.
+    await waitFor(() => !isAlive(holderPid) && !isAlive(npmPid))
 
     expect(fs.existsSync(lockPath), 'the killed install left its lock behind').toBe(true)
 
     const bridge = path.join(sbx.root, 'dist', 'bin', 'meta-cli.cjs')
-    const start = Date.now()
+    // T-1781: "fast" is measured as the number of busy-wait ticks (the
+    // counting `sleep` shim), not elapsed ms — a dead lock is stolen on the
+    // first pass, so zero ticks; a regression to sitting out the ceiling
+    // shows up as ~150, at any machine load.
+    const sleepLog = path.join(sbx.sb, 'sleep-calls.log')
     const r = execFileSync('bash', [installSh(sbx)], {
-      env: installEnv(sbx, { PATH: withFakeNpm(), FAKE_NPM_LOG: log, FAKE_NPM_BRIDGE: bridge }),
+      env: installEnv(sbx, { PATH: withFakeNpmNoSleep(), SLEEP_LOG: sleepLog, FAKE_NPM_LOG: log, FAKE_NPM_BRIDGE: bridge }),
       encoding: 'utf8',
     })
-    const elapsed = Date.now() - start
+    const waits = fs.existsSync(sleepLog) ? fs.readFileSync(sleepLog, 'utf8').split('\n').filter(l => l.trim()).length : 0
 
     expect(r).toMatch(/Building node bridge/)
     expect(r).not.toMatch(/busy 30s\+/)
-    expect(elapsed, 'must not sit out anything close to the ~30s busy ceiling').toBeLessThan(15000)
+    expect(waits, 'must not wait on the abandoned lock at all — it is stolen on the first pass').toBe(0)
     expect(fs.existsSync(bridge), 'the later install must actually rebuild the bridge').toBe(true)
-  }, 45000)
+  }, 90000) // T-1781: a hang backstop only — every wait above is an event
 
   test('while genuinely busy, the printed line names the lock path', async () => {
     const sbx = makeSandbox()
@@ -489,43 +530,50 @@ describe.skipIf(!hasJq())('T-732: abandoned build lock', () => {
     const bridge = path.join(sbx.root, 'dist', 'bin', 'meta-cli.cjs')
     const lockPath = path.join(sbx.root, 'dist', '.build.lock')
     const npmPath = withFakeNpm()
+    // T-1781: the first build runs until the test releases it — never a
+    // 15 s sleep the second install had to land inside of.
+    const release = path.join(sbx.sb, 'build1-release')
 
     const child1 = spawn('bash', [installSh(sbx)], {
       env: installEnv(sbx, {
-        PATH: npmPath, FAKE_NPM_MARKER: marker, FAKE_NPM_LOG: log, FAKE_NPM_SLEEP: '15', FAKE_NPM_BRIDGE: bridge,
+        PATH: npmPath, FAKE_NPM_MARKER: marker, FAKE_NPM_LOG: log, FAKE_NPM_HOLD: release, FAKE_NPM_BRIDGE: bridge,
       }),
       stdio: 'ignore',
     })
-    const deadline = Date.now() + 15000
-    while (!fs.existsSync(marker) && Date.now() < deadline) await sleep(20)
-    expect(fs.existsSync(marker)).toBe(true)
+    expect(await waitFor(() => fs.existsSync(marker), child1)).toBe(true)
     const buildPid = Number(fs.readFileSync(marker, 'utf8').trim())
     expect(isAlive(buildPid), 'the npm child should genuinely be running').toBe(true)
 
     // SIGTERM the INSTALLER only — never the npm child. This is the bug: the
     // installer's own cleanup trap fires (unlike SIGKILL) and used to drop
     // the lock immediately even though the child it started keeps building.
+    const exited1 = exitOf(child1)
     child1.kill('SIGTERM')
-    await new Promise<void>(res => child1.on('exit', () => res()))
-    await sleep(200)
+    await exited1
     expect(isAlive(buildPid), 'the npm child must still be running, now orphaned').toBe(true)
     expect(fs.existsSync(lockPath), 'the lock must stay standing while its build is still alive').toBe(true)
 
     const countInvocations = () => fs.readFileSync(log, 'utf8').split('\n').filter(l => l.trim()).length
     expect(countInvocations()).toBe(1)
 
-    const child2 = spawn('bash', [installSh(sbx)], {
-      env: installEnv(sbx, { PATH: npmPath, FAKE_NPM_LOG: log }),
-      stdio: 'ignore',
+    // T-1781: the second install runs to its END (a 4 s pause used to stand
+    // in for "it has had its chance"; under load it had not even reached
+    // the lock). Its busy-wait ticks are no-ops, so its whole ~30s-ceiling
+    // wait costs no wall-clock, while the first build is still held open.
+    const r2 = spawnSync('bash', [installSh(sbx)], {
+      env: installEnv(sbx, { PATH: withFakeNpmNoSleep(), FAKE_NPM_LOG: log }),
+      encoding: 'utf8',
     })
-    await sleep(4000) // well inside the first child's remaining sleep window
+    expect(isAlive(buildPid), 'the first build must still be running when the second install ends').toBe(true)
     expect(countInvocations(), 'a second npm build must not start while the first is still running').toBe(1)
     expect(fs.existsSync(bridge)).toBe(false)
+    expect(r2.status, `the second install aborted:\n${r2.stdout}${r2.stderr}`).toBe(0)
+    expect(r2.stdout + r2.stderr).toContain(`node bridge build lock (${lockPath}) busy 30s+`)
 
-    killTree(child2.pid!)
+    fs.writeFileSync(release, '')
     try { process.kill(buildPid, 'SIGKILL') } catch { /* already gone */ }
-    await sleep(200)
-  }, 30000)
+    await waitFor(() => !isAlive(buildPid))
+  }, 90000) // T-1781: a hang backstop only — every wait above is an event
 })
 
 describe.skipIf(!hasJq() || !hasNpm())('T-732: build-failure remedy', () => {
