@@ -1068,9 +1068,9 @@ def names_settings_write(text):
 
 def deny_settings(rp, how):
     msg = (f"[prdt write guard] denied {how}: {rp} — a Claude Code settings file can switch prdt hooks off "
-           "(an `env` PRDT_* value, `disableAllHooks`), so no agent writes it, the PO included (T-1439). "
-           "Only the user changes it, in their own terminal: name the key and value to them, "
-           "a worker through `needs_info`.")
+           "(`env` PRDT_*, `disableAllHooks`); no agent writes one, the PO included, by any route "
+           "(script file, link, copy). The user changes it in their own terminal: name them the file, key and "
+           "value, a worker through `needs_info`.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -3093,7 +3093,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             continue
         if INTERP_RE.match(name) and names_settings_write(" ".join(args + stdin_texts)):
             # T-1439: an inline program (-c/-e, heredoc, here-string) naming a Claude Code settings file + a write verb
-            deny_settings("a Claude Code settings file", f"Bash {name} program writing")
+            deny_settings("the settings file it names", f"Bash {name} inline program writing")
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
             if names_tracks(" ".join(args + stdin_texts)):

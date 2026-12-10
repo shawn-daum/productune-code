@@ -67,6 +67,8 @@ describe('QA repro: a PO-shaped event cannot write the hook-off settings', () =>
     expect(w).toContain(DENY)
     expect(reason(w)).toContain(path.join(proj, '.claude', 'settings.local.json'))
     expect(reason(w)).toContain('in their own terminal')
+    expect(reason(w)).toContain('by any route (script file, link, copy)')   // inject-edit wording: the deny names the dodge it forbids
+    expect(reason(w)).toContain('name them the file, key and value')
     const b = bash('po', `echo '${QA_REPRO}' > ~/.claude/settings.json`)
     expect(reason(b)).toContain(path.join(home, '.claude', 'settings.json'))
     expect(reason(b)).toContain(WHY)
@@ -133,6 +135,7 @@ describe('every write shape is denied, for the PO, a worker and any other subage
         const out = bash(who, cmd, name === 'CLAUDE_CONFIG_DIR' ? { CLAUDE_CONFIG_DIR: '/opt/cfg' } : {})
         expect(out, cmd).toContain(DENY)
         expect(reason(out), cmd).toContain(WHY)
+        if (name === 'node -e') expect(reason(out)).toContain('inline program writing: the settings file it names')
       })
     }
   }
