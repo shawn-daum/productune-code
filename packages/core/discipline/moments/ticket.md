@@ -16,6 +16,7 @@ menu_rows: [resource-sweep]
 - Acceptance names the input class and lists its set (spellings · separators · encodings · paths · operators), never only the reported case.
 - Generated output gains a sibling file → acceptance line: the code repo `.gitignore` covers it.
 - Parity port justified by a measurement outside the repo → its reproduction harness rides the same dispatch; without it QA cannot close the behavior line.
+- `type: decision` answered while the text the next version reads (PRD · discipline · `design.md` · `acceptance`) still states the old rule → it stays `open` until its apply ticket is `done`; the user's reply alone never closes it.
 - `status: done` on an impl ticket only when the worker's return carries a commit hash and that commit is on the branch; no hash → it stays open.
 
 ## Shared
