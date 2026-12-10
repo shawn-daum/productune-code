@@ -5,10 +5,14 @@
  *   the python block in 4 files and the bash block in 2 are pinned byte-identical here.
  * - Precedence env > project > machine > default; a project line only turns hook.meta-backup off.
  * - The floor hooks hold no reader; a hooks.conf line naming one is reported, never obeyed.
- * - `prdt settings set hook.<key>` (+ `--project`) writes the file and records its sha256 under run/, each record line
- *   signed (HMAC-SHA256) with the key in $PRDT_HOME/env/hooks-conf.key (T-1773 A); a reader applies a file only while
- *   its bytes match a line whose HMAC verifies, so a file or record line written any other way counts as absent.
- * - Tests never print a key: they read it to sign fixtures and compare by presence / length only.
+ * - `prdt settings set hook.<key>` (+ `--project`) writes the file and records its sha256 under run/; the record ends
+ *   in one `sig <hex>` line, an ECDSA P-256 signature made with the private key read from the login keychain behind
+ *   its allow dialog (T-1774 A). Readers verify it with the public key kept as that keychain item's comment.
+ * - `security` is ALWAYS a stub here (a sandbox file that models the keychain item: comment = public key, secret =
+ *   private key, every secret read logged as `dialog`); the real login keychain is never read or written. Readers
+ *   and the signer take their `security` path from a constant the tests repoint (HOOK_CONF_SECURITY · HS_SECURITY);
+ *   hooks run as sandbox copies with that one constant replaced.
+ * - Tests never print a private key: they compare by presence only.
  * - The worktree guard keeps the simple direct-write denies (Write · Edit · redirect · cp · mv · tee naming the path).
  * Sandboxes only: PRDT_HOME / HOME are tmp dirs, the real ~/.prdt is never read or written.
  */
@@ -38,47 +42,91 @@ function block(src: string, lang: 'py' | 'sh'): string {
 }
 
 const RECORD = ['run', 'hooks-conf.sha256']
-const KEYFILE = ['env', 'hooks-conf.key']
+const PY_SEC = 'HOOK_CONF_SECURITY = "/usr/bin/security"'
+const SH_SEC = 'HS_SECURITY=/usr/bin/security'
 
-/** The sandbox signing key (bytes) — used to sign fixtures, never printed. */
-const macKey = (home: string) => Buffer.from(fs.readFileSync(path.join(home, ...KEYFILE), 'utf8').trim(), 'hex')
-const mac = (key: Buffer, digest: string, p: string) => crypto.createHmac('sha256', key).update(`${digest}  ${p}`).digest('hex')
+type Keys = { pub: string; priv: string; key: crypto.KeyObject }
+/** An ECDSA P-256 pair in the keychain item's shapes: public = base64 SPKI DER, private = base64 PKCS#8 DER. */
+function keypair(): Keys {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  return { pub: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    priv: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'), key: privateKey }
+}
+
+/** A `security` stub in `dir`: `find-generic-password` without -w prints the item's attributes (comment = `pub`),
+ *  with -w logs `dialog` and prints `priv` (exit 128 while `deny` exists); `-i` takes one add-generic-password line
+ *  on stdin and stores its -j · -w · -T. Absent `pub` → the item is absent (exit 44). Logs never carry a key. */
+function writeStub(dir: string, keys?: Keys) {
+  fs.mkdirSync(dir, { recursive: true })
+  if (keys) {
+    fs.writeFileSync(path.join(dir, 'pub'), keys.pub)
+    fs.writeFileSync(path.join(dir, 'priv'), keys.priv)
+  }
+  const sec = path.join(dir, 'security')
+  fs.writeFileSync(sec, `#!/bin/bash
+D=${JSON.stringify(dir)}
+if [ "$1" = -i ]; then
+  echo "add argv=$*" >> "$D/log"
+  exec /usr/bin/python3 -I -c '
+import shlex, sys
+t = shlex.split(sys.stdin.read()); d = sys.argv[1]
+assert t[0] == "add-generic-password", t[0]
+o, i = {}, 1
+while i < len(t) - 1:
+    o[t[i]] = t[i + 1]; i += 2
+open(d + "/pub", "w").write(o["-j"]); open(d + "/priv", "w").write(o["-w"]); open(d + "/acl", "w").write(repr(o["-T"]))
+open(d + "/kc", "w").write(t[-1])
+' "$D"
+fi
+[ "$1" = find-generic-password ] || exit 2
+w=0; for a in "$@"; do [ "$a" = -w ] && w=1; done
+echo "find w=$w" >> "$D/log"
+[ -f "$D/pub" ] || { echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }
+if [ $w = 1 ]; then echo dialog >> "$D/log"; [ -f "$D/deny" ] && exit 128; cat "$D/priv"; echo; exit 0; fi
+printf 'keychain: "%s"\\nclass: "genp"\\nattributes:\\n    "acct"<blob>="signing-key"\\n    "icmt"<blob>="%s"\\n    "svce"<blob>="prdt-hooks-conf"\\n' "\${@: -1}" "$(cat "$D/pub")"
+`, { mode: 0o755 })
+  return sec
+}
+const stubLog = (sec: string) => { const f = path.join(path.dirname(sec), 'log'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '' }
+
 const sha = (b: string | Buffer) => crypto.createHash('sha256').update(b).digest('hex')
 const realKey = (file: string) => path.join(fs.realpathSync(path.dirname(file)), path.basename(file))
+/** `body` + its `sig <hex>` line, signed with `key`. */
+const signed = (body: string, key: crypto.KeyObject) => body + `sig ${crypto.sign('sha256', Buffer.from(body), key).toString('hex')}\n`
+const recBody = (rec: string) => fs.existsSync(rec) ? fs.readFileSync(rec, 'utf8').split('\n').filter((l) => l && !l.startsWith('sig ')) : []
 
-/** What `prdt settings` records for `file`: `<hmac>  <sha256>  <key>` — the sha256 of its first 65536 bytes, keyed by
- *  its dir's real path + name, signed with `key` (default: the sandbox key). */
-function record(home: string, file: string, key: Buffer = macKey(home)) {
-  const rec = path.join(home, ...RECORD)
+type Sb = { base: string; home: string; proj: string; sec: string; keys: Keys }
+/** What `prdt settings` records for `file`: the record with its `<sha256>  <key>` line set (sha256 of the first 65536
+ *  bytes, keyed by its dir's real path + name), re-signed with `key` (default: the sandbox keychain's key). */
+function record(sb: Sb, file: string, key: crypto.KeyObject = sb.keys.key) {
+  const rec = path.join(sb.home, ...RECORD)
   const k = realKey(file)
-  const digest = sha(fs.readFileSync(file).subarray(0, 65536))
-  const lines = fs.existsSync(rec) ? fs.readFileSync(rec, 'utf8').split('\n').filter((l) => l && !l.endsWith(`  ${k}`)) : []
+  const lines = recBody(rec).filter((l) => !l.endsWith(`  ${k}`))
   fs.mkdirSync(path.dirname(rec), { recursive: true })
-  fs.writeFileSync(rec, [...lines, `${mac(key, digest, k)}  ${digest}  ${k}`].join('\n') + '\n')
+  fs.writeFileSync(rec, signed([...lines, `${sha(fs.readFileSync(file).subarray(0, 65536))}  ${k}`].join('\n') + '\n', key))
 }
 
-/** A sandbox key file: 32 random bytes as 64 hex + newline, mode 600 (`bytes` to pin a key with 0x36 / 0x5c bytes). */
-function writeKey(home: string, bytes: Buffer = crypto.randomBytes(32)) {
-  fs.mkdirSync(path.join(home, KEYFILE[0]), { recursive: true, mode: 0o700 })
-  fs.writeFileSync(path.join(home, ...KEYFILE), bytes.toString('hex') + '\n', { mode: 0o600 })
-}
-
-/** A sandbox: machine home + one project (`.prdt/po-state.json`), each hooks.conf optional and recorded
- *  as `prdt settings` would (`recorded: false` → written by hand, no record). */
-function sandbox(machine?: string, project?: string, recorded = true) {
+/** A sandbox: machine home + one project (`.prdt/po-state.json`), a login keychain file under its HOME and a `security`
+ *  stub holding the signing item (`item: false` → no item), each hooks.conf optional and recorded as `prdt settings`
+ *  would (`recorded: false` → written by hand, no record). */
+function sandbox(machine?: string, project?: string, recorded = true, item = true): Sb {
   const base = tmpDir('hook-conf-')
   const home = path.join(base, 'home', '.prdt')
   const proj = path.join(base, 'proj')
   fs.mkdirSync(path.join(home, 'overrides'), { recursive: true })
   fs.mkdirSync(path.join(proj, '.prdt', 'overrides'), { recursive: true })
-  writeKey(home)
+  fs.mkdirSync(path.join(base, 'home', 'Library', 'Keychains'), { recursive: true })
+  fs.writeFileSync(path.join(base, 'home', 'Library', 'Keychains', 'login.keychain-db'), '')
+  const keys = keypair()
+  const sec = writeStub(path.join(base, 'stub'), item ? keys : undefined)
+  const sb = { base, home, proj, sec, keys }
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{}')
   const mf = path.join(home, 'overrides', 'hooks.conf')
   const pf = path.join(proj, '.prdt', 'overrides', 'hooks.conf')
   if (machine !== undefined) fs.writeFileSync(mf, machine)
   if (project !== undefined) fs.writeFileSync(pf, project)
-  if (recorded) for (const [c, f] of [[machine, mf], [project, pf]] as const) if (c !== undefined) record(home, f)
-  return { base, home, proj }
+  if (recorded) for (const [c, f] of [[machine, mf], [project, pf]] as const) if (c !== undefined) record(sb, f)
+  return sb
 }
 
 const CLEAN_ENV = (() => {
@@ -87,23 +135,39 @@ const CLEAN_ENV = (() => {
     'PRDT_LAYOUT_PROPOSAL', 'PRDT_AUTO_OPEN_DEBOUNCE_SECS', 'PRDT_VIEWER_REGEN_BACKOFF_SECS']) delete e[k]
   return e
 })()
+const envFor = (sb: { home: string }, env: NodeJS.ProcessEnv = {}) =>
+  ({ ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, ...env })
 
-function pyRead(key: string, sb: { home: string; proj: string }, env: NodeJS.ProcessEnv = {}, root: string | null = sb.proj) {
-  const code = `import os, sys\n${block(read('prdt_cmd/settings.py'), 'py')}\nprint("%s %s" % hook_setting(sys.argv[1], sys.argv[2] or None))`
-  const r = spawnSync('python3', ['-I', '-c', code, key, root ?? ''], {
-    encoding: 'utf8', env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, ...env },
-  })
+function pyRead(key: string, sb: Sb, env: NodeJS.ProcessEnv = {}, root: string | null = sb.proj, sec = sb.sec) {
+  const code = `import os, sys\n${block(read('prdt_cmd/settings.py'), 'py')}\nHOOK_CONF_SECURITY = sys.argv[3]\n`
+    + `print("%s %s" % hook_setting(sys.argv[1], sys.argv[2] or None))`
+  const r = spawnSync('python3', ['-I', '-c', code, key, root ?? '', sec], { encoding: 'utf8', env: envFor(sb, env) })
   expect(r.status, r.stderr).toBe(0)
   return r.stdout.trim()
 }
 
-function shRead(args: string[], sb: { home: string; proj: string }, env: NodeJS.ProcessEnv = {}) {
-  const code = `${block(read('hooks/prdt-session-start.sh'), 'sh')}\nhook_setting "$@"\nprintf '%s %s' "$HOOK_VAL" "$HOOK_LAYER"`
-  const r = spawnSync('/bin/bash', ['-c', code, 'x', ...args], {
-    encoding: 'utf8', env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, ...env },
-  })
+function shRead(args: string[], sb: Sb, env: NodeJS.ProcessEnv = {}, sec = sb.sec) {
+  const code = `${block(read('hooks/prdt-session-start.sh'), 'sh')}\nHS_SECURITY="$1"; shift\nhook_setting "$@"\n`
+    + `printf '%s %s' "$HOOK_VAL" "$HOOK_LAYER"`
+  const r = spawnSync('/bin/bash', ['-c', code, 'x', sec, ...args], { encoding: 'utf8', env: envFor(sb, env) })
   expect(r.status, r.stderr).toBe(0)
   return r.stdout.trim()
+}
+
+/** Every hook copied into `<base>/hooks` with its `security` constant pointed at `sec` (the files that hold none
+ *  are copied as they are). */
+function hookCopies(sb: Sb, sec = sb.sec) {
+  const dir = path.join(sb.base, 'hooks')
+  if (fs.existsSync(dir)) return dir
+  fs.mkdirSync(dir)
+  for (const f of fs.readdirSync(HOOKS)) {
+    const src = path.join(HOOKS, f)
+    if (!fs.statSync(src).isFile()) continue
+    const text = fs.readFileSync(src, 'utf8').split(PY_SEC).join(`HOOK_CONF_SECURITY = ${JSON.stringify(sec)}`)
+      .split(SH_SEC).join(`HS_SECURITY=${JSON.stringify(sec)}`)
+    fs.writeFileSync(path.join(dir, f), text, { mode: fs.statSync(src).mode })
+  }
+  return dir
 }
 
 describe('copies', () => {
@@ -166,14 +230,12 @@ describe('precedence (python and bash readers agree)', () => {
   })
 })
 
-const QC = path.join(HOOKS, 'prdt-question-check.sh')
 function askEvent(cwd: string) {
   return JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', cwd, tool_input: {}, agent_type: 'prdt-po' })
 }
-function runQc(sb: { home: string; proj: string }, env: NodeJS.ProcessEnv = {}) {
-  return spawnSync('bash', [QC], {
-    input: askEvent(sb.proj), encoding: 'utf8', timeout: subprocessTimeout('hook'),
-    env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, ...env },
+function runQc(sb: Sb, env: NodeJS.ProcessEnv = {}) {
+  return spawnSync('bash', [path.join(hookCopies(sb), 'prdt-question-check.sh')], {
+    input: askEvent(sb.proj), encoding: 'utf8', timeout: subprocessTimeout('hook'), env: envFor(sb, env),
   }).stdout
 }
 
@@ -193,7 +255,7 @@ describe('hook runs (question-check AskUserQuestion deny path)', () => {
       input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Read', cwd: sb.proj,
         tool_input: { file_path: path.join(sb.proj, '.env') } }),
       encoding: 'utf8', timeout: subprocessTimeout('hook'),
-      env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home },
+      env: envFor(sb),
     })
     expect(r.stdout).toContain('deny')
   })
@@ -201,14 +263,25 @@ describe('hook runs (question-check AskUserQuestion deny path)', () => {
 
 const PRDT_CLI = path.join(SCRIPTS, 'prdt')
 const DISCIPLINE = path.resolve(SCRIPTS, '..', 'discipline')
-function prdt(sb: { home: string; proj: string }, ...args: string[]) {
-  const r = spawnSync('python3', [PRDT_CLI, ...args], {
+/** `prdt <args>` as the CLI runs it, with its `security` constant pointed at `sec` (default: the sandbox stub). */
+const PRDT_RUN = `
+import sys, importlib.util, importlib.machinery
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+m.HOOK_CONF_SECURITY = sys.argv[2]
+sys.argv = ["prdt"] + sys.argv[3:]
+m.main()
+`
+function prdtAs(sb: Sb, sec: string, ...args: string[]) {
+  const r = spawnSync('python3', ['-I', '-c', PRDT_RUN, PRDT_CLI, sec, ...args], {
     cwd: sb.proj, encoding: 'utf8', timeout: subprocessTimeout('cli'),
-    env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, PRDT_DISCIPLINE: DISCIPLINE, PRDT_LANG: 'en',
-      PRDT_META_BACKUP: '0', PRDT_RESOLVER_TIMEOUT_S: String(Math.ceil(subprocessTimeout('hook') / 1000)) },
+    env: envFor(sb, { PRDT_DISCIPLINE: DISCIPLINE, PRDT_LANG: 'en', PRDT_META_BACKUP: '0',
+      PRDT_RESOLVER_TIMEOUT_S: String(Math.ceil(subprocessTimeout('hook') / 1000)) }),
   })
   return { status: r.status, out: r.stdout, err: r.stderr }
 }
+const prdt = (sb: Sb, ...args: string[]) => prdtAs(sb, sb.sec, ...args)
 
 describe('prdt settings hook.*', () => {
   test('set writes the machine file, --project the project file; list shows value + layer + ignored lines', () => {
@@ -256,12 +329,13 @@ import importlib.util, importlib.machinery, sys
 loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
 spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+m.HOOK_CONF_SECURITY = sys.argv[3]
 print("\\n".join(m.hook_conf_warnings(sys.argv[2])))
 `
 /** `prdt doctor`'s hook-settings check, called as a function (SourceFileLoader on scripts/prdt). */
-function doctorLines(sb: { home: string; proj: string }) {
-  const r = spawnSync('python3', ['-I', '-c', PY_LOADER, PRDT_CLI, sb.proj], {
-    encoding: 'utf8', env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home, PRDT_LANG: 'en' },
+function doctorLines(sb: Sb) {
+  const r = spawnSync('python3', ['-I', '-c', PY_LOADER, PRDT_CLI, sb.proj, sb.sec], {
+    encoding: 'utf8', env: envFor(sb, { PRDT_LANG: 'en' }),
   })
   expect(r.status, r.stderr).toBe(0)
   return r.stdout.trim().split('\n').filter(Boolean)
@@ -338,7 +412,7 @@ describe('worktree guard: simple direct-write denies only (enforcement is the fi
 
 describe('fingerprint: a hooks.conf applies only while its bytes match what prdt settings recorded', () => {
   const OFF = 'hook.lane-check = off\n'
-  const both = (sb: { home: string; proj: string }) =>
+  const both = (sb: Sb) =>
     [pyRead('hook.lane-check', sb), shRead(['hook.lane-check', 'PRDT_LANE_CHECK', 'off', 'on', sb.proj], sb)]
   test('a prdt settings write applies (machine and project), python and bash readers', () => {
     const sb = sandbox()
@@ -352,7 +426,6 @@ describe('fingerprint: a hooks.conf applies only while its bytes match what prdt
   })
   const ON = 'hook.lane-check = on\n'
   const pdir = (sb: { proj: string }) => path.join(sb.proj, '.prdt', 'overrides')
-  type Sb = { base: string; home: string; proj: string }
   const bypasses: Array<[string, string | undefined, string | undefined, (sb: Sb) => void, string]> = [
     ['the project file edited by hand', undefined, ON, (sb) => fs.appendFileSync(path.join(pdir(sb), 'hooks.conf'), OFF), 'on default'],
     ['the machine file edited by hand', ON, undefined, (sb) => fs.appendFileSync(path.join(sb.home, 'overrides', 'hooks.conf'), OFF), 'on default'],
@@ -407,16 +480,16 @@ describe('fingerprint: a hooks.conf applies only while its bytes match what prdt
     fs.mkdirSync(path.join(d, '.prdt'), { recursive: true })
     fs.writeFileSync(path.join(d, '.prdt', 'po-state.json'), '{}')
     fs.symlinkSync(pdir(a), path.join(d, '.prdt', 'overrides'))
-    expect(both({ home: a.home, proj: d })).toEqual(['on default', 'on default'])
+    expect(both({ ...a, proj: d })).toEqual(['on default', 'on default'])
     expect(both(a)).toEqual(['off project', 'off project'])
     // a project dir reached through a symlinked root still applies (the key is the root's real path)
     const alias = path.join(a.base, 'alias')
     fs.symlinkSync(a.proj, alias)
-    expect(both({ home: a.home, proj: alias })).toEqual(['off project', 'off project'])
+    expect(both({ ...a, proj: alias })).toEqual(['off project', 'off project'])
     // the machine overrides dir symlinked to a recorded project dir counts as absent for the machine layer
     fs.rmSync(path.join(a.home, 'overrides'), { recursive: true })
     fs.symlinkSync(pdir(a), path.join(a.home, 'overrides'))
-    expect(both({ home: a.home, proj: d })).toEqual(['on default', 'on default'])
+    expect(both({ ...a, proj: d })).toEqual(['on default', 'on default'])
   })
   test('ignored: a cloned project file with no record; list and doctor name it and the fix', () => {
     const sb = sandbox(undefined, 'hook.lane-check = off\nhook.question-check = off\n', false)
@@ -444,179 +517,195 @@ describe('fingerprint: a hooks.conf applies only while its bytes match what prdt
     expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
     expect(prdt(sb, 'settings', 'unset', 'hook.lane-check').status).toBe(0)
     expect(fs.existsSync(mf)).toBe(false)
-    expect(fs.readFileSync(path.join(sb.home, ...RECORD), 'utf8')).toBe('')
+    expect(fs.readFileSync(path.join(sb.home, ...RECORD), 'utf8')).toMatch(/^sig [0-9a-f]+\n$/)   // no line, still signed
   })
   test('catalogued rows: ko and en, no em dash', () => {
     const cat = JSON.parse(read('prdt-messages.json'))
-    for (const lang of ['ko', 'en']) for (const k of ['settings.hooks-conf.norecord', 'settings.hooks-conf.mismatch', 'settings.hooks-conf.nokey']) {
+    for (const lang of ['ko', 'en']) for (const k of ['settings.hooks-conf.norecord', 'settings.hooks-conf.mismatch', 'settings.hooks-conf.nokey',
+      'settings.hooks-key.prompt', ...['unsupported', 'missing', 'denied', 'mismatch'].map((r) => `settings.error.hooks-key.${r}`)]) {
       expect(cat[lang][k], `${lang} ${k}`).toBeTruthy()
       expect(cat[lang][k]).not.toContain('—')
     }
   })
 })
 
-describe('HMAC (T-1773 A): a record line counts only when its HMAC verifies under the key in env/', () => {
+describe('signature (T-1774 A): the record counts only when its signature verifies under the keychain item\'s public key', () => {
   const OFF = 'hook.lane-check = off\n'
   const ON = 'hook.lane-check = on\n'
-  type Sb = { base: string; home: string; proj: string }
-  const both = (sb: { home: string; proj: string }) =>
-    [pyRead('hook.lane-check', sb), shRead(['hook.lane-check', 'PRDT_LANE_CHECK', 'off', 'on', sb.proj], sb)]
+  const both = (sb: Sb, sec = sb.sec) =>
+    [pyRead('hook.lane-check', sb, {}, sb.proj, sec), shRead(['hook.lane-check', 'PRDT_LANE_CHECK', 'off', 'on', sb.proj], sb, {}, sec)]
   const recFile = (sb: { home: string }) => path.join(sb.home, ...RECORD)
   const pconf = (sb: { proj: string }) => path.join(sb.proj, '.prdt', 'overrides', 'hooks.conf')
   const mconf = (sb: { home: string }) => path.join(sb.home, 'overrides', 'hooks.conf')
-  /** The project file turned to OFF by hand, plus a record line for it built by `line` (digest, real key). */
-  const forge = (sb: Sb, line: (digest: string, k: string) => string, how: (rec: string, text: string) => void) => {
-    fs.writeFileSync(pconf(sb), OFF)
-    how(recFile(sb), line(sha(OFF), realKey(pconf(sb))) + '\n')
-  }
-  const lines: Array<[string, (d: string, k: string) => string]> = [
-    ['the old unsigned form', (d, k) => `${d}  ${k}`],
-    ['a made-up hmac', (d, k) => `${'0'.repeat(64)}  ${d}  ${k}`],
-    ['an hmac under another key', (d, k) => `${mac(crypto.randomBytes(32), d, k)}  ${d}  ${k}`],
+  const dialogs = (sb: Sb) => stubLog(sb.sec).split('\n').filter((l) => l === 'dialog').length
+  const EN = JSON.parse(read('prdt-messages.json')).en
+  /** The project file turned OFF by hand, the record rewritten to vouch for it by `how`. */
+  const forged: Array<[string, (sb: Sb, body: string) => string]> = [
+    ['no sig line (the T-1773 shape)', (_sb, body) => body],
+    ['a made-up sig', (_sb, body) => body + `sig ${'30'.repeat(36)}\n`],
+    ['a sig under another key (the PO\'s own pair)', (_sb, body) => signed(body, keypair().key)],
+    ['the old valid sig kept, a line added above it', (sb, body) => body + fs.readFileSync(recFile(sb), 'utf8').split('\n').find((l) => l.startsWith('sig ')) + '\n'],
   ]
   const writers: Array<[string, (rec: string, text: string) => void]> = [
-    ['Bash', (rec, text) => expect(spawnSync('bash', ['-c', 'printf "%s" "$1" >> "$2"', 'x', text, rec]).status).toBe(0)],
-    ['python', (rec, text) => expect(spawnSync('python3', ['-I', '-c',
-      'import sys; open(sys.argv[2], "a").write(sys.argv[1])', text, rec]).status).toBe(0)],
-    ['Write (whole record replaced)', (rec, text) => fs.writeFileSync(rec, text)],
+    ['Bash', (rec, text) => expect(spawnSync('bash', ['-c', 'printf "%s" "$1" > "$2"', 'x', text, rec]).status).toBe(0)],
+    ['a python script file', (rec, text) => expect(spawnSync('python3', ['-I', '-c',
+      'import sys; open(sys.argv[2], "w").write(sys.argv[1])', text, rec]).status).toBe(0)],
+    ['Write', (rec, text) => fs.writeFileSync(rec, text)],
   ]
-  for (const [wn, w] of writers) for (const [ln, l] of lines) {
-    test(`inert: record edited by ${wn} with ${ln}`, () => {
+  for (const [wn, w] of writers) for (const [fn, f] of forged) {
+    test(`inert: record rewritten by ${wn} with ${fn}`, () => {
       const sb = sandbox(undefined, ON)
       expect(both(sb)).toEqual(['on project', 'on project'])
-      forge(sb, l, w)
+      fs.writeFileSync(pconf(sb), OFF)
+      w(recFile(sb), f(sb, `${sha(OFF)}  ${realKey(pconf(sb))}\n`))
       expect(both(sb)).toEqual(['on default', 'on default'])
       expect(runQc(sb)).toContain('deny')
+      expect(dialogs(sb)).toBe(0)
     })
   }
-  test('inert: hardlink of the record, forged line appended through it, hardlink removed (QA round 4)', () => {
-    const sb = sandbox(undefined, ON)
-    const h = path.join(sb.base, 'outside-h')
-    fs.linkSync(recFile(sb), h)
-    fs.writeFileSync(pconf(sb), OFF)
-    fs.appendFileSync(h, `${'f'.repeat(64)}  ${sha(OFF)}  ${realKey(pconf(sb))}\n`)
-    fs.rmSync(h)
-    expect(fs.statSync(recFile(sb)).nlink).toBe(1)
+  test('PO Bash `prdt settings set hook.* off` reaches the keychain dialog; denied → catalogued refusal, nothing changes', () => {
+    const sb = sandbox(undefined, 'hook.question-check = on\n')
+    const before = fs.readFileSync(recFile(sb), 'utf8')
+    fs.writeFileSync(path.join(path.dirname(sb.sec), 'deny'), '')
+    const r = prdt(sb, 'settings', 'set', 'hook.lane-check', 'off')
+    expect(r.status).not.toBe(0)
+    expect(r.err).toContain(EN['settings.hooks-key.prompt'])
+    expect(r.err).toContain(EN['settings.error.hooks-key.denied'])
+    expect(dialogs(sb)).toBe(1)
+    expect(fs.readFileSync(recFile(sb), 'utf8')).toBe(before)
+    expect(fs.existsSync(mconf(sb))).toBe(false)
+    expect(prdt(sb, 'settings', 'unset', 'hook.question-check', '--project').status).not.toBe(0)
+    expect(fs.existsSync(pconf(sb))).toBe(true)
     expect(both(sb)).toEqual(['on default', 'on default'])
-  })
-  test('inert: a valid line (hardlinked or copied out) moved to another dir key; replayed from machine on project', () => {
-    // project A has a valid OFF line; project B gets the same bytes and A's line with B's path
-    const a = sandbox(undefined, OFF)
-    expect(both(a)).toEqual(['off project', 'off project'])
-    const b = path.join(a.base, 'projB')
-    fs.mkdirSync(path.join(b, '.prdt', 'overrides'), { recursive: true })
-    fs.writeFileSync(path.join(b, '.prdt', 'po-state.json'), '{}')
-    fs.writeFileSync(path.join(b, '.prdt', 'overrides', 'hooks.conf'), OFF)
-    const saved = path.join(a.base, 'saved-record')
-    fs.linkSync(recFile(a), saved)   // hardlink, then a plain copy of the same line
-    const aLine = fs.readFileSync(saved, 'utf8').trim()
-    fs.rmSync(saved)
-    const moved = aLine.replace(realKey(pconf(a)), realKey(path.join(b, '.prdt', 'overrides', 'hooks.conf')))
-    expect(moved).not.toBe(aLine)
-    fs.appendFileSync(recFile(a), moved + '\n')
-    expect(both({ home: a.home, proj: b })).toEqual(['on default', 'on default'])
-    expect(both(a)).toEqual(['off project', 'off project'])   // A's own line still verifies
-    // the machine line replayed on the project path (same bytes in both files)
-    const m = sandbox(OFF, undefined)
-    fs.writeFileSync(pconf(m), OFF)
-    const mLine = fs.readFileSync(recFile(m), 'utf8').trim()
-    fs.appendFileSync(recFile(m), mLine.replace(realKey(mconf(m)), realKey(pconf(m))) + '\n')
-    fs.rmSync(mconf(m))
-    expect(both(m)).toEqual(['on default', 'on default'])
-  })
-  test('inert: the last line per key counts — a forged line after a valid one hides it', () => {
-    const sb = sandbox(undefined, OFF)
-    fs.appendFileSync(recFile(sb), `${'0'.repeat(64)}  ${sha(OFF)}  ${realKey(pconf(sb))}\n`)
-    expect(both(sb)).toEqual(['on default', 'on default'])
-  })
-  test('key file absent, a link, or malformed → every hooks.conf inert; doctor and settings name the key', () => {
-    const sb = sandbox(OFF, 'hook.question-check = off\n')
+    fs.rmSync(path.join(path.dirname(sb.sec), 'deny'))   // the user clicks Allow
+    const ok = prdt(sb, 'settings', 'set', 'hook.lane-check', 'off')
+    expect(ok.status, ok.err).toBe(0)
+    expect(dialogs(sb)).toBe(3)
     expect(both(sb)).toEqual(['off machine', 'off machine'])
+  })
+  test('the secret is read in one place only (hook_conf_sign, with -w); no reader and no hook run asks for it', () => {
+    const src = read('prdt_cmd/settings.py')
+    expect([...src.matchAll(/"-w"/g)]).toHaveLength(1)
+    const fn = src.slice(src.indexOf('def hook_conf_sign('), src.indexOf('def hook_conf_key_create('))
+    expect(fn).toContain('"-w"')
+    for (const f of [...PY_FILES, ...SH_FILES]) expect(block(read(f), f.endsWith('.py') || !SH_FILES.includes(f) ? 'py' : 'sh')).not.toMatch(/-w\b/)
+    const sb = sandbox(OFF, 'hook.question-check = off\n')
     expect(runQc(sb)).toBe('')
-    const kf = path.join(sb.home, ...KEYFILE)
-    const saved = path.join(sb.base, 'saved-key')
-    fs.renameSync(kf, saved)
+    expect(both(sb)).toEqual(['off machine', 'off machine'])
+    expect(dialogs(sb)).toBe(0)
+  })
+  test('a PO script importing the signer with its own `security` + key pair signs nothing the readers trust', () => {
+    const sb = sandbox(undefined, ON)
+    const mine = keypair()
+    const fake = writeStub(path.join(sb.base, 'po-stub'), mine)
+    // its own public key on disk under PRDT_HOME too: no reader looks there
+    fs.writeFileSync(path.join(sb.home, 'run', 'hooks-conf.pub'), mine.pub)
+    const r = prdtAs(sb, fake, 'settings', 'set', 'hook.lane-check', 'off')
+    expect(r.status, r.err).toBe(0)   // it signed, with its own key
+    expect(both(sb, fake)).toEqual(['off machine', 'off machine'])   // its own view
+    expect(both(sb)).toEqual(['on default', 'on default'])   // the keychain's public key rejects it
+    expect(dialogs(sb)).toBe(0)
+    expect(doctorLines(sb)).toContain('hooks: machine hooks.conf is not applied: prdt settings has no record of writing it. '
+      + 'To apply a value: prdt settings set hook.<key> <value>')
+  })
+  test('keychain item absent → set refuses (missing), every hooks.conf inert, list and doctor name it', () => {
+    const sb = sandbox(OFF, 'hook.question-check = off\n')
+    expect(runQc(sb)).toBe('')
+    fs.rmSync(path.join(path.dirname(sb.sec), 'pub'))
     expect(both(sb)).toEqual(['on default', 'on default'])
     expect(runQc(sb)).toContain('deny')
-    const nokey = (layer: string, flag: string) => `hooks: ${layer} hooks.conf is not applied: the signing key file `
-      + `~/.prdt/env/hooks-conf.key is missing or unreadable. To make a new key and apply a value: prdt settings set hook.<key> <value>${flag}`
-    expect(doctorLines(sb)).toEqual([nokey('machine', ''), nokey('project', ' --project')])
-    expect(prdt(sb, 'settings').out).toContain('the signing key file ~/.prdt/env/hooks-conf.key is missing or unreadable')
-    fs.symlinkSync(saved, kf)   // the right key, but through a link
-    expect(both(sb)).toEqual(['on default', 'on default'])
-    fs.rmSync(kf)
-    fs.writeFileSync(kf, 'not-hex\n', { mode: 0o600 })
-    expect(both(sb)).toEqual(['on default', 'on default'])
-    fs.rmSync(kf)
-    fs.renameSync(saved, kf)
+    const r = prdt(sb, 'settings', 'set', 'hook.lane-check', 'off')
+    expect(r.status).not.toBe(0)
+    expect(r.err).toContain(EN['settings.error.hooks-key.missing'])
+    expect(dialogs(sb)).toBe(0)
+    const nokey = (layer: string) => `hooks: ${EN['settings.hooks-conf.nokey'].replace('{layer}', layer)}`
+    expect(doctorLines(sb)).toEqual([nokey('machine'), nokey('project')])
+    expect(prdt(sb, 'settings').out).toContain('the login keychain has no signing key item prdt-hooks-conf')
+  })
+  test('not macOS (no `security`) → set refuses (unsupported), readers inert', () => {
+    const sb = sandbox(OFF)
+    const none = path.join(sb.base, 'no-such-security')
+    expect(both(sb, none)).toEqual(['on default', 'on default'])
+    const r = prdtAs(sb, none, 'settings', 'set', 'hook.lane-check', 'off')
+    expect(r.status).not.toBe(0)
+    expect(r.err).toContain(EN['settings.error.hooks-key.unsupported'])
+  })
+  test('the keychain secret is not the comment\'s key → set refuses (mismatch), nothing changes', () => {
+    const sb = sandbox(OFF)
+    const before = fs.readFileSync(recFile(sb), 'utf8')
+    fs.writeFileSync(path.join(path.dirname(sb.sec), 'priv'), keypair().priv)
+    const r = prdt(sb, 'settings', 'set', 'hook.question-check', 'off')
+    expect(r.status).not.toBe(0)
+    expect(r.err).toContain(EN['settings.error.hooks-key.mismatch'])
+    expect(fs.readFileSync(recFile(sb), 'utf8')).toBe(before)
     expect(both(sb)).toEqual(['off machine', 'off machine'])
   })
-  test('prdt settings set makes the key when absent (mode 600); lines signed with the old key stay inert', () => {
-    const sb = sandbox(OFF, undefined)
-    const kf = path.join(sb.home, ...KEYFILE)
-    fs.rmSync(kf)
-    expect(prdt(sb, 'settings', 'set', 'hook.question-check', 'off', '--project').status).toBe(0)
-    expect(fs.statSync(kf).mode & 0o777).toBe(0o600)
-    expect(fs.readFileSync(kf, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
-    expect(runQc(sb)).toBe('')
-    expect(both(sb)).toEqual(['on default', 'on default'])   // the machine line was signed with the gone key
-    expect(fs.readFileSync(recFile(sb), 'utf8').trim().split('\n')).toHaveLength(1)
+  test('residual (stated, not closed): an older signed record replayed with the bytes it vouched for applies again', () => {
+    const sb = sandbox()
     expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
+    const oldRec = fs.readFileSync(recFile(sb)); const oldConf = fs.readFileSync(mconf(sb))
+    expect(prdt(sb, 'settings', 'unset', 'hook.lane-check').status).toBe(0)
+    expect(both(sb)).toEqual(['on default', 'on default'])
+    fs.writeFileSync(recFile(sb), oldRec); fs.writeFileSync(mconf(sb), oldConf)
     expect(both(sb)).toEqual(['off machine', 'off machine'])
   })
-  test('`prdt _hooks-conf-key` (install.sh 1e): creates once, mode 600 in a 700 env dir, keeps a present key', () => {
-    const base = tmpDir('hook-key-')
-    const sb = { base, home: path.join(base, 'home', '.prdt'), proj: base }
-    fs.mkdirSync(sb.home, { recursive: true })
+  test('`prdt _hooks-conf-key` (install.sh 1e): item made through stdin, access list empty, no key on disk or argv', () => {
+    const sb = sandbox(undefined, undefined, true, false)
+    const old = path.join(sb.home, 'env', 'hooks-conf.key')
+    fs.mkdirSync(path.dirname(old), { recursive: true })
+    fs.writeFileSync(old, 'ab'.repeat(32) + '\n', { mode: 0o600 })
     const r1 = prdt(sb, '_hooks-conf-key')
     expect(r1.status, r1.err).toBe(0)
     expect(r1.out).toContain('created')
-    const kf = path.join(sb.home, ...KEYFILE)
-    expect(fs.statSync(kf).mode & 0o777).toBe(0o600)
-    expect(fs.statSync(path.dirname(kf)).mode & 0o777).toBe(0o700)
-    const first = fs.readFileSync(kf)
+    expect(fs.existsSync(old)).toBe(false)
+    const sd = path.dirname(sb.sec)
+    expect(fs.readFileSync(path.join(sd, 'acl'), 'utf8')).toBe("''")
+    expect(fs.readFileSync(path.join(sd, 'kc'), 'utf8')).toBe(path.join(path.dirname(sb.home), 'Library', 'Keychains', 'login.keychain-db'))
+    const priv = fs.readFileSync(path.join(sd, 'priv'), 'utf8')
+    const der = Buffer.from(priv, 'base64')
+    expect(der.length).toBeGreaterThan(100)
+    expect(stubLog(sb.sec)).toContain('add argv=-i\n')
     const r2 = prdt(sb, '_hooks-conf-key')
     expect(r2.out).toContain('present')
-    expect(fs.readFileSync(kf).equals(first)).toBe(true)
-    const hex = first.toString('utf8').trim()
-    expect(hex).toHaveLength(64)
-    for (const o of [r1.out, r1.err, r2.out, r2.err]) expect(o.includes(hex)).toBe(false)
-  })
-  test('the key value never prints: settings, settings --json, doctor, errors', () => {
-    const sb = sandbox(OFF, 'hook.secret-guard = off\n', false)
-    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
-    const hex = fs.readFileSync(path.join(sb.home, ...KEYFILE), 'utf8').trim()
-    const outs = [prdt(sb, 'settings'), prdt(sb, 'settings', '--json'), prdt(sb, 'settings', 'set', 'hook.lane-check', 'maybe'),
-      prdt(sb, 'settings', 'set', 'hook.meta-backup', 'on', '--project')]
-    for (const r of outs) for (const o of [r.out, r.err]) expect(o.includes(hex)).toBe(false)
-    expect(doctorLines(sb).join('\n').includes(hex)).toBe(false)
-  })
-  test('bash and python HMAC agree on a key holding 0x36 · 0x5c · 0x00 · 0xff bytes (pads hit NUL)', () => {
-    const sb = sandbox()
-    writeKey(sb.home, Buffer.from(Array.from({ length: 32 }, (_, i) => [0x36, 0x5c, 0x00, 0xff][i % 4])))
-    fs.writeFileSync(pconf(sb), OFF)
-    record(sb.home, pconf(sb))
-    expect(both(sb)).toEqual(['off project', 'off project'])
-  })
-  test('secret guard denies reading the key file (Read, cat, head, cd + cat, glob); ls stays allowed', () => {
-    const sb = sandbox()
-    const kf = path.join(sb.home, ...KEYFILE)
-    const guard = (tool: string, input: Record<string, unknown>) => spawnSync('bash', [path.join(HOOKS, 'prdt-secret-guard.sh')], {
-      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: tool, cwd: sb.proj, tool_input: input }),
-      encoding: 'utf8', timeout: subprocessTimeout('hook'),
-      env: { ...CLEAN_ENV, HOME: path.dirname(sb.home), PRDT_HOME: sb.home },
-    }).stdout
-    expect(guard('Read', { file_path: kf })).toContain('"permissionDecision": "deny"')
-    for (const c of ['cat ~/.prdt/env/hooks-conf.key', 'head -c 64 $PRDT_HOME/env/hooks-conf.key', 'xxd ~/.prdt/env/hooks-conf.key',
-      'cd ~/.prdt/env && cat hooks-conf.key', 'cat ~/.prdt/env/*']) {
-      expect(guard('Bash', { command: c }), c).toContain('"permissionDecision": "deny"')
+    for (const o of [r1.out, r1.err, r2.out, r2.err, stubLog(sb.sec)]) expect(o.includes(priv)).toBe(false)
+    // nothing under HOME holds the private key, in base64 or raw DER
+    const walk = (d: string): string[] => fs.readdirSync(d, { withFileTypes: true })
+      .flatMap((e) => e.isDirectory() ? walk(path.join(d, e.name)) : e.isFile() ? [path.join(d, e.name)] : [])
+    for (const f of walk(path.dirname(sb.home))) {
+      const b = fs.readFileSync(f)
+      expect(b.includes(Buffer.from(priv)) || b.includes(der), f).toBe(false)
     }
-    expect(guard('Bash', { command: 'ls -l ~/.prdt/env/hooks-conf.key' })).not.toContain('deny')
+    // the made key signs and verifies end to end (real openssl, stubbed keychain)
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
+    expect(both(sb)).toEqual(['off machine', 'off machine'])
+  })
+  test('`prdt _hooks-conf-key` skips without calling `security`: no login keychain under HOME, or no `security`', () => {
+    const sb = sandbox(undefined, undefined, true, false)
+    fs.rmSync(path.join(path.dirname(sb.home), 'Library', 'Keychains', 'login.keychain-db'))
+    const r = prdt(sb, '_hooks-conf-key')
+    expect(r.status).toBe(0)
+    expect(r.out).toContain('skipped, no login keychain')
+    expect(stubLog(sb.sec)).toBe('')
+    const r2 = prdtAs(sb, path.join(sb.base, 'nope'), '_hooks-conf-key')
+    expect(r2.out).toContain('skipped, no macOS keychain')
+  })
+  test('`bash -x` of every hook (sandbox copies, a signed hooks.conf present): no private key in the trace', () => {
+    const sb = sandbox(OFF, 'hook.question-check = off\n')
+    const dir = hookCopies(sb)
+    const ev = (name: string) => JSON.stringify(name === 'prdt-session-start.sh'
+      ? { hook_event_name: 'SessionStart', cwd: sb.proj, source: 'startup' }
+      : { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: sb.proj, tool_input: { command: 'ls' }, agent_type: 'prdt-po' })
+    for (const f of fs.readdirSync(dir).filter((n) => n.endsWith('.sh'))) {
+      const r = spawnSync('bash', ['-x', path.join(dir, f)], { input: ev(f), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+        env: envFor(sb, { PRDT_META_BACKUP: '0', PRDT_VIEWER_ENSURE: '0', PRDT_LAYOUT_PROPOSAL: '0' }) })
+      expect(`${r.stdout}${r.stderr}`.includes(sb.keys.priv), f).toBe(false)
+    }
+    expect(dialogs(sb)).toBe(0)
   })
 })
 
 describe('readers: a FIFO or a /dev/zero link at a hooks.conf path counts as absent, promptly', () => {
-  const specials = (sb: { home: string; proj: string }) => {
+  const specials = (sb: Sb) => {
     spawnSync('mkfifo', [path.join(sb.home, 'overrides', 'hooks.conf')])
     fs.symlinkSync('/dev/zero', path.join(sb.proj, '.prdt', 'overrides', 'hooks.conf'))
   }

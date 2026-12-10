@@ -453,14 +453,15 @@ test.skipIf(!hasJq())('install.sh: fresh → today\'s block byte-identical; re-i
 
   const snap = () => [fs.readFileSync(poFile(sb.prdtHome), 'utf8'), fs.readFileSync(path.join(sb.prdtHome, 'override-defaults.json'), 'utf8')]
   const first = snap()
-  // T-1773 A (install.sh §1e, same run): the hooks.conf signing key, 64 hex, mode 600 — compared, never printed
+  // T-1774 A (install.sh §1e, same run): no hooks.conf key bytes on disk — the signing key lives in the login
+  // keychain (none under this scratch HOME, so §1e skips without calling `security`); T-1773 A's key file is removed
   const keyFile = path.join(sb.prdtHome, 'env', 'hooks-conf.key')
-  expect(fs.statSync(keyFile).mode & 0o777).toBe(0o600)
-  const key = fs.readFileSync(keyFile)
-  expect(/^[0-9a-f]{64}\n$/.test(key.toString('utf8'))).toBe(true)
+  expect(fs.existsSync(keyFile)).toBe(false)
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true })
+  fs.writeFileSync(keyFile, '00'.repeat(32) + '\n', { mode: 0o600 })
   runInstall(sb)
   expect(snap()).toEqual(first)
-  expect(fs.readFileSync(keyFile).equals(key)).toBe(true)   // a re-install keeps a present key
+  expect(fs.existsSync(keyFile)).toBe(false)
 
   const edited = '# PO overrides — this machine.\n- The user replaced the default with this.\n'
   fs.writeFileSync(poFile(sb.prdtHome), edited)

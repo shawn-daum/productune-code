@@ -2914,7 +2914,7 @@ def main():
     p.add_argument("src")
     p.set_defaults(fn=cmd_override_defaults)
     p = sub.add_parser("_hooks-conf-key",
-                        help=argparse.SUPPRESS)  # T-1773 A: install.sh's seam, makes the hooks.conf signing key when absent
+                        help=argparse.SUPPRESS)  # T-1774 A: install.sh's seam, makes the keychain hooks.conf signing key when absent
     p.set_defaults(fn=cmd_hooks_conf_key)
     p = sub.add_parser("_update-check",
                         help=argparse.SUPPRESS)  # T-1614: the detached once-a-day update check, not a user command

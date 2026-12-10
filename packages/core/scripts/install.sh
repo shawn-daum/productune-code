@@ -712,11 +712,13 @@ if [ -d "$ROOT/override-defaults" ]; then
   fi
 fi
 
-# 1e. T-1773 A: the hooks.conf signing key → $PRDT_HOME/env/hooks-conf.key (mode 600), made once when absent
-#     or unusable; a present key is left as is. The value is never printed (presence only).
+# 1e. T-1774 A: the hooks.conf signing key → the login-keychain item prdt-hooks-conf (private key as its secret under
+#     an access list that trusts no app, public key as its comment), made once when absent; T-1773 A's HMAC key file
+#     $PRDT_HOME/env/hooks-conf.key is removed. No key value is ever printed. No macOS keychain (or no login keychain
+#     under $HOME) → skipped: every hooks.conf stays ignored there.
 HCK_NOTE="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _hooks-conf-key 2>&1)" \
   && say "1e) $HCK_NOTE" \
-  || say "1e) hooks.conf signing key not made (${HCK_NOTE:-no output}) — every hooks.conf stays inert until \`prdt settings set hook.<key>\` makes it; \`prdt doctor\` names it"
+  || say "1e) hooks.conf signing key not made (${HCK_NOTE:-no output}) — every hooks.conf stays ignored until \`prdt _hooks-conf-key\` makes it; \`prdt doctor\` names it"
 
 # 2. prdt.env (잠정 확정 — 열린 항목 ①: 미니멀 계승)
 ENV_FILE="$PRDT_HOME/prdt.env"
