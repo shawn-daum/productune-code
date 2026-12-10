@@ -1957,20 +1957,18 @@ def cmd_hooks_conf_key(args):
     if old.is_file() and not old.is_symlink():
         with contextlib.suppress(OSError):
             old.unlink()
-            print(f"hooks.conf: removed the old HMAC key file {old}")
+            print(msg(load_messages(), "settings.hooks-key.removed_old", path=old))
     if not os.path.isfile(HOOK_CONF_SECURITY):
-        print("hooks.conf signing key: skipped, no macOS keychain here; hook.* settings stay unavailable and "
-              "every hooks.conf is ignored on this machine")
+        print(msg(load_messages(), "settings.hooks-key.skip_nomac"))
         return
     if not os.path.isfile(hook_conf_keychain()):
-        print(f"hooks.conf signing key: skipped, no login keychain at {hook_conf_keychain()}")
+        print(msg(load_messages(), "settings.hooks-key.skip_nologin", path=hook_conf_keychain()))
         return
     if hook_conf_pubkey() is not None:
-        print(f"hooks.conf signing key: present in the login keychain ({HOOK_CONF_ITEM[0]})")
+        print(msg(load_messages(), "settings.hooks-key.present", item=HOOK_CONF_ITEM[0]))
         return
     ok = hook_conf_key_create()
-    print(f"hooks.conf signing key: {'created' if ok else 'NOT created'} in the login keychain ({HOOK_CONF_ITEM[0]})"
-          + ("; every read of it asks you in a macOS allow dialog" if ok else ""))
+    print(msg(load_messages(), "settings.hooks-key.created" if ok else "settings.hooks-key.not_created", item=HOOK_CONF_ITEM[0]))
     if not ok:
         sys.exit(1)
 

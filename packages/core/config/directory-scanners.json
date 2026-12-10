@@ -11,6 +11,7 @@
         "test/schema-v-guard.test.ts",
         "test/scripts/audience-inject-hook.test.ts",
         "test/scripts/directory-scanner-list.test.ts",
+        "test/scripts/hook-settings-conf.test.ts",
         "test/scripts/install-register-tmp-symlink.test.ts",
         "test/scripts/lockstep-copies-parity.test.ts",
         "test/scripts/no-unsafe-tmp-write.test.ts",
