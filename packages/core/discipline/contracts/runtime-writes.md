@@ -22,7 +22,7 @@ Routes the write guard and the hooks.conf signature leave open. Each stays tampe
 - `claude --settings '{"disableAllHooks":true}'` run from Bash → the user's own click where Bash asks permission, else nothing; it starts a new session with no prdt hooks.
 - An interpreter program building a settings path from pieces — `os.path.join(h, d, n)`, a variable, an env value — not the literal pair `'.claude'` + `'settings.json'` → nothing.
 - An interpreter linking to a settings file, then a write through the link → the write guard at that write when the file is a known one (`.claude/` in the session root, `~/.claude`, `$CLAUDE_CONFIG_DIR`); any other → nothing.
-- A writer program the guard does not model — `sort -o`, `sponge`, `ruby -i`, `swift -e`, `osascript -l JavaScript` — writing a settings file → nothing; the guard knows a writer only by its name and flags.
+- `sort -o` · `sponge` · `ruby -i` · `swift -e` · `osascript -l JavaScript`, or any writer the guard has no name-and-flags entry for, writing a settings file → nothing.
 - A Bash command reaching the settings path only at run time — a file list (`xargs < list`), `find ~ -name settings.json` with no `.claude` word, a path from the environment → nothing.
 - An archive extracted outside a `.claude` dir, a member at `.claude/settings.json` → nothing.
 - `git checkout <branch>` · `git stash pop` · `git reset --hard` rewriting a tracked settings file the command does not name → nothing.
