@@ -20,5 +20,10 @@ Routes the write guard and the hooks.conf signature leave open. Each stays tampe
 - A `prdt-hooks-conf` keychain item made before install, its comment an attacker's public key → nothing; install trusts it as the user's.
 - The keychain dialog → the user's own click: Allow signs once, "Always Allow" lets every later signature through unasked until the user removes it in Keychain Access.
 - `claude --settings '{"disableAllHooks":true}'` run from Bash → the user's own click where Bash asks permission, else nothing; it starts a new session with no prdt hooks.
-- `~/.claude.json`, Claude Code's own state file → nothing; the write guard does not cover it.
+- An interpreter building a settings path from pieces (`os.path.join(h, d, n)`, a variable, an env value) other than the literal pair `'.claude'` + `'settings.json'` → nothing.
+- A link an interpreter makes to a settings file the guard does not know (any `.claude/` outside the session root, `~/.claude` and `$CLAUDE_CONFIG_DIR`), then a write through it → nothing; a link to a known one is caught at the write (real path, shared inode).
+- A Bash input that reaches the settings path only at run time — a file list (`xargs < list`), `find ~ -name settings.json` with no `.claude` word, a path from the environment → nothing.
+- An archive extracted outside a `.claude` dir whose members include `.claude/settings.json`; `git checkout <branch>` · `git stash pop` · `git reset --hard` rewriting a tracked settings file without naming it → nothing.
+- An `export PRDT_*=off` appended to `~/.zshenv` · `~/.zprofile` · `~/.bashrc` (or `launchctl setenv`) → nothing; a new session's hooks inherit it.
+- `~/.claude.json`, Claude Code's own state file → nothing; the write guard does not cover it. Its top-level `env` key reaches hook processes (QA live run, Claude Code 2.1.341); `disableAllHooks` there does not stop hooks.
 

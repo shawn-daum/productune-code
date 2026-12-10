@@ -254,9 +254,14 @@
 #   `$CLAUDE_CONFIG_DIR/settings*.json`, the managed dirs `/Library/Application Support/ClaudeCode/` ·
 #   `/etc/claude-code/` and the MDM plist `com.anthropic.claudecode`. An interpreter's inline program naming one
 #   with a write verb is denied too. A tmp-dir file no session root (event cwd, CLAUDE_PROJECT_DIR) reaches stays
-#   writable (QA scratch). install.sh writes ~/.claude/settings.json itself and is never a target here. Accepted
-#   gaps: a script FILE that writes one, a path built so no spelling of it appears, a link made by an interpreter
-#   then written through by Bash.
+#   writable (QA scratch). install.sh writes ~/.claude/settings.json itself and is never a target here.
+#   QA grill on 72d7c3be: matched without case (pre-route too); a hard link (`link`, `ln`, `cp -l|-al|--link`,
+#   `rsync --link-dest`) from a settings file or a dir holding one; a write to a file sharing a known settings
+#   file's inode; a target filled in at run time (`{}` from xargs / find -exec, `$1`, a `for` / `read` variable,
+#   `$( … )`) while the command names a settings path literally; osascript `do shell script`; `curl -o` bundles,
+#   wget; an editor (vim/ex/ed …) opening one; `git checkout|restore` naming one; `patch` / `git apply` whose
+#   diff names one; `tar -x` / `unzip` / downloads into a `.claude` dir. Accepted gaps: contracts/runtime-writes.md
+#   §Hook switch — known limits.
 #
 # Fails OPEN everywhere: python3 missing, unparsable JSON, no project, an
 # unreadable config — exit 0, no output.
@@ -358,23 +363,72 @@ if [ "$route" = 0 ]; then
       case "$EV" in *mv*) case "$EV" in *tickets*|*v[0-9]*) route=1 ;; esac ;; esac ;;
   esac
 fi
-# T-1439: a Claude Code settings file (`.claude/settings*.json`, $CLAUDE_CONFIG_DIR, the managed dirs) — routed
-# on its spelling, and a Write/Edit whose file_path (or its directory) is a symlink: the link's own name need not
-# say `settings`. Python resolves the real path.
+# T-1439: a Claude Code settings file (`.claude/settings*.json`, $CLAUDE_CONFIG_DIR, the managed dirs). Matched
+# without case (APFS: `.Claude/Settings.Local.json` is the same file). A Write/Edit routes on its file_path alone
+# (never the content): a settings name, a symlink (or a symlinked dir) — the link's own name need not say
+# `settings` — or a hard link (`-ef`: same inode as a known settings file). A Bash input routes on a settings
+# word, a hard-link copy (`cp -l`, `--link-dest`), a `>` target sharing a known settings file's inode, or
+# `.claude` unless it is one plain read (`cat .claude/commands/x.md`: no operator, a reader first). Python
+# decides; the rest starts no python (measured: docs in the T-1439 commit).
 if [ "$route" = 0 ]; then
+  # a path is short: cut to 2 KB before any `%%` (bash 3.2 suffix removal over a 20 KB Write body costs ~ms)
+  sg_cwd=${EV#*'"cwd":'}; sg_cwd=${sg_cwd:0:2048}; sg_cwd=${sg_cwd#' '}; sg_cwd=${sg_cwd#\"}; sg_cwd=${sg_cwd%%\"*}
+  sg_known=()
+  for sg_d in "$sg_cwd/.claude" "$CLAUDE_PROJECT_DIR/.claude" "$HOME/.claude" "$CLAUDE_CONFIG_DIR"; do
+    case "$sg_d" in /*) sg_known+=("$sg_d/settings.json" "$sg_d/settings.local.json") ;; esac
+  done
+  sg_same() {   # $1 names the same file as a known settings file (hard link, symlink, case variant)
+    local k
+    for k in "${sg_known[@]}"; do [ "$1" -ef "$k" ] && return 0; done
+    return 1
+  }
+  shopt -s nocasematch
   case "$EV" in
-    *.claude*|*settings*.json*|*managed-settings*|*ClaudeCode*|*claude-code*|*claudecode*) route=1 ;;
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      # the command's JSON text only — never transcript_path (`~/.claude/projects/…`, in every event) or cwd. An
+      # unescaped `","` · `", "` cannot fall inside a JSON string, so the cut never shortens the command.
+      sg_c=${EV#*'"command":'}; sg_c=${sg_c%%'","'*}; sg_c=${sg_c%%'", "'*}
+      case "$sg_c" in
+        *settings*|*claudecode*|*claude-code*|*--link*) route=1 ;;
+        *cp\ *-[A-Za-z]*l*) route=1 ;;
+        *patch*|*git\ apply*|*git\ am\ *) route=1 ;;   # the diff (a file) names the settings path
+        *.claude*)
+          sg_p=${sg_c#' '}; sg_p=${sg_p#\"}
+          case "$sg_p" in
+            *[\\\>\<\$\`\*\?\[\{\;\&\|\(]*) route=1 ;;
+            cat\ *|ls|ls\ *|head\ *|tail\ *|grep\ *|wc\ *|jq\ *|stat\ *|diff\ *|du\ *|mkdir\ *|echo\ *|test\ *|realpath\ *|readlink\ *) ;;
+            *) route=1 ;;
+          esac ;;
+      esac
+      if [ "$route" = 0 ] && [ -n "$CLAUDE_CONFIG_DIR" ]; then
+        case "$sg_c" in *"$CLAUDE_CONFIG_DIR"*) route=1 ;; esac
+      fi
+      # every word naming an existing file with a known settings file's inode (a hard link or symlink made
+      # earlier: `> h.json`, `tee h.json`, `cp x h.json`, `dd of=h.json`) — one stat each, no fork
+      if [ "$route" = 0 ]; then
+        set -f; sg_n=0
+        for sg_w in $sg_c; do   # per word, never `${sg_c//…}` over the whole input (quadratic, see above)
+          sg_n=$((sg_n + 1)); [ "$sg_n" -gt 64 ] && break
+          sg_w=${sg_w##*[\;\&\|\<\>\(]}; sg_w=${sg_w#of=}; sg_w=${sg_w//\\\"/}; sg_w=${sg_w//[\'\"\}\)]/}
+          case "$sg_w" in "~/"*) sg_w=$HOME/${sg_w#\~/} ;; /*) ;; ""|-*) continue ;; *) sg_w=$sg_cwd/$sg_w ;; esac
+          [ -f "$sg_w" ] && sg_same "$sg_w" && { route=1; break; }
+        done
+        set +f
+      fi ;;
+    *'"file_path":'*|*'"notebook_path":'*)
+      case "$EV" in *'"file_path":'*) sg_fp=${EV#*'"file_path":'} ;; *) sg_fp=${EV#*'"notebook_path":'} ;; esac
+      sg_fp=${sg_fp:0:2048}; sg_fp=${sg_fp#' '}; sg_fp=${sg_fp#\"}; sg_fp=${sg_fp%%\"*}
+      case "$sg_fp" in
+        *settings*.json|*managed-settings*|*claudecode*|*claude-code*|*\\*) route=1 ;;
+        "~/"*) sg_fp=$HOME/${sg_fp#\~/} ;;
+        /*) ;;
+        *) sg_fp=$sg_cwd/$sg_fp ;;
+      esac
+      if [ "$route" = 0 ]; then
+        case "$sg_fp" in /*) { [ -L "$sg_fp" ] || [ -L "${sg_fp%/*}" ] || sg_same "$sg_fp"; } && route=1 ;; esac
+      fi ;;
   esac
-fi
-if [ "$route" = 0 ] && [ -n "$CLAUDE_CONFIG_DIR" ]; then
-  case "$EV" in *"$CLAUDE_CONFIG_DIR"*) route=1 ;; esac
-fi
-if [ "$route" = 0 ]; then
-  case "$EV" in
-    *'"file_path":'*|*'"file_path": '*|*'"notebook_path":'*|*'"notebook_path": '*)
-      sg_fp=${EV#*_path\":}; sg_fp=${sg_fp#' '}; sg_fp=${sg_fp#\"}; sg_fp=${sg_fp%%\"*}
-      case "$sg_fp" in /*) { [ -L "$sg_fp" ] || [ -L "${sg_fp%/*}" ]; } && route=1 ;; esac ;;
-  esac
+  shopt -u nocasematch
 fi
 if [ "$route" = 0 ]; then
   [ -n "$PRDT_HOME" ] || exit 0
@@ -1028,6 +1082,37 @@ def _glob_names(pat, target, ancestor=False):
     return len(pc) == len(tc) and all(fnmatch.fnmatchcase(t, p) for t, p in zip(tc, pc))
 
 
+_SETTINGS_INODES = None
+
+
+def settings_inodes():
+    """(st_dev, st_ino) → path for each guarded settings file that exists (the known ones, the managed files)."""
+    global _SETTINGS_INODES
+    if _SETTINGS_INODES is None:
+        _SETTINGS_INODES = {}
+        cands = list(SETTINGS_KNOWN)
+        for d in MANAGED_DIRS:
+            cands += glob.glob(os.path.join(d, "*.json")) + glob.glob(os.path.join(d, "managed-settings.d", "*"))
+        for k in cands:
+            try:
+                st = os.stat(k)
+            except OSError:
+                continue
+            _SETTINGS_INODES.setdefault((st.st_dev, st.st_ino), k)
+    return _SETTINGS_INODES
+
+
+def hardlink_of_settings(rp):
+    """A regular file with more than one name that shares its inode with a guarded settings file → that file."""
+    try:
+        st = os.stat(rp)
+    except OSError:
+        return None
+    if st.st_nlink < 2 or not os.path.isfile(rp):
+        return None
+    return settings_inodes().get((st.st_dev, st.st_ino))
+
+
 def settings_target(path, base, env, purge=False):
     """realpath (or pattern) of a write target that is, or may name, a Claude Code settings file; else None."""
     if not isinstance(path, str) or not path:
@@ -1050,20 +1135,86 @@ def settings_target(path, base, env, purge=False):
         rp = r[1]
         if is_claude_settings(rp) and not settings_exempt(rp, os.path.dirname(os.path.dirname(rp))):
             return rp
+        hl = hardlink_of_settings(rp)   # a second name made earlier (`link` · `cp -l` · an interpreter)
+        if hl:
+            return f"{rp} (a hard link to {hl})"
         if purge and holds_claude_settings(rp) and not settings_exempt(rp, rp):
             return rp
     return None
 
 
-SETTINGS_WORD_RE = re.compile(r"\.claude\b.*settings(\.local)?\.json|settings(\.local)?\.json.*\.claude\b|"
-                              r"managed-settings|ClaudeCode|com\.anthropic\.claudecode", re.S | re.I)
-WRITE_WORD_RE = re.compile(r"write|dump|rename|replace|unlink|remove|rmtree|symlink|truncate|copy|move|"
+def claude_dir_dest(path, base, env):
+    """realpath of an extract / download destination DIRECTORY that is, or sits inside, a `.claude` dir or a
+    config / managed dir (an archive member lands as `settings.json` there); else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    r = _resolve_target(path, base, env)
+    if r is None or r[0] != "path":
+        return None
+    rp = r[1]
+    if settings_exempt(rp, rp):
+        return None
+    if ".claude" in fold(rp).split("/") or any(under_ci(rp, d) for d in CLAUDE_CFG_DIRS + MANAGED_DIRS):
+        return rp
+    return None
+
+
+SETTINGS_NAMES_F = tuple(fold(n) for n in CLAUDE_SETTINGS)
+_TOK_SPLIT = re.compile(r"[\s'\"`;|&<>()=,+\\]+")
+_LIT_RE = re.compile(r"'([^'\n]*)'|\"([^\"\n]*)\"")
+
+
+def settings_mention(text, base, env):
+    """The settings file a command text names literally (a word resolving to one, or a `.claude` dir word plus a
+    bare `settings.json` word: `find .claude -name settings.json`), as a string to name it by; else None."""
+    if not isinstance(text, str) or not re.search(r"settings|claudecode", text, re.I):
+        return None
+    words = [m.group(1) if m.group(1) is not None else m.group(2) for m in _LIT_RE.finditer(text)]
+    words += [w for w in _TOK_SPLIT.split(text) if w]
+    dirs, names = [], False
+    for w in words:
+        lw = fold(w)
+        if "settings" in lw or "claudecode" in lw:
+            rp = settings_target(w, base, env)
+            if rp:
+                return rp
+        if lw in SETTINGS_NAMES_F:
+            names = True
+        if lw.rstrip("/").endswith(".claude") and (lw.rstrip("/") == ".claude" or "/.claude" in lw):
+            dirs.append(w.rstrip("/"))
+    if names:
+        for d in dirs:
+            for n in CLAUDE_SETTINGS:
+                rp = settings_target(d + "/" + n, base, env)
+                if rp:
+                    return rp
+    return None
+
+
+WRITE_WORD_RE = re.compile(r"write|dump|rename|replace|unlink|remove|rmtree|link|truncate|copy|move|append|"
                            r"""open\s*\([^)]*['"][wax]|['"]\s*>|>\s*['"]""", re.I)
+MANAGED_WORD_RE = re.compile(r"managed-settings|/ClaudeCode/|com\.anthropic\.claudecode", re.I)
 
 
-def names_settings_write(text):
-    """An interpreter's inline program that names a settings file and a write verb."""
-    return bool(SETTINGS_WORD_RE.search(text)) and bool(WRITE_WORD_RE.search(text))
+def names_settings_write(text, base, env):
+    """An interpreter's inline program that names a settings file and a write verb → the file it names (resolved
+    when a string in it resolves to one); else None. A program writing another file whose TEXT mentions
+    `settings.json` names no settings path and passes."""
+    if not WRITE_WORD_RE.search(text):
+        return None
+    raw = [m.group(1) if m.group(1) is not None else m.group(2) for m in _LIT_RE.finditer(text)]
+    for l in raw:   # a whole string literal that resolves to one — never a word inside a text literal
+        lw = fold(l)
+        if "settings" in lw or "claudecode" in lw:
+            rp = settings_target(l, base, env)
+            if rp:
+                return rp
+    lits = [fold(l) for l in raw]
+    if any(l in SETTINGS_NAMES_F for l in lits) and any(l.rstrip("/").endswith(".claude") for l in lits):
+        return "the settings file it joins from '.claude' and its name"
+    if MANAGED_WORD_RE.search(text):
+        return "the managed settings file it names"
+    return None
 
 
 def deny_settings(rp, how):
@@ -2836,6 +2987,73 @@ def deploy_shape(name, args, ecwd, heads, cfg_env=()):
     return None
 
 
+# T-1439: the settings file the whole Bash input names literally (`settings_mention`), and the variables a loop or
+# `read` fills from input — a write target filled in at run time (`{}` from xargs / find -exec, `$1` in `sh -c`,
+# `$f` from `for` / `read`, `$( … )`) is judged as that file. A command naming none passes such a target.
+MENTION = None
+LOOPVARS = set()
+_DIFF_PATH_RE = re.compile(r"^(?:\+\+\+|---|diff --git|rename to|copy to|\*\*\*)\s+(.*)$", re.M)
+
+
+def patch_touches(args, stdin_texts, stdin_files, base, env, lv, how, git=False):
+    """T-1439: `patch` / `git apply` whose ORIGINAL file operand, or whose diff (heredoc, here-string, `< F`,
+    `-i F`, a `git apply F` operand) names a Claude Code settings file → denied."""
+    texts, files, j = list(stdin_texts), list(stdin_files), 0
+    while j < len(args):
+        a = args[j]
+        if a in ("-i", "--input") and j + 1 < len(args):
+            files.append(args[j + 1])
+            j += 2
+            continue
+        if a.startswith("--input="):
+            files.append(a.split("=", 1)[1])
+        elif not a.startswith("-"):
+            if git:
+                files.append(a)
+            else:
+                rp = settings_target(sub_var(a, lv), base, env) or indirect_settings(sub_var(a, lv), base, env)
+                if rp:
+                    deny_settings(rp, how)
+                files.append(a)   # `patch ORIG PATCHFILE`: the second operand is the diff
+        j += 1
+    for f in files:
+        r = _resolve_target(sub_var(f, lv), base, env)
+        if r and r[0] == "path" and os.path.isfile(r[1]):
+            try:
+                with open(r[1], encoding="utf-8", errors="replace") as fh:
+                    texts.append(fh.read(1 << 20))
+            except OSError:
+                pass
+    for t in texts:
+        for m in _DIFF_PATH_RE.finditer(t):
+            for w in m.group(1).split():
+                w = w.split("\t")[0]
+                for cand in (w, w[2:] if w[:2] in ("a/", "b/") else w):
+                    lw = fold(cand)
+                    if "settings" not in lw and "claudecode" not in lw:
+                        continue
+                    rp = settings_target(cand, base, env)
+                    if rp:
+                        deny_settings(rp, f"{how} (a patch naming it)")
+
+
+def indirect_settings(path, base, env):
+    if not isinstance(path, str) or not path:
+        return None
+    if path.startswith("$(") or path.startswith("`"):
+        hit = settings_mention(path[2:] if path.startswith("$(") else path[1:], base, env)
+        if hit:
+            return hit
+    if not MENTION:
+        return None
+    if path in ("$", "`") or "{}" in path or re.search(r"\$\{?[0-9@*]", path):
+        return MENTION
+    m = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", path)
+    if m and m.group(1) in LOOPVARS:
+        return MENTION
+    return None
+
+
 def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     """`sh` = PRDT_HOME / HOME as this shell expands `$VAR` / `~`; `ch` = as a
     child process sees them (exported). Both are mutated in place by a real
@@ -2903,6 +3121,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     def check(path, how, base=None, removal=False, purge=False):
         b = base if base is not None else ecwd
         path = sub_var(path, lv)
+        hit = indirect_settings(path, b, sh)
+        if hit:
+            deny_settings(hit, f"{how} (a target filled in from a settings path the command names)")
         rp = tracks_target(path, b, sh, removal) if is_worker else None
         if rp:
             deny_tracks(rp, how)
@@ -2945,7 +3166,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # `[[ … ]]`: `>` / `<` inside are string comparisons, not
             # redirects (T-783: `[[ "a" > "b" ]]` is not a write to "b")
             continue
-        words, i, stdin_texts = [], 0, []
+        words, i, stdin_texts, stdin_files = [], 0, [], []
         while i < len(seg):
             t = seg[i]
             # redirect operators (punctuation_chars splits `2>` into "2" + ">")
@@ -2972,6 +3193,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 i += 2
                 continue
             if t == "<":
+                if i + 1 < len(seg):
+                    stdin_files.append(seg[i + 1])
                 i += 2
                 continue
             words.append(t)
@@ -3011,8 +3234,24 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             words = strip_prefixes(words, assigns)
         if not words:
             continue
+        if xrep is not None and MENTION:
+            # T-1439: xargs fills its input in as `{}` (or appends it): read the command with that slot as a
+            # target filled from the settings path the command names
+            run_command(shlex.join([w.replace(xrep, "{}") for w in words] if xrep else words + ["{}"]),
+                        ecwd, depth + 1, dict(sh), dict(ch), dict(lv))
+        if words[0] in ("for", "select") and len(words) >= 2:
+            # T-1439: `for f in .claude/settings.json; do … > $f` — the loop variable takes the settings item
+            items = words[3:] if words[2:3] == ["in"] else []
+            hit = next((x for x in items if settings_target(sub_var(x, lv), ecwd, sh)), None)
+            if hit is not None:
+                lv[words[1]] = sub_var(hit, lv)
+            else:
+                LOOPVARS.add(words[1])
+            continue
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
+        if name in ("read", "mapfile", "readarray"):
+            LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
         # a prefix assignment reaches this command's child only — never its
         # own arguments' expansion, never a later command
@@ -3091,9 +3330,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             for pt in printed_text(*prev):   # T-1564: `echo '…' | source /dev/stdin`
                 run_command(pt, ecwd, depth + 1, sh, ch, lv)
             continue
-        if INTERP_RE.match(name) and names_settings_write(" ".join(args + stdin_texts)):
+        if INTERP_RE.match(name):
             # T-1439: an inline program (-c/-e, heredoc, here-string) naming a Claude Code settings file + a write verb
-            deny_settings("the settings file it names", f"Bash {name} inline program writing")
+            ptext = " ".join(args + stdin_texts)
+            if name == "osascript":
+                for m in re.finditer(r'do\s+shell\s+script\s+"((?:[^"\\]|\\.)*)"', ptext, re.I):
+                    run_command(re.sub(r'\\(.)', r'\1', m.group(1)), ecwd, depth + 1, dict(env), dict(env), dict(lv))
+            hit = names_settings_write(ptext, ecwd, sh)
+            if hit:
+                deny_settings(hit, f"Bash {name} inline program writing")
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
             if names_tracks(" ".join(args + stdin_texts)):
@@ -3196,7 +3441,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if not a.startswith("-"):
                     check(a, "Bash install -d")
                 j += 1
-        elif name in ("cp", "mv", "install", "ln", "rsync", "ditto"):
+        elif name in ("cp", "mv", "install", "ln", "link", "rsync", "ditto"):
             dest, uses_target_flag = None, False
             for j, a in enumerate(args):
                 if a in ("-t", "--target-directory") and j + 1 < len(args):
@@ -3212,7 +3457,25 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # T-1439: a link to a settings file is a second name to write it through; a file or tree copied
             # INTO a directory lands under its own basename (`cp x/settings.json ~/.claude/`)
             srcs0 = ops if uses_target_flag else ops[:-1]
-            if name == "ln":
+            # T-1439: a hard link is a second name for the same bytes — `cp -l` · `cp -al` · `rsync --link-dest`
+            # with a settings file, or a dir holding one, as its source
+            lsrc = []
+            if name == "cp" and any(a == "--link" or (a.startswith("-") and not a.startswith("--") and "l" in a[1:])
+                                    for a in args):
+                lsrc = srcs0
+            if name == "rsync":
+                for j, a in enumerate(args):
+                    if a.startswith("--link-dest="):
+                        lsrc = lsrc + [a.split("=", 1)[1]]
+                    elif a == "--link-dest" and j + 1 < len(args):
+                        lsrc = lsrc + [args[j + 1]]
+                if lsrc:
+                    lsrc = lsrc + srcs0
+            for s0 in lsrc:
+                rp = settings_target(sub_var(s0, lv), ecwd, sh, True)
+                if rp:
+                    deny_settings(rp, f"Bash {name} (a hard link to a settings file)")
+            if name in ("ln", "link"):
                 for s0 in srcs0:
                     rp = settings_target(sub_var(s0, lv), ecwd, sh)
                     if rp:
@@ -3319,6 +3582,54 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 if a.startswith("--output="):
                     check(a.split("=", 1)[1], "Bash curl -o")
+                elif a.startswith("-") and not a.startswith("--") and "o" in a[1:]:
+                    # T-1439: a short bundle (`-sSLo F`) or an attached value (`-oF`)
+                    k = a.index("o", 1)
+                    val = a[k + 1:] or (args[j + 1] if j + 1 < len(args) else "")
+                    if val:
+                        check(val, "Bash curl -o")
+                    if not a[k + 1:]:
+                        j += 1
+                elif a == "--output-dir" and j + 1 < len(args):
+                    rp = claude_dir_dest(sub_var(args[j + 1], lv), ecwd, sh)
+                    if rp:
+                        deny_settings(rp, "Bash curl --output-dir (a download into a .claude dir)")
+                j += 1
+        elif name == "wget":
+            # T-1439: `-O F` · `-OF` · `--output-document=F` write F; `-P DIR` downloads into DIR
+            j = 0
+            while j < len(args):
+                a = args[j]
+                f, eq, v = a.partition("=")
+                val, isdir = None, False
+                if f in ("--output-document", "--directory-prefix") and (eq or j + 1 < len(args)):
+                    val, isdir = (v if eq else args[j + 1]), f == "--directory-prefix"
+                    j += 0 if eq else 1
+                elif a[:2] in ("-O", "-P") and not a.startswith("--"):
+                    val, isdir = (a[2:] or (args[j + 1] if j + 1 < len(args) else None)), a[:2] == "-P"
+                    j += 0 if a[2:] else 1
+                if val and val != "-":
+                    if isdir:
+                        rp = claude_dir_dest(sub_var(val, lv), ecwd, sh)
+                        if rp:
+                            deny_settings(rp, "Bash wget -P (a download into a .claude dir)")
+                    else:
+                        check(val, "Bash wget -O")
+                j += 1
+        elif name in ("vim", "vi", "nvim", "ex", "ed", "red", "nano", "pico", "emacs", "mg", "joe"):
+            # T-1439: an editor run from Bash (`vim -es -c w F`, `ex -s +wq F`) writes the file it opens
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a in ("-c", "-S", "-u", "-U", "-i", "-T", "-s", "-w", "--cmd", "--eval", "-l", "--load", "-r"):
+                    j += 2
+                    continue
+                if a.startswith(("-", "+")):
+                    j += 1
+                    continue
+                rp = settings_target(sub_var(a, lv), ecwd, sh) or indirect_settings(sub_var(a, lv), ecwd, sh)
+                if rp:
+                    deny_settings(rp, f"Bash {name} (an editor writing it)")
                 j += 1
         elif name == "tar":
             # T-786 (F5): -C/--directory is a write target only in an
@@ -3377,7 +3688,12 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if write:
                 for d in dests:
                     check(d, "Bash tar -C", removal=True)
+                for d in dests or ([ecwd] if ecwd else []):
+                    rp = claude_dir_dest(sub_var(d, lv), ecwd, sh)   # T-1439: an archive extracted into a .claude dir
+                    if rp:
+                        deny_settings(rp, "Bash tar -x (an archive extracted into a .claude dir)")
         elif name == "patch":
+            patch_touches(args, stdin_texts, stdin_files, ecwd, sh, lv, "Bash patch")
             j = 0
             while j < len(args):
                 a = args[j]
@@ -3389,7 +3705,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     check(a.split("=", 1)[1], "Bash patch -d")
                 j += 1
         elif name == "unzip":
-            j = 0
+            j, udest = 0, None
             while j < len(args):
                 a = args[j]
                 # T-834 fix2: `-d DIR`, `-dDIR` and a bundle ending in d
@@ -3401,7 +3717,12 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                         j += 1
                     if val:
                         check(val, "Bash unzip -d", removal=True)
+                        udest = val
                 j += 1
+            udest = udest or ecwd
+            rp = claude_dir_dest(sub_var(udest, lv), ecwd, sh) if udest else None
+            if rp:
+                deny_settings(rp, "Bash unzip (an archive extracted into a .claude dir)")
         elif name == "npm":
             j = 0
             while j < len(args):
@@ -3436,6 +3757,17 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             sub = args[j] if j < len(args) else ""
             if sub == "stash" and j + 1 < len(args) and args[j + 1] in ("list", "show"):
                 sub = ""
+            if sub in ("checkout", "restore", "apply", "am") and repo:
+                # T-1439: `git checkout|restore [--] F` rewrites F from the index or a commit; `git apply|am` writes
+                # what the patch names
+                gops = [a for a in args[j + 1:] if not a.startswith("-")]
+                if sub in ("apply", "am"):
+                    patch_touches(args[j + 1:], stdin_texts, stdin_files, repo, sh, lv, f"Bash git {sub}", True)
+                else:
+                    for a in gops:
+                        rp = settings_target(sub_var(a, lv), repo, sh) or indirect_settings(sub_var(a, lv), repo, sh)
+                        if rp:
+                            deny_settings(rp, f"Bash git {sub}")
             if sub == "mv" and repo:
                 # T-1566: `git mv … <shipped version folder>` (options before `--` skipped, the last operand = destination)
                 mops, k, dd = [], j + 1, False
@@ -3454,6 +3786,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     deny(rp, f"Bash git {sub} in the shared checkout")
 
 
+MENTION = settings_mention(cmd, cwd, {})
 run_command(cmd, cwd, 0, {}, {})
 out_open()
 PYEOF

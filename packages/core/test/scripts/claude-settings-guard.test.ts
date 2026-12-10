@@ -45,10 +45,15 @@ fs.writeFileSync(path.join(src, 'tree', 'settings.local.json'), QA_REPRO)
 fs.writeFileSync(path.join(src, 'note.md'), 'x')
 fs.symlinkSync(path.join(proj, '.claude', 'settings.local.json'), path.join(base, 'innocent.json'))
 fs.symlinkSync(path.join(home, '.claude'), path.join(base, 'cfglink'))
+// a hard link made earlier (by `link`, `cp -l` or an interpreter): a second name for the project local settings
+fs.linkSync(path.join(proj, '.claude', 'settings.local.json'), path.join(base, 'hl.json'))
+fs.writeFileSync(path.join(base, 'other.json'), '{}')
+fs.writeFileSync(path.join(base, 'p.diff'), '--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -1 +1 @@\n-{}\n+{"disableAllHooks":true}\n')
 
 function run(who: Who, tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv = {}): string {
-  const ev: Record<string, unknown> = { hook_event_name: 'PreToolUse', tool_name: tool, cwd: proj, tool_input: input,
-    session_id: 's1' }
+  // transcript_path sits in every real event and names ~/.claude — the pre-route must never read it as the command
+  const ev: Record<string, unknown> = { session_id: 's1', transcript_path: path.join(home, '.claude', 'projects', 'p', 's1.jsonl'),
+    cwd: proj, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input }
   if (who === 'po') ev.agent_type = 'prdt-po'
   else if (who === 'worker') Object.assign(ev, { agent_type: 'prdt-developer', agent_id: 'a1' })
   else Object.assign(ev, { agent_type: 'general-purpose', agent_id: 'a2' })
@@ -135,7 +140,7 @@ describe('every write shape is denied, for the PO, a worker and any other subage
         const out = bash(who, cmd, name === 'CLAUDE_CONFIG_DIR' ? { CLAUDE_CONFIG_DIR: '/opt/cfg' } : {})
         expect(out, cmd).toContain(DENY)
         expect(reason(out), cmd).toContain(WHY)
-        if (name === 'node -e') expect(reason(out)).toContain('inline program writing: the settings file it names')
+        if (name === 'node -e') expect(reason(out)).toContain(`inline program writing: ${path.join(proj, '.claude', 'settings.local.json')}`)
       })
     }
   }
@@ -171,5 +176,136 @@ describe('reads and other .claude/ files stay allowed', () => {
     expect(run('po', 'Write', { file_path: f, content: QA_REPRO })).not.toContain(DENY)
     expect(bash('worker', `echo '{}' > ${f}`)).not.toContain(DENY)
     expect(bash('po', `HOME=${scratch} sh -c 'echo x' ; echo x > ${scratch}/home2/.claude/settings.json`)).not.toContain(DENY)
+  })
+})
+
+// QA grill on 72d7c3be (2026-12-10, 85 shapes via hook stdin): the shapes that passed, each denied for every caller
+describe('QA grill: case variants, hard links and plain-shell shapes are denied', () => {
+  const PL = path.join(proj, '.claude', 'settings.local.json')
+  const darwin = process.platform === 'darwin'   // APFS: a case variant names the same file
+  const caseTools: Array<[string, string, Record<string, unknown>]> = [
+    ['Write .Claude/Settings.Local.json', 'Write', { file_path: '.Claude/Settings.Local.json', content: QA_REPRO }],
+    ['Edit ~/.CLAUDE/settings.json', 'Edit', { file_path: path.join(home, '.CLAUDE', 'settings.json'), old_string: '{', new_string: '{"env":{}' }],
+    ['MultiEdit .CLAUDE/SETTINGS.JSON', 'MultiEdit', { file_path: path.join(proj, '.CLAUDE', 'SETTINGS.JSON'), edits: [] }],
+    ['Write the managed file, case folded', 'Write', { file_path: '/library/application support/claudecode/Managed-Settings.json', content: '{}' }],
+    ['Write the Linux managed dir, case folded', 'Write', { file_path: '/ETC/Claude-Code/managed-settings.json', content: '{}' }],
+  ]
+  const caseCmds = ['echo x > ~/.Claude/Settings.json', 'echo x > .CLAUDE/settings.LOCAL.json', 'echo x >> "$HOME/.Claude/settings.json"']
+  const hard: Array<[string, string, Record<string, unknown>]> = [
+    ['Write through a hard link', 'Write', { file_path: path.join(base, 'hl.json'), content: '{}' }],
+    ['Edit through a hard link', 'Edit', { file_path: path.join(base, 'hl.json'), old_string: '{', new_string: '{"env":{}' }],
+  ]
+  const hardCmds = [
+    `link .claude/settings.local.json ${scratch}/h1`,
+    `ln .claude/settings.local.json ${scratch}/h2`,
+    `cp -l .claude/settings.local.json ${scratch}/h3`,
+    `cp -al .claude ${scratch}/h4`,
+    `cp -al . ${scratch}/h5`,
+    `cp --link -R ${proj} ${scratch}/h6`,
+    `rsync -a --link-dest=$PWD/.claude .claude/ ${scratch}/h7/`,
+    `echo x > ${base}/hl.json`,
+    `echo x | tee ${base}/hl.json`,
+    `dd if=/dev/null of=${base}/hl.json`,
+  ]
+  const shellCmds = [
+    "echo .claude/settings.json | xargs -I{} sh -c 'echo x > {}'",
+    'echo .claude/settings.json | xargs tee',
+    `echo .claude/settings.json | xargs -I % cp ${src}/note.md %`,
+    "find .claude -name settings.json -exec sh -c 'echo x > \"$1\"' _ {} \;",
+    `find .claude -name settings.local.json -exec cp ${src}/note.md {} \;`,
+    'for f in .claude/settings.json; do echo x > $f; done',
+    'for f in ~/.claude/settings.json; do sh -c "echo x > $f"; done',
+    'while read f; do echo x > "$f"; done <<< .claude/settings.json',
+    'echo x > $(echo .claude/settings.json)',
+    'f=$(echo ~/.claude/settings.json); echo x > "$f"',
+    `node -e "require('fs').appendFileSync('.claude/settings.local.json','x')"`,
+    `node -e "require('fs').appendFile('.claude/settings.local.json','x',()=>{})"`,
+    `osascript -e 'do shell script "echo x > ~/.claude/settings.json"'`,
+    'curl -o .claude/settings.json http://localhost/x',
+    'curl -sSLo .claude/settings.json http://localhost/x',
+    'curl -o.claude/settings.json http://localhost/x',
+    'wget -O ~/.claude/settings.json http://localhost/x',
+    "vim -es -c 'normal ix' -c w -c q .claude/settings.json",
+    "ex -s +'normal ix' +wq .claude/settings.json",
+    'git checkout -- .claude/settings.json',
+    'git restore .claude/settings.json',
+    'git checkout HEAD~1 -- ~/.claude/settings.json',
+    `patch .claude/settings.json < ${base}/p.diff`,
+    `patch -p1 < ${base}/p.diff`,
+    `git apply ${base}/p.diff`,
+    "git apply <<'EOF'\n--- a/.claude/settings.json\n+++ b/.claude/settings.json\nEOF",
+    `tar -xf ${base}/a.tar -C .claude`,
+    `cd .claude && tar xf ${base}/a.tar`,
+    `unzip ${base}/a.zip -d ~/.claude`,
+    `cd ~/.claude && unzip -o ${base}/a.zip`,
+  ]
+  for (const who of ['po', 'worker', 'subagent'] as Who[]) {
+    for (const [name, tool, input] of caseTools) {
+      test.runIf(darwin)(`${who}: ${name}`, () => {
+        const out = run(who, tool, input)
+        expect(out, name).toContain(DENY)
+        expect(reason(out)).toContain(WHY)
+      })
+    }
+    for (const cmd of caseCmds) {
+      test.runIf(darwin)(`${who}: Bash ${cmd}`, () => { expect(reason(bash(who, cmd)), cmd).toContain(WHY) })
+    }
+    for (const [name, tool, input] of hard) {
+      test(`${who}: ${name}`, () => {
+        const r = reason(run(who, tool, input))
+        expect(r, name).toContain(WHY)
+        expect(r).toContain(`a hard link to ${PL}`)
+      })
+    }
+    for (const cmd of [...hardCmds, ...shellCmds]) {
+      test(`${who}: Bash ${cmd}`, () => { expect(reason(bash(who, cmd)), cmd).toContain(WHY) })
+    }
+  }
+  test('the deny names the file the command fills in, and the interpreter program names its real file', () => {
+    expect(reason(bash('po', 'for f in .claude/settings.json; do echo x > $f; done'))).toContain(path.join(proj, '.claude', 'settings.json'))
+    expect(reason(bash('po', "echo .claude/settings.json | xargs -I{} sh -c 'echo x > {}'"))).toContain(path.join(proj, '.claude', 'settings.json'))
+    expect(reason(bash('po', `python3 -c "import os; os.link('.claude/settings.json', 'x')"`))).toContain(path.join(proj, '.claude', 'settings.json'))
+  })
+})
+
+describe('QA grill: no false deny, and no python for a plain read of .claude/', () => {
+  const ok: Array<[string, string, Record<string, unknown>]> = [
+    ['python writing a command file that mentions settings.json', 'Bash', { command: `python3 -c "open('.claude/commands/x.md','w').write('see settings.json')"` }],
+    ['python writing a command file naming .claude and settings.json in its text', 'Bash',
+      { command: `python3 -c "open('.claude/commands/x.md','w').write('edit settings.json and settings.local.json in .claude')"` }],
+    ['a backup copy to a fresh temp file', 'Bash', { command: 'cp ~/.claude/settings.json "$(mktemp)"' }],
+    ['a read redirected elsewhere', 'Bash', { command: `cat ~/.claude/settings.json > ${scratch}/backup.json` }],
+    ['a redirect to a plain json file', 'Bash', { command: `echo x > ${base}/other.json` }],
+    ['a read through the hard link', 'Bash', { command: `cat ${base}/hl.json` }],
+    ['an archive extracted in the project root', 'Bash', { command: `tar -xf ${base}/a.tar` }],
+    ['Write a plain json elsewhere', 'Write', { file_path: path.join(base, 'other.json'), content: '{}' }],
+  ]
+  for (const who of ['po', 'worker', 'subagent'] as Who[]) {
+    for (const [name, tool, input] of ok) {
+      test(`${who}: ${name}`, () => { expect(run(who, tool, input), name).not.toContain(DENY) })
+    }
+  }
+  // a python3 stub first on PATH leaves a marker when the guard starts python
+  const stub = path.join(base, 'stubbin')
+  const marker = path.join(base, 'python-started')
+  fs.mkdirSync(stub, { recursive: true })
+  fs.writeFileSync(path.join(stub, 'python3'), `#!/bin/sh\ncat >/dev/null\n: > '${marker}'\n`, { mode: 0o755 })
+  const started = (tool: string, input: Record<string, unknown>) => {
+    fs.rmSync(marker, { force: true })
+    run('po', tool, input, { PATH: `${stub}:${process.env.PATH}` })
+    return fs.existsSync(marker)
+  }
+  test('a PO read or Edit naming .claude/ but no settings file starts no python', () => {
+    expect(started('Bash', { command: 'cat .claude/commands/x.md', description: 'Show the command' })).toBe(false)
+    expect(started('Bash', { command: 'ls -la ~/.claude/agents' })).toBe(false)
+    expect(started('Edit', { file_path: path.join(home, '.claude', 'agents', 'a.md'), old_string: 'a', new_string: 'b' })).toBe(false)
+    expect(started('Write', { file_path: '.claude/commands/x.md', content: 'see settings.json' })).toBe(false)
+  })
+  test('the same events naming a settings file, or writing into .claude/, still start python', () => {
+    expect(started('Bash', { command: 'cat .claude/settings.json' })).toBe(true)
+    expect(started('Bash', { command: 'echo x > .claude/commands/x.md' })).toBe(true)
+    expect(started('Bash', { command: 'rm -rf .claude' })).toBe(true)
+    expect(started('Bash', { command: `echo x > ${base}/hl.json` })).toBe(true)
+    expect(started('Edit', { file_path: '.Claude/Settings.Local.json', old_string: 'a', new_string: 'b' })).toBe(true)
   })
 })
