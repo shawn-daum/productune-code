@@ -283,6 +283,8 @@ def main():
 PUNCT = ";&|()\n"
 KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
 PREFIX = {"sudo", "nohup", "exec", "command", "builtin", "nice", "noglob", "time"}
+PREFIX_VALUE = {"sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"}, "nice": {"-n", "--adjustment"},
+                "exec": {"-a"}}
 DECL = {"local", "typeset", "declare", "export", "readonly", "integer", "float"}
 ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 
@@ -347,7 +349,18 @@ def command_words(toks):
                 depth += t.count("(")
                 start = True
         elif start:
-            if t in KEYWORDS or t in PREFIX or ASSIGN.match(t):
+            if t in PREFIX:
+                # a prefix word's own flags and their values are no command word (`nice -n 5 x`, `sudo -u me x`,
+                # `exec -a NAME x`, `time -p x`, `command -p x`; T-1768 QA r2)
+                j = i + 1
+                while j < len(toks) and not is_op(toks[j]) and toks[j].startswith("-") and toks[j] != "-":
+                    if toks[j] == "--":
+                        j += 1
+                        break
+                    j += 2 if toks[j] in PREFIX_VALUE.get(t, ()) else 1
+                i = j
+                continue
+            if t in KEYWORDS or ASSIGN.match(t):
                 pass
             elif t in ("env", "xargs"):
                 j = i + 1
@@ -2438,7 +2451,9 @@ def bg_start(cmd):
 # ---- T-1768: wiki rules #15 probe-home · #21 run-all-fg · #12 derive-busy (wiki-rule-slots.md §2)
 # Words are read as the shell reads them (shlex: `"claude"` · `'claude'` · `c\laude` are `claude`), through
 # wrappers (`timeout 60 claude …`, `env A=1 x`, `nice -n 5 x`) and into the script a shell or `source` runs.
-# Known limits, not chased: `eval`, `bash -c` · `sh -c` strings, a `$(…)` command word, `xargs`.
+# Known limits, not chased: `eval`, `bash -c` · `sh -c` strings, a `$(…)` command word, `xargs`; a `\<newline>`
+# splitting the command; `(export PRDT_HOME=…)` in a subshell; `PRDT_HOME="$PRDT_HOME"` (counted as a sandbox);
+# run-all.sh spelled with escapes or a glob; `npx npm test`. (worktree-guard: `git add --pathspec-from-file`.)
 
 RUN_ALL_WRAP = {   # wrapper → its options that take a separate value
     "timeout": {"-s", "--signal", "-k", "--kill-after"}, "gtimeout": {"-s", "--signal", "-k", "--kill-after"},

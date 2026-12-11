@@ -225,3 +225,33 @@ describe('QA round 1: npm/pnpm directory forms, and python only when the package
   test('allow: cd elsewhere though the event cwd package names run-all', () =>
     expect(runs('cd ../app && npm test', path.join(root, 'all')).out).toBeNull())
 })
+
+describe('QA round 2: prefix words with their own flags', () => {
+  test.each([
+    ['nice -n 5 claude -p --agent prdt-po x'],
+    ['sudo -u me claude -p --agent prdt-po x'],
+    ['sudo -E -u me claude --print --agent=prdt-qa x'],
+    ['time -p claude -p --agent prdt-po x'],
+    ['command -p claude -p --agent prdt-po x'],
+    ['exec -a probe claude -p --agent prdt-po x'],
+    ['nohup -- claude -p --agent prdt-po x'],
+  ])('deny probe-home: %s', (c) => denied(pre(c), 'probe-home'))
+  test.each([
+    ['sudo -u me ./run-all.sh'],
+    ['nice -n 5 timeout 3600 bash run-all.sh'],
+    ['nice -10 ./run-all.sh'],
+    ['exec -a x bash run-all.sh'],
+  ])('deny run-all: %s', (c) => denied(pre(c), 'run-all-fg'))
+  test.each([['sudo -u me prdt wiki reindex'], ['nice -n 5 prdt artifacts sync']])(
+    'deny derive-busy while a suite runs: %s', (c) => denied(pre(c, { path: psBusy }), 'derive-busy'))
+  test.each([
+    ['sudo -u me env PRDT_HOME=/tmp/sb claude -p --agent prdt-po x'],
+    ['nice -n 5 claude --agent prdt-po'],                  // no -p
+    ['sudo -u claude ls'],                                 // claude is the -u value
+    ['nice -n 5 cat run-all.sh'],
+    ['exec -a run-all.sh ls'],                             // the -a value names nothing run
+    ['sudo -u me ./run-all.sh &'],
+  ])('allow: %s', (c) => expect(pre(c)).toBeNull())
+  test('allow derive-busy: a prefix with flags and a sandbox home', () =>
+    expect(pre('nice -n 5 env PRDT_HOME=/tmp/sb prdt wiki reindex', { path: psBusy })).toBeNull())
+})

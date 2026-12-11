@@ -1552,7 +1552,8 @@ def _apply_edits(text, edits):
 # (`\x` → x, `\n` → newline), each `${ … }` read as outer JS and skipped whole.
 # A JS regex literal (a `/` after an operator or opening punctuation) is skipped. Known limits, not chased: a
 # symlink renamed from render.mjs, a Bash write (`sed -i`, heredoc) of render.mjs; #47/#71 likewise miss `eval`,
-# `bash -c` / `sh -c` strings, a `$(…)` command word, `xargs`, and a forged `--git-dir=…/meta.git`.
+# `bash -c` / `sh -c` strings, a `$(…)` command word, `xargs`, a forged `--git-dir=…/meta.git`, and
+# `git add --pathspec-from-file`.
 RENDER_LIT_RE = re.compile(r"\b(?:const|let|var)\s+(TEMPLATE_CSS|INTERACTION_SCRIPT|interactionScript)\s*=\s*(?:\(\s*\)\s*=>\s*)?`")
 
 
