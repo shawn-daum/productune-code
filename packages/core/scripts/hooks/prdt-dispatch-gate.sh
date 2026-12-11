@@ -1582,7 +1582,7 @@ META_ALLOW="[]"      # T-814: config.json `meta.allowlist` — what counts as a 
 # empty result that allows: a value that does not parse, a path `co_key` cannot key, or a CLI result that
 # is missing, failing, empty or leaves out a product of the config (`PROD_BAD`).
 MULTI=""; PROD_T=""; PROD_BAD=""; MARK_PROD="{}"; WANT_PROD=""; KEYS_T=""
-if [ -n "$WANT_PERSONA" ] || [ "$T_PERS" = designer ]; then   # T-1768: designer for #81 below
+if [ -n "$WANT_PERSONA" ]; then
   CFG2="$(jq -r '((.code.dir // "") | if type == "string" and (test("[\u0000-\u001f\u007f]") | not) then . else "" end),
     ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end | tojson),
     ((if has("products") or (has("lines") | not) then .products else .lines end) // []
@@ -1590,7 +1590,7 @@ if [ -n "$WANT_PERSONA" ] || [ "$T_PERS" = designer ]; then   # T-1768: designer
   CODE_DIR="${CFG2%%$'\n'*}"
   CFG2_REST="${CFG2#*$'\n'}"; [ "$CFG2_REST" = "$CFG2" ] && CFG2_REST=""
   [ -n "$CFG2_REST" ] && META_ALLOW="${CFG2_REST%%$'\n'*}"
-  [ -n "$WANT_PERSONA" ] && case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
+  case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
   case "$CODE_DIR" in ""|/*|*..*) ;; *) CODE_REL="${CODE_DIR%/}"; CODE_ABS="$PROJ_ROOT/$CODE_REL" ;; esac
 fi
 IFS= read -r -d '' META_DOC_JQ <<'JQ'
@@ -1615,6 +1615,10 @@ def meta_doc($root; $code_rel; $allow):
     and (($r | split("/")) | index("..") | not)
     and ($r != $code_rel and ($r | startswith($code_rel + "/") | not))
     and any($allow[]; . as $a | ($a | sub("/+$"; "")) as $a | $a != "" and ($r == $a or ($r | startswith($a + "/"))));
+def designer_code:
+  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
+  | ($p | test("(^|/)packages/core/discipline/.") or test("(^|/)packages/viewer/lib/render\\.mjs$")
+     or test("(^|/)(tokens\\.css|skeleton\\.html)$"));
 JQ
 
 # ── T-1768 (wiki rule #81): a ticket whose output is code goes to the developer ──
@@ -1623,20 +1627,30 @@ JQ
 # dispatch whose ONE ticket (the T-1599 lookup above) is `type: design` and whose
 # `[ctx].change_meta.files` is non-empty with every path code — none a meta document by
 # `meta_doc` (the T-814 test the checkout rule uses). Mixed doc + code, an all-docs list, a
-# `type: impl` ticket, any other persona → no judgment. FAIL OPEN: no `code.dir` or no
+# `type: impl` ticket, any other persona → no judgment. Designer-owned code is the designer's own output and
+# allows the dispatch when ANY path names it (`designer_code`): `packages/core/discipline/**`, a `tokens.css`,
+# `packages/viewer/lib/render.mjs`, a `skeleton.html`, in any path form (code-relative, project-relative,
+# absolute). The ticket's `type:` compares case-insensitively, a trailing `# comment` dropped. FAIL OPEN: no `code.dir` or no
 # `meta.allowlist` (every path would count as code), no files, no single ticket, a jq error.
 # Nothing from the payload is echoed: the id comes from the ticket's file name.
-if [ "$T_PERS" = designer ] && [ -n "$CODE_REL" ] && [ "$META_ALLOW" != "[]" ] && [ -n "$WANT_FILES" ]; then
+# Cost: the ticket's `type:` (one awk) is read first; only a `type: design` ticket pays the one jq that reads the
+# config's `code.dir` · `meta.allowlist` and judges the paths (measured T-1768: two jq over the 190 KB config
+# cost a designer dispatch ~+130 ms under load).
+if [ "$T_PERS" = designer ] && [ -n "$WANT_FILES" ] && [ "$WANT_FILES" != "[]" ] && [ -f "$DIR/.prdt/config.json" ]; then
   case "$T_HITS" in
     ''|*$'\n'*) ;;
     *)
       D81_TYPE="$(awk 'NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
         /^---[ \t\r]*$/ { exit }
-        /^type:/ { sub(/^type:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }' "$T_HITS" 2>/dev/null)"
-      if [ "$D81_TYPE" = design ] && [ "$(jq -rn --arg f "$WANT_FILES" --arg a "$META_ALLOW" --arg root "$PROJ_ROOT" --arg code_rel "$CODE_REL" \
-          "$META_DOC_JQ"'($f | fromjson) as $f | ($a | fromjson) as $allow
-           | if ($f | type) == "array" and ($f | length) > 0 and ($allow | type) == "array"
-               and all($f[]; meta_doc($root; $code_rel; $allow) | not) then "code" else "" end' 2>/dev/null)" = code ]; then
+        /^type:/ { sub(/^type:[ \t]*/, ""); sub(/[ \t]+#.*$/, ""); sub(/[ \t\r]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print tolower($0); exit }' "$T_HITS" 2>/dev/null)"
+      if [ "$D81_TYPE" = design ] && [ "$(jq -r --arg f "$WANT_FILES" --arg root "$PROJ_ROOT" \
+          "$META_DOC_JQ"'((.code.dir // "") | if type == "string" and (test("[\u0000-\u001f\u007f]") | not) then . else "" end
+             | if . == "" or startswith("/") or contains("..") then "" else sub("/+$"; "") end) as $code_rel
+           | ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end) as $allow
+           | ($f | fromjson) as $f
+           | if $code_rel != "" and ($allow | length) > 0 and ($f | type) == "array" and ($f | length) > 0
+               and all($f[]; meta_doc($root; $code_rel; $allow) | not)
+               and (any($f[]; designer_code) | not) then "code" else "" end' "$DIR/.prdt/config.json" 2>/dev/null)" = code ]; then
         D81_ID="${T_HITS##*/}"; D81_ID="${D81_ID%.md}"
         [[ "$D81_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || D81_ID="this ticket"
         jq -nc --arg id "$D81_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",

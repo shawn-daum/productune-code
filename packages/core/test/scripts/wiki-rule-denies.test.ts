@@ -152,3 +152,76 @@ describe('#21 run-all-fg through a package script (npm / pnpm)', () => {
   ])('allow in the package dir: %s', (c) => expect(pre(c, { cwd: pkg })).toBeNull())
   test('allow: no package.json names run-all', () => expect(pre('npm run test:all', { cwd: os.tmpdir() })).toBeNull())
 })
+
+describe('QA round 1 (d-v118-t1768-qa1): false denies and cheap bypasses', () => {
+  test.each([
+    ['./run-all.sh 2>&1 &'],                               // a final lone `&` after `2>&1` is background
+    ['bash run-all.sh >log 2>&1 &'],
+    ['nohup ./run-all.sh >/dev/null 2>&1 &'],
+    ['./run-all.sh &>log &'],
+    ['./run-all.sh 2>&1 | tee log &'],                     // the whole pipeline goes to the background
+    ['bash -n run-all.sh'],                                // syntax check runs nothing
+    ['bash -n -x run-all.sh'],
+  ])('allow run-all: %s', (c) => expect(pre(c)).toBeNull())
+  test.each([
+    ['./run-all.sh & wait'],                               // wait takes it back to the foreground
+    ['./run-all.sh 2>&1 & sleep 1; wait $!'],
+    ['source run-all.sh'],
+    ['. ./run-all.sh'],
+    ['bash -x -e -u -o pipefail run-all.sh'],              // a shell past 4 arguments
+    ['bash -euo pipefail run-all.sh'],
+    ['timeout --signal=KILL -k 5 1800 caffeinate -i bash -x run-all.sh'],
+    ['./run-all.sh 2>&1'],
+  ])('deny run-all: %s', (c) => denied(pre(c), 'run-all-fg'))
+
+  test.each([
+    ['"claude" -p --agent prdt-po x'],
+    ["'claude' -p --agent prdt-po x"],
+    ['c\\laude -p --agent prdt-po x'],
+    ['timeout 600 claude -p --agent prdt-po x'],
+    ['gtimeout -k 5 600 claude --print --agent=prdt-po x'],
+    ['claude -p "a; b | c" --agent prdt-po'],             // `;` `|` inside the quoted prompt
+    ['claude "--agent" "prdt-po" "-p" x'],
+    ['PRDT_HOME=/tmp/sb true; claude -p --agent prdt-po x'],   // a prefix of another command
+    ['PRDT_HOME=/tmp/sb; claude -p --agent prdt-po x'],        // set, never exported
+    ['PRDT_HOME=/tmp/sb echo hi && claude -p --agent prdt-po x'],
+  ])('deny probe-home: %s', (c) => denied(pre(c), 'probe-home'))
+  test.each([
+    ['PRDT_HOME=/tmp/sb; export PRDT_HOME; claude -p --agent prdt-po x'],
+    ['export PRDT_HOME; PRDT_HOME=/tmp/sb; claude -p --agent prdt-po x'],
+    ['timeout 600 env PRDT_HOME=/tmp/sb claude -p --agent prdt-po x'],
+    ['PRDT_HOME=/tmp/sb timeout 600 claude -p --agent prdt-po x'],
+    ['declare -x PRDT_HOME=/tmp/sb; claude -p --agent prdt-po x'],
+  ])('allow probe-home: %s', (c) => expect(pre(c)).toBeNull())
+
+  test.each([['"prdt" wiki reindex'], ["'prdt' artifacts sync"], ['p\\rdt wiki reindex'], ['timeout 60 prdt wiki reindex']])(
+    'deny derive-busy while a suite runs: %s', (c) => denied(pre(c, { path: psBusy }), 'derive-busy'))
+})
+
+describe('QA round 1: npm/pnpm directory forms, and python only when the package names run-all.sh', () => {
+  let root: string, stub: string, log: string
+  beforeAll(() => {
+    root = fs.realpathSync(tmpDir('wiki-rule-pkgdir-'))
+    for (const [dir, scripts] of [['app', { build: 'tsc', test: 'vitest run' }], ['all', { test: 'bash run-all.sh' }]] as const) {
+      fs.mkdirSync(path.join(root, dir, 'sub'), { recursive: true })
+      fs.writeFileSync(path.join(root, dir, 'package.json'), JSON.stringify({ name: dir, scripts }))
+    }
+    stub = path.join(root, 'stub'); fs.mkdirSync(stub); log = path.join(root, 'py.log')
+    const real = spawnSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim()
+    fs.writeFileSync(path.join(stub, 'python3'), `#!/bin/sh\necho x >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 })
+  })
+  const runs = (c: string, cwd = root) => {
+    fs.rmSync(log, { force: true })
+    const out = pre(c, { cwd, path: stub })
+    return { out, py: fs.existsSync(log) }
+  }
+  test.each([
+    ['pnpm -C all test'], ['pnpm --dir all test'], ['pnpm --dir=all test'], ['npm --prefix all test'],
+    ['cd all && npm test'], ['cd all/sub && pnpm run test'],
+  ])('deny: %s', (c) => denied(runs(c).out, 'run-all-fg'))
+  test.each([
+    ['cd app && npm run build'], ['cd app/sub && pnpm run test'], ['pnpm -C app test'], ['npm --prefix app run build'],
+  ])('allow, python never started: %s', (c) => expect(runs(c)).toEqual({ out: null, py: false }))
+  test('allow: cd elsewhere though the event cwd package names run-all', () =>
+    expect(runs('cd ../app && npm test', path.join(root, 'all')).out).toBeNull())
+})

@@ -31,7 +31,7 @@ beforeAll(() => {
     '---', `id: ${id}`, `slug: s-${id.toLowerCase()}`, `type: ${type}`, 'status: open', 'assignee: designer', '---', '',
     '## problem', 'The output is a hook change.', '',
   ].join('\n'))
-  ticket('T-900', 'design'); ticket('T-901', 'impl')
+  ticket('T-900', 'design'); ticket('T-901', 'impl'); ticket('T-902', 'Design  # the designer drafts the copy'); ticket('T-903', '"DESIGN"')
   const sh = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
   sh('sysctl', [
     'for k in "$@"; do case "$k" in',
@@ -81,4 +81,20 @@ describe('#81: a type: design ticket whose output is code goes to the developer'
     ['type impl', { ticket: 'T-901', files: CODE }],
     ['no files', { files: [] }],
   ])('allow: %s', (_n, o) => expect(dispatch(o as any).deny ?? '').not.toContain('type: design'))
+})
+
+describe('#81 QA round 1: designer-owned code, type spelling', () => {
+  test.each([
+    ['discipline text', ['packages/core/discipline/designer/playbooks/x.md', 'code/src/a.ts']],
+    ['project-relative discipline', ['code/packages/core/discipline/tool-notes/bash.md']],
+    ['a tokens.css', ['packages/viewer/public/tokens.css', 'packages/viewer/lib/server.mjs']],
+    ['render.mjs', ['packages/viewer/lib/render.mjs']],
+    ['a skeleton.html', ['packages/core/templates/report/skeleton.html']],
+  ])('allow: %s', (_n, files) => expect(dispatch({ files }).deny ?? '').not.toContain('type: design'))
+  test('allow: an absolute discipline path', () =>
+    expect(dispatch({ files: [path.join(proj, 'code', 'packages', 'core', 'discipline', 'x.md')] }).deny ?? '').not.toContain('type: design'))
+  test.each([['T-902'], ['T-903']])('deny: %s spells type design otherwise', (t) =>
+    expect(dispatch({ ticket: t, files: CODE }).deny).toContain(`${t} is \`type: design\``))
+  test('deny: a near-miss name is still code', () =>
+    expect(dispatch({ files: ['packages/viewer/lib/render.mjs.bak', 'src/tokens.css.ts'] }).deny).toContain('T-900'))
 })

@@ -123,20 +123,24 @@ if [ "$ev" = pre ]; then
     hit=1
   fi
   # T-1768: wiki rules moved to denies — probe-home (#15) · run-all-fg (#21) · derive-busy (#12).
-  # Each regex passes only the shape its rule judges (measured: a pass costs python, ~300 ms):
-  # probe-home a `claude` word with `-p`/`--print` and `--agent prdt-`; run-all-fg `run-all.sh` or an
-  # npm/pnpm script call starting a command, never with `run_in_background: true`, the script call
-  # only when a `cd` moves it or the nearest package.json names `run-all.sh`; derive-busy `prdt
-  # [flags] wiki reindex|artifacts sync`.
+  # Each regex passes only the shape its rule judges (measured: a pass costs python, ~250 ms):
+  # probe-home a `claude` word, a `-p`/`--print` word and `--agent prdt-` anywhere in the text (a quoted
+  # prompt may hold `;` `|`); derive-busy `prdt [flags] wiki reindex|artifacts sync`; both with any quotes or
+  # backslashes between letters (`"claude"`, `c\laude`: the shell's same word). run-all-fg: `run-all.sh`
+  # at command position (after a wrapper, a shell, `source` · `.`), never with `run_in_background: true`;
+  # or an npm/pnpm script call whose directory — the one `cd <d>` · `-C` · `--dir` · `--prefix <d>`
+  # names, else the event's cwd — has a nearest package.json naming `run-all.sh`. A second `cd`, both
+  # forms, or a directory spelled with quotes, `$` or `-` go to python unread.
   if [ -z "$hit" ]; then
     qq='[\\"'"'"']*'
-    re_ph_a="(^|[^[:alnum:]_.-])claude[[:space:]][^;&|]*--agent(=|[[:space:]]+)${qq}prdt-"
-    re_ph_p="(^|[^[:alnum:]_.-])claude[[:space:]]([^;&|]*[[:space:]])?${qq}(-p|--print)${qq}([[:space:]]|\$)"
-    re_db='(^|[^[:alnum:]_.-])prdt[[:space:]]+(-[^[:space:]]*[[:space:]]+)*(wiki[[:space:]]+reindex|artifacts[[:space:]]+sync)'
+    re_ph_w="(^|[^[:alnum:]_.-])${qq}c${qq}l${qq}a${qq}u${qq}d${qq}e${qq}[[:space:]]"
+    re_ph_a="-${qq}-${qq}a${qq}g${qq}e${qq}n${qq}t${qq}(=|[[:space:]]+)${qq}p${qq}r${qq}d${qq}t${qq}-"
+    re_ph_p="[[:space:]]${qq}-${qq}(p|-${qq}p${qq}r${qq}i${qq}n${qq}t)${qq}([[:space:];&|]|\$)"
+    re_db="(^|[^[:alnum:]_.-])${qq}p${qq}r${qq}d${qq}t${qq}[[:space:]]+(-[^[:space:]]*[[:space:]]+)*${qq}(wiki${qq}[[:space:]]+${qq}reindex|artifacts${qq}[[:space:]]+${qq}sync)"
     cs='(^|[;&|(]|then|do|else)[[:space:]]*([[:alnum:]_]+=[^[:space:]]*[[:space:]]+)*'
-    re_ra="${cs}(([^[:space:];&|]*/)?(bash|sh|zsh|dash|ksh|timeout|gtimeout|caffeinate|nice|stdbuf|arch|env|sudo|nohup|exec|command|time)[[:space:]]+([^;&|]*[[:space:]])?)?[^[:space:];&|]*run-all\.sh"
+    re_ra="${cs}(([^[:space:];&|]*/)?(bash|sh|zsh|dash|ksh|timeout|gtimeout|caffeinate|nice|stdbuf|arch|env|sudo|nohup|exec|command|time|source|\.)[[:space:]]+([^;&|]*[[:space:]])?)?[^[:space:];&|]*run-all\.sh"
     re_pk="${cs}([^[:space:];&|]*/)?p?npm[[:space:]]+([^;&|]*[[:space:]])?(run|run-script|test|t|tst)([[:space:];&|)]|\$)"
-    if { [[ $c =~ $re_ph_a ]] && [[ $c =~ $re_ph_p ]]; } || [[ $c =~ $re_db ]]; then
+    if { [[ $c =~ $re_ph_w ]] && [[ $c =~ $re_ph_a ]] && [[ $c =~ $re_ph_p ]]; } || [[ $c =~ $re_db ]]; then
       hit=1
     else
       case "$payload" in
@@ -145,24 +149,44 @@ if [ "$ev" = pre ]; then
           if [[ $c =~ $re_ra ]]; then
             hit=1
           elif [[ $c =~ $re_pk ]]; then
-            re_cd='(^|[;&|(])[[:space:]]*cd[[:space:]]'
+            d="${payload#*\"cwd\":}"; [ "$d" = "$payload" ] && d=""
+            d="${d#\"}"; d="${d#[[:space:]]\"}"; d="${d%%\"*}"
+            case "$d" in /*) ;; *) d="$PWD" ;; esac
+            re_cd='(^|[;&|(])[[:space:]]*cd([[:space:]]+([^[:space:];&|)]*))?([[:space:]]*[;&|)]|$)'
+            re_pd='[[:space:]](-C|--dir|--prefix)(=|[[:space:]]+)([^[:space:];&|)]*)'
+            mvd=; mvs=
             if [[ $c =~ $re_cd ]]; then
-              hit=1
-            else
-              # The nearest package.json above the event's cwd (no fork: `read`, not `$(<…)`).
-              d="${payload#*\"cwd\":}"; [ "$d" = "$payload" ] && d=""
-              d="${d#\"}"; d="${d#[[:space:]]\"}"; d="${d%%\"*}"
-              case "$d" in /*) ;; *) d="$PWD" ;; esac
-              while [ -n "$d" ]; do
-                if [ -f "$d/package.json" ]; then
-                  pj=""; IFS= read -r -d '' pj < "$d/package.json"
-                  [[ $pj =~ run-all\.sh ]] && hit=1
-                  break
-                fi
-                [ "$d" = / ] && break
-                d="${d%/*}"; [ -n "$d" ] || d=/
-              done
+              mvd="${BASH_REMATCH[3]}"; mvs=1
+              [[ $c =~ ${re_cd}.*${re_cd} ]] && hit=1
             fi
+            if [[ $c =~ $re_pd ]]; then
+              [ -n "$mvs" ] && hit=1
+              mvd="${BASH_REMATCH[3]}"; mvs=1
+            fi
+            if [ -z "$hit" ] && [ -n "$mvs" ]; then
+              case "$mvd" in
+                ''|'~') d="$HOME" ;;
+                '~/'*) d="$HOME/${mvd#\~/}" ;;
+                -*|*[!A-Za-z0-9._/+@~-]*) hit=1 ;;
+                /*) d="$mvd" ;;
+                *) d="$d/$mvd" ;;
+              esac
+              # `..` read as python reads it (os.path.abspath, lexical): through the shell's own `cd`, no fork
+              if [ -z "$hit" ]; then
+                o="$PWD"
+                if cd -L "$d" 2>/dev/null; then d="$PWD"; cd "$o" 2>/dev/null; else hit=1; fi
+              fi
+            fi
+            # The nearest package.json above that directory (no fork: `read`, not `$(<…)`).
+            while [ -z "$hit" ] && [ -n "$d" ]; do
+              if [ -f "$d/package.json" ]; then
+                pj=""; IFS= read -r -d '' pj < "$d/package.json"
+                [[ $pj =~ run-all\.sh ]] && hit=1
+                break
+              fi
+              [ "$d" = / ] && break
+              d="${d%/*}"; [ -n "$d" ] || d=/
+            done
           fi ;;
       esac
     fi
@@ -2412,48 +2436,170 @@ def bg_start(cmd):
 
 
 # ---- T-1768: wiki rules #15 probe-home · #21 run-all-fg · #12 derive-busy (wiki-rule-slots.md §2)
+# Words are read as the shell reads them (shlex: `"claude"` · `'claude'` · `c\laude` are `claude`), through
+# wrappers (`timeout 60 claude …`, `env A=1 x`, `nice -n 5 x`) and into the script a shell or `source` runs.
+# Known limits, not chased: `eval`, `bash -c` · `sh -c` strings, a `$(…)` command word, `xargs`.
 
-RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "timeout", "gtimeout", "caffeinate", "nice", "stdbuf", "arch"}
+RUN_ALL_WRAP = {   # wrapper → its options that take a separate value
+    "timeout": {"-s", "--signal", "-k", "--kill-after"}, "gtimeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nice": {"-n", "--adjustment"}, "caffeinate": {"-t", "-w"}, "stdbuf": {"-i", "-o", "-e"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}, "arch": set(),
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"},
+    "nohup": set(), "exec": {"-a"}, "command": set(), "builtin": set(), "noglob": set(), "time": set(),
+}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SHELL_VALUE = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+PKG_DIR = {"-C", "--dir", "--prefix"}
+PKG_VALUE = {"-F", "--filter", "-w", "--workspace", "--loglevel", "--reporter"}
 VITEST_ENTRY = re.compile(r"^(\S*/)?node(js|[0-9]+)?(\s+-\S*)*\s+\S*/(vitest/vitest\.mjs|\.bin/vitest)(\s|$)")
 
-def home_assigned(toks, i):
-    """A `PRDT_HOME=<v>` this command's child sees (prefix · `env` · an earlier `export` or bare assignment),
-    with a value other than the real `~/.prdt`."""
-    real = os.path.realpath(os.path.expanduser("~/.prdt"))
-    for j in range(i):
+def effective(toks, i):
+    """Index of the program the command word at i finally runs: past wrappers (`timeout 60 x` · `env A=1 x` ·
+    `nice -n 5 x`), and for a shell or `source` · `.` the script file it runs. None when nothing is run
+    (`bash -n` syntax check) or it is a string (`bash -c`, a known limit)."""
+    end = i + 1 + len(args_of(toks, i))
+    for _ in range(8):
+        name = os.path.basename(toks[i])
+        if name in RUN_ALL_WRAP:
+            j, dur = i + 1, name in ("timeout", "gtimeout")
+            while j < end:
+                t = toks[j]
+                if t == "--":
+                    j += 1
+                    break
+                if t.startswith("-") and len(t) > 1:
+                    j += 2 if t in RUN_ALL_WRAP[name] else 1
+                elif ASSIGN.match(t) and name in ("env", "sudo"):
+                    j += 1
+                elif dur:
+                    j, dur = j + 1, False
+                else:
+                    break
+            if j >= end:
+                return None
+            i = j
+        elif name in SHELLS:
+            j = i + 1
+            while j < end:
+                t = toks[j]
+                if t == "--":
+                    j += 1
+                    break
+                if t in SHELL_VALUE:
+                    j += 2
+                elif t[:1] in "-+" and len(t) > 1:
+                    if t[0] == "-" and not t.startswith("--") and ("c" in t or "n" in t):
+                        return None
+                    j += 2 if not t.startswith("--") and t[-1] in "oO" else 1   # `-euo pipefail`
+                else:
+                    break
+            return j if j < end else None
+        elif name in ("source", "."):
+            return i + 1 if i + 1 < end else None
+        else:
+            return i
+    return None
+
+def merge_redirs(toks):
+    """shlex splits `2>&1` into `2>` `&` `1` and `&>log` into `&` `>log`: join each back into one word, so a
+    `&` left alone is a background operator."""
+    out, j = [], 0
+    while j < len(toks):
         t = toks[j]
-        if not t.startswith("PRDT_HOME="):
+        if t == "&" and out and not is_op(out[-1]) and out[-1].endswith((">", "<")) \
+                and j + 1 < len(toks) and not is_op(toks[j + 1]):
+            out[-1] += "&" + toks[j + 1]
+            j += 2
             continue
-        k = j - 1
-        while k >= 0 and (ASSIGN.match(toks[k]) or toks[k] in ("env", "export") or toks[k].startswith("-")):
-            k -= 1
-        if k >= 0 and not is_op(toks[k]) and toks[k] not in KEYWORDS:
-            continue   # an argument (`echo PRDT_HOME=x`), not an assignment
-        v = t[len("PRDT_HOME="):]
-        v = re.sub(r"^(\$HOME|\$\{HOME\})", "~", v)
-        if v and os.path.realpath(os.path.expanduser(v)) != real:
-            return True
-    return False
+        if t == "&" and j + 1 < len(toks) and toks[j + 1].startswith(">"):
+            out.append("&" + toks[j + 1])
+            j += 2
+            continue
+        out.append(t)
+        j += 1
+    return out
+
+def segments(toks, stop):
+    """The simple commands before index `stop`, each as its word list (leading keywords dropped)."""
+    seg, out = [], []
+    for t in toks[:stop]:
+        if is_op(t):
+            if seg:
+                out.append(seg)
+            seg = []
+        elif seg or t not in KEYWORDS:
+            seg.append(t)
+    if seg:
+        out.append(seg)
+    return out
+
+def home_assigned(toks, i, k):
+    """The command at i (program at k) inherits a `PRDT_HOME=<v>` other than the real `~/.prdt`: a prefix on
+    that command (`env` · a wrapper included), or an earlier `export` (a bare assignment counts only once
+    `PRDT_HOME` is exported in the same call; one prefixing another command never does)."""
+    s = i
+    while s > 0 and not is_op(toks[s - 1]) and toks[s - 1] not in KEYWORDS:
+        s -= 1
+    val, exported, shell_val = None, False, None
+    for seg in segments(toks, s):
+        if os.path.basename(seg[0]) in ("export", "declare", "typeset"):
+            ex = seg[0] == "export" or any(a.startswith("-") and "x" in a for a in seg[1:])
+            for a in seg[1:]:
+                if a.startswith("PRDT_HOME="):
+                    shell_val = a[len("PRDT_HOME="):]
+                    exported = exported or ex
+                elif a == "PRDT_HOME":
+                    exported = exported or ex
+        elif all(ASSIGN.match(a) for a in seg):
+            for a in seg:
+                if a.startswith("PRDT_HOME="):
+                    shell_val = a[len("PRDT_HOME="):]
+    if exported:
+        val = shell_val
+    for t in toks[s:k]:
+        if t.startswith("PRDT_HOME="):
+            val = t[len("PRDT_HOME="):]
+    if not val:
+        return False
+    real = os.path.realpath(os.path.expanduser("~/.prdt"))
+    v = re.sub(r"^(\$HOME|\$\{HOME\})", "~", val)
+    return os.path.realpath(os.path.expanduser(v)) != real
 
 def probe_home(toks):
     for i in command_words(toks):
-        if os.path.basename(toks[i]) != "claude":
+        k = effective(toks, i)
+        if k is None or os.path.basename(toks[k]) != "claude":
             continue
-        a = args_of(toks, i)
-        agent = next((a[k + 1] for k, x in enumerate(a[:-1]) if x == "--agent"), None) \
+        a = args_of(toks, k)
+        agent = next((a[n + 1] for n, x in enumerate(a[:-1]) if x == "--agent"), None) \
             or next((x[len("--agent="):] for x in a if x.startswith("--agent=")), None)
-        if (agent or "").startswith("prdt-") and ("-p" in a or "--print" in a) and not home_assigned(toks, i):
+        if (agent or "").startswith("prdt-") and ("-p" in a or "--print" in a) and not home_assigned(toks, i, k):
             return True
     return False
 
-def pkg_script(tool, a):
-    """`npm|pnpm run|run-script <s>` → s; `npm|pnpm test|t|tst` → "test"; else None."""
+def pkg_script(tool, a, cwd):
+    """`npm|pnpm run|run-script <s>` → (s, dir); `npm|pnpm test|t|tst` → ("test", dir); else (None, dir).
+    `-C` · `--dir` · `--prefix <d>` move dir."""
     if tool not in ("npm", "pnpm"):
-        return None
-    words = [x for x in a if not x.startswith("-")]
+        return None, cwd
+    words, j = [], 0
+    while j < len(a):
+        t = a[j]
+        if t == "--":
+            break
+        if t.startswith("-"):
+            key, eq, val = t.partition("=")
+            if not eq and (key in PKG_DIR or key in PKG_VALUE):
+                val = a[j + 1] if j + 1 < len(a) else ""
+                j += 1
+            if key in PKG_DIR and val and cwd:
+                cwd = os.path.join(cwd, os.path.expanduser(val))
+        else:
+            words.append(t)
+        j += 1
     if words[:1] in (["run"], ["run-script"]):
-        return words[1] if len(words) > 1 else None
-    return "test" if words[:1] in (["test"], ["t"], ["tst"]) else None
+        return (words[1] if len(words) > 1 else None), cwd
+    return ("test" if words[:1] in (["test"], ["t"], ["tst"]) else None), cwd
 
 def script_runs_all(cwd, name, depth):
     """The nearest package.json above cwd: does its script `name` start run-all.sh in the foreground?"""
@@ -2470,28 +2616,39 @@ def script_runs_all(cwd, name, depth):
         d = up
 
 def fg_run_all(toks, cwd, depth=0):
-    """run-all.sh started in the foreground: by name, through a runner, or through a package
-    script (npm/pnpm, up to 3 script levels deep) whose body does so; a `cd` before moves cwd."""
-    for i in command_words(toks):
+    """run-all.sh started in the foreground: by name, through a wrapper, as a shell's or `source`'s script, or
+    through a package script (npm/pnpm, up to 3 script levels deep) whose body does so; a `cd` before moves
+    cwd. Background = its pipeline ends in a lone `&` and no later `wait` takes it back."""
+    toks = merge_redirs(toks)
+    words = command_words(toks)
+    for n, i in enumerate(words):
         a = args_of(toks, i)
-        name = os.path.basename(toks[i])
-        if name == "cd":
+        if os.path.basename(toks[i]) == "cd":
             if cwd and a and not a[0].startswith("-"):
                 cwd = os.path.join(cwd, os.path.expanduser(a[0]))
             continue
-        named = name == "run-all.sh" or (
-            name in RUNNERS and any(os.path.basename(x) == "run-all.sh" for x in a[:4]))
+        k = effective(toks, i)
+        if k is None:
+            continue
+        name = os.path.basename(toks[k])
+        named = name == "run-all.sh"
         if not named and cwd and depth < 3:
-            s = pkg_script(name, a)
+            s, d = pkg_script(name, args_of(toks, k), cwd)
             if s:
                 try:
-                    named = script_runs_all(cwd, s, depth)
+                    named = script_runs_all(d, s, depth)
                 except Exception:
                     named = False
-        end = i + 1 + len(a)
-        # a lone `&` backgrounds it; `2>&1` splits into `2>` `&` `1` (`>` is no shlex punctuation here)
-        bg = end < len(toks) and toks[end] == "&" and not (a and a[-1].endswith((">", "<")))
-        if named and not bg:
+        if not named:
+            continue
+        e = i + 1 + len(a)
+        while e < len(toks) and toks[e] in ("|", "|&", ")"):
+            e += 1
+            while e < len(toks) and not is_op(toks[e]):
+                e += 1
+        bg = e < len(toks) and toks[e] == "&" \
+            and not any(os.path.basename(toks[w]) == "wait" for w in words[n + 1:])
+        if not bg:
             return True
     return False
 
@@ -2510,12 +2667,13 @@ def suite_running():
 
 def derive_busy(toks):
     for i in command_words(toks):
-        if os.path.basename(toks[i]) != "prdt":
+        k = effective(toks, i)
+        if k is None or os.path.basename(toks[k]) != "prdt":
             continue
-        a = args_of(toks, i)
+        a = args_of(toks, k)
         words = [x for x in a if not x.startswith("-")]
         if words[:2] in (["wiki", "reindex"], ["artifacts", "sync"]) and not {"-h", "--help"} & set(a) \
-                and not home_assigned(toks, i):
+                and not home_assigned(toks, i, k):
             return suite_running()
     return False
 

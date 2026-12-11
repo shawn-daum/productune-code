@@ -348,7 +348,7 @@ if [ "$route" = 0 ]; then
 fi
 # T-1768 #71: a `git add|commit` reaches python only when it can name a meta file — the nearest `.prdt/config.json`
 # (cwd upward) sits beside `.prdt/meta.git`, and the command text holds one of its `meta.allowlist` entries, or the
-# cwd is inside one, or a `cd`/`pushd` moves it. Read without a fork (`read -d ''`); a plain `git commit -m …` and
+# cwd is inside one, or a `cd`/`pushd` moves it. Read without a fork (line reads to the list's end); a plain `git commit -m …` and
 # `git add src/…` stay off python. Accepted gaps: `git -C <dir>` / an absolute path into ANOTHER project's root,
 # a relative operand that reaches an entry without spelling it (`-C docs/p add tickets/x`).
 if [ "$route" = 0 ]; then
@@ -364,7 +364,18 @@ if [ "$route" = 0 ]; then
           mc_d=${mc_d%/*}
         done
         if [ -n "$mc_root" ] && [ -d "$mc_root/.prdt/meta.git" ]; then
-          mc_cfg=$(sed -n '/"allowlist"/,/]/{p;/]/q;}' "$mc_root/.prdt/config.json" 2>/dev/null)
+          # Line reads up to the allowlist's `]` (it sits near the top of the tooling-written config): no fork, and
+          # not the whole 190 KB file — `read -d ''` over it cost ~+60 ms, a `$(sed …)` fork ~+7 ms (measured T-1768).
+          # Not within the first 200 lines → the sed fork.
+          mc_cfg=""; mc_in=""; mc_n=0
+          while IFS= read -r mc_l || [ -n "$mc_l" ]; do
+            if [ -z "$mc_in" ]; then
+              case "$mc_l" in *'"allowlist"'*) mc_in=1 ;; *) mc_n=$((mc_n + 1)); [ "$mc_n" -ge 200 ] && break; continue ;; esac
+            fi
+            mc_cfg=$mc_cfg$mc_l
+            case "$mc_l" in *']'*) break ;; esac
+          done < "$mc_root/.prdt/config.json"
+          [ -z "$mc_in" ] && [ "$mc_n" -ge 200 ] && mc_cfg=$(sed -n '/"allowlist"/,/]/{p;/]/q;}' "$mc_root/.prdt/config.json" 2>/dev/null)
           mc_al=${mc_cfg#*'"allowlist"'}
           if [ "$mc_al" != "$mc_cfg" ]; then
             mc_al=${mc_al#*[}; mc_al=${mc_al%%]*}
