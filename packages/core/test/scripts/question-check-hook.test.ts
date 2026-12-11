@@ -263,15 +263,14 @@ function runHookInProcess(event: Record<string, unknown>, env: NodeJS.ProcessEnv
 
 /**
  * The hook's python body in-process whenever the .sh provably hands this exact event to python
- * unchanged: the `"prdt-po"` / AskUserQuestion marker is present, PRDT_QUESTION_CHECK is not `off`,
- * the event is not a plain PostToolUse (the T-1598 bash-only pre-filter decides those), and PATH is
+ * unchanged: the `"prdt-po"` / AskUserQuestion marker is present (PRDT_QUESTION_CHECK=off no longer exits
+ * in bash, T-1785 A), the event is not a plain PostToolUse (the T-1598 bash-only pre-filter decides those), and PATH is
  * the suite's own (same `python3`). Every other event — and every case pinning the .sh itself — runs
  * the real hook (`runHookReal`).
  */
 function runHook(event: Record<string, unknown>, env: NodeJS.ProcessEnv = ON): string {
   const json = JSON.stringify(event)
   const passes = (json.includes('"prdt-po"') || json.includes('"tool_name":"AskUserQuestion"'))
-    && (env.PRDT_QUESTION_CHECK ?? 'on') !== 'off'
     && (event.hook_event_name !== 'PostToolUse' || json.includes('wordlist'))
     && env.PATH === ON.PATH
   return passes ? runHookInProcess(event, env) : runHookReal(event, env)
@@ -469,7 +468,7 @@ describe('gating', () => {
   const store: Store = { 'T-949': { type: 'design', status: 'open' } }
   const G = J([])
 
-  test('default ON (T-1260): unset blocks; `off` alone disables', () => {
+  test('default ON (T-1260): unset, `on` and `off` all block (T-1785 A: env cannot switch the PO check off)', () => {
     const { root, proj } = makeProject(store)
     const event = JSON.stringify({
       session_id: 's', hook_event_name: 'Stop', agent_type: 'prdt-po', stop_hook_active: false,
@@ -479,7 +478,7 @@ describe('gating', () => {
     for (const env of [bare, { ...bare, PRDT_QUESTION_CHECK: 'on' }]) {
       expect(blockedLines(execFileSync('bash', [HOOK], { input: event, encoding: 'utf8', env }))).toEqual([SHAPED_ASK_LINE])
     }
-    expect(execFileSync('bash', [HOOK], { input: event, encoding: 'utf8', env: { ...bare, PRDT_QUESTION_CHECK: 'off' } })).toBe('')
+    expect(blockedLines(execFileSync('bash', [HOOK], { input: event, encoding: 'utf8', env: { ...bare, PRDT_QUESTION_CHECK: 'off' } }))).toEqual([SHAPED_ASK_LINE])
   })
 
   test('second consecutive Stop (stop_hook_active) → never a second block', () => {
@@ -2742,8 +2741,9 @@ describe('T-1598 — a chat ask lands in the ticket `## options`; a user message
       none([...TABLE, 'T-1597 은 A 와 B 로 나눴어요.'].join('\n'))
       none([...TABLE, '```', ASK, '```'].join('\n'))
     })
-    test('PRDT_QUESTION_CHECK=off → silent', () => {
-      expect(stopOn(proj => ticket(proj, 'T-1597'), REPLY, { ...ON, PRDT_QUESTION_CHECK: 'off' })).toBe('')
+    test('PRDT_QUESTION_CHECK=off → same as unset (T-1785 A)', () => {
+      expect(stopOn(proj => ticket(proj, 'T-1597'), REPLY, { ...ON, PRDT_QUESTION_CHECK: 'off' }))
+        .toBe(stopOn(proj => ticket(proj, 'T-1597'), REPLY, ON))
     })
   })
 

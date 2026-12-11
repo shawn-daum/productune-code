@@ -170,17 +170,24 @@ find_proj() {
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# The PO's own checks (HS_PO_CHECKS) take no `off` from env (T-1785 A): that env value counts as unset.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
 # in $PRDT_HOME/run/hooks-conf.sha256: `<sha256>  <key>` lines, then one last line `sig <hex>`, an ECDSA P-256 /
-# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key kept as the
-# comment of the login-keychain item prdt-hooks-conf / signing-key (an attribute read: no dialog); the private key
-# is that item's secret, which macOS hands out only through an allow dialog. No keychain item (or no macOS) →
-# every file counts as absent; no record, a signature that fails, or another sha256 → that file counts as absent.
-# The record is read and verified once per process; no hooks.conf present → no keychain or openssl call at all.
+# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key pinned in
+# HS_PIN (T-1785 A: one base64 SPKI DER line, written by install through an admin dialog). The pin counts
+# only while it is a regular file (not a link) and it and every directory above it are owned by root and writable
+# by no group or other; the keychain item's comment is never read here. The private key is the secret of the
+# login-keychain item prdt-hooks-conf / signing-key, which macOS hands out only through an allow dialog.
+# No pin, or a pin that fails those checks → every file counts as absent; no record, a signature that fails, or
+# another sha256 → that file counts as absent. The pin and the record are read and verified once per process;
+# no hooks.conf present → no pin read and no openssl call at all.
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
 # below that anchor (another project's overrides dir) → absent. A record that is a link → absent.
 # Only public data passes here (the public key, the signature): `bash -x` shows no secret.
-HS_SECURITY=/usr/bin/security   # absolute: no PATH entry stands in for the keychain or the verifier
+HS_PO_CHECKS=" hook.lane-check hook.question-check "   # T-1774 · T-1775: the PO cannot switch these off
+HS_PIN="/Library/Application Support/prdt/hooks-conf.pub"   # root:wheel 0644 (T-1785 A)
+HS_PIN_UID=0   # owner of the pin and of every directory above it (root)
+HS_STAT=/usr/bin/stat   # absolute: no PATH entry stands in for the pin check or the verifier
 HS_OPENSSL=/usr/bin/openssl
 HS_REC_DONE=""
 HS_REC=""
@@ -190,10 +197,10 @@ hs_sha256() {
   else shasum -a 256 2>/dev/null
   fi
 }
-# hook_conf_record: HS_REC = the record's `<sha256>  <key>` lines when its signature verifies under the keychain
-# item's public key, else empty. Runs once per process (HS_REC_DONE).
+# hook_conf_record: HS_REC = the record's `<sha256>  <key>` lines when its signature verifies under the pinned
+# public key, else empty. Runs once per process (HS_REC_DONE).
 hook_conf_record() {
-  local hs_rf hs_kc hs_all hs_sig hs_body hs_out hs_pub="" hs_l hs_esc="" hs_i hs_pem=()
+  local hs_rf hs_all hs_sig hs_body hs_out hs_pub="" hs_d hs_u hs_m hs_n=0 hs_esc="" hs_i hs_pem=() hs_ps=()
   [ -n "$HS_REC_DONE" ] && return 0
   HS_REC_DONE=1; HS_REC=""
   hs_rf="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
@@ -206,15 +213,22 @@ hook_conf_record() {
   case "$hs_sig" in "sig "*) hs_sig="${hs_sig#sig }" ;; *) return 0 ;; esac
   case "$hs_sig" in ''|*[!0-9a-f]*) return 0 ;; esac
   [ $((${#hs_sig} % 2)) -eq 0 ] && [ "${#hs_sig}" -ge 16 ] && [ "${#hs_sig}" -le 320 ] || return 0
-  hs_kc="$HOME/Library/Keychains/login.keychain-db"
-  [ -f "$hs_kc" ] && [ -x "$HS_SECURITY" ] && [ -x "$HS_OPENSSL" ] || return 0
-  hs_out="$("$HS_SECURITY" find-generic-password -s prdt-hooks-conf -a signing-key "$hs_kc" </dev/null 2>/dev/null)" || return 0
-  while IFS= read -r hs_l; do
-    hs_l="${hs_l#"${hs_l%%[![:space:]]*}"}"
-    case "$hs_l" in '"icmt"<blob>="'*'"') hs_pub="${hs_l#'"icmt"<blob>="'}"; hs_pub="${hs_pub%'"'}" ;; esac
+  [ -f "$HS_PIN" ] && [ ! -L "$HS_PIN" ] && [ -x "$HS_STAT" ] && [ -x "$HS_OPENSSL" ] || return 0
+  hs_d="$(cd -P -- "${HS_PIN%/*}/" 2>/dev/null && pwd -P)" || return 0
+  hs_ps=("$HS_PIN")
+  while :; do hs_ps+=("${hs_d:-/}"); [ -n "$hs_d" ] && [ "$hs_d" != / ] || break; hs_d="${hs_d%/*}"; done
+  hs_out="$("$HS_STAT" -f '%u %Lp' -- "${hs_ps[@]}" 2>/dev/null)" || return 0
+  while IFS=' ' read -r hs_u hs_m; do
+    [ "$hs_u" = 0 ] || [ "$hs_u" = "$HS_PIN_UID" ] || return 0
+    case "$hs_m" in ''|*[!0-7]*) return 0 ;; esac
+    [ $((8#$hs_m & 18)) -eq 0 ] || return 0
+    hs_n=$((hs_n + 1))
   done <<HS_EOF
 $hs_out
 HS_EOF
+  [ "$hs_n" -eq "${#hs_ps[@]}" ] || return 0
+  IFS= read -r -d '' hs_pub <"$HS_PIN" || :
+  hs_pub="${hs_pub%$'\n'}"
   case "$hs_pub" in ''|*[!A-Za-z0-9+/=]*) return 0 ;; esac
   [ "${#hs_pub}" -ge 40 ] && [ "${#hs_pub}" -le 400 ] || return 0
   hs_pem=('-----BEGIN PUBLIC KEY-----')
@@ -254,7 +268,7 @@ HS_EOF
 hook_setting() {
   local hs_lay hs_f hs_line hs_k hs_v
   HOOK_VAL="$4"; HOOK_LAYER=default
-  if [ -n "${!2+x}" ]; then
+  if [ -n "${!2+x}" ] && ! { [ "${!2}" = "$3" ] && case "$HS_PO_CHECKS" in *" $1 "*) true ;; *) false ;; esac; }; then
     HOOK_LAYER=env
     if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
     elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
