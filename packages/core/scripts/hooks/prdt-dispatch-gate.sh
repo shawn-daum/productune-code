@@ -1641,8 +1641,8 @@ if [ "$T_PERS" = designer ] && [ -n "$CODE_REL" ] && [ "$META_ALLOW" != "[]" ] &
         [[ "$D81_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || D81_ID="this ticket"
         jq -nc --arg id "$D81_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
           permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
-            + " is `type: design`, but every `[ctx].change_meta.files` path is code (none is a meta document under `meta.allowlist`). A ticket whose output is code goes to `prdt-developer`, whatever its type."
-            + "\nNext: dispatch `prdt-developer` with the same `[ctx]`. If the designer has a document to write here, add its path to `change_meta.files` and re-dispatch.")}}'
+            + " is `type: design`, but every `[ctx].change_meta.files` path is code (none under `meta.allowlist`); code output goes to `prdt-developer`, whatever the type."
+            + "\nNext: dispatch `prdt-developer` with the same `[ctx]`, or add the designer document path to `change_meta.files` and re-dispatch.")}}'
         exit 0
       fi ;;
   esac

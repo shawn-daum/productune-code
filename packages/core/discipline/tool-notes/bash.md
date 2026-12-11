@@ -75,14 +75,14 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 ## probe-home
 - if: `Bash(*)` · PreToolUse · deny
 - when: any caller; `claude` at command position with `-p` · `--print` and `--agent prdt-*` · `--agent=prdt-*`, and no `PRDT_HOME=<v>` it inherits (a prefix · `env` · an earlier `export` or bare assignment in the same call) whose `<v>` is other than the real `~/.prdt`. Quoted text and a heredoc body are never read.
-> A headless `claude -p --agent prdt-*` with no sandbox `PRDT_HOME` runs this machine's real `~/.prdt` hooks and writes there. Prefix a scratch copy: `PRDT_HOME=<scratchpad>/<dispatch_id>/prdt-home claude -p --agent prdt-po …` (with `PRDT_META_BACKUP=0 PRDT_VIEWER_ENSURE=0`).
+> No sandbox `PRDT_HOME`: this headless `claude --agent prdt-*` would run and write the real `~/.prdt`. Re-run prefixed `PRDT_HOME=<scratchpad>/<dispatch_id>/prdt-home PRDT_META_BACKUP=0 PRDT_VIEWER_ENSURE=0` (a copy of `~/.prdt`).
 
 ## run-all-fg
 - if: `Bash(*)` · PreToolUse · deny
-- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, or as one of the first 4 arguments of `bash` · `sh` · `zsh` · `timeout` · `caffeinate` · `nice` …, or through `npm` · `pnpm` `run <script>` · `test` whose script in the nearest `package.json` (a `cd` before it moves the search) starts it so, up to 3 scripts deep; the command does not end in a lone `&`. `cat` · `grep` · an editor naming the file never qualify.
-> `run-all.sh` runs 15+ minutes; a foreground Bash call is cut at 10. Re-run the same command with `run_in_background: true` and wait for its exit notice.
+- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, or as one of the first 4 arguments of `bash` · `sh` · `zsh` · `timeout` · `caffeinate` · `nice` …, or through `npm` · `pnpm` `run` · `run-script` `<s>` · `test` · `t` · `tst` whose script in the nearest `package.json` (from the cwd an earlier `cd` sets) starts it so, ≤3 scripts deep; the command does not end in a lone `&`. `cat` · `grep` · an editor naming the file never qualify.
+> `run-all.sh` runs 15+ min; a foreground call is cut at 10. Re-run the same command with `run_in_background: true`, then wait for its exit notice.
 
 ## derive-busy
 - if: `Bash(*)` · PreToolUse · deny
 - when: any caller; `prdt wiki reindex` · `prdt artifacts sync` at command position (not `-h` · `--help`), no sandbox `PRDT_HOME=` as in probe-home, and at hook time `ps -axo args=` shows a full vitest suite (node running `vitest/vitest.mjs` · `.bin/vitest` with no `.test.` file argument — the dispatch gate's `suites` count).
-> A full test suite is running; `prdt wiki reindex` · `prdt artifacts sync` rewrite `~/.prdt` and shared derived files under it and trip its real-home check (one worker run lost, v1.9). Run it after the suite exits, or under a scratch `PRDT_HOME=`.
+> A full test suite is running: `prdt wiki reindex` · `prdt artifacts sync` now rewrite shared files under `~/.prdt` and fail the suite's real-home check. Run it after the suite exits, or under a scratch `PRDT_HOME=`.

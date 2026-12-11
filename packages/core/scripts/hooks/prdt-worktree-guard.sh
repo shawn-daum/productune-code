@@ -1616,10 +1616,9 @@ def render_gate(target):
         kind, at = _lit_close_comment(text, m.end(), js)
         if kind:
             line = text.count("\n", 0, at) + 1
-            msg = (f"[prdt render guard] denied {tool} {ap}: after this edit, {m.group(1)}'s template literal "
-                   f"ends at line {line} on a backtick inside a {'JS' if js else 'CSS'} `{kind}` comment — "
-                   "a backtick there closes the literal. Next: drop the backtick from that comment "
-                   "(name the thing in plain quotes) or escape it as \\`.")
+            msg = (f"[prdt render guard] denied {tool} {ap}: {m.group(1)}'s template literal would close "
+                   f"at line {line} on a backtick in a {'JS' if js else 'CSS'} `{kind}` comment. "
+                   "Next: drop that backtick (use plain quotes) or escape it as \\`.")
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                      "permissionDecision": "deny",
                                                      "permissionDecisionReason": msg}}))
@@ -3304,9 +3303,8 @@ def scratch_run_gate(words, name, args, base, lv):
     if any(k + 1 < len(parts) and fold(parts[k + 1]) == fold(did) for k in hits):
         return
     rp = os.path.realpath(p)
-    msg = (f"[prdt scratch guard] denied Bash run of {rp}: it sits in the shared scratchpad outside your "
-           f"dispatch's own folder <scratchpad>/{did}/ — a common script name there may be another dispatch's. "
-           f"Next: write the script under <scratchpad>/{did}/ and run it from there.")
+    msg = (f"[prdt scratch guard] denied Bash run of {rp}: outside your dispatch's folder, it may be "
+           f"another dispatch's script. Next: write it under <scratchpad>/{did}/ and run it there.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "permissionDecision": "deny",
                                              "permissionDecisionReason": msg}}))
@@ -3378,9 +3376,9 @@ def meta_commit_gate(sub, rest, gcwd, lv):
             ent = next((e for e in allow if fold(rel) == fold(e) or fold(rel).startswith(fold(e) + "/")), None)
         if ent is None:
             continue
-        msg = (f"[prdt meta-commit guard] denied Bash git {sub} {rel}: it is a meta file (meta.allowlist `{ent}` in "
-               f"{mroot}/.prdt/config.json), and this git names no meta git-dir, so it would land in the code "
-               f"repository. Next: run it as `git --git-dir={mroot}/.prdt/meta.git --work-tree={mroot} {sub} …`.")
+        msg = (f"[prdt meta-commit guard] denied Bash git {sub} {rel}: a meta file (meta.allowlist `{ent}`) "
+               f"would land in the code repository. "
+               f"Next: `git --git-dir={mroot}/.prdt/meta.git --work-tree={mroot} {sub} …`.")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                  "permissionDecision": "deny",
                                                  "permissionDecisionReason": msg}}))
