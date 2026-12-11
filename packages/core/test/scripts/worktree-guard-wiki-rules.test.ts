@@ -106,7 +106,9 @@ describe.skipIf(!PY)('#18 render.mjs — a template literal closing inside a con
     expect(edit('// line comment', '// see `${"x"}`'.replace(/`/g, '\\`'))).toBe('')
     expect(edit('/* plain comment */', '/* done */ .b { content: "/*" }')).toBe('')   // `/*` in a string opens nothing
     expect(edit("const u = 'http://x'", "const u = 'http://x' + \"//\"")).toBe('')   // `//` in JS strings
-    expect(edit('/* plain comment */', '/* a */')).toBe('')                           // a plain comment edit
+    expect(edit('/* plain comment */', '/* a */')).toBe('')
+    expect(edit('/* block */', 'const r = s.replace(/[/*]/g, "") + x.split(/\\//)')).toBe('')   // JS regex literals
+    denied(edit('/* block */', 'const q = a / b /* `c` */'), 'interactionScript')                // division, then a comment                           // a plain comment edit
     expect(edit('const x = 1', '// `x` outside any literal\nconst x = 1')).toBe('') // outer-file comment
     expect(edit('not in file', '/* `x` */')).toBe('')                                 // the Edit itself fails
     const other = path.join(sb, 'lib', 'render.js')
@@ -171,6 +173,9 @@ describe.skipIf(!PY)('#47 scratch run — a worker runs scripts only from its ow
       `echo hi | bash ${scratch}/run.sh`,
       `bash ${scratch}/d-10/run.sh`,          // prefix of another id is not its own
       `bash ${own}/../run.sh`,                // resolved, not textual
+      `bash < ${scratch}/x.sh`,
+      `perl ${scratch}/x.pl`,
+      `ruby -w ${scratch}/x.rb`,
     ]) {
       expect(denied(w(c), '[prdt scratch guard]'), c).toContain('<scratchpad>/d-1/')
     }
@@ -252,6 +257,9 @@ describe.skipIf(!PY)('#71 meta commit — git add|commit of a meta.allowlist pat
       ['git -c core.x=y add docs/p/tickets/x.md', root],
       ['git add docs/p/tickets/*.md', root],
       ['git status && git add docs/p/tickets/T-1.md', root],
+      ['git stage docs/p/tickets/T-1.md', root],
+      ['git add ./docs//p/./tickets/T-1.md', root],
+      ...(process.platform === 'darwin' ? [['git add Docs/P/Tickets/T-1.md', root]] : []),
     ]) {
       expect(denied(g(c, { cwd }), '[prdt meta-commit guard]'), c).toContain('.prdt/meta.git')
     }
@@ -302,7 +310,7 @@ describe.skipIf(!PY)('#71 meta commit — git add|commit of a meta.allowlist pat
     for (const [c, cwd] of [['git commit -m wip', root], ['git add src/a.ts', code], ['git -C code commit -m wip', root],
       ['git add -A', root], ['git add .', root], ['git commit --all -m x', root]])
       expect(ran(c, cwd), c).toBe(false)
-    for (const [c, cwd] of [['git add docs/p/tickets/x.md', root], ['git add ../docs/p/tickets/x.md', code],
+    for (const [c, cwd] of [['git add docs/p/tickets/x.md', root], ['git stage docs//p/./tickets/x.md', root], ['git add ../docs/p/tickets/x.md', code],
       ['cd .. && git add x.md', code], ['git add T-1.md', path.join(root, 'docs', 'p', 'tickets')]])
       expect(ran(c, cwd), c).toBe(true)
   })

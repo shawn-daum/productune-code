@@ -354,28 +354,29 @@ fi
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
-      case "$EV" in *git*\ add*|*git*\ commit*)
+      case "$EV" in *git*\ add*|*git*\ commit*|*git*\ stage*)
         mc_c=${EV#*'"command":'}; mc_c=${mc_c%%'","'*}; mc_c=${mc_c%%'", "'*}; mc_c=${mc_c%%'"},"'*}; mc_c=${mc_c%%'"}, "'*}
         mc_cwd=${EV#*'"cwd":'}; mc_cwd=${mc_cwd:0:2048}; mc_cwd=${mc_cwd#' '}; mc_cwd=${mc_cwd#\"}; mc_cwd=${mc_cwd%%\"*}
+        mc_c=${mc_c:0:4096}; mc_c=${mc_c//\/.\//\/}; mc_c=${mc_c//\/\//\/}   # `docs/./p` · `docs//p` as one path
         mc_d=$mc_cwd; mc_root=""
         while [ -n "$mc_d" ] && [ "$mc_d" != / ]; do
           [ -f "$mc_d/.prdt/config.json" ] && { mc_root=$mc_d; break; }
           mc_d=${mc_d%/*}
         done
         if [ -n "$mc_root" ] && [ -d "$mc_root/.prdt/meta.git" ]; then
-          mc_cfg=""; IFS= read -r -d '' mc_cfg < "$mc_root/.prdt/config.json"
+          mc_cfg=$(sed -n '/"allowlist"/,/]/{p;/]/q;}' "$mc_root/.prdt/config.json" 2>/dev/null)
           mc_al=${mc_cfg#*'"allowlist"'}
           if [ "$mc_al" != "$mc_cfg" ]; then
             mc_al=${mc_al#*[}; mc_al=${mc_al%%]*}
             case "$mc_c" in *'cd '*|*pushd*) route=1 ;; esac
-            set -f; IFS='"'
+            set -f; IFS='"'; shopt -s nocasematch   # APFS: `Docs/P` names the same entry
             for mc_e in $mc_al; do
               mc_e=${mc_e%/}
               case "$mc_e" in ""|*[!A-Za-z0-9._/-]*) continue ;; esac
               case "$mc_c" in *"$mc_e"*) route=1; break ;; esac
               case "$mc_cwd/" in "$mc_root/$mc_e/"*) route=1; break ;; esac
             done
-            IFS=$' \t\n'; set +f
+            IFS=$' \t\n'; set +f; shopt -u nocasematch
           fi
         fi ;;
       esac ;;
@@ -1538,6 +1539,9 @@ def _apply_edits(text, edits):
 # CSS / browser JS. A backtick written inside a comment of that content closes the literal early. Judged on the
 # post-edit text of any file named render.mjs; content comments and strings are tracked on the cooked text
 # (`\x` → x, `\n` → newline), each `${ … }` read as outer JS and skipped whole.
+# A JS regex literal (a `/` after an operator or opening punctuation) is skipped. Known limits, not chased: a
+# symlink renamed from render.mjs, a Bash write (`sed -i`, heredoc) of render.mjs; #47/#71 likewise miss `eval`,
+# `bash -c` / `sh -c` strings, a `$(…)` command word, `xargs`, and a forged `--git-dir=…/meta.git`.
 RENDER_LIT_RE = re.compile(r"\b(?:const|let|var)\s+(TEMPLATE_CSS|INTERACTION_SCRIPT|interactionScript)\s*=\s*(?:\(\s*\)\s*=>\s*)?`")
 
 
@@ -1590,7 +1594,7 @@ def _skip_js_expr(s, i):
 
 def _lit_close_comment(s, i, js):
     """`i` just past the literal's opening backtick → (comment kind or None, index of its closing backtick)."""
-    n, st, esc, prev = len(s), None, False, ""
+    n, st, esc, prev, sig, cls = len(s), None, False, "", "", False
     while i < n:
         c = s[i]
         if c == "`":
@@ -1604,7 +1608,18 @@ def _lit_close_comment(s, i, js):
         else:
             ch = c
             i += 1
-        if st == "/*":
+        if st == "re":   # JS regex literal: `\x`, a `[…]` class, ends on `/` outside a class or at a newline
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "[":
+                cls = True
+            elif ch == "]":
+                cls = False
+            elif (ch == "/" and not cls) or ch == "\n":
+                st, ch = None, ""
+        elif st == "/*":
             if prev == "*" and ch == "/":
                 st, ch = None, ""
         elif st == "//":
@@ -1621,8 +1636,12 @@ def _lit_close_comment(s, i, js):
             st, ch = "/*", ""
         elif js and prev == "/" and ch == "/":
             st = "//"
+        elif js and ch == "/" and sig in "(,=:[!&|?{};+-*%<>~^" and i < n and s[i] not in "/*":
+            st, cls, ch = "re", False, ""
         elif ch in "'\"" or (js and ch == "`"):
             st = ch
+        if st is None and ch and not ch.isspace():
+            sig = ch
         prev = ch
     return None, n
 
@@ -3281,7 +3300,7 @@ def indirect_settings(path, base, env):
 
 # T-1768 #47: a worker runs a script only from its own `<scratchpad>/<dispatch_id>/` — the scratchpad root is shared
 # across sessions, and a common name there (`run.sh` · `probe.py`) may be another dispatch's.
-SCRIPT_INTERP_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|tsx|ts-node|bun|deno)$")
+SCRIPT_INTERP_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|tsx|ts-node|bun|deno|perl|ruby)$")
 INTERP_INLINE = {"-c", "-m", "-e", "-p", "--eval", "--print"}   # program text or a module, never a file
 INTERP_VALUE = {"-W", "-X", "-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
                 "--conditions", "--env-file", "--config", "--tsconfig"}
@@ -3313,10 +3332,12 @@ def script_operand(words, name, args):
     return words[0] if "/" in words[0] else None
 
 
-def scratch_run_gate(words, name, args, base, lv):
+def scratch_run_gate(words, name, args, base, lv, stdin_files=()):
     if not is_worker or not words:
         return
     op = script_operand(words, name, args)
+    if not op and name in SHELLS and stdin_files and not shell_script(args)[0]:
+        op = stdin_files[0]   # `bash < x.sh` runs x.sh
     if not op:
         return
     op = sub_var(op, lv)
@@ -3615,7 +3636,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             continue
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
-        scratch_run_gate(words, name, args, ecwd, lv)   # T-1768 #47
+        scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
         if name in ("read", "mapfile", "readarray"):
             LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
@@ -4127,7 +4148,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 j += 2 if a in ("-c", "--git-dir") else 1
             sub = args[j] if j < len(args) else ""
-            if sub in ("add", "commit") and not any(sub_var(g, lv).rstrip("/").endswith("meta.git") for g in gdirs):
+            if sub in ("add", "stage", "commit") and not any(sub_var(g, lv).rstrip("/").endswith("meta.git") for g in gdirs):
                 meta_commit_gate(sub, args[j + 1:], gcwd, lv)   # T-1768 #71
             if sub == "stash" and j + 1 < len(args) and args[j + 1] in ("list", "show"):
                 sub = ""
