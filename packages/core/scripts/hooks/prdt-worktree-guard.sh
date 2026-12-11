@@ -346,6 +346,53 @@ if [ "$route" = 0 ]; then
       esac ;;
   esac
 fi
+# T-1768 #71: a `git add|commit` reaches python only when it can name a meta file — the nearest `.prdt/config.json`
+# (cwd upward) sits beside `.prdt/meta.git`, and the command text holds one of its `meta.allowlist` entries, or the
+# cwd is inside one, or a `cd`/`pushd` moves it. Read without a fork (line reads to the list's end); a plain `git commit -m …` and
+# `git add src/…` stay off python. Accepted gaps: `git -C <dir>` / an absolute path into ANOTHER project's root,
+# a relative operand that reaches an entry without spelling it (`-C docs/p add tickets/x`).
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      case "$EV" in *git*\ add*|*git*\ commit*|*git*\ stage*)
+        mc_c=${EV#*'"command":'}; mc_c=${mc_c%%'","'*}; mc_c=${mc_c%%'", "'*}; mc_c=${mc_c%%'"},"'*}; mc_c=${mc_c%%'"}, "'*}
+        mc_cwd=${EV#*'"cwd":'}; mc_cwd=${mc_cwd:0:2048}; mc_cwd=${mc_cwd#' '}; mc_cwd=${mc_cwd#\"}; mc_cwd=${mc_cwd%%\"*}
+        mc_c=${mc_c:0:4096}; mc_c=${mc_c//\/.\//\/}; mc_c=${mc_c//\/\//\/}   # `docs/./p` · `docs//p` as one path
+        mc_d=$mc_cwd; mc_root=""
+        while [ -n "$mc_d" ] && [ "$mc_d" != / ]; do
+          [ -f "$mc_d/.prdt/config.json" ] && { mc_root=$mc_d; break; }
+          mc_d=${mc_d%/*}
+        done
+        if [ -n "$mc_root" ] && [ -d "$mc_root/.prdt/meta.git" ]; then
+          # Line reads up to the allowlist's `]` (it sits near the top of the tooling-written config): no fork, and
+          # not the whole 190 KB file — `read -d ''` over it cost ~+60 ms, a `$(sed …)` fork ~+7 ms (measured T-1768).
+          # Not within the first 200 lines → the sed fork.
+          mc_cfg=""; mc_in=""; mc_n=0
+          while IFS= read -r mc_l || [ -n "$mc_l" ]; do
+            if [ -z "$mc_in" ]; then
+              case "$mc_l" in *'"allowlist"'*) mc_in=1 ;; *) mc_n=$((mc_n + 1)); [ "$mc_n" -ge 200 ] && break; continue ;; esac
+            fi
+            mc_cfg=$mc_cfg$mc_l
+            case "$mc_l" in *']'*) break ;; esac
+          done < "$mc_root/.prdt/config.json"
+          [ -z "$mc_in" ] && [ "$mc_n" -ge 200 ] && mc_cfg=$(sed -n '/"allowlist"/,/]/{p;/]/q;}' "$mc_root/.prdt/config.json" 2>/dev/null)
+          mc_al=${mc_cfg#*'"allowlist"'}
+          if [ "$mc_al" != "$mc_cfg" ]; then
+            mc_al=${mc_al#*[}; mc_al=${mc_al%%]*}
+            case "$mc_c" in *'cd '*|*pushd*) route=1 ;; esac
+            set -f; IFS='"'; shopt -s nocasematch   # APFS: `Docs/P` names the same entry
+            for mc_e in $mc_al; do
+              mc_e=${mc_e%/}
+              case "$mc_e" in ""|*[!A-Za-z0-9._/-]*) continue ;; esac
+              case "$mc_c" in *"$mc_e"*) route=1; break ;; esac
+              case "$mc_cwd/" in "$mc_root/$mc_e/"*) route=1; break ;; esac
+            done
+            IFS=$' \t\n'; set +f; shopt -u nocasematch
+          fi
+        fi ;;
+      esac ;;
+  esac
+fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
 # routed on the PATH, never on the payload text — a close spelled `status: "done"` · `status:done` · an Edit
 # carrying only the word change holds no fixed text to match. Python re-checks the path and decides from the
@@ -353,6 +400,7 @@ fi
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"file_path":'*'/tickets/'*'.md"'*) route=1 ;;
+    *'"file_path":'*'render.mjs"'*) route=1 ;;   # T-1768 #18: python reads the basename and the post-edit text
   esac
 fi
 # T-1566: a move that may land a ticket in a shipped version folder (`git mv` · `mv` naming a tickets path or
@@ -522,8 +570,8 @@ prdt_home_abs = os.path.realpath(prdt_home)
 guard_co = is_worker and atype in ("prdt-developer", "prdt-qa") and not CW_SNAP   # the close watch needs no worktree
 
 
-def ctx_worktree(prompt):
-    """(found_ctx, worktree-or-None) from a dispatch prompt's `[ctx]` line."""
+def ctx_line(prompt):
+    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line."""
     if not isinstance(prompt, str):
         return False, None
     for line in prompt.split("\n"):
@@ -532,11 +580,8 @@ def ctx_worktree(prompt):
                 obj = json.loads(line[len("[ctx] "):])
             except Exception:
                 return False, None
-            if not isinstance(obj, dict):
-                return False, None
-            wt = obj.get("worktree")
-            return True, (wt.strip() if isinstance(wt, str) and wt.strip() else None)
-    return True, None  # a prompt with no [ctx]: known, and no worktree
+            return (True, obj) if isinstance(obj, dict) else (False, None)
+    return True, {}  # a prompt with no [ctx]: known, and no worktree
 
 
 def first_prompt(path):
@@ -567,8 +612,15 @@ def find_root(start):
     return root
 
 
-def resolve_checkout():
-    """(wt_abs, code_abs, root, legacy) for the T-779 rule, or None."""
+_OWN = []
+
+
+def own_dispatch():
+    """(marker-or-None, known, ctx-dict-or-None) for this worker — its `[ctx]` read from, in order, its own
+    transcript first record (keyed by agent_id) and the run/dispatches marker's transcript. A marker is returned
+    only when it names this agent_id; the caller trusts its fields only when `pairing` = "confirmed"."""
+    if _OWN:
+        return _OWN[0]
     marker = None
     try:
         mp = os.path.join(prdt_home, "run", "dispatches", hashlib.sha256(aid.encode("utf-8")).hexdigest() + ".json")
@@ -578,7 +630,6 @@ def resolve_checkout():
             marker = m
     except Exception:
         pass
-    # 1. the worker's own transcript
     cands = []
     tp, sid = ev.get("transcript_path"), ev.get("session_id")
     if isinstance(tp, str) and tp:
@@ -588,13 +639,36 @@ def resolve_checkout():
             cands.append(os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl"))
     if marker and isinstance(marker.get("transcript"), str):
         cands.append(marker["transcript"])
-    known, wt = False, None
+    known, obj = False, None
     for c in cands:
         p = first_prompt(c)
         if p is not None:
-            known, wt = ctx_worktree(p)
+            known, obj = ctx_line(p)
             if known:
                 break
+    _OWN.append((marker, known, obj))
+    return _OWN[0]
+
+
+def own_dispatch_id():
+    """T-1768 #47: this worker's `[ctx].dispatch_id`, or None when unknown."""
+    marker, known, obj = own_dispatch()
+    if known:
+        d = obj.get("dispatch_id")
+    elif marker and marker.get("pairing") == "confirmed":
+        d = marker.get("dispatch_id")
+    else:
+        return None
+    return d.strip() if isinstance(d, str) and d.strip() and "/" not in d else None
+
+
+def resolve_checkout():
+    """(wt_abs, code_abs, root, legacy) for the T-779 rule, or None."""
+    marker, known, obj = own_dispatch()
+    wt = None
+    if known:
+        w = obj.get("worktree")
+        wt = w.strip() if isinstance(w, str) and w.strip() else None
     # 2. a CONFIRMED marker only
     if not known and marker and marker.get("pairing") == "confirmed" and isinstance(marker.get("checkout"), str):
         known, wt = True, (None if marker["checkout"].strip() in ("", "code") else marker["checkout"].strip())
@@ -1472,6 +1546,150 @@ def _apply_edits(text, edits):
     return text
 
 
+# T-1768 #18: `TEMPLATE_CSS` / `interactionScript` (packages/viewer/lib/render.mjs) are JS template literals holding
+# CSS / browser JS. A backtick written inside a comment of that content closes the literal early. Judged on the
+# post-edit text of any file named render.mjs; content comments and strings are tracked on the cooked text
+# (`\x` → x, `\n` → newline), each `${ … }` read as outer JS and skipped whole.
+# A JS regex literal (a `/` after an operator or opening punctuation) is skipped. Known limits, not chased: a
+# symlink renamed from render.mjs, a Bash write (`sed -i`, heredoc) of render.mjs; #47/#71 likewise miss `eval`,
+# `bash -c` / `sh -c` strings, a `$(…)` command word, `xargs`, a forged `--git-dir=…/meta.git`, and
+# `git add --pathspec-from-file`.
+RENDER_LIT_RE = re.compile(r"\b(?:const|let|var)\s+(TEMPLATE_CSS|INTERACTION_SCRIPT|interactionScript)\s*=\s*(?:\(\s*\)\s*=>\s*)?`")
+
+
+def _skip_template(s, i):
+    """`i` just past a template literal's opening backtick → index just past its closing one (or len)."""
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+        elif s[i] == "`":
+            return i + 1
+        elif s.startswith("${", i):
+            i = _skip_js_expr(s, i + 2)
+        else:
+            i += 1
+    return n
+
+
+def _skip_js_expr(s, i):
+    """`i` just past `${` → index just past its matching `}` (strings, nested templates, comments skipped)."""
+    n, depth = len(s), 1
+    while i < n:
+        c = s[i]
+        if c in "'\"":
+            i += 1
+            while i < n and s[i] not in (c, "\n"):
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "`":
+            i = _skip_template(s, i + 1)
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _lit_close_comment(s, i, js):
+    """`i` just past the literal's opening backtick → (comment kind or None, index of its closing backtick)."""
+    n, st, esc, prev, sig, cls = len(s), None, False, "", "", False
+    while i < n:
+        c = s[i]
+        if c == "`":
+            return (st if st in ("//", "/*") else None), i
+        if c == "\\" and i + 1 < n:
+            ch = {"n": "\n", "r": "\n"}.get(s[i + 1], s[i + 1])
+            i += 2
+        elif s.startswith("${", i):
+            ch = "0"
+            i = _skip_js_expr(s, i + 2)
+        else:
+            ch = c
+            i += 1
+        if st == "re":   # JS regex literal: `\x`, a `[…]` class, ends on `/` outside a class or at a newline
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "[":
+                cls = True
+            elif ch == "]":
+                cls = False
+            elif (ch == "/" and not cls) or ch == "\n":
+                st, ch = None, ""
+        elif st == "/*":
+            if prev == "*" and ch == "/":
+                st, ch = None, ""
+        elif st == "//":
+            if ch == "\n":
+                st = None
+        elif st is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == st or (ch == "\n" and st != "`"):
+                st = None
+        elif prev == "/" and ch == "*":
+            st, ch = "/*", ""
+        elif js and prev == "/" and ch == "/":
+            st = "//"
+        elif js and ch == "/" and sig in "(,=:[!&|?{};+-*%<>~^" and i < n and s[i] not in "/*":
+            st, cls, ch = "re", False, ""
+        elif ch in "'\"" or (js and ch == "`"):
+            st = ch
+        if st is None and ch and not ch.isspace():
+            sig = ch
+        prev = ch
+    return None, n
+
+
+def render_gate(target):
+    """T-1768 #18: deny an Edit/Write/MultiEdit of a file named render.mjs whose post-edit text has a
+    TEMPLATE_CSS / interactionScript literal closing on a backtick inside a content comment."""
+    if not isinstance(target, str) or os.path.basename(target) != "render.mjs":
+        return
+    tp = os.path.expanduser(target)
+    ap = tp if tp.startswith("/") else os.path.join(cwd or "", tp)
+    if tool == "Write":
+        text = tin.get("content")
+    else:
+        try:
+            with open(ap, encoding="utf-8") as f:
+                cur = f.read()
+        except Exception:
+            return
+        text = _apply_edits(cur, tin.get("edits") if tool == "MultiEdit" else [tin])
+    if not isinstance(text, str):
+        return
+    for m in RENDER_LIT_RE.finditer(text):
+        js = m.group(1) != "TEMPLATE_CSS"
+        kind, at = _lit_close_comment(text, m.end(), js)
+        if kind:
+            line = text.count("\n", 0, at) + 1
+            msg = (f"[prdt render guard] denied {tool} {ap}: {m.group(1)}'s template literal would close "
+                   f"at line {line} on a backtick in a {'JS' if js else 'CSS'} `{kind}` comment. "
+                   "Next: drop that backtick (use plain quotes) or escape it as \\`.")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                     "permissionDecision": "deny",
+                                                     "permissionDecisionReason": msg}}))
+            sys.exit(0)
+
+
 def _stage_rows(st):
     """{product-or-None: (stage, version)} of a po-state dict."""
     out = {None: (st.get("stage"), st.get("version"))}
@@ -2125,6 +2343,7 @@ if tool != "Bash":
     if tool in ("Write", "Edit", "MultiEdit"):
         build_entry_gate(target)  # T-1497
         effect_close_gate(target)  # T-1440
+        render_gate(target)  # T-1768 #18
     out_open()
 
 # ── Bash ─────────────────────────────────────────────────────────────────────
@@ -3091,6 +3310,148 @@ def indirect_settings(path, base, env):
     return None
 
 
+# T-1768 #47: a worker runs a script only from its own `<scratchpad>/<dispatch_id>/` — the scratchpad root is shared
+# across sessions, and a common name there (`run.sh` · `probe.py`) may be another dispatch's.
+SCRIPT_INTERP_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|tsx|ts-node|bun|deno|perl|ruby)$")
+INTERP_INLINE = {"-c", "-m", "-e", "-p", "--eval", "--print"}   # program text or a module, never a file
+INTERP_VALUE = {"-W", "-X", "-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+                "--conditions", "--env-file", "--config", "--tsconfig"}
+
+
+def script_operand(words, name, args):
+    """The script file a simple command runs, or None."""
+    if name in SHELLS:
+        has_c, _s, rest = shell_script(args)
+        return None if has_c or not rest else rest[0]
+    if name in ("source", "."):
+        return args[0] if args else None
+    if SCRIPT_INTERP_RE.match(name):
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if a in INTERP_INLINE or a.split("=", 1)[0] in ("--eval", "--print"):
+                return None
+            if a == "--":
+                return args[j + 1] if j + 1 < len(args) else None
+            if a.startswith("-"):
+                j += 2 if a in INTERP_VALUE else 1
+                continue
+            if name in ("deno", "bun") and a == "run":
+                j += 1
+                continue
+            return a
+        return None
+    return words[0] if "/" in words[0] else None
+
+
+def scratch_run_gate(words, name, args, base, lv, stdin_files=()):
+    if not is_worker or not words:
+        return
+    op = script_operand(words, name, args)
+    if not op and name in SHELLS and stdin_files and not shell_script(args)[0]:
+        op = stdin_files[0]   # `bash < x.sh` runs x.sh
+    if not op:
+        return
+    op = sub_var(op, lv)
+    if has_unresolved_ref(op):
+        return
+    p = os.path.expanduser(expand_pwd(op, base))
+    if not p.startswith("/"):
+        if not base:
+            return
+        p = os.path.join(base, p)
+    parts = os.path.realpath(p).split("/")
+    hits = [k for k, c in enumerate(parts) if fold(c) == "scratchpad"]
+    if not hits:
+        return
+    did = own_dispatch_id()
+    if not did:
+        return
+    if any(k + 1 < len(parts) and fold(parts[k + 1]) == fold(did) for k in hits):
+        return
+    rp = os.path.realpath(p)
+    msg = (f"[prdt scratch guard] denied Bash run of {rp}: outside your dispatch's folder, it may be "
+           f"another dispatch's script. Next: write it under <scratchpad>/{did}/ and run it there.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+# T-1768 #71: a meta file (`.prdt/config.json` `meta.allowlist`, under a root holding `.prdt/meta.git` and a
+# `code.dir`) belongs to the meta repository; `git add|commit` naming one without a meta git-dir writes it into the
+# code repository.
+COMMIT_VALUE = {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message",
+                "--template", "--author", "--date", "--trailer", "--fixup", "--squash", "--cleanup",
+                "--pathspec-from-file"}
+COMMIT_VALUE_SHORT = "mFCct"
+_META_ROOTS = {}
+
+
+def meta_root_of(ap):
+    """(root, allowlist) for the nearest ancestor of `ap` holding `.prdt/meta.git` + a `code.dir`, or None."""
+    d = ap
+    while d and d != "/":
+        if d in _META_ROOTS:
+            return _META_ROOTS[d]
+        hit = None
+        if os.path.isdir(os.path.join(d, ".prdt", "meta.git")):
+            try:
+                with open(os.path.join(d, ".prdt", "config.json"), encoding="utf-8") as f:
+                    cfg = json.load(f) or {}
+                cd_ = (cfg.get("code") or {}).get("dir")
+                al = (cfg.get("meta") or {}).get("allowlist")
+                if isinstance(cd_, str) and cd_.strip() and isinstance(al, list):
+                    hit = (d, [x.strip().strip("/") for x in al if isinstance(x, str) and x.strip().strip("/")])
+            except Exception:
+                pass
+        if hit:
+            _META_ROOTS[d] = hit
+            return hit
+        d = os.path.dirname(d)
+    return None
+
+
+def meta_commit_gate(sub, rest, gcwd, lv):
+    """`rest` = git's argv after the subcommand."""
+    ops, k, dd = [], 0, False
+    while k < len(rest):
+        a = rest[k]
+        if dd or not a.startswith("-") or a == "-":
+            ops.append(a)
+        elif a == "--":
+            dd = True
+        elif sub == "commit" and not a.startswith("--") and a[-1] in COMMIT_VALUE_SHORT and \
+                all(c.isalpha() for c in a[1:]):
+            k += 1   # `-m msg` · `-am msg` · `-F f`: the last letter takes the next word
+        elif a in (COMMIT_VALUE if sub == "commit" else {"--pathspec-from-file"}):
+            k += 1
+        k += 1
+    for a in ops:
+        a = sub_var(a, lv)
+        if a.startswith(":") or has_unresolved_ref(a) or not gcwd:
+            continue
+        p = os.path.expanduser(expand_pwd(a, gcwd))
+        ap = os.path.realpath(p if p.startswith("/") else os.path.join(gcwd, p))
+        mr = meta_root_of(ap)
+        if not mr:
+            continue
+        mroot, allow = mr
+        rel = os.path.relpath(ap, mroot)
+        ent = next((e for e in allow if rel == e or rel.startswith(e + "/")), None)
+        if ent is None and IS_DARWIN:
+            ent = next((e for e in allow if fold(rel) == fold(e) or fold(rel).startswith(fold(e) + "/")), None)
+        if ent is None:
+            continue
+        msg = (f"[prdt meta-commit guard] denied Bash git {sub} {rel}: a meta file (meta.allowlist `{ent}`) "
+               f"would land in the code repository. "
+               f"Next: `git --git-dir={mroot}/.prdt/meta.git --work-tree={mroot} {sub} …`.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "permissionDecision": "deny",
+                                                 "permissionDecisionReason": msg}}))
+        sys.exit(0)
+
+
 def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     """`sh` = PRDT_HOME / HOME as this shell expands `$VAR` / `~`; `ch` = as a
     child process sees them (exported). Both are mutated in place by a real
@@ -3287,6 +3648,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             continue
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
+        scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
         if name in ("read", "mapfile", "readarray"):
             LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
@@ -3773,13 +4135,19 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 j += 1
         elif name == "git":
             repo, j = ecwd, 0
+            gcwd, gdirs = ecwd, [v for k, v in assigns if k == "GIT_DIR"] + ([lv["GIT_DIR"]] if "GIT_DIR" in lv else [])
             while j < len(args) and args[j].startswith("-"):
                 a = args[j]
                 if a == "-C" and j + 1 < len(args):
                     d = os.path.expanduser(args[j + 1])
                     repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
+                    gcwd = d if d.startswith("/") else (os.path.join(gcwd, d) if gcwd else None)
                     j += 2
                     continue
+                if a == "--git-dir" and j + 1 < len(args):
+                    gdirs.append(args[j + 1])
+                elif a.startswith("--git-dir="):
+                    gdirs.append(a.split("=", 1)[1])
                 if a == "--work-tree" and j + 1 < len(args):
                     d = os.path.expanduser(args[j + 1])
                     repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
@@ -3792,6 +4160,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 j += 2 if a in ("-c", "--git-dir") else 1
             sub = args[j] if j < len(args) else ""
+            if sub in ("add", "stage", "commit") and not any(sub_var(g, lv).rstrip("/").endswith("meta.git") for g in gdirs):
+                meta_commit_gate(sub, args[j + 1:], gcwd, lv)   # T-1768 #71
             if sub == "stash" and j + 1 < len(args) and args[j + 1] in ("list", "show"):
                 sub = ""
             if sub in ("checkout", "restore", "apply", "am") and repo:

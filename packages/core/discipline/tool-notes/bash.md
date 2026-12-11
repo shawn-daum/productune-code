@@ -71,3 +71,18 @@ Each section: `if` = the handler's permission-rule filter · `when` = the hook's
 - if: `Bash(cp *)` · `Bash(rsync *)` · PreToolUse · deny
 - when: the copy-credential check could not finish for a source from another repository: a FIFO, socket or device (never opened), an unreadable file, a text file over 8 MB, braces past 256 names, or the 15 s budget spent. The deny lists file names and the reason only.
 > `not checked` files below may hold a credential: do not open them or copy them unchecked; take the code in env-var form.
+
+## probe-home
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `claude` at command position (quoted or escaped any way, or after a wrapper: `timeout` · `env` · `nice` …) with `-p` · `--print` and `--agent prdt-*` · `--agent=prdt-*`, and no `PRDT_HOME=<v>` it inherits (a prefix on that command, `env` and wrappers included · an earlier `export`, a bare assignment only once exported in the same call) whose `<v>` is other than the real `~/.prdt`. Quoted text and a heredoc body are never read. Not judged: `eval`, `bash -c` strings, a `$(…)` command word, `xargs`, a `\<newline>` splitting the command, `(export PRDT_HOME=…)` in a subshell, `PRDT_HOME="$PRDT_HOME"` (counted as sandbox).
+> No sandbox `PRDT_HOME`: this headless `claude --agent prdt-*` would run and write the real `~/.prdt`. Re-run prefixed `PRDT_HOME=<scratchpad>/<dispatch_id>/prdt-home PRDT_META_BACKUP=0 PRDT_VIEWER_ENSURE=0` (a copy of `~/.prdt`).
+
+## run-all-fg
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `tool_input.run_in_background` is not `true`; `run-all.sh` at command position, after a wrapper (`timeout` · `caffeinate` · `nice` · `env` …), as the script `bash` · `sh` · `zsh` … runs (not `-n` · `-c`) or `source` · `.` reads, or through `npm` · `pnpm` `run` · `run-script` `<s>` · `test` · `t` · `tst` whose script in the nearest `package.json` (from the cwd an earlier `cd` or `-C` · `--dir` · `--prefix` sets) starts it so, ≤3 scripts deep; its pipeline does not end in a lone `&` (`2>&1` · `&>` are redirections), or a later `wait` takes it back. `cat` · `grep` · an editor naming the file never qualify. Not judged: `eval`, `bash -c` strings, a `$(…)` command word, `xargs`, a `\<newline>` splitting the command, run-all.sh spelled with escapes or a glob, `npx npm test`.
+> `run-all.sh` runs 15+ min; a foreground call is cut at 10. Re-run the same command with `run_in_background: true`, then wait for its exit notice.
+
+## derive-busy
+- if: `Bash(*)` · PreToolUse · deny
+- when: any caller; `prdt wiki reindex` · `prdt artifacts sync` at command position, quoted or after a wrapper as in probe-home (not `-h` · `--help`), no sandbox `PRDT_HOME=` as in probe-home, and at hook time `ps -axo args=` shows a full vitest suite (node running `vitest/vitest.mjs` · `.bin/vitest` with no `.test.` file argument — the dispatch gate's `suites` count).
+> A full test suite is running: `prdt wiki reindex` · `prdt artifacts sync` now rewrite shared files under `~/.prdt` and fail the suite's real-home check. Run it after the suite exits, or under a scratch `PRDT_HOME=`.
