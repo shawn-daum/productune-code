@@ -17,6 +17,7 @@ Run the smoke playbook first, in full and by its own rules (build · smoke · ac
 - **Integration, not just the unit**: cross-screen visual grill — spacing, CSS breakage, scroll, theme — across every screen the change touches, on rendered output.
 - **Refactor / compression changes** (silent-loss case): every dropped detail still has a home · no lost load-bearing token · no broken pointer (links, imports, ids) · anything that was the sole home of a fact is still reachable.
 - **Regression**: what neighbored the diff? Exercise sibling features sharing the touched code.
+- **Environment-dependent defect** (inherited env · global config · hook/CI context): run the regression test in that environment built as a fixture; revert the fix → test red, else fail row: test does not bite.
 - **Class, not the named case**: a fix for a named input · path · caller → name its class (spellings · expansions · aliases · callers · readers · writers · other copies of the same check), grep to list the members, probe ≥1 member the dispatch never named. Parser-shaped guard → probe a count invariant (markers in raw vs parsed) over enumerated shapes.
 
 ## Rules

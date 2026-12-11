@@ -43,4 +43,5 @@ Three checks, in order. Report what you ran, not what you assume.
 ## Verdict
 - Verdict per habit (pass + commands run · failing check + excerpt per fail).
 - A check counts only when it ran: test runner's executed count > 0 and covering the touched cases (0 executed · all skipped · a build flag leaving them uncompiled = not run) · a UI act (toggle · click · collapse) performed, then its result rendered. Not run → `unverified`, never `pass`.
+- A check silent on success (doctor · lint · guard · your harness) counts only after it fired on a violating copy and computes its answer unlike the code under test; else `unverified`.
 - Verified thing user-visitable → `browser_url` (+ `verify_url` + `verify_description` for what the user eyeballs).
