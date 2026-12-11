@@ -600,7 +600,7 @@ describe('fingerprint: a hooks.conf applies only while its bytes match what prdt
     const cat = JSON.parse(read('prdt-messages.json'))
     for (const lang of ['ko', 'en']) for (const k of ['settings.hooks-conf.norecord', 'settings.hooks-conf.mismatch', 'settings.hooks-conf.nopin',
       'settings.hooks-conf.badpin', 'settings.hooks-key.prompt',
-      ...['pin_prompt', 'pin_prompt_replace', 'pin_present', 'pin_written', 'pin_replaced', 'pin_not_written'].map((r) => `settings.hooks-key.${r}`),
+      ...['pin_prompt', 'pin_prompt_replace', 'pin_present', 'pin_written', 'pin_replaced', 'pin_not_written', 'pin_kept'].map((r) => `settings.hooks-key.${r}`),
       ...['unsupported', 'missing', 'nopin', 'badpin', 'denied', 'mismatch'].map((r) => `settings.error.hooks-key.${r}`)]) {
       expect(cat[lang][k], `${lang} ${k}`).toBeTruthy()
       expect(cat[lang][k]).not.toContain('—')
@@ -798,17 +798,29 @@ describe('signature (T-1774 A · T-1785 A): the record counts only when its sign
     expect(r3.out).toContain(EN['settings.hooks-key.pin_replaced'].replace('{path}', sb.pin))
     expect(osaLog()).toEqual([`admin ${EN['settings.hooks-key.pin_prompt']}`, `admin ${EN['settings.hooks-key.pin_prompt_replace']}`])
     expect(fs.readFileSync(sb.pin, 'utf8')).toBe(fs.readFileSync(path.join(sd, 'pub'), 'utf8') + '\n')
-    // the dialog refused (forged comment, the user cancels) → pin unchanged, exit 1, catalogued line
+    // the replace dialog refused (forged comment, the user cancels) → pin kept, its records still apply, exit 1
+    expect(prdt(sb, 'settings', 'set', 'hook.lane-check', 'off').status).toBe(0)
     const pinned = fs.readFileSync(sb.pin, 'utf8')
     fs.writeFileSync(path.join(sb.base, 'osa', 'deny'), '')
     fs.writeFileSync(path.join(sd, 'pub'), keypair().pub)
     const r4 = prdt(sb, '_hooks-conf-key')
     expect(r4.status).toBe(1)
-    expect(r4.out).toContain(EN['settings.hooks-key.pin_not_written'].replace('{path}', sb.pin))
+    expect(r4.out).toContain(EN['settings.hooks-key.pin_kept'].replace('{path}', sb.pin))
+    expect(r4.out).not.toContain(EN['settings.hooks-key.pin_not_written'].replace('{path}', sb.pin))
     expect(fs.readFileSync(sb.pin, 'utf8')).toBe(pinned)
+    expect(pyRead('hook.lane-check', sb)).toBe('off machine')
     expect(osaLog()).toHaveLength(3)
+    // no pin and the first dialog refused → nothing pinned, pin_not_written, every hooks.conf ignored
+    const sb2 = sandbox(undefined, undefined, true, false, false)
+    fs.mkdirSync(path.join(sb2.base, 'osa'), { recursive: true })
+    fs.writeFileSync(path.join(sb2.base, 'osa', 'deny'), '')
+    const r5 = prdt(sb2, '_hooks-conf-key')
+    expect(r5.status).toBe(1)
+    expect(r5.out).toContain(EN['settings.hooks-key.pin_not_written'].replace('{path}', sb2.pin))
+    expect(r5.out).not.toContain(EN['settings.hooks-key.pin_kept'].replace('{path}', sb2.pin))
+    expect(fs.existsSync(sb2.pin)).toBe(false)
     // the ko catalogue carries every line this step prints
-    for (const k of ['pin_prompt', 'pin_prompt_replace', 'pin_present', 'pin_written', 'pin_replaced', 'pin_not_written']) {
+    for (const k of ['pin_prompt', 'pin_prompt_replace', 'pin_present', 'pin_written', 'pin_replaced', 'pin_not_written', 'pin_kept']) {
       expect(KO[`settings.hooks-key.${k}`]).toMatch(/[가-힣]/)
     }
   })

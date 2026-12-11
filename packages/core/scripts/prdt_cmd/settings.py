@@ -2048,7 +2048,9 @@ def cmd_hooks_conf_key(args):
         print(msg(m, "settings.hooks-key.pin_present", path=HOOK_CONF_PIN))
         return
     if not hook_conf_pin_write(pub, state != "nopin"):
-        print(msg(m, "settings.hooks-key.pin_not_written", path=HOOK_CONF_PIN))
+        # a trusted pin refused a replace: it stays, and what it verifies still applies; else nothing is pinned
+        print(msg(m, "settings.hooks-key.pin_kept" if state == "ok" else "settings.hooks-key.pin_not_written",
+                  path=HOOK_CONF_PIN))
         sys.exit(1)
     print(msg(m, "settings.hooks-key.pin_written" if state == "nopin" else "settings.hooks-key.pin_replaced",
               path=HOOK_CONF_PIN))
