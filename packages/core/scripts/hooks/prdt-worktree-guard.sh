@@ -340,10 +340,44 @@ if [ "$route" = 0 ]; then
         *push*|*merge*|*vercel*|*netlify*|*deploy*) route=1 ;;
         *git/refs*|*[Aa][Ll][Ii][Aa][Ss].*|*GIT_CONFIG_*|*config-env*) route=1 ;;   # T-1564 r4: gh api ref write · git alias
         *[Mm][Ii][Rr][Rr][Oo][Rr]*) route=1 ;;   # T-1564 r5: `git config remote.<r>.mirror` carries no push word
-        *git*\ add*|*git*\ commit*) route=1 ;;   # T-1768 #71: python judges each path against meta.allowlist
         *[A-Za-z][\'\`][A-Za-z]*|*[A-Za-z][\'\`][\'\`][A-Za-z]*) route=1 ;;
         *[A-Za-z]\\[\"\\][A-Za-z]*|*[A-Za-z]\\[\"\\]\\[\"\\][A-Za-z]*) route=1 ;;
         *[A-Za-z]\$[A-Za-z_{\(\'\\]*) route=1 ;;
+      esac ;;
+  esac
+fi
+# T-1768 #71: a `git add|commit` reaches python only when it can name a meta file — the nearest `.prdt/config.json`
+# (cwd upward) sits beside `.prdt/meta.git`, and the command text holds one of its `meta.allowlist` entries, or the
+# cwd is inside one, or a `cd`/`pushd` moves it. Read without a fork (`read -d ''`); a plain `git commit -m …` and
+# `git add src/…` stay off python. Accepted gaps: `git -C <dir>` / an absolute path into ANOTHER project's root,
+# a relative operand that reaches an entry without spelling it (`-C docs/p add tickets/x`).
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      case "$EV" in *git*\ add*|*git*\ commit*)
+        mc_c=${EV#*'"command":'}; mc_c=${mc_c%%'","'*}; mc_c=${mc_c%%'", "'*}; mc_c=${mc_c%%'"},"'*}; mc_c=${mc_c%%'"}, "'*}
+        mc_cwd=${EV#*'"cwd":'}; mc_cwd=${mc_cwd:0:2048}; mc_cwd=${mc_cwd#' '}; mc_cwd=${mc_cwd#\"}; mc_cwd=${mc_cwd%%\"*}
+        mc_d=$mc_cwd; mc_root=""
+        while [ -n "$mc_d" ] && [ "$mc_d" != / ]; do
+          [ -f "$mc_d/.prdt/config.json" ] && { mc_root=$mc_d; break; }
+          mc_d=${mc_d%/*}
+        done
+        if [ -n "$mc_root" ] && [ -d "$mc_root/.prdt/meta.git" ]; then
+          mc_cfg=""; IFS= read -r -d '' mc_cfg < "$mc_root/.prdt/config.json"
+          mc_al=${mc_cfg#*'"allowlist"'}
+          if [ "$mc_al" != "$mc_cfg" ]; then
+            mc_al=${mc_al#*[}; mc_al=${mc_al%%]*}
+            case "$mc_c" in *'cd '*|*pushd*) route=1 ;; esac
+            set -f; IFS='"'
+            for mc_e in $mc_al; do
+              mc_e=${mc_e%/}
+              case "$mc_e" in ""|*[!A-Za-z0-9._/-]*) continue ;; esac
+              case "$mc_c" in *"$mc_e"*) route=1; break ;; esac
+              case "$mc_cwd/" in "$mc_root/$mc_e/"*) route=1; break ;; esac
+            done
+            IFS=$' \t\n'; set +f
+          fi
+        fi ;;
       esac ;;
   esac
 fi

@@ -285,6 +285,32 @@ describe.skipIf(!PY)('#71 meta commit — git add|commit of a meta.allowlist pat
     }
   })
 
+  test('fork-0 route: python starts only when the command can name a meta file', () => {
+    const marker = path.join(sb, 'py-ran')
+    const bin = path.join(sb, 'pybin')
+    fs.mkdirSync(bin, { recursive: true })
+    fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o755 })
+    const ran = (command: string, cwd: string) => {
+      fs.rmSync(marker, { force: true })
+      const ev = { session_id: SID, transcript_path: parentTranscript, cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+        tool_input: { command }, tool_use_id: 'toolu_1' }
+      const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', timeout: subprocessTimeout('hook'),
+        env: { ...process.env, PRDT_HOME: prdtHome, PATH: `${bin}:${process.env.PATH}` } })
+      expect(r.status).toBe(0)
+      return fs.existsSync(marker)
+    }
+    for (const [c, cwd] of [['git commit -m wip', root], ['git add src/a.ts', code], ['git -C code commit -m wip', root],
+      ['git add -A', root], ['git add .', root], ['git commit --all -m x', root]])
+      expect(ran(c, cwd), c).toBe(false)
+    for (const [c, cwd] of [['git add docs/p/tickets/x.md', root], ['git add ../docs/p/tickets/x.md', code],
+      ['cd .. && git add x.md', code], ['git add T-1.md', path.join(root, 'docs', 'p', 'tickets')]])
+      expect(ran(c, cwd), c).toBe(true)
+  })
+
+  test('cwd inside an allowlist entry: a bare file operand is denied', () => {
+    denied(g('git add T-1.md', { cwd: path.join(root, 'docs', 'p', 'tickets') }), '[prdt meta-commit guard]')
+  })
+
   test('a root without .prdt/meta.git or without code.dir is not judged', () => {
     const r2 = path.join(sb, 'nometa')
     fs.mkdirSync(path.join(r2, '.prdt'), { recursive: true })
