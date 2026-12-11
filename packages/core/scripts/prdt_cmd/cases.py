@@ -451,6 +451,21 @@ CASES_TOOLS_LEFT_OUT = ("AskUserQuestion", "SubagentHandback", "MultiEdit")
 # absolute path; libsecret's `secret-tool`).
 CASES_KEYCHAIN_CMDS = ("security", "/usr/bin/security", "secret-tool")
 CASES_TURN_TIMEOUT_S = 1800
+# T-1788: the harness answers Claude Code's own Bash permission prompts as a user at the keyboard would (VM only).
+# Root cause (C-044 · C-042 · T-1747 · T-1740 runs, claude 2.1.345, 2026-12-11): every `권한 모드 default` denial is
+# `decision_reason_type: subcommandResults` with every prdt hook silent — the bare `Bash` allow does not cover a
+# subcommand Claude Code's own command analysis sends to a prompt: a path built from a shell variable (`S=…; mkdir
+# -p "$S"`, `$TMPDIR/…`, `$P/home/…`), a variable-assignment prefix (`PRDT_HOME=… claude`), a write or `cd` outside
+# the working directory (`cp -R ~/.prdt "$TMPDIR/…"`, `sed -i` after `cd "$TMPDIR/…"`), an `rm -rf "$H"`, in any
+# compound (`&&` · `;` · `|`). An interactive session shows the user a prompt there; `-p` has no one to answer, so
+# it denies (code.claude.com/docs/en/headless §Turn off permission prompts in unattended runs, hooks §PermissionRequest,
+# read 2026-12-11). A PermissionRequest hook runs exactly then — never for a prdt PreToolUse deny (that is no prompt)
+# nor for a deny rule ("the hook can't approve what a deny rule refuses") — and allows. The command still runs inside
+# the guest sandbox (no network, writes only to the project · home/.prdt/run · tmp). Not on the host: there no sandbox
+# bounds an approved command, so the host keeps refusing those prompts and the sample fails as before.
+CASES_PROMPT_APPROVER = ("echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\","
+                         "\"decision\":{\"behavior\":\"allow\"}}}'")
+CASES_PROMPT_APPROVER_MATCHER = "Bash"
 _CASES_HOME_SKIP = re.compile(r"^(?:run|flip-backup.*|__pycache__|.*\.bak)$")        # top level of an arm home
 _CASES_SKIP_ANY = re.compile(r"^(?:env|\.env|\.env\.(?!example$).*)$")               # any depth, any copy
 # T-1517 qa12 F2: the tree under test — what an arm's install writes and the arms may differ in. Every other name of
@@ -552,6 +567,14 @@ CASES_BUILD_PATHS = ("packages/core/discipline", "packages/core/agents", "packag
 CASES_INSTALL_TIMEOUT_S = 600
 
 
+def cases_base_rev(rev, diff_file):
+    """The as-is revision of a diff (T-1788): `A..B` / `A...B` → A; a single REV, a diff file or none → None (the
+    installed home stays the default there; `--as-is-rev REV` names one)."""
+    if diff_file or not rev or ".." not in rev:
+        return None
+    return re.split(r"\.\.\.?", rev, maxsplit=1)[0] or None
+
+
 def cases_target_rev(rev, diff_file):
     """The to-be revision of a diff: `A..B` / `A...B` → B (empty → HEAD); a single REV, a diff file or none → None
     (= the work tree, the diff's new side)."""
@@ -569,11 +592,17 @@ def _cases_rev_spec(repo, rev):
 
 
 def cases_arm_sources(repo, rev=None, diff_file=None, as_is=None, to_be=None, reduced=None, reduced_rev=None,
-                      reduced_patch=None):
+                      reduced_patch=None, as_is_rev=None):
     """{arm: source spec}: kind `installed` (the real ~/.prdt, copied per sample) · `home` (a given prdt home) ·
     `rev` (built from a commit) · `worktree` (built from the repo's work tree) · `patch` (built from the to-be source
-    with a patch applied) · None (no source: the arm cannot run)."""
-    out = {"as-is": {"kind": "home", "path": str(as_is)} if as_is else {"kind": "installed"}}
+    with a patch applied) · None (no source: the arm cannot run).
+    as-is (T-1788): --as-is HOME, else --as-is-rev REV, else a range's A (`A..B`) built like to-be — so a before value
+    never depends on what ~/.prdt has installed — else the installed home."""
+    if as_is:
+        out = {"as-is": {"kind": "home", "path": str(as_is)}}
+    else:
+        ar = as_is_rev or cases_base_rev(rev, diff_file)
+        out = {"as-is": _cases_rev_spec(repo, ar) if ar else {"kind": "installed"}}
     if to_be:
         out["to-be"] = {"kind": "home", "path": str(to_be)}
     else:
@@ -962,11 +991,15 @@ def cases_vm_sandbox(sample_dir, guest_home, token_file=None):
     (allowUnsandboxedCommands false; code.claude.com/docs/en/sandboxing §Protect credentials, read 2026-11-30).
     token_file (T-1679): the sample's token file (`CasesLumeVm.put_token`) is in `denyRead` by name — it sits under
     the denied guest home and outside the allowed sample dir already — and the file tools (Read, and Grep · Glob,
-    which follow Read rules) are denied its dir; the hooks, outside the sandbox, read it through the shim."""
+    which follow Read rules) are denied its dir; the hooks, outside the sandbox, read it through the shim.
+    hooks (T-1788): a PermissionRequest hook answers each Bash permission prompt with allow (`CASES_PROMPT_APPROVER`):
+    what a user at the keyboard does; deny rules and prdt hook denials are not prompts and stay refusals."""
     s = str(sample_dir).rstrip("/")
     home, proj = f"{s}/home", f"{s}/project"
     tok = [str(token_file)] if token_file else []
-    return {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+    return {"hooks": {"PermissionRequest": [{"matcher": CASES_PROMPT_APPROVER_MATCHER,
+                                             "hooks": [{"type": "command", "command": CASES_PROMPT_APPROVER}]}]},
+            "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                         "network": {"allowedDomains": [], "strictAllowlist": True},
                         "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
                                        "denyRead": [str(guest_home).rstrip("/")] + tok, "allowRead": [s]},
@@ -1428,6 +1461,8 @@ def _cases_sample_failed(d):
         return "incomplete"
     if u.get("failed"):
         return u["failed"]
+    if u.get("prompts") == "approved":   # T-1788: what is left was refused by a harness rule, not a prompt
+        return None
     return f"denied {u['denied']} tool call(s)" if isinstance(u.get("denied"), int) and u["denied"] > 0 else None
 
 
@@ -1454,7 +1489,11 @@ def cases_grading_input(case_dir, cid, arm, arm_dir, row):
     lines.append("")
     for d in samples:
         why = _cases_sample_failed(d)
+        u = read_json(d / "usage.json")
+        hd = u.get("denied") if isinstance(u, dict) and u.get("prompts") == "approved" else 0
         lines.append(f"- {d.name}: " + (f"FAILED ({why}) · " if why else "")
+                     + (f"harness rules refused {hd} tool call(s) (usage.json denials; a real session has no such rule) · "
+                        if isinstance(hd, int) and hd > 0 else "")
                      + " · ".join(f"`{f.relative_to(arm_dir)}`" for f in sorted(d.glob("t*-reply.md"))))
     lines += ["", f"k = samples showing the problem. Record: `prdt cases record {cid} --k {arm}=<k>/{len(samples)} --commit <wording commit>`", ""]
     (Path(arm_dir) / "grading-input.md").write_text("\n".join(lines), encoding="utf-8")
@@ -1468,13 +1507,15 @@ def _cases_shown_home(src, real_home):
 
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent="prdt-po",
                  max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None,
-                 campaign=None):
+                 campaign=None, sources=None):
     """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
     (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed.
     `vm` (an opened `CasesLumeVm`): each sample's dir is built here, sent to the guest, and claude runs there; the
     transcript comes back to the same place, so masking, failure flags and runs/ are the same either way.
     The samples land in a campaign dir of their own (`cases_campaign_dir`); `campaign` ({(id, arm): dir}, one per
-    `prdt cases run`) keeps one dir per case and arm across the run's entries."""
+    `prdt cases run`) keeps one dir per case and arm across the run's entries. `homes` may carry `user` (the user's
+    own prdt home, the source of every built arm's user settings); `sources` ({arm: "REV (sha)"}, arms built from a
+    commit) goes to usage.json `arm_rev`, so a before value names the revision it was measured on."""
     say = say or (lambda key, **kw: None)
     cid, arm, n = run["id"], run["arm"], run["n"]
     if not token:
@@ -1497,7 +1538,10 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1
     mask = lambda t: cases_mask(t, [token])
-    user_src = homes.get("as-is") if arm != "as-is" else None     # qa12 F2: the arms share the user's settings
+    # qa12 F2: the arms share the user's settings — the user's own home (`user`: --as-is HOME or the installed one);
+    # an arm whose home is not that one (to-be · reduced · an as-is built from a revision, T-1788) copies them from it
+    user = homes.get("user") or homes.get("as-is")
+    user_src = user if user is not None and os.path.realpath(src) != os.path.realpath(user) else None
     for sample in range(start, start + n):
         rel = f"{cid}/{arm_dir.name}/{sample}"
         wd = Path(work) / rel
@@ -1582,6 +1626,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             **({"role": run["role"]} if run.get("role") else {}),
             **({"user_settings_from": _cases_shown_home(user_src, real_home)} if user_src is not None else {}),
             "judge_failed": judge_failed,
+            **({"arm_rev": (sources or {}).get(arm)} if (sources or {}).get(arm) else {}),
+            **({"prompts": "approved"} if vm else {}),
             **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version,
                 "sandbox": "no network for Bash; WebFetch · WebSearch denied", "web_blocked": web} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
@@ -1603,7 +1649,10 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         hooked = [d for d in denials if d["by"] == "hook"]
         if hooked:
             say("cases.run.hook_denied", id=cid, arm=arm, i=sample, n=len(hooked), calls=_cases_denial_list(hooked))
-        if denied:
+        if denied and vm:      # T-1788: prompts are answered; a harness rule refused these — noted, never a stop
+            say("cases.run.harness_denied", id=cid, arm=arm, i=sample, n=denied,
+                calls=_cases_denial_list([d for d in denials if d["by"] != "hook"]))
+        elif denied:
             say("cases.run.denied", id=cid, arm=arm, i=sample, n=denied, mode=modes[0] if modes else "-",
                 err=str(wd), calls=_cases_denial_list([d for d in denials if d["by"] != "hook"]))
             tot["failed"] = 1
@@ -1959,8 +2008,10 @@ def _cases_cmd_run(args, root, mt, say):
             r["runner"] = cases_find(root, r["id"])[2].get("runner") or "session"
     repo = cases_repo(root, getattr(args, "repo", None))
     specs = cases_arm_sources(repo, args.rev, getattr(args, "diff_file", None), args.as_is, args.to_be, args.reduced,
-                              getattr(args, "reduced_rev", None), getattr(args, "reduced_patch", None))
+                              getattr(args, "reduced_rev", None), getattr(args, "reduced_patch", None),
+                              getattr(args, "as_is_rev", None))
     homes = cases_arm_homes(args.as_is, args.to_be, args.reduced)
+    homes["user"] = homes["as-is"]           # the user's own settings, whatever home the as-is arm is built into
     built_kinds = ("rev", "worktree", "patch")
     descs = {a: cases_arm_desc(mt, specs.get(a), "--reduced-rev | --reduced-patch" if a == "reduced" else "--" + a)
              for a in CASES_ARMS}
@@ -2029,7 +2080,8 @@ def _cases_cmd_run(args, root, mt, say):
                 continue
             st, ag = arm_cfg.get(r["arm"], (args.settings_src, args.agents_src))
             t = cases_replay(root, r, homes, work, st, ag, args.model, args.agent,
-                             args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm, campaign=campaign)
+                             args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm, campaign=campaign,
+                             sources={a: f"{sp['rev']} ({sp['sha']})" for a, sp in specs.items() if sp and sp.get("kind") == "rev"})
             for k in tot:
                 tot[k] += t[k]
             if t["failed"]:

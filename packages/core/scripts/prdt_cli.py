@@ -3287,7 +3287,9 @@ def main():
                                      "to-be is built from the diff's target revision (A..B → B; else the work tree) and "
                                      "reduced from --reduced-rev / --reduced-patch, each by that revision's install.sh into a "
                                      "scratch HOME under the work dir (never ~/.prdt or ~/.claude); --to-be / --reduced HOME "
-                                     "use a given home instead; as-is = the installed ~/.prdt; --dry-run shows each arm's "
+                                     "use a given home instead; as-is = built from A of an A..B range (or --as-is-rev REV), else the installed "
+                                     "~/.prdt (--as-is HOME names one), each built arm taking the user's settings from that home; "
+                                     "--dry-run shows each arm's "
                                      "source; replay each run in a "
                                      "session isolated per arm (scratch HOME), replies + grading input under "
                                      "cases/<id>/runs/<date>-<arm>/ — one dir per run (campaign): the day's next run of a case and arm lands in "
@@ -3319,8 +3321,11 @@ def main():
                                      "a session writing or reading an absolute path "
                                      "into the real home (the login keychain included) is not stopped by it; the session's "
                                      "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
-                                     "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
-                                     "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "keychain dirs, which stops the plain call form only (not sh -c); in the VM a "
+                                     "PermissionRequest hook answers Claude Code's Bash permission prompts with allow (a -p run "
+                                     "has no one to answer them; T-1788), and a call a harness rule still refuses is noted in "
+                                     "usage.json and grading-input, never a stop; a failed sample, or on the host "
+                                     "one with a denied tool call, exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
                                      "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines; a campaign dir graded before "
                                      "keeps its grade.json (k, date, commit) — a different --k for it is refused · "
                                      "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
@@ -3334,7 +3339,10 @@ def main():
     p.add_argument("--case", default=None, metavar="ID")
     p.add_argument("--arm", default=None, choices=("as-is", "to-be", "reduced"))
     p.add_argument("--n", type=int, default=None)
-    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME", help="as-is prdt home (default ~/.prdt, copied)")
+    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME",
+                   help="as-is prdt home (default: built from A of an A..B range, else ~/.prdt copied)")
+    p.add_argument("--as-is-rev", dest="as_is_rev", default=None, metavar="REV",
+                   help="build the as-is arm's home from this commit (its install.sh into a scratch HOME; T-1788)")
     p.add_argument("--to-be", dest="to_be", default=None, metavar="HOME")
     p.add_argument("--reduced", default=None, metavar="HOME")
     red = p.add_mutually_exclusive_group()

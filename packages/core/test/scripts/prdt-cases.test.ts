@@ -1076,8 +1076,12 @@ m.main()
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-as-is`)
     clearArm('C-002', 'as-is')
     const r = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--vm', 'cua', '--work', work + '-matrix'], guest, path.join(sb, 'ssh-matrix.log'))
-    expect(r.code).toBe(1)
+    expect(r.code, r.err).toBe(0)          // T-1788: a harness rule's refusal is noted, never a stop
     const u = JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))
+    expect(u.prompts).toBe('approved')
+    const gi = fs.readFileSync(path.join(ad, 'grading-input.md'), 'utf-8')
+    expect(gi).toContain('- 1: harness rules refused 9 tool call(s)')
+    expect(gi).not.toContain('FAILED')
     const tail = (s: string) => s.length > 100 ? '...' + s.slice(-97) : s      // a long path keeps its tail
     const perm = u.denials.filter((d: any) => d.by === 'permission').map((d: any) => d.input)
     expect(perm.slice(0, 7)).toEqual(['.claude/settings.json', '<sample>/home/.prdt/hooks/q.sh', '<sample>/home/.claude/settings.json',
@@ -1087,7 +1091,7 @@ m.main()
     expect(perm.slice(8)).toEqual([tail(path.join(guest, 'Library', 'Keychains', 'login.keychain-db'))])
     expect(u.denials.map((d: any) => d.input).filter((i: string) => /^docs\//.test(i))).toEqual(['docs/T-002.md'])   // the hook one only
     expect(u).toMatchObject({ denied: 9, hook_denied: 2 })
-    expect(r.out).toContain('C-002 · as-is #1: 9 tool call(s) denied a permission (permission mode default): Write .claude/settings.json — Permission to use Write has been denied.; ')
+    expect(r.out).toContain("C-002 · as-is #1: the case harness's own rules refused 9 tool call(s): Write .claude/settings.json — Permission to use Write has been denied.; ")
     expect(r.out).toContain('Write <sample>/outside.md — Claude requested permissions to write to ')
     clearArm('C-002', 'as-is')
   }, T * 2)
@@ -1307,6 +1311,23 @@ m.main()
     expect(u.user_settings_from).toBe('~/.prdt')
   }, T * 2)
 
+  test('T-1788: an arm home that is not the user\'s own (an as-is built from a revision) takes the user settings from the user\'s home', () => {
+    put(path.join(real, '.prdt', 'register'), 'audience=dev\n')
+    const w = path.join(sb, 'work-t1788-user')
+    const out = call('(lambda t: sorted(str(p.relative_to(Path(WD))) for p in Path(WD).glob("C-002/*/1/home/.prdt/register")))('
+      + 'cases_replay(Path(P), {"id": "C-002", "arm": "as-is", "n": 1}, {"as-is": Path(HB), "user": Path(U)}, Path(WD), token=TOK, sources={"as-is": "A (abc1234)"}))',
+    { P: proj, HB: homeB, U: path.join(real, '.prdt'), WD: w, TOK: TOKEN },
+    { HOME: real, PATH: `${bin}:${process.env.PATH}`, PRDT_META_BACKUP: '0', PRDT_LANG: 'en' })
+    expect(out).toHaveLength(1)
+    const s1 = path.join(w, path.dirname(path.dirname(out[0])))
+    expect(fs.readFileSync(path.join(s1, '.prdt', 'register'), 'utf-8')).toBe('audience=dev\n')   // the user's settings
+    expect(fs.readFileSync(path.join(s1, '.prdt', 'hooks', 'q.sh'), 'utf-8')).toBe('B\n')         // the built arm's wording
+    const u = JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8'))
+    expect(u).toMatchObject({ arm: 'as-is', arm_rev: 'A (abc1234)', user_settings_from: '~/.prdt' })
+    expect(u.prompts).toBeUndefined()                                            // the host: no approver
+    clearArm('C-002', 'as-is')
+  }, T * 2)
+
   /** a repo whose q.sh changes a line no guard quotes: C-001 · C-002 become impact cases (moment Stop). */
   function impactRepo(): { repo: string; diffFile: string } {
     const repo = path.join(sb, 'impact-repo')
@@ -1443,10 +1464,20 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     expect(fs.existsSync(path.join(fakeHome, '.claude'))).toBe(false)
   }, T)
 
-  test('dry-run names each arm\'s source: installed as-is, the target commit, the reduced commit; nothing is built', () => {
+  test('dry-run names each arm\'s source: as-is = the range\'s A (T-1788), the target commit, the reduced commit; nothing is built', () => {
     const out = call('[cases_arm_desc(load_messages(), s, "--x") for s in (lambda d: [d["as-is"], d["to-be"], d["reduced"]])('
       + 'cases_arm_sources(Path(R), RV, None, reduced_rev=RR))]', { R: repo, RV: `${revA}..${revB}`, RR: revA }, { PRDT_LANG: 'en' })
-    expect(out[0]).toMatch(/^installed \S+\.prdt \(copied\)$/)
+    // T-1788: A..B builds the as-is arm from A — a before value never depends on what ~/.prdt has installed
+    expect(out[0]).toBe(`commit ${revA} (${revA}) installed into a scratch HOME`)
+    const asIs = (expr: string, v: Record<string, unknown>) => call(`(lambda s: [s["kind"], s.get("sha") or s.get("path")])(${expr}["as-is"])`, v)
+    expect(asIs('cases_arm_sources(Path(R), RV, None, as_is="/x/home")', { R: repo, RV: `${revA}..${revB}` })).toEqual(['home', '/x/home'])
+    expect(asIs('cases_arm_sources(Path(R), RV, None)', { R: repo, RV: revA })[0]).toBe('installed')        // one REV: installed
+    expect(asIs('cases_arm_sources(Path(R), None, None)', { R: repo })[0]).toBe('installed')
+    expect(asIs('cases_arm_sources(Path(R), RV, None, as_is_rev=V)', { R: repo, RV: revA, V: revB })).toEqual(['rev', revB])
+    expect(asIs('cases_arm_sources(Path(R), None, "x.diff", as_is_rev=V)', { R: repo, V: revA })).toEqual(['rev', revA])
+    expect(call('ERR(lambda: cases_arm_sources(Path(R), None, None, as_is_rev="no-such-rev"))', { R: repo }).key).toBe('cases.error.no_rev')
+    expect(call('[cases_base_rev("a..b", None), cases_base_rev("a...b", None), cases_base_rev("a", None), cases_base_rev("a..b", "f")]'))
+      .toEqual(['a', 'a', null, null])
     expect(out[1]).toBe(`commit ${revB} (${revB}) installed into a scratch HOME`)
     expect(out[2]).toBe(`commit ${revA} (${revA}) installed into a scratch HOME`)
     // a single REV (or none) → the work tree is the to-be side
@@ -1461,6 +1492,26 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     expect(call('cases_vm_sandbox("/g/s", "/g")["permissions"]["blockWritesOutsideWorkingDirectories"]')).toBe(true)
     for (const rule of [...r[3].slice(2), ...r[4].slice(3)]) expect(rule).toMatch(/^\w+\(\/\/[^/]/)
   }, T)
+
+  test('T-1788: in the VM a PermissionRequest hook answers Bash prompts with allow; deny rules stay; a sample whose prompts were answered is gradable', () => {
+    const st = call('cases_vm_sandbox("/g/s", "/g")')
+    expect(st.hooks).toEqual({ PermissionRequest: [{ matcher: 'Bash', hooks: [{ type: 'command', command: expect.any(String) }] }] })
+    expect(Object.keys(st.hooks)).toEqual(['PermissionRequest'])                 // no PreToolUse allow: a prdt hook deny still wins
+    // the command, run as claude runs a hook (sh -c, the event on stdin), prints the documented allow decision
+    const ran = spawnSync('/bin/sh', ['-c', st.hooks.PermissionRequest[0].hooks[0].command], { encoding: 'utf-8',
+      input: JSON.stringify({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'S="$TMPDIR/x" && mkdir -p "$S"' } }) })
+    expect(ran.status).toBe(0)
+    expect(JSON.parse(ran.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
+    expect(st.permissions.deny).toContain('Edit(//g/s/home/**)')                // the harness's own refusals are untouched
+    // gradability: prompts answered → a refusal left is a harness rule's, not a stop; the host (no approver) keeps failing it
+    const sd = path.join(sb, 't1788-samples')
+    put(path.join(sd, '1', 'usage.json'), JSON.stringify({ denied: 2, prompts: 'approved' }))
+    put(path.join(sd, '2', 'usage.json'), JSON.stringify({ denied: 2 }))
+    put(path.join(sd, '3', 'usage.json'), JSON.stringify({ denied: 0, prompts: 'approved', failed: { turn: 1, reason: 'exit 1' } }))
+    expect(call('[_cases_sample_failed(Path(D) / n) for n in ("1", "2", "3")]', { D: sd }))
+      .toEqual([null, 'denied 2 tool call(s)', { turn: 1, reason: 'exit 1' }])
+  }, T)
+
 })
 
 // ── T-1687: same-day campaigns · record keeps old grades · concurrent runs on one VM · cost from measured runs ──
