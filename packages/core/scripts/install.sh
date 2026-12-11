@@ -573,9 +573,13 @@ if [ -f "$ROOT/package.json" ] && [ -f "$SRC_ENTRY" ]; then
           # Test-only seam (T-734): lets a test pause here, between judging
           # this lock abandoned and actually stealing it, to force a
           # deterministic interleaving with a different install recreating
-          # the lock in between. No-op unless a test sets it.
-          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" || true
+          # the lock in between. No-op unless a test sets it. Called twice:
+          # `judged` before the steal, `attempted` once it has returned
+          # (T-1781: the test's event for "A's steal has run", in place of a
+          # fixed pause that load stretched past).
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" judged || true
           steal_abandoned_lock || true   # lost the steal race — fine, retry mkdir below: either it's gone (someone else won) or it's live/being-set-up now, handed back untouched (we'll wait normally next pass)
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" attempted || true
           continue  # retry mkdir now — no reason to sit out the ceiling too
         fi
         WAITED=$((WAITED + 1))
@@ -712,13 +716,15 @@ if [ -d "$ROOT/override-defaults" ]; then
   fi
 fi
 
-# 1e. T-1774 A: the hooks.conf signing key → the login-keychain item prdt-hooks-conf (private key as its secret under
-#     an access list that trusts no app, public key as its comment), made once when absent; T-1773 A's HMAC key file
-#     $PRDT_HOME/env/hooks-conf.key is removed. No key value is ever printed. No macOS keychain (or no login keychain
-#     under $HOME) → skipped: every hooks.conf stays ignored there.
-HCK_NOTE="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _hooks-conf-key 2>&1)" \
-  && say "1e) $HCK_NOTE" \
-  || say "1e) hooks.conf signing key not made (${HCK_NOTE:-no output}) — every hooks.conf stays ignored until \`prdt _hooks-conf-key\` makes it; \`prdt doctor\` names it"
+# 1e. T-1774 A · T-1785 A: the hooks.conf signing key → the login-keychain item prdt-hooks-conf (private key as its
+#     secret under an access list that trusts no app), made once when absent; its public key → the root-owned pin
+#     /Library/Application Support/prdt/hooks-conf.pub (root:wheel 0644), written through ONE macOS admin dialog
+#     only when the pin is absent or holds another key (a key rotation = one more dialog). Hooks verify with the pin
+#     alone. T-1773 A's HMAC key file $PRDT_HOME/env/hooks-conf.key is removed. No key value is ever printed. No macOS
+#     keychain (or no login keychain under $HOME), or the dialog refused → every hooks.conf stays ignored there;
+#     `prdt _hooks-conf-key` retries and `prdt doctor` names it. Every line printed is the CLI's catalogued one.
+HCK_NOTE="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _hooks-conf-key 2>&1)" || true   # set -e: a refusal is reported, never fatal
+printf '%s\n' "${HCK_NOTE:-hooks.conf: prdt _hooks-conf-key printed nothing}" | sed 's/^/1e) /'
 
 # 2. prdt.env (잠정 확정 — 열린 항목 ①: 미니멀 계승)
 ENV_FILE="$PRDT_HOME/prdt.env"

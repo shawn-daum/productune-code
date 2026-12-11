@@ -137,6 +137,9 @@ export const CASES: readonly Case[] = [
             { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-prior-tickets.sh')] },
             // T-1556: the same script's second entry — a completed `prdt tickets new|fmt` Bash call.
             { matcher: 'Bash', hooks: [h('prdt-prior-tickets.sh')] },
+            // T-1779: prdt-artifact-sync.sh — Write|Edit|MultiEdit and Bash entries.
+            { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-artifact-sync.sh')] },
+            { matcher: 'Bash', hooks: [h('prdt-artifact-sync.sh')] },
           ],
           UserPromptSubmit: [{ hooks: [h('prdt-user-prompt.sh')] }],
           PostToolBatch: [{ hooks: [h('prdt-call-governor.sh')] }],
