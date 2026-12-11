@@ -25,6 +25,7 @@ import { spawnSync } from 'child_process'
 import crypto from 'crypto'
 import { test, expect, describe } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
+import { pinDir } from '../helpers/pin-dir'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
@@ -152,7 +153,7 @@ function sandbox(machine?: string, project?: string, recorded = true, item = tru
   fs.writeFileSync(path.join(base, 'home', 'Library', 'Keychains', 'login.keychain-db'), '')
   const keys = keypair()
   const sec = writeStub(path.join(base, 'stub'), item ? keys : undefined)
-  const pin = path.join(base, 'lib', 'prdt', 'hooks-conf.pub')
+  const pin = path.join(pinDir('hook-conf-pin-'), 'prdt', 'hooks-conf.pub')   // a chain the pin check passes
   if (pinned) writePin(pin, keys.pub)
   const sb = { base, home, proj, sec, keys, pin }
   fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{}')

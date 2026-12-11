@@ -22,6 +22,7 @@ import { spawnSync } from 'child_process'
 import crypto from 'crypto'
 import { test, expect, describe } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
+import { pinDir } from '../helpers/pin-dir'
 
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const read = (...p: string[]) => fs.readFileSync(path.join(SCRIPTS, ...p), 'utf8')
@@ -109,7 +110,7 @@ function sandbox(): Sb {
   fs.writeFileSync(kc, '')
   const keys = keypair()
   const sec = writeStub(path.join(base, 'stub'), keys)
-  const pin = path.join(base, 'lib', 'prdt', 'hooks-conf.pub')   // install's pin of the item's key, sandboxed
+  const pin = path.join(pinDir('hook-conf-swap-pin-'), 'prdt', 'hooks-conf.pub')   // install's pin, sandboxed (a chain the check passes)
   fs.mkdirSync(path.dirname(pin), { recursive: true, mode: 0o755 })
   fs.writeFileSync(pin, keys.pub + '\n', { mode: 0o644 })
   const pf = path.join(proj, '.prdt', 'overrides', 'hooks.conf')
