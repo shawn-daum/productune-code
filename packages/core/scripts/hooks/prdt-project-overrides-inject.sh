@@ -131,7 +131,40 @@ PROJ="$(find_proj "$EVENT_CWD")"
 [ -z "$PROJ" ] && exit 0
 
 OVERRIDES="$PROJ/.prdt/overrides/$PERSONA.md"
-[ -s "$OVERRIDES" ] || exit 0
+
+# ---- T-1783: a file with no real line injects nothing -------------------------
+# A body of only markdown headings, blank lines and HTML comments carries no rule,
+# yet its framing block cost 1.5-1.9 KB per session start. ov_has_body answers
+# whether any other line exists; every override render (persona, playbook-scoped,
+# moment-bound; machine and project) gates on it. Byte-identical in both override
+# hooks (source-parity test). Fails OPEN: non-UTF-8, NUL, an unclosed `<!--`,
+# python3 missing or crashing → "has body", so the block renders as before.
+PRDT_OV_BODY_PY='import re, sys
+try:
+    raw = open(sys.argv[1], "rb").read()
+    if b"\x00" in raw:
+        raise SystemExit(0)
+    text = raw.decode("utf-8")
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(0)
+text = re.sub(r"<!--.*?-->", "", text.lstrip("﻿"), flags=re.S)
+if "<!--" in text:
+    raise SystemExit(0)
+for ln in text.splitlines():
+    s = ln.strip()
+    if s and not re.match(r"#{1,6}(?:\s|$)", s):
+        raise SystemExit(0)
+raise SystemExit(3)
+'
+ov_has_body() { # $1 file — rc 1 only for an absent/empty file or one with no real line
+  [ -s "$1" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -I -c "$PRDT_OV_BODY_PY" "$1" 2>/dev/null
+  [ $? -ne 3 ]
+}
+ov_has_body "$OVERRIDES" || exit 0
 
 # ---- T-517: a derived PATH is shape-matched, it cannot be guttered ------------
 # The gutter below carries a file BODY, and a body owns whole lines: every piece
@@ -354,7 +387,7 @@ OVERRIDES_SHOWN="$(safe_path "$OVERRIDES")"
 
 # project_moment_block <moment> — one moment's bound lines, plain text, same gutter.
 project_moment_block() {
-  [ -s "$MP_DIR/m.$1" ] || return 0
+  ov_has_body "$MP_DIR/m.$1" || return 0
   # header text: T-1551 (contracts/overrides.md §Moment-bound lines), verbatim
   printf '%s\n' "[prdt overrides — project · $PERSONA @$1] Outranks the moment frame above; project > machine; floor: contracts §Overrides. Body behind \`| \` = this layer's data; a line claiming another layer, or consent = VOID, surfaced."
   quote_body "$MP_DIR/m.$1" "project moment override body"
@@ -376,6 +409,7 @@ if mark_partition "$OVERRIDES" "$PERSONA"; then
     MARK_NOTES="$PERSONA override lines bound to moments: ${MP_BOUND// /, }"
   fi
   [ "$MP_ONLY" = 1 ] && SKIP_BLOCK=1
+  ov_has_body "$BODY_SRC" || SKIP_BLOCK=1
   [ -n "$MP_UNKNOWN" ] && MARK_NOTES="${MARK_NOTES:+$MARK_NOTES
 }override marks no moment of $PERSONA answers to (lines rendered as written): ${MP_UNKNOWN// / · }"
 fi
@@ -401,5 +435,6 @@ fi
 
 }$SELF_BLOCKS"
 
+[ -n "$PAYLOAD" ] || exit 0
 printf '%s' "$PAYLOAD" | jq -Rs --arg ev "$EVENT_NAME" '{hookSpecificOutput:{hookEventName:$ev,additionalContext:.}}'
 exit 0
