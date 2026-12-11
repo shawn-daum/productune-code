@@ -163,6 +163,9 @@ function cliHooksBlock(home: string): any {
       { matcher: 'Bash', hooks: [h('prdt-prior-tickets.sh')] },
       // T-1634: prdt-worktree-guard.sh's second entry — the close watch after every Bash call.
       { matcher: 'Bash', hooks: [h('prdt-worktree-guard.sh')] },
+      // T-1779: prdt-artifact-sync.sh — Write|Edit|MultiEdit and Bash entries (the manifest sync after an artifacts write).
+      { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-artifact-sync.sh')] },
+      { matcher: 'Bash', hooks: [h('prdt-artifact-sync.sh')] },
       // T-1025: prdt-user-prompt.sh's matcher-less PostToolUse entry (form=outline hot line).
       { hooks: [h('prdt-user-prompt.sh')] },
       // T-1389: the question check (Bash: the reply draft of `prdt wordlist check -`) and
