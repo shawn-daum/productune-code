@@ -3360,7 +3360,7 @@ def main():
     p.add_argument("--settings-src", dest="settings_src", default=None, metavar="FILE")
     p.add_argument("--agents-src", dest="agents_src", default=None, metavar="DIR")
     p.add_argument("--model", default="opus")
-    p.add_argument("--agent", default="prdt-po")
+    p.add_argument("--agent", default=None, help="the session agent; default: the case's agent.txt, else prdt-po")
     p.add_argument("--max-turns", dest="max_turns", type=int, default=30)
     p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
     p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")

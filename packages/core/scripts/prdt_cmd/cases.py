@@ -1530,7 +1530,27 @@ def _cases_shown_home(src, real_home):
     return "~" + s[len(h):] if s == h or s.startswith(h + os.sep) else Path(s).name
 
 
-def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent="prdt-po",
+CASES_DEFAULT_AGENT = "prdt-po"
+CASES_AGENT_FILE = "agent.txt"
+
+
+def cases_agent(case_dir, arm, override=None):
+    """The `--agent` a case's sessions run as (T-1788): `override` (the command line) wins, then the case dir's
+    `agent.txt` line `agent.<arm>: NAME`, then its `agent: NAME`, else `prdt-po`. `agent.txt` exists only for a case
+    whose grading.md prescribes another actor (C-019 as-is developer · to-be qa; C-046 developer; C-047 · C-048 qa)."""
+    if override:
+        return override
+    f = Path(case_dir) / CASES_AGENT_FILE
+    found = {}
+    if f.is_file():
+        for ln in f.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*(agent(?:\.[a-z-]+)?)\s*:\s*(\S+)\s*$", ln)
+            if m:
+                found[m.group(1)] = m.group(2)
+    return found.get("agent." + arm) or found.get("agent") or CASES_DEFAULT_AGENT
+
+
+def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent=None,
                  max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None,
                  campaign=None, sources=None):
     """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
@@ -1548,6 +1568,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     led, _rows, row = cases_find(root, cid)
     case_dir = led.parent / cid
     cases_check_grading(case_dir, row["grading"], cid)
+    agent = cases_agent(case_dir, arm, agent)
     src = homes.get(arm)
     if src is None or not (Path(src) / "hooks").is_dir():
         raise CasesError("cases.error.arm_home", arm=arm, path=str(src or "-"))
@@ -1645,7 +1666,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             if vm:
                 vm.drop_token(tokf)
         (od / "usage.json").write_text(json.dumps({
-            "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model,
+            "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model, "agent": agent,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
             **({"role": run["role"]} if run.get("role") else {}),
@@ -2050,7 +2071,8 @@ def _cases_cmd_run(args, root, mt, say):
         say("cases.plan.none")
         return 0
     for r in runs:
-        say("cases.run.item", id=r["id"], arm=r["arm"], n=r["n"], runner=r["runner"], home=descs[r["arm"]])
+        say("cases.run.item", id=r["id"], arm=r["arm"], n=r["n"], runner=r["runner"], home=descs[r["arm"]],
+            agent=cases_agent(cases_find(root, r["id"])[0].parent / r["id"], r["arm"], args.agent))
         fx = cases_find(root, r["id"])[0].parent / r["id"] / "fixture"
         if fx.is_dir():
             say("cases.run.fixture", id=r["id"], path=_cases_rel(fx, root), n=cases_fixture_files(fx))

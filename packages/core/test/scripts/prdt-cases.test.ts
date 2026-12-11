@@ -599,6 +599,43 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     expect(r.out).toContain('total 2 session(s) · $1.00')
   }, T * 2)
 
+  test('T-1788: the session agent = --agent, else the case\'s agent.txt (per arm, then agent:), else prdt-po; dry-run names it; usage.json records it', () => {
+    const argvAgent = (p: { argv: string[] }) => p.argv[p.argv.indexOf('--agent') + 1]
+    const cd = caseDir('C-002')
+    // default: no agent.txt → prdt-po
+    expect(run2(['run', '--case', 'C-002', '--arm', 'as-is', '--dry-run']).out).toMatch(/C-002 · as-is ×1 .* · agent prdt-po\n/)
+    put(path.join(cd, 'agent.txt'), 'agent: prdt-developer\nagent.to-be: prdt-qa\n')
+    try {
+      expect(run2(['run', '--case', 'C-002', '--arm', 'as-is', '--dry-run']).out).toMatch(/C-002 · as-is ×1 .* · agent prdt-developer\n/)
+      expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--dry-run']).out).toMatch(/C-002 · to-be ×1 .* · agent prdt-qa\n/)
+      // --agent on the command line wins over the file
+      expect(run2(['run', '--case', 'C-002', '--arm', 'as-is', '--agent', 'prdt-designer', '--dry-run']).out).toMatch(/ · agent prdt-designer\n/)
+      expect(call('cases_agent(D, "as-is")', { D: cd })).toBe('prdt-developer')
+      expect(call('cases_agent(D, "to-be")', { D: cd })).toBe('prdt-qa')
+      expect(call('cases_agent(D, "to-be", "prdt-po")', { D: cd })).toBe('prdt-po')
+      // a real sample: the argv carries the file's agent, usage.json records it
+      fs.rmSync(plog, { force: true })
+      const r = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--work', work + '-t1788a'])
+      expect(r.code, r.err).toBe(0)
+      expect(probes().map(argvAgent)).toEqual(['prdt-developer'])
+      expect(JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8')).agent).toBe('prdt-developer')
+      clearArm('C-002', 'as-is')
+      fs.rmSync(plog, { force: true })
+      const o = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--agent', 'prdt-qa', '--work', work + '-t1788b'])
+      expect(o.code, o.err).toBe(0)
+      expect(probes().map(argvAgent)).toEqual(['prdt-qa'])
+      expect(JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8')).agent).toBe('prdt-qa')
+      clearArm('C-002', 'as-is')
+    } finally {
+      fs.rmSync(path.join(cd, 'agent.txt'), { force: true })
+    }
+    fs.rmSync(plog, { force: true })
+    expect(run2(['run', '--case', 'C-002', '--arm', 'as-is', '--work', work + '-t1788c']).code).toBe(0)
+    expect(probes().map(argvAgent)).toEqual(['prdt-po'])
+    expect(JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8')).agent).toBe('prdt-po')
+    clearArm('C-002', 'as-is')
+  }, T * 4)
+
   test('arm isolation: the to-be arm sees only its own home; a missing arm home is refused before any spend; dry-run spends nothing', () => {
     fs.rmSync(plog, { force: true })
     // slice 4: with no --to-be, the to-be arm is built from the work tree (no rev given); dry-run names that source
