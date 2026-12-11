@@ -1476,8 +1476,11 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     expect(asIs('cases_arm_sources(Path(R), RV, None, as_is_rev=V)', { R: repo, RV: revA, V: revB })).toEqual(['rev', revB])
     expect(asIs('cases_arm_sources(Path(R), None, "x.diff", as_is_rev=V)', { R: repo, V: revA })).toEqual(['rev', revA])
     expect(call('ERR(lambda: cases_arm_sources(Path(R), None, None, as_is_rev="no-such-rev"))', { R: repo }).key).toBe('cases.error.no_rev')
-    expect(call('[cases_base_rev("a..b", None), cases_base_rev("a...b", None), cases_base_rev("a", None), cases_base_rev("a..b", "f")]'))
-      .toEqual(['a', 'a', null, null])
+    expect(call('[cases_base_rev("a..b", None), cases_base_rev("..b", None), cases_base_rev("a", None), cases_base_rev("a..b", "f")]'))
+      .toEqual(['a', 'HEAD', null, null])
+    // F2: A...B → merge-base(A, B) (B descends from A here, so A); ..B → HEAD, as the to-be side reads it
+    expect(asIs('cases_arm_sources(Path(R), RV, None)', { R: repo, RV: `${revA}...${revB}` })).toEqual(['rev', revA])
+    expect(asIs('cases_arm_sources(Path(R), RV, None)', { R: repo, RV: `..${revB}` })[0]).toBe('rev')
     expect(out[1]).toBe(`commit ${revB} (${revB}) installed into a scratch HOME`)
     expect(out[2]).toBe(`commit ${revA} (${revA}) installed into a scratch HOME`)
     // a single REV (or none) → the work tree is the to-be side
@@ -1508,8 +1511,17 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     put(path.join(sd, '1', 'usage.json'), JSON.stringify({ denied: 2, prompts: 'approved' }))
     put(path.join(sd, '2', 'usage.json'), JSON.stringify({ denied: 2 }))
     put(path.join(sd, '3', 'usage.json'), JSON.stringify({ denied: 0, prompts: 'approved', failed: { turn: 1, reason: 'exit 1' } }))
-    expect(call('[_cases_sample_failed(Path(D) / n) for n in ("1", "2", "3")]', { D: sd }))
-      .toEqual([null, 'denied 2 tool call(s)', { turn: 1, reason: 'exit 1' }])
+    put(path.join(sd, '4', 'usage.json'), JSON.stringify({ denied: 2, prompt_denied: 1, prompts: 'approved' }))
+    expect(call('[_cases_sample_failed(Path(D) / n) for n in ("1", "2", "3", "4")]', { D: sd }))
+      .toEqual([null, 'denied 2 tool call(s)', { turn: 1, reason: 'exit 1' }, 'denied 1 tool call(s) at a permission prompt'])
+    // F1: an unanswered prompt (any tool the approver does not answer) is by=prompt and fails a VM sample;
+    // a deny rule's or blockWrites' refusal stays by=permission (a harness rule, noted only)
+    const ev = (...o: object[]) => o.map((x) => JSON.stringify(x)).join('\n')
+    const P = call('cases_parse_stream(S)', { S: ev({ type: 'system', subtype: 'init', permissionMode: 'default', cwd: '/g/s/project' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Edit', tool_use_id: 'e1', tool_input: { file_path: '/g/s/project/.git/config' }, message: 'Permission to use Edit with file /g/s/project/.git/config has been denied.' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Write', tool_use_id: 'w1', tool_input: { file_path: '/g/x' }, message: 'Permission to use Write has been denied.' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Write', tool_use_id: 'w2', tool_input: { file_path: '/g/y' }, message: 'Claude requested permissions to write to /g/y, but you haven\'t granted it yet.' }) })
+    expect([P.denied, P.prompt_denied, P.denials.map((d: any) => d.by)]).toEqual([3, 1, ['prompt', 'permission', 'permission']])
   }, T)
 
 })

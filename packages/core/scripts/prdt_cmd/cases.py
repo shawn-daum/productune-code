@@ -567,12 +567,20 @@ CASES_BUILD_PATHS = ("packages/core/discipline", "packages/core/agents", "packag
 CASES_INSTALL_TIMEOUT_S = 600
 
 
-def cases_base_rev(rev, diff_file):
-    """The as-is revision of a diff (T-1788): `A..B` / `A...B` → A; a single REV, a diff file or none → None (the
-    installed home stays the default there; `--as-is-rev REV` names one)."""
+def cases_base_rev(rev, diff_file, repo=None):
+    """The as-is revision of a diff (T-1788): `A..B` → A (empty → HEAD, as `cases_target_rev` reads `..B`);
+    `A...B` → merge-base(A, B) (git's symmetric-diff base; without `repo`, A); a single REV, a diff file or none →
+    None (the installed home stays the default there; `--as-is-rev REV` names one)."""
     if diff_file or not rev or ".." not in rev:
         return None
-    return re.split(r"\.\.\.?", rev, maxsplit=1)[0] or None
+    a, b = re.split(r"\.\.\.?", rev, maxsplit=1)
+    a = a or "HEAD"
+    if "..." in rev and repo is not None:
+        try:
+            return _cases_git(repo, ["merge-base", a, b or "HEAD"]).strip() or a
+        except CasesError:
+            raise CasesError("cases.error.no_rev", rev=str(rev), repo=str(repo))
+    return a
 
 
 def cases_target_rev(rev, diff_file):
@@ -601,7 +609,7 @@ def cases_arm_sources(repo, rev=None, diff_file=None, as_is=None, to_be=None, re
     if as_is:
         out = {"as-is": {"kind": "home", "path": str(as_is)}}
     else:
-        ar = as_is_rev or cases_base_rev(rev, diff_file)
+        ar = as_is_rev or cases_base_rev(rev, diff_file, repo)
         out = {"as-is": _cases_rev_spec(repo, ar) if ar else {"kind": "installed"}}
     if to_be:
         out["to-be"] = {"kind": "home", "path": str(to_be)}
@@ -1339,13 +1347,17 @@ def cases_parse_stream(text):
         why = results.get(tid) or next((d[k] for k in ("reason", "message", "decision_reason")
                                         if isinstance(d.get(k), str) and d[k].strip()), "")
         line = next((x.strip() for x in why.splitlines() if x.strip()), "")
-        by = "hook" if re.match(r"PreToolUse:\S* hook ", line) else "permission"
+        # T-1788 F1: "Permission to use <Tool> with …" = an unanswered permission prompt (by=prompt); any other
+        # non-hook refusal is a harness rule's (deny rule · blockWrites · "outside …"), by=permission
+        by = ("hook" if re.match(r"PreToolUse:\S* hook ", line)
+              else "prompt" if re.match(r"Permission to use \S+ with ", line) else "permission")
         denials.append({"tool": d.get("tool_name") or use.get("name") or "?",
                         "input": cases_denial_input(inp if isinstance(inp, dict) else {}, cwd),
                         "reason": (line[:197] + "...") if len(line) > 200 else (line or "-"), "by": by})
     return {"first": first if first is not None else final, "final": final, "hooks": hooks, "session_id": sid, "usage": u,
             "result": result, "is_error": is_error, "permission_mode": mode, "denials": denials,
-            "denied": sum(1 for d in denials if d["by"] == "permission"),
+            "denied": sum(1 for d in denials if d["by"] != "hook"),
+            "prompt_denied": sum(1 for d in denials if d["by"] == "prompt"),
             "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "web_calls": web, "judge_failed": judge_failed}
 
 
@@ -1461,8 +1473,9 @@ def _cases_sample_failed(d):
         return "incomplete"
     if u.get("failed"):
         return u["failed"]
-    if u.get("prompts") == "approved":   # T-1788: what is left was refused by a harness rule, not a prompt
-        return None
+    if u.get("prompts") == "approved":   # T-1788: Bash prompts answered; an unanswered prompt (F1) still fails
+        n = u.get("prompt_denied")
+        return f"denied {n} tool call(s) at a permission prompt" if isinstance(n, int) and n > 0 else None
     return f"denied {u['denied']} tool call(s)" if isinstance(u.get("denied"), int) and u["denied"] > 0 else None
 
 
@@ -1490,7 +1503,7 @@ def cases_grading_input(case_dir, cid, arm, arm_dir, row):
     for d in samples:
         why = _cases_sample_failed(d)
         u = read_json(d / "usage.json")
-        hd = u.get("denied") if isinstance(u, dict) and u.get("prompts") == "approved" else 0
+        hd = ((u.get("denied") or 0) - (u.get("prompt_denied") or 0)) if isinstance(u, dict) and u.get("prompts") == "approved" else 0
         lines.append(f"- {d.name}: " + (f"FAILED ({why}) · " if why else "")
                      + (f"harness rules refused {hd} tool call(s) (usage.json denials; a real session has no such rule) · "
                         if isinstance(hd, int) and hd > 0 else "")
@@ -1631,7 +1644,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             **({"vm": vm.name, "claude_version": vm.version, "host_claude_version": vm.host_version,
                 "sandbox": "no network for Bash; WebFetch · WebSearch denied", "web_blocked": web} if vm else {}),
             "permission_mode": modes[0] if len(set(modes)) == 1 else modes, "denied": denied,
-            "hook_denied": sum(1 for d in denials if d["by"] == "hook"), "denials": denials,
+            "hook_denied": sum(1 for d in denials if d["by"] == "hook"),
+            "prompt_denied": sum(1 for d in denials if d["by"] == "prompt"), "denials": denials,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1, ensure_ascii=False),
             encoding="utf-8")
         tot["sessions"] += 1
@@ -1649,7 +1663,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         hooked = [d for d in denials if d["by"] == "hook"]
         if hooked:
             say("cases.run.hook_denied", id=cid, arm=arm, i=sample, n=len(hooked), calls=_cases_denial_list(hooked))
-        if denied and vm:      # T-1788: prompts are answered; a harness rule refused these — noted, never a stop
+        if denied and vm and not any(d["by"] == "prompt" for d in denials):   # T-1788: a harness rule's refusal: noted
             say("cases.run.harness_denied", id=cid, arm=arm, i=sample, n=denied,
                 calls=_cases_denial_list([d for d in denials if d["by"] != "hook"]))
         elif denied:
