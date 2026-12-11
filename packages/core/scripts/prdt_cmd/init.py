@@ -29,15 +29,21 @@ RELEASES_STUB = """# Releases
 
 Version-by-version release notes for this project.
 
-> **Format** — [Keep a Changelog](https://keepachangelog.com) style, adapted for prdt.
-> - One `## <version>` section per shipped version, **newest first**. `<version>` is the
->   exact git tag string (`v1.4`) as the first token after `## ` — this is the anchor the
->   prdt updater parses, so keep it verbatim.
-> - Optional ` — <title>` and date after the version token: `## v1.4 — release-notes (2026-07-22)`.
-> - Group changes under `### Added` / `### Changed` / `### Fixed` / `### Removed` (omit empty groups).
-> - **When**: written at release time. When you close a version, add its `## <version>` section
->   here in the same change that cuts the `v*` tag — never after the fact, never by a nightly job.
-> - Everything above the first `## ` heading is preamble and is ignored by the parser.
+> Format
+> - One `## <version>` line per shipped version, newest first. `<version>` is the exact
+>   git tag (`v1.4`), the first token after `## `. The updater and the viewer split
+>   sections on this line, so keep it verbatim. It is the only `#` line in a section.
+> - Optional ` — <title> (YYYY-MM-DD)` after the version token.
+> - Body: groups, each a plain label line + one blank line + `- ` items. No `###`, no bold,
+>   no backticks. Omit an empty group.
+> - Suggested groups, in this order: a summary (one line per lane, saying what that lane changed
+>   for the user) · one group per lane, headed by what it changed for the user · big bug fixes ·
+>   known limits (only for a security limit).
+> - One sentence per item: what was fixed or changed, as the user sees it. No how it works,
+>   no reasons, no ticket ids, no commands for the reader to type.
+> - When: written at release time, in the same change that cuts the `v*` tag. Show the
+>   section to the user and get confirmation before committing it.
+> - Everything above the first `## ` line is preamble and is ignored by the parser.
 
 <!-- No version shipped yet — the first `## <version>` section goes directly below. -->
 """
