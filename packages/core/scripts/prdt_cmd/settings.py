@@ -1566,13 +1566,17 @@ def _priority_report(m, key, before, now):
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# The PO's own checks (HOOK_PO_CHECKS) take no `off` from env (T-1785 A): that env value counts as unset.
 # A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
 # in $PRDT_HOME/run/hooks-conf.sha256: `<sha256>  <key>` lines, then one last line `sig <hex>`, an ECDSA P-256 /
-# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key kept as the
-# comment of the login-keychain item prdt-hooks-conf / signing-key (an attribute read: no dialog); the private key
-# is that item's secret, which macOS hands out only through an allow dialog. No keychain item (or no macOS) →
-# every file counts as absent; no record, a signature that fails, or another sha256 → that file counts as absent.
-# The record is read and verified once per process; no hooks.conf present → no keychain or openssl call at all.
+# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key pinned in
+# HOOK_CONF_PIN (T-1785 A: one base64 SPKI DER line, written by install through an admin dialog). The pin counts
+# only while it is a regular file (not a link) and it and every directory above it are owned by root and writable
+# by no group or other; the keychain item's comment is never read here. The private key is the secret of the
+# login-keychain item prdt-hooks-conf / signing-key, which macOS hands out only through an allow dialog.
+# No pin, or a pin that fails those checks → every file counts as absent; no record, a signature that fails, or
+# another sha256 → that file counts as absent. The pin and the record are read and verified once per process;
+# no hooks.conf present → no pin read and no openssl call at all.
 # Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
 # below that anchor (another project's overrides dir) → absent. A record that is a link → absent.
 HOOK_SETTINGS = (
@@ -1585,12 +1589,13 @@ HOOK_SETTINGS = (
     ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
 )
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
+HOOK_PO_CHECKS = ("hook.lane-check", "hook.question-check")   # T-1774 · T-1775: the PO cannot switch these off
 HOOK_CONF_MAX = 65536   # bytes read from one hooks.conf; the rest counts as absent
 HOOK_CONF_RECORD = ("run", "hooks-conf.sha256")
-HOOK_CONF_ITEM = ("prdt-hooks-conf", "signing-key")   # login-keychain item: service · account
-HOOK_CONF_SECURITY = "/usr/bin/security"   # absolute: no PATH entry stands in for the keychain or the verifier
-HOOK_CONF_OPENSSL = "/usr/bin/openssl"
-HOOK_CONF_CACHE = {}   # "rec": (anchored, {real path: sha256}), once per process
+HOOK_CONF_PIN = "/Library/Application Support/prdt/hooks-conf.pub"   # root:wheel 0644 (T-1785 A)
+HOOK_CONF_PIN_UID = 0   # owner of the pin and of every directory above it (root)
+HOOK_CONF_OPENSSL = "/usr/bin/openssl"   # absolute: no PATH entry stands in for the verifier
+HOOK_CONF_CACHE = {}   # "rec": (pin state, {real path: sha256}), once per process
 
 
 def hook_conf_value(key, value):
@@ -1636,26 +1641,30 @@ def hook_conf_key(path):
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
-def hook_conf_keychain():
-    """The login keychain file. The item is looked up in it alone, never through the keychain search list."""
-    return os.path.join(os.path.expanduser("~"), "Library", "Keychains", "login.keychain-db")
-
-
 def hook_conf_pubkey():
-    """The anchored public key (base64 SPKI DER): the keychain item's comment, read without its secret (no
-    dialog). None when there is no keychain file, no item, or no `security` (not macOS)."""
+    """(state, public key): ("ok", base64 SPKI DER) from the pin; ("nopin", None) when there is no file at
+    HOOK_CONF_PIN; ("badpin", None) when there is one, but it is a link or not a regular file, it or a directory
+    above it is not root's or is writable by group or other, or it is not one key line."""
     import re
-    import subprocess
-    kc = hook_conf_keychain()
-    if not os.path.isfile(kc) or not os.path.isfile(HOOK_CONF_SECURITY):
-        return None
+    import stat
     try:
-        r = subprocess.run([HOOK_CONF_SECURITY, "find-generic-password", "-s", HOOK_CONF_ITEM[0], "-a", HOOK_CONF_ITEM[1],
-                            kc], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    m = re.search(rb'^[ \t]*"icmt"<blob>="([A-Za-z0-9+/=]{40,400})"$', r.stdout, re.M) if r.returncode == 0 else None
-    return m.group(1).decode("ascii") if m else None
+        st = os.lstat(HOOK_CONF_PIN)
+    except (OSError, ValueError, TypeError):
+        return "nopin", None
+    ok = stat.S_ISREG(st.st_mode) and st.st_uid in (0, HOOK_CONF_PIN_UID) and not st.st_mode & 0o022
+    d = os.path.realpath(os.path.dirname(HOOK_CONF_PIN))
+    while ok:
+        try:
+            st = os.stat(d)
+        except OSError:
+            ok = False
+            break
+        ok = st.st_uid in (0, HOOK_CONF_PIN_UID) and not st.st_mode & 0o022
+        if os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    m = re.fullmatch(rb"([A-Za-z0-9+/=]{40,400})\n?", (hook_conf_bytes(HOOK_CONF_PIN, 1024) if ok else None) or b"")
+    return ("ok", m.group(1).decode("ascii")) if m else ("badpin", None)
 
 
 def hook_conf_verify(body, sig, pub):
@@ -1694,30 +1703,30 @@ def hook_conf_split(data):
 
 
 def hook_conf_record():
-    """(anchored, {real path: sha256}): anchored = the keychain item's public key was found; the map = what
-    `prdt settings` last signed ({} unless the record's signature verifies under that key). Once per process."""
+    """(pin state, {real path: sha256}): the state hook_conf_pubkey gives; the map = what `prdt settings` last
+    signed ({} unless the record's signature verifies under the pinned key). Once per process."""
     if "rec" not in HOOK_CONF_CACHE:
-        out, pub = {}, hook_conf_pubkey()
+        out, (state, pub) = {}, hook_conf_pubkey()
         parts = hook_conf_split(hook_conf_bytes(os.path.join(hook_conf_home(), *HOOK_CONF_RECORD), 1 << 20))
         if pub and parts and hook_conf_verify(parts[0], parts[1], pub):
             for line in parts[0].decode("utf-8", errors="replace").splitlines():
                 digest, sep, p = line.partition("  ")
                 if sep and p:
                     out[p] = digest
-        HOOK_CONF_CACHE["rec"] = (pub is not None, out)
+        HOOK_CONF_CACHE["rec"] = (state, out)
     return HOOK_CONF_CACHE["rec"]
 
 
 def hook_conf_state(path):
-    """(state, text) of one hooks.conf: ("absent" | "nokey" | "norecord" | "mismatch", None) or ("ok", text).
-    `path` comes from hook_conf_paths (anchored at a real path): a link below the anchor → "absent"."""
+    """(state, text) of one hooks.conf: ("absent" | "nopin" | "badpin" | "norecord" | "mismatch", None) or
+    ("ok", text). `path` comes from hook_conf_paths (anchored at a real path): a link below the anchor → "absent"."""
     import hashlib
     data = hook_conf_bytes(path) if path and hook_conf_key(path) == str(path) else None
     if data is None:
         return "absent", None
-    anchored, rec = hook_conf_record()
-    if not anchored:
-        return "nokey", None
+    pin, rec = hook_conf_record()
+    if pin != "ok":
+        return pin, None
     want = rec.get(hook_conf_key(path))
     if want is None:
         return "norecord", None
@@ -1752,7 +1761,7 @@ def hook_conf_paths(root):
 def hook_setting(key, root):
     """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
     _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
-    if var in os.environ:
+    if var in os.environ and not (key in HOOK_PO_CHECKS and os.environ[var] == off):
         env = os.environ[var]
         if off is None:
             return (env or default), "env"
@@ -1804,17 +1813,18 @@ HOOK_IGNORED_DOCTOR = {
 
 
 def hook_conf_unapplied(root):
-    """[(layer, state)] — every hooks.conf present but not applied: "nokey" (no keychain signing item, or not
-    macOS), "norecord" (no `prdt settings` write recorded, under a signature that verifies, for its path) or
-    "mismatch" (its bytes changed since that write)."""
+    """[(layer, state)] — every hooks.conf present but not applied: "nopin" (no pinned public key: install has
+    not pinned it, or not macOS), "badpin" (a pin is there but fails the owner / mode / shape check, T-1785 A),
+    "norecord" (no `prdt settings` write recorded, under a signature that verifies, for its path) or "mismatch"
+    (its bytes changed since that write)."""
     return [(lay, st) for lay, path in hook_conf_paths(root) if path
-            for st in [hook_conf_state(path)[0]] if st in ("nokey", "norecord", "mismatch")]
+            for st in [hook_conf_state(path)[0]] if st in ("nopin", "badpin", "norecord", "mismatch")]
 
 
 def hook_conf_unapplied_lines(root, m):
     """The catalogued line per unapplied hooks.conf, naming the fix (`prdt settings set`)."""
-    return [msg(m, f"settings.hooks-conf.{st}", layer=lay, flag=" --project" if lay == "project" else "")
-            for lay, st in hook_conf_unapplied(root)]
+    return [msg(m, f"settings.hooks-conf.{st}", layer=lay, flag=" --project" if lay == "project" else "",
+                pin=HOOK_CONF_PIN) for lay, st in hook_conf_unapplied(root)]
 
 
 def hook_conf_warnings(root):
@@ -1829,10 +1839,39 @@ def hook_conf_warnings(root):
     return warns
 
 
+HOOK_CONF_ITEM = ("prdt-hooks-conf", "signing-key")   # login-keychain item: service · account
+HOOK_CONF_SECURITY = "/usr/bin/security"   # absolute: no PATH entry stands in for the keychain
+HOOK_CONF_OSASCRIPT = "/usr/bin/osascript"   # the admin dialog that writes the pin (T-1785 A)
+
+
+def hook_conf_keychain():
+    """The login keychain file. The item is looked up in it alone, never through the keychain search list."""
+    return os.path.join(os.path.expanduser("~"), "Library", "Keychains", "login.keychain-db")
+
+
+def hook_conf_item_pub():
+    """The public key written as the keychain item's comment (base64 SPKI DER), read without its secret (no
+    dialog); None when there is no keychain file, no item, or no `security`. A same-user process can rewrite that
+    comment with no dialog (T-1782), so no reader verifies with it: it only tells the signer the item exists and
+    tells install which key to pin."""
+    import re
+    import subprocess
+    kc = hook_conf_keychain()
+    if not os.path.isfile(kc) or not os.path.isfile(HOOK_CONF_SECURITY):
+        return None
+    try:
+        r = subprocess.run([HOOK_CONF_SECURITY, "find-generic-password", "-s", HOOK_CONF_ITEM[0], "-a", HOOK_CONF_ITEM[1],
+                            kc], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(rb'^[ \t]*"icmt"<blob>="([A-Za-z0-9+/=]{40,400})"$', r.stdout, re.M) if r.returncode == 0 else None
+    return m.group(1).decode("ascii") if m else None
+
+
 class HookKeyRefused(Exception):
     """No signature was made: .reason = "unsupported" (no macOS `security`) · "missing" (no keychain item, or no
-    login keychain) · "denied" (the allow dialog was refused, timed out or could not show) · "mismatch" (the
-    item's secret does not sign for the public key in its comment)."""
+    login keychain) · "nopin" / "badpin" (no trusted pinned public key, T-1785 A) · "denied" (the allow dialog was
+    refused, timed out or could not show) · "mismatch" (the item's secret does not sign for the pinned key)."""
 
     def __init__(self, reason):
         super().__init__(reason)
@@ -1881,14 +1920,17 @@ def hook_conf_record_text(path, digest):
 def hook_conf_sign(body):
     """The `sig <hex>` line for `body`. The private key is the keychain item's secret: `security -w` reads it,
     and since the item's access list trusts no app, macOS asks the user in an allow dialog on every read. The
-    key reaches openssl on a pipe; it is never written to disk, an argv or the screen. Raises HookKeyRefused."""
+    key reaches openssl on a pipe; it is never written to disk, an argv or the screen. The signature must verify
+    under the pinned key (T-1785 A), so a key the readers would reject signs nothing. Raises HookKeyRefused."""
     import base64
     import subprocess
     if not os.path.isfile(HOOK_CONF_SECURITY):
         raise HookKeyRefused("unsupported")
-    pub = hook_conf_pubkey()
-    if pub is None:
+    if hook_conf_item_pub() is None:
         raise HookKeyRefused("missing")
+    state, pub = hook_conf_pubkey()
+    if pub is None:
+        raise HookKeyRefused(state)
     sys.stderr.write(msg(load_messages(), "settings.hooks-key.prompt") + "\n")
     sys.stderr.flush()
     try:
@@ -1927,7 +1969,7 @@ def hook_conf_key_create():
     """Make the signing key pair and store it as the login-keychain item prdt-hooks-conf / signing-key: the
     private key (base64 PKCS#8 DER) as its secret under an access list that trusts no app (`-T ""`), the public
     key (base64 SPKI DER) as its comment. Both pass through pipes only: the `add-generic-password` line goes to
-    `security -i` on stdin, never an argv. Returns True when the item reads back with a comment."""
+    `security -i` on stdin, never an argv. Returns the public key when the item reads back with it, else None."""
     import base64
     import subprocess
     run = lambda args, data=None: subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1944,33 +1986,74 @@ def hook_conf_key_create():
     run([HOOK_CONF_SECURITY, "-i"], line.encode("utf-8"))
     line = gen = der = None
     HOOK_CONF_CACHE.clear()
-    return hook_conf_pubkey() == base64.b64encode(pub.stdout).decode("ascii")
+    made = base64.b64encode(pub.stdout).decode("ascii")
+    return made if hook_conf_item_pub() == made else None
 
 
 HOOK_CONF_OLD_MAC_KEY = ("env", "hooks-conf.key")   # T-1773 A's HMAC key file: removed on sight (T-1774 A)
 
 
+def hook_conf_pin_write(pub, replace):
+    """Write `pub` (base64 SPKI DER, checked) to HOOK_CONF_PIN as root:wheel 0644 under a root:wheel 0755 dir,
+    through one macOS admin dialog (`osascript … with administrator privileges`; `replace` → the prompt says an
+    existing key is replaced). The key is public; the script names only fixed paths and that key. Returns True
+    when the pin then passes the readers' check with that key."""
+    import re
+    import subprocess
+    if not re.fullmatch(r"[A-Za-z0-9+/=]{40,400}", pub or "") or not os.path.isfile(HOOK_CONF_OSASCRIPT):
+        return False
+    q = lambda t: "'" + t.replace("'", "'\\''") + "'"
+    d, tmp = os.path.dirname(HOOK_CONF_PIN), HOOK_CONF_PIN + ".new"
+    sh = ("/bin/mkdir -p %s && /usr/sbin/chown root:wheel %s && /bin/chmod 755 %s && /bin/rm -f %s && "
+          "/usr/bin/printf '%%s\\n' %s > %s && /usr/sbin/chown root:wheel %s && /bin/chmod 644 %s && /bin/mv -f %s %s"
+          % (q(d), q(d), q(d), q(tmp), q(pub), q(tmp), q(tmp), q(tmp), q(tmp), q(HOOK_CONF_PIN)))
+    a = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    prompt = msg(load_messages(), "settings.hooks-key.pin_prompt_replace" if replace else "settings.hooks-key.pin_prompt")
+    try:
+        subprocess.run([HOOK_CONF_OSASCRIPT, "-e", "do shell script %s with prompt %s with administrator privileges"
+                        % (a(sh), a(prompt))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    HOOK_CONF_CACHE.clear()
+    return hook_conf_pubkey() == ("ok", pub)
+
+
 def cmd_hooks_conf_key(args):
-    """`prdt _hooks-conf-key` — install.sh's seam (T-1774 A): make the keychain signing item when absent, and
-    remove T-1773 A's HMAC key file. Prints presence only, never a key."""
+    """`prdt _hooks-conf-key` — install.sh's seam (T-1774 A · T-1785 A): make the keychain signing item when
+    absent, pin its public key in HOOK_CONF_PIN through one admin dialog when the pin is absent or holds another
+    key, and remove T-1773 A's HMAC key file. Prints presence only, never a key."""
+    m = load_messages()
     old = Path(hook_conf_home()).joinpath(*HOOK_CONF_OLD_MAC_KEY)
     if old.is_file() and not old.is_symlink():
         with contextlib.suppress(OSError):
             old.unlink()
-            print(msg(load_messages(), "settings.hooks-key.removed_old", path=old))
+            print(msg(m, "settings.hooks-key.removed_old", path=old))
     if not os.path.isfile(HOOK_CONF_SECURITY):
-        print(msg(load_messages(), "settings.hooks-key.skip_nomac"))
+        print(msg(m, "settings.hooks-key.skip_nomac"))
         return
     if not os.path.isfile(hook_conf_keychain()):
-        print(msg(load_messages(), "settings.hooks-key.skip_nologin", path=hook_conf_keychain()))
+        print(msg(m, "settings.hooks-key.skip_nologin", path=hook_conf_keychain()))
         return
-    if hook_conf_pubkey() is not None:
-        print(msg(load_messages(), "settings.hooks-key.present", item=HOOK_CONF_ITEM[0]))
+    pub = hook_conf_item_pub()
+    if pub is not None:
+        print(msg(m, "settings.hooks-key.present", item=HOOK_CONF_ITEM[0]))
+    else:
+        pub = hook_conf_key_create()
+        print(msg(m, "settings.hooks-key.created" if pub else "settings.hooks-key.not_created", item=HOOK_CONF_ITEM[0]))
+        if not pub:
+            sys.exit(1)
+    state, pinned = hook_conf_pubkey()
+    if pinned == pub:
+        print(msg(m, "settings.hooks-key.pin_present", path=HOOK_CONF_PIN))
         return
-    ok = hook_conf_key_create()
-    print(msg(load_messages(), "settings.hooks-key.created" if ok else "settings.hooks-key.not_created", item=HOOK_CONF_ITEM[0]))
-    if not ok:
+    if not hook_conf_pin_write(pub, state != "nopin"):
+        # a trusted pin refused a replace: it stays, and what it verifies still applies; else nothing is pinned
+        print(msg(m, "settings.hooks-key.pin_kept" if state == "ok" else "settings.hooks-key.pin_not_written",
+                  path=HOOK_CONF_PIN))
         sys.exit(1)
+    print(msg(m, "settings.hooks-key.pin_written" if state == "nopin" else "settings.hooks-key.pin_replaced",
+              path=HOOK_CONF_PIN))
 
 
 def settings_entries(droot):
@@ -2088,7 +2171,7 @@ def hook_conf_put_or_exit(m, entry, value):
     try:
         entry["put"](value)
     except HookKeyRefused as e:
-        sys.exit(msg(m, f"settings.error.hooks-key.{e.reason}"))
+        sys.exit(msg(m, f"settings.error.hooks-key.{e.reason}", pin=HOOK_CONF_PIN))
 
 
 def cmd_settings(args):

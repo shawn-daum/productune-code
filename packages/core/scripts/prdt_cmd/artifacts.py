@@ -244,7 +244,7 @@ def _artifact_entry_canon(bucket, e):
     return out
 
 
-def build_artifact_manifest(root, prior=None, product=None):
+def build_artifact_manifest(root, prior=None, product=None, keep_missing=False):
     """Derive the root manifest from disk, carrying forward every hand-set field
     of a prior entry with the same (bucket, path). Entries in bucket order
     (version order), then path — a shape a static generator reads without the CLI.
@@ -261,7 +261,12 @@ def build_artifact_manifest(root, prior=None, product=None):
 
     Every prior (bucket, path) key that survives into neither an exact match nor
     an archive-move match is genuinely dropped — sync never re-derives it, so a
-    line is returned per drop instead of the manifest changing silently."""
+    line is returned per drop instead of the manifest changing silently.
+
+    `keep_missing` (the PostToolUse hook, T-1779): such an entry is kept verbatim
+    instead, so a file moved out in one tool call and back in the next keeps its
+    hand-set values; `check` still names it ("…which is not on disk") and a plain
+    `prdt artifacts sync` drops it with its line."""
     if prior is None:
         prior, _, _, _ = read_artifact_manifest(root, product)
     entries = []
@@ -298,6 +303,10 @@ def build_artifact_manifest(root, prior=None, product=None):
                 if k not in ARTIFACT_DERIVED_KEYS:
                     e[k] = v
             entries.append(_artifact_entry_canon(bucket_id(bucket), e))
+    if keep_missing:
+        for key in prior.keys() - consumed:
+            entries.append(_artifact_entry_canon(key[0], prior[key]))
+        consumed = set(prior.keys())
     entries.sort(key=_artifact_entry_sort_key)
     dropped = sorted(prior.keys() - consumed, key=lambda k: (_version_id_canon(k[0]) or (), k[0], k[1]))
     drop_lines = [_art_msg(root, product, f"artifact: docs/artifacts/manifest.json dropped {b}/{p} — no longer on disk")
@@ -558,6 +567,9 @@ def artifacts_set(root, path_arg, ticket):
 
 
 def cmd_artifacts(args):
+    if args.action == "hook":   # T-1779: the PostToolUse entry; finds its own root, fails open, never exits non-zero
+        artifacts_hook()
+        return
     root = require_root()
     if args.action == "set":
         if not args.path:
@@ -601,6 +613,51 @@ def cmd_artifacts(args):
         sys.exit(code)
     # sync — write the ONE root manifest from disk; report what sits outside a bucket.
     warn_live_dispatch("artifacts sync")
+    with _artifacts_lock(root, prods):
+        _artifacts_sync(root, prods)
+
+
+@contextlib.contextmanager
+def _artifacts_lock(root, prods, timeout=None):
+    """T-1779: one exclusive flock per product's artifacts dir (the dir itself, no lock file — the
+    cases.py shape), taken in product order, for a whole sync (read prior → derive from disk → write).
+    Two syncs at once never interleave, so a file the second one saw cannot be lost to the first one's
+    older scan. `timeout` None = wait; seconds = give up with TimeoutError. A dir that is absent or
+    cannot be opened is skipped (nothing to protect)."""
+    import time
+    fds = []
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        for prod in prods:
+            d = artifacts_root(root, prod)
+            try:
+                d.mkdir(parents=True, exist_ok=True)   # sync creates it anyway; a first sync must lock too
+                fd = os.open(str(d), os.O_RDONLY)
+            except OSError:
+                continue
+            fds.append(fd)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                        break   # flock unsupported here: run unlocked rather than block the writer
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("another sync holds the artifacts lock")
+                    time.sleep(0.02)
+        yield
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)   # closing drops the flock
+            except OSError:
+                pass
+
+
+def _artifacts_sync(root, prods, keep_missing=False):
+    """The sync body: judge every product's input, then write each manifest. Prints its report;
+    exits (SystemExit with the refusal text) before writing anything when an input is broken."""
     # Every product's input is judged before any manifest is written: a refusal
     # never leaves one product synced and the next not.
     priors = []
@@ -628,7 +685,7 @@ def cmd_artifacts(args):
                          f"first (e.g. fill in the missing `bucket`)"))
         priors.append((prod, prior))
     for prod, prior in priors:
-        data, dropped = build_artifact_manifest(root, prior=prior, product=prod)
+        data, dropped = build_artifact_manifest(root, prior=prior, product=prod, keep_missing=keep_missing)
         for d in dropped:
             print(d)
         if write_artifact_manifest(root, data, prod):
@@ -638,3 +695,178 @@ def cmd_artifacts(args):
         else:
             print("artifacts: manifest already current")
     _print_stray_artifact_warnings(root)
+
+
+# ── T-1779: the PostToolUse sync — prdt-artifact-sync.sh → `prdt artifacts hook` ──
+# A write under docs/<product>/artifacts/** (Write · Edit · MultiEdit, or a Bash command the
+# hook can name: a redirect, tee, cp · mv · install · rsync · ln · touch · rm · truncate · dd of= ·
+# sed -i, git mv · git rm, each also behind `env K=V` / `sudo`) re-derives THAT product's manifest, so
+# no agent or person has to remember `prdt artifacts sync` (doctrine 6). Never blocks: every failure
+# is one additionalContext line or silence, exit 0.
+# Scope: only a root that IS the prdt project `find_project_root` answers from there (its own
+# `.prdt/po-state.json`, outermost on the chain, not inside a track worktree) — a repo that merely has
+# docs/artifacts/ gets nothing written (QA 2026-12-10). `docs/_shared/artifacts/**` is no product's
+# folder (no manifest) → nothing. Legacy layout (`docs/artifacts/**`) → the one manifest.
+# The hook sync keeps a manifest entry whose file is gone (keep_missing): a file moved out in one tool
+# call and back in the next keeps its ticket · status · note; dropping stays with a plain `sync`.
+ARTIFACT_HOOK_PATH_RE = re.compile(r"(?:^|/)docs/(?:([A-Za-z0-9][A-Za-z0-9._-]*)/)?artifacts/(?=[^/])")
+ARTIFACT_HOOK_LOCK_S = 1.0   # a held lock: skip quietly after this; the next write or a manual sync catches up
+_ARTIFACT_WRITERS = frozenset(("tee", "cp", "mv", "install", "rsync", "ln", "touch", "rm", "truncate", "dd", "sed", "perl"))
+_ARTIFACT_GIT_WRITERS = frozenset(("mv", "rm"))
+_ARTIFACT_SEPARATORS = frozenset((";", "&&", "||", "|", "&", "|&"))
+_ARTIFACT_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# option words that take the next word as their value, per wrapper; the value of a `chdir` one is
+# the dir the wrapped command's relative paths are read from
+_ARTIFACT_WRAPPER_ARGOPTS = {
+    "env": frozenset(("-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P")),
+    "sudo": frozenset(("-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C",
+                       "--close-from", "-U", "--other-user", "-r", "--role", "-t", "--type", "-T",
+                       "--command-timeout", "-D", "--chdir", "-R", "--chroot")),
+    "git": frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env")),
+}
+_ARTIFACT_CHDIR_OPTS = {"env": frozenset(("-C", "--chdir")), "sudo": frozenset(("-D", "--chdir")),
+                        "git": frozenset(("-C",))}
+
+
+def _artifact_hook_unwrap(seg):
+    """(writer head, its words, chdir or None) of one simple command, through leading VAR=value
+    words, `env [opts] [K=V…]`, `sudo [opts]` and `git [opts] mv|rm`; (None, [], None) when the
+    command is no writer the hook names."""
+    i, n, cdir = 0, len(seg), None
+    while True:
+        while i < n and _ARTIFACT_ASSIGN_RE.match(seg[i]):
+            i += 1
+        if i >= n:
+            return None, [], None
+        head = os.path.basename(seg[i])
+        if head not in _ARTIFACT_WRAPPER_ARGOPTS:
+            return (head, seg[i + 1:], cdir) if head in _ARTIFACT_WRITERS else (None, [], None)
+        argopts = _ARTIFACT_WRAPPER_ARGOPTS[head]
+        i += 1
+        while i < n and seg[i].startswith("-"):
+            w = seg[i]
+            if w == "--":
+                i += 1
+                break
+            opt, eq, val = w.partition("=")
+            if opt in argopts and not eq:
+                val = seg[i + 1] if i + 1 < n else ""
+                i += 1
+            if opt in _ARTIFACT_CHDIR_OPTS[head]:
+                cdir = val if cdir is None or os.path.isabs(val) else os.path.join(cdir, val)
+            i += 1
+        if head == "git":
+            if i < n and seg[i] in _ARTIFACT_GIT_WRITERS:
+                return "git " + seg[i], seg[i + 1:], cdir
+            return None, [], None
+
+
+def _artifact_hook_bash_paths(cmd):
+    """Path-shaped tokens a Bash command may write or remove: every redirect target, and every
+    word of a writer command (a source word that is not under artifacts/ is dropped by the caller).
+    A command shlex cannot read falls back to every whitespace word — over-naming is harmless,
+    a sync is idempotent."""
+    text = cmd.replace("\n", " ; ")
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return [w.strip("'\"") for w in text.split()]
+    out = []
+    seg = []
+
+    def flush():
+        head, words, cdir = _artifact_hook_unwrap(seg)
+        if head:
+            for w in words:
+                if w.startswith("-") and "/" not in w:
+                    continue
+                w = w[3:] if w.startswith("of=") else w
+                out.append(os.path.join(cdir, w) if cdir and not os.path.isabs(w) else w)
+        seg.clear()
+    prev = ""
+    for t in toks:
+        if t in _ARTIFACT_SEPARATORS:
+            flush()
+        elif prev and re.fullmatch(r"\d*(>|>>|>\||&>|&>>)", prev):
+            out.append(t)
+        elif re.fullmatch(r"\d*(>|>>|>\||&>|&>>)", t):
+            pass
+        else:
+            seg.append(t)
+        prev = t
+    flush()
+    return out
+
+
+def _artifact_hook_targets(ev):
+    """[(project root, product|None)] this tool call may have changed, deduped, in order."""
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    tool = ev.get("tool_name")
+    if tool == "Bash":
+        cands = _artifact_hook_bash_paths(ti.get("command") or "")
+    else:
+        cands = [ti.get("file_path") or ti.get("notebook_path") or ""]
+    cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd") else os.getcwd()
+    seen, out = set(), []
+    for c in cands:
+        if not isinstance(c, str) or "artifacts/" not in c:
+            continue
+        c = os.path.expanduser(c)
+        full = os.path.normpath(c if os.path.isabs(c) else os.path.join(cwd, c))
+        for m in reversed(list(ARTIFACT_HOOK_PATH_RE.finditer(full))):
+            base = full[:m.start()] or "/"
+            product = m.group(1)
+            if product == DOCS_SHARED:
+                break   # docs/_shared/artifacts is no product's folder: no manifest to keep
+            root = Path(base)
+            if not (root / "docs").is_dir() or not _artifact_hook_is_project(root):
+                continue   # not a docs root of a prdt project: try a shorter match
+            prods = project_products(root)
+            if prods:
+                if product not in prods:
+                    break   # `docs/artifacts/` in a product layout, or a folder that is no product
+            elif product is not None:
+                continue    # legacy layout: only docs/artifacts/ — `docs/<x>/artifacts/` is no product
+            if (root, product) not in seen:
+                seen.add((root, product))
+                out.append((root, product))
+            break
+    return out
+
+
+def _artifact_hook_is_project(root):
+    """`find_project_root` parity: this root is the project the CLI would act on from here."""
+    try:
+        found = find_project_root(root)
+        return found is not None and Path(found).resolve() == Path(root).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def artifacts_hook():
+    """PostToolUse payload on stdin → sync the manifest of every product the call touched. Silent when
+    it syncs (or when nothing under artifacts/ was touched); one additionalContext line when it cannot."""
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+        targets = _artifact_hook_targets(ev) if isinstance(ev, dict) else []
+    except Exception:
+        return
+    problems = []
+    for root, product in targets:
+        try:
+            with _artifacts_lock(root, [product], timeout=ARTIFACT_HOOK_LOCK_S):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    _artifacts_sync(root, [product], keep_missing=True)
+        except SystemExit as e:
+            why = str(e.code) if isinstance(e.code, str) else "refused"
+            problems.append(why.splitlines()[0])
+        except TimeoutError:
+            pass   # another sync holds the lock past ARTIFACT_HOOK_LOCK_S: skip quietly, never stall the call
+        except Exception as e:
+            problems.append(f"artifacts: manifest not synced ({type(e).__name__}); run `prdt artifacts sync`")
+    if problems:
+        text = problems[0] if len(problems) == 1 else "; ".join(problems)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}},
+                         ensure_ascii=False))

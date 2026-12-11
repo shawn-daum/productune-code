@@ -33,7 +33,8 @@
     "prdt-wordlist-check.sh",
     "prdt-message-display-autolink.sh",
     "prdt-prior-tickets.sh",
-    "prdt-tool-notes.sh"
+    "prdt-tool-notes.sh",
+    "prdt-artifact-sync.sh"
   ],
   "retired": ["prdt-link-check.sh"],
   "registrations": [
@@ -111,6 +112,16 @@
       "event": "PostToolUse",
       "matcher": "Bash",
       "hooks": ["prdt-worktree-guard.sh"]
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "Write|Edit|MultiEdit",
+      "hooks": ["prdt-artifact-sync.sh"]
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "Bash",
+      "hooks": ["prdt-artifact-sync.sh"]
     },
     {
       "event": "UserPromptSubmit",

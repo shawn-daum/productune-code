@@ -3037,8 +3037,10 @@ def main():
                                          "losslessly — run once per project; --dry-run prints the plan; T-661) "
                                          "| set <path> --ticket T-NNN (hand-fill the E6 edge `sync` cannot "
                                          "derive; refuses an unregistered path or a ticket id that does not "
-                                         "exist; T-674)")
-    p.add_argument("action", choices=("sync", "check", "migrate", "set"))
+                                         "exist; T-674) "
+                                         "| hook (PostToolUse entry prdt-artifact-sync.sh: syncs the product whose "
+                                         "artifacts/ a Write · Edit · Bash call touched; T-1779)")
+    p.add_argument("action", choices=("sync", "check", "migrate", "set", "hook"))
     p.add_argument("path", nargs="?", help="set: manifest-relative path, e.g. v1.10/linkage-design.md "
                                            "or docs/artifacts/v1.10/linkage-design.md")
     p.add_argument("--dry-run", action="store_true", help="migrate: print what would move, write nothing")

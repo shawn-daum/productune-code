@@ -54,6 +54,9 @@ test.skipIf(!hasJq())('PostToolUse carries the pre-existing Agent entry and BOTH
   expect(byScript('Bash', 'prdt-question-check.sh')).toBeDefined()
   // T-1634: the close watch registers worktree-guard on Bash.
   expect(byScript('Bash', 'prdt-worktree-guard.sh')).toBeDefined()
+  // T-1779: the manifest sync after an artifacts write — Write|Edit|MultiEdit and Bash entries, one script.
+  expect(byScript('Write|Edit|MultiEdit', 'prdt-artifact-sync.sh')).toBeDefined()
+  expect(byScript('Bash', 'prdt-artifact-sync.sh')).toBeDefined()
   expect(byScript(undefined, 'prdt-lane-check.sh')).toBeDefined()
   // T-1471: prdt-prior-tickets.sh as its OWN Write|Edit|MultiEdit entry.
   expect(byScript('Write|Edit|MultiEdit', 'prdt-prior-tickets.sh')).toBeDefined()

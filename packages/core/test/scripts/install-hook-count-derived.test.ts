@@ -68,6 +68,13 @@ test('prdt-prior-tickets.sh is registered for Write|Edit|MultiEdit and, T-1556, 
   expect((m.basenames as string[]).filter((b) => b === 'prdt-prior-tickets.sh').length).toBe(1)
 })
 
+test('prdt-artifact-sync.sh is registered for PostToolUse Write|Edit|MultiEdit and Bash only — one basename (T-1779)', () => {
+  const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+  const regs = (m.registrations as any[]).filter((r) => r.hooks.includes('prdt-artifact-sync.sh'))
+  expect(regs.map((r) => `${r.event} ${r.matcher}`)).toEqual(['PostToolUse Write|Edit|MultiEdit', 'PostToolUse Bash'])
+  expect((m.basenames as string[]).filter((b) => b === 'prdt-artifact-sync.sh').length).toBe(1)
+})
+
 test.skipIf(!hasJq())('a real install prints the manifest count', () => {
   const sb = fs.realpathSync(tmpDir('core-install-count-'))
   const home = path.join(sb, 'home')
