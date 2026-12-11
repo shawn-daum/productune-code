@@ -465,21 +465,29 @@ fi
 # python3 rather than awk: macOS awk is byte-oriented and splits records on LF
 # only, so the multi-byte break classes above cannot be folded there, and a NUL
 # silently truncates the record. install.sh already hard-requires python3.
-PRDT_QUOTE_PY='import sys, re
-# T-1783: a body whose every non-blank line is the heading an override file opens with
-# (`# PO overrides — this machine.` · `# QA · grill overrides — this machine.` ·
-# `# PO — project overrides (<project>)`) carries no rule. `skip-empty` (3rd arg)
-# prints nothing for it; `--nonempty <dir> <name>…` prints the names whose
-# <dir>/<name>.md is not such a body. Any other line, an indent, a NUL or a
-# non-UTF-8 byte counts as a body (fails open: rendered as before).
-HEAD = re.compile(r"# (?:PO|Designer|Developer|QA)(?: · [A-Za-z0-9_-]+)? overrides — this machine\.|# (?:PO|Designer|Developer|QA) — project overrides \([^()]*\)")
-def heading_only(text):
-    return all(not ln or HEAD.fullmatch(ln) for ln in (s.rstrip() for s in text.lstrip("\ufeff").splitlines()))
+PRDT_QUOTE_PY='import sys
+# T-1783: a body whose every non-blank line is EXACTLY the heading an override file
+# opens with carries no rule: `# <Persona> overrides — this machine.`, and only when
+# the caller names them, `# <Persona> · <playbook> overrides — this machine.` (that
+# file’s own playbook) and `# <Persona> — project overrides (<project>)` (the
+# resolved project root’s dir name). Free text in either slot is a body.
+# `skip-empty <project> <playbook>` (args 3-5) prints nothing for such a body;
+# `--nonempty <dir> <name>…` prints the names whose <dir>/<name>.md is not one.
+# Any other line, an indent, a NUL or a non-UTF-8 byte is a body (rendered as before).
+def heading_only(text, proj, pb):
+    ok = set()
+    for who in ("PO", "Designer", "Developer", "QA"):
+        ok.add("# %s overrides \u2014 this machine." % who)
+        if pb:
+            ok.add("# %s \u00b7 %s overrides \u2014 this machine." % (who, pb))
+        if proj:
+            ok.add("# %s \u2014 project overrides (%s)" % (who, proj))
+    return all(not ln or ln in ok for ln in (s.rstrip() for s in text.lstrip("\ufeff").splitlines()))
 if sys.argv[1] == "--nonempty":
     for n in sys.argv[3:]:
         try:
             raw = open("%s/%s.md" % (sys.argv[2], n), "rb").read()
-            empty = b"\x00" not in raw and heading_only(raw.decode("utf-8"))
+            empty = b"\x00" not in raw and heading_only(raw.decode("utf-8"), "", n)
         except Exception:
             empty = False
         if not empty:
@@ -507,11 +515,11 @@ try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
     withheld("it is not valid UTF-8 — re-save it as UTF-8")
-if sys.argv[3:4] == ["skip-empty"] and heading_only(text):
+if sys.argv[3:4] == ["skip-empty"] and heading_only(text, *(sys.argv[4:6] + ["", ""])[:2]):
     raise SystemExit(0)
 sys.stdout.write("".join("| %s\n" % ln for ln in (text.splitlines() or [""])))
 '
-quote_body() { # $1 file, $2 noun for the withheld notice, $3 `skip-empty`: heading-only body → no output (T-1783)
+quote_body() { # $1 file, $2 noun for the withheld notice; $3 `skip-empty` $4 project $5 playbook: heading-only body → no output (T-1783)
   # The defense must not fail OPEN. python3 missing, or the program itself
   # failing: say so INSIDE the block, still behind the gutter, rather than
   # splicing an unquoted body (T-469/T-483's bug) or going silent (T-358's).
@@ -519,7 +527,7 @@ quote_body() { # $1 file, $2 noun for the withheld notice, $3 `skip-empty`: head
     printf '| %s\n' "($2 withheld: python3 is missing on this machine, so the quoting gutter cannot run — tell the user to install python3. The file is $(safe_path "$1") — nothing from it appears in this block.)"
     return 0
   fi
-  python3 -I -c "$PRDT_QUOTE_PY" "$1" "$2" ${3:+"$3"} && return 0
+  python3 -I -c "$PRDT_QUOTE_PY" "$@" && return 0
   printf '| %s\n' "($2 withheld: the quoting gutter failed to run, so the body is withheld rather than shown unquoted. The file is $(safe_path "$1").)"
 }
 

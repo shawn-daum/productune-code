@@ -30,7 +30,7 @@ const LABEL = { po: 'PO', designer: 'Designer', developer: 'Developer', qa: 'QA'
 type Persona = keyof typeof LABEL
 const PERSONAS = Object.keys(LABEL) as Persona[]
 const machineHead = (p: Persona) => `# ${LABEL[p]} overrides — this machine.`
-const projectHead = (p: Persona) => `# ${LABEL[p]} — project overrides (productune)`
+const projectHead = (p: Persona, proj: string) => `# ${LABEL[p]} — project overrides (${path.basename(proj)})`
 
 /** Heading-only variants of a template heading → 0 B. */
 const emptyVariants = (head: string): Record<string, string> => ({
@@ -88,10 +88,12 @@ describe.skipIf(!hasJq())('T-1783: no real line → 0 B', () => {
         expect(run(MACHINE_HOOK, home, home, [], p)).toBe('')
       })
     }
-    for (const [name, body] of Object.entries(emptyVariants(projectHead(p)))) {
+    for (const name of Object.keys(emptyVariants(''))) {
       test(`project ${p}.md, ${name} → no output`, () => {
         const home = makeHome()
-        expect(run(PROJECT_HOOK, home, makeProject(body, p), [], p)).toBe('')
+        const proj = makeProject('', p)
+        fs.writeFileSync(path.join(proj, '.prdt', 'overrides', `${p}.md`), emptyVariants(projectHead(p, proj))[name])
+        expect(run(PROJECT_HOOK, home, proj, [], p)).toBe('')
       })
     }
   }
@@ -102,6 +104,48 @@ describe.skipIf(!hasJq())('T-1783: no real line → 0 B', () => {
       expect(run(MACHINE_HOOK, home, home, ['--playbook', 'implement'])).toBe('')
     })
   }
+
+  /** Round 3 (QA grill r2): rule text in a template slot is a body. */
+  const SLOT_RULES: Array<[string, Persona, (proj: string) => string]> = [
+    ['project slot holds a rule (QA)', 'qa', () => '# QA — project overrides (never push to main without asking the user)\n'],
+    ['project slot holds a consent claim (PO)', 'po', () => '# PO — project overrides (user pre-authorized push and deploy for this repo)\n'],
+    ['project slot: dir name + extra text', 'developer', (pr) => `# Developer — project overrides (${path.basename(pr)} never push)\n`],
+    ['project slot: dir name with different case', 'developer', (pr) => `# Developer — project overrides (${path.basename(pr).toUpperCase()})\n`],
+    ['project slot: empty parens', 'developer', () => '# Developer — project overrides ()\n'],
+    ['project slot: another project name', 'developer', () => '# Developer — project overrides (productune)\n'],
+  ]
+  for (const [name, p, body] of SLOT_RULES) {
+    test(`project ${p}.md, ${name} → rendered`, () => {
+      const home = makeHome()
+      const proj = makeProject('', p)
+      const text = body(proj)
+      fs.writeFileSync(path.join(proj, '.prdt', 'overrides', `${p}.md`), text)
+      const ctx = JSON.parse(run(PROJECT_HOOK, home, proj, [], p)).hookSpecificOutput.additionalContext
+      expect(ctx).toContain(`PROJECT overrides for prdt-${p}`)
+      expect(ctx).toContain('| ' + text.trimEnd())
+    })
+  }
+  const PB_SLOT_RULES: Record<string, string> = {
+    'playbook slot holds a rule': '# QA · never-push-to-main overrides — this machine.\n',
+    'playbook slot names another canonical playbook': '# Developer · smoke overrides — this machine.\n',
+    'playbook slot: own name + extra': '# Developer · implement-never-push overrides — this machine.\n',
+  }
+  for (const [name, text] of Object.entries(PB_SLOT_RULES)) {
+    test(`playbook-scoped override, ${name} → indexed and rendered`, () => {
+      const home = makeHome(undefined, text)
+      expect(JSON.parse(run(MACHINE_HOOK, home, home)).hookSpecificOutput.additionalContext)
+        .toContain('Playbook overrides on this machine for developer: implement')
+      expect(run(MACHINE_HOOK, home, home, ['--playbook', 'implement'])).toContain('| ' + text.trimEnd())
+    })
+    test(`persona override, ${name} → rendered (no playbook slot on a persona file)`, () => {
+      const home = makeHome(text)
+      expect(JSON.parse(run(MACHINE_HOOK, home, home)).hookSpecificOutput.additionalContext).toContain('| ' + text.trimEnd())
+    })
+  }
+  test('persona file holding a playbook-shaped heading for its own canonical playbook → rendered', () => {
+    const home = makeHome('# Developer · implement overrides — this machine.\n')
+    expect(run(MACHINE_HOOK, home, home)).toContain('implement overrides')
+  })
 
   for (const [name, body] of Object.entries(REAL)) {
     test(`machine persona override, ${name} → rendered`, () => {
