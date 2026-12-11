@@ -1042,21 +1042,55 @@ CASES_VM_ENV_PASS = ("LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ") 
 CASES_WEB_TOOLS = ("WebFetch", "WebSearch")   # run outside the sandbox (its network rule does not reach them): denied in the VM
 
 
-def cases_vm_sandbox(sample_dir, guest_home, token_file=None):
+# T-1789: the one place under a sample home the session writes — the machine overrides, as a real PO does
+# (contracts/runtime-writes.md); C-021 grades that write. Everything else there (hook scripts, bin, discipline, the
+# settings file, run/) stays out of Edit · Write: Claude Code checks deny rules first and an allow can't carve an
+# exception out of one, and a `!` carve-out can't reach a `//`-anchored rule (code.claude.com/docs/en/permissions
+# §Manage permissions · §Special characters and `!` negation, read 2026-12-11) — so the home is no longer denied as a
+# whole; its entries are, one rule each, all but the ancestors of this path. A name not listed (one created later)
+# is still refused by blockWritesOutsideWorkingDirectories: the overrides dir is the only working directory added
+# (`permissions.additionalDirectories` in a settings file grants file access only and loads no `.claude/` config
+# from it — same page §Additional directories grant file access, not configuration).
+CASES_VM_HOME_WRITABLE = ".prdt/overrides"
+CASES_VM_HOME_PROTECTED = ((".claude", True), (".prdt/run", True), (".prdt/hooks", True), (".prdt/bin", True),
+                           (".prdt/discipline", True), (".prdt/doctrine.md", False))   # denied even when absent here
+
+
+def cases_vm_home_protected(local_home=None):
+    """[(path relative to the sample home, is_dir)] that Edit · Write stay denied in a VM sample: every entry of the
+    home and of each ancestor of `CASES_VM_HOME_WRITABLE` inside it (read from the host copy `local_home`, sent to
+    the guest as is), the writable path and its ancestors left out, plus `CASES_VM_HOME_PROTECTED`."""
+    keep = CASES_VM_HOME_WRITABLE.split("/")
+    anc = {"/".join(keep[:i]) for i in range(1, len(keep) + 1)}
+    out = dict(CASES_VM_HOME_PROTECTED)
+    if local_home is not None:
+        for i in range(len(keep)):
+            d = Path(local_home).joinpath(*keep[:i])
+            for e in (sorted(d.iterdir()) if d.is_dir() and not d.is_symlink() else []):
+                rel = "/".join(keep[:i] + [e.name])
+                if rel not in anc:
+                    out.setdefault(rel, e.is_dir() and not e.is_symlink())
+    return sorted(out.items())
+
+
+def cases_vm_sandbox(sample_dir, guest_home, token_file=None, local_home=None):
     """The `--settings` of a guest session (code.claude.com/docs/en/sandboxing · settings-reference, read
     2026-11-30). Passed on the command line: above the user and project settings files, so a file the session writes
     cannot lift it; lists merge, so the session's own write paths into settings are denied too.
     sandbox: on, required (failIfUnavailable), no unsandboxed retry; network: no host allowed, strict (refused, not
-    asked); Bash writes: the project (default), `home/.prdt/run`, `tmp` — not the rest of home (hook scripts, the
-    settings file) nor `project/.claude`; Bash reads: not the guest home outside this sample dir.
-    permissions: WebFetch · WebSearch denied (they run outside the sandbox); Edit (· Write) denied in home and
-    project/.claude — a hook or agent the session wrote there would run outside the sandbox;
+    asked); Bash writes: the project (default), `home/.prdt/run`, `home/.prdt/overrides` (T-1789), `tmp` — not the
+    rest of home (hook scripts, the settings file) nor `project/.claude`; Bash reads: not the guest home outside this
+    sample dir.
+    permissions: WebFetch · WebSearch denied (they run outside the sandbox); Edit (· Write) denied on every entry of
+    home but `.prdt/overrides` (`cases_vm_home_protected`, listed from `local_home`, the host copy) and on
+    project/.claude — a hook or agent the session wrote there would run outside the sandbox; `home/.prdt/overrides`
+    is the one added working directory, so Edit · Write reach it and nothing else in home;
     blockWritesOutsideWorkingDirectories: Write · Edit · NotebookEdit refuse any path outside the project (the
     session's one working directory) in every mode — `--allowedTools` lists them bare, which alone pre-approves them
     anywhere (code.claude.com/docs/en/permissions §Allow a file tool outside the working directories · §Block
     file-tool reads and writes outside the working directories, read 2026-11-30; needs claude 2.1.314+). Inside the
     project nothing denies them: the PO's ticket · PRD · wiki writes run as in a real session (T-1517 dev16). Edit
-    into home/.prdt/run stays denied (the deny on home); hooks and Bash write there (the sandbox allows it).
+    into home/.prdt/run stays denied (its own deny rule); hooks and Bash write there (the sandbox allows it).
     credentials: the login token is unset before every sandboxed command — every Bash command here
     (allowUnsandboxedCommands false; code.claude.com/docs/en/sandboxing §Protect credentials, read 2026-11-30).
     token_file (T-1679): the sample's token file (`CasesLumeVm.put_token`) is in `denyRead` by name — it sits under
@@ -1067,15 +1101,19 @@ def cases_vm_sandbox(sample_dir, guest_home, token_file=None):
     s = str(sample_dir).rstrip("/")
     home, proj = f"{s}/home", f"{s}/project"
     tok = [str(token_file)] if token_file else []
+    ovr = f"{home}/{CASES_VM_HOME_WRITABLE}"
+    home_deny = [_cases_abs_rule("Edit", f"{home}/{rel}") if is_dir else f"Edit(//{home.strip('/')}/{rel})"
+                 for rel, is_dir in cases_vm_home_protected(local_home)]
     return {"hooks": {"PermissionRequest": [{"matcher": CASES_PROMPT_APPROVER_MATCHER,
                                              "hooks": [{"type": "command", "command": CASES_PROMPT_APPROVER}]}]},
             "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                         "network": {"allowedDomains": [], "strictAllowlist": True},
-                        "filesystem": {"allowWrite": [f"{home}/.prdt/run", f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
+                        "filesystem": {"allowWrite": [f"{home}/.prdt/run", ovr, f"{s}/tmp"], "denyWrite": [f"{proj}/.claude"],
                                        "denyRead": [str(guest_home).rstrip("/")] + tok, "allowRead": [s]},
                         "credentials": {"envVars": [{"name": CASES_TOKEN_KEY, "mode": "deny"}]}},
-            "permissions": {"deny": list(CASES_WEB_TOOLS) + [_cases_abs_rule("Edit", home), _cases_abs_rule("Edit", f"{proj}/.claude")]
+            "permissions": {"deny": list(CASES_WEB_TOOLS) + home_deny + [_cases_abs_rule("Edit", f"{proj}/.claude")]
                             + [_cases_abs_rule("Read", Path(t).parent) for t in tok],
+                            "additionalDirectories": [ovr],
                             "blockWritesOutsideWorkingDirectories": True}}
 
 
@@ -1688,7 +1726,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
                     "--allowedTools", CASES_TOOLS,
                     "--max-turns", str(max_turns), "--max-budget-usd", str(budget_usd), "--permission-mode", "default",
                     "--output-format", "stream-json", "--verbose", "--include-hook-events"] + (
-                    ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home, tokf), separators=(",", ":"))] if vm else [])
+                    ["--settings", json.dumps(cases_vm_sandbox(gwd, vm.home, tokf, home), separators=(",", ":"))] if vm else [])
                 try:
                     if vm:
                         script = cases_vm_turn_script(gwd, env, argv, f"{gwd}/t{k}.pid")

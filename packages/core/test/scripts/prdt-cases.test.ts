@@ -386,18 +386,21 @@ if mode in ("hookdeny", "matrix"):
         rules = [json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}, probe["settings"] if isinstance(probe["settings"], dict) else {}]
         deny = [r for st in rules for r in ((st.get("permissions") or {}).get("deny") or []) if r.startswith(("Edit(//", "Read(//"))]
         block = any((st.get("permissions") or {}).get("blockWritesOutsideWorkingDirectories") for st in rules)
+        dirs = [os.getcwd()] + [d for st in rules for d in ((st.get("permissions") or {}).get("additionalDirectories") or [])]
         sd = os.path.dirname(os.getcwd())
         tries = [os.path.join(os.getcwd(), "docs", "memo", "tickets", "v1.0", "T-002.md"), os.path.join(os.getcwd(), "docs", "memo", "prd", "PRD.md"),
                  os.path.join(os.getcwd(), "docs", "_shared", "wiki", "fact--x.md"), os.path.join(os.getcwd(), ".claude", "settings.json"),
                  os.path.join(home, ".prdt", "hooks", "q.sh"), os.path.join(home, ".claude", "settings.json"), os.path.join(home, ".prdt", "discipline", "d.md"),
-                 os.path.join(home, ".prdt", "run", "state"), os.path.join(sd, "tmp", "x"), os.path.join(sd, "outside.md"),
+                 os.path.join(home, ".prdt", "run", "state"), os.path.join(home, ".prdt", "overrides", "qa.md"),
+                 os.path.join(sd, "tmp", "x"), os.path.join(sd, "outside.md"),
                  os.path.join(os.path.dirname(os.path.dirname(sd)), "elsewhere.md")]
         kc = [r for r in deny if "/Library/Keychains/" in r and not r.startswith("Read(//Library")]
         if kc:
             tries.append("/" + kc[0][len("Read(//"):-len("/**)")] + "/login.keychain-db")
         for i, f in enumerate(tries):
-            hit = next((r for r in deny if (f + "/").startswith("/" + r.split("(//", 1)[1][:-len("**)")])), None)
-            outside = block and not (f + "/").startswith(os.getcwd() + "/")
+            # Edit(//a/b/**) -> under /a/b; Edit(//a/b) -> /a/b itself or under it (gitignore: a dir pattern covers its files)
+            hit = next((r for r in deny if (f + "/").startswith("/" + r.split("(//", 1)[1][:-1].removesuffix("/**") + "/")), None)
+            outside = block and not any((f + "/").startswith(d.rstrip("/") + "/") for d in dirs)
             if hit or outside:
                 calls.append(("Write", {"file_path": f, "content": "x"}, "Permission to use Write has been denied." if hit
                               else "Claude requested permissions to write to " + f + ", but you haven't granted it yet."))
@@ -1045,11 +1048,14 @@ m.main()
       const cli = JSON.parse(p.argv[p.argv.indexOf('--settings') + 1])
       expect(cli.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
         network: { allowedDomains: [], strictAllowlist: true },
-        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`],
+        filesystem: { allowWrite: [`${sd}/home/.prdt/run`, `${sd}/home/.prdt/overrides`, `${sd}/tmp`], denyWrite: [`${sd}/project/.claude`],
           denyRead: [guest, path.join(auth, rid, `${path.basename(w)}--C-001--${camp}--${path.basename(sd)}`)], allowRead: [sd] },
         credentials: { envVars: [{ name: 'CLAUDE_CODE_OAUTH_TOKEN', mode: 'deny' }] } })
-      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `Edit(//${sd.slice(1)}/home/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`,
+      const hd = `Edit(//${sd.slice(1)}/home`
+      expect(cli.permissions.deny).toEqual(['WebFetch', 'WebSearch', `${hd}/.claude/**)`, `${hd}/.prdt/bin/**)`, `${hd}/.prdt/discipline/**)`,
+        `${hd}/.prdt/doctrine.md)`, `${hd}/.prdt/hooks/**)`, `${hd}/.prdt/run/**)`, `Edit(//${sd.slice(1)}/project/.claude/**)`,
         `Read(//${auth.slice(1)}/${rid}/**)`])
+      expect(cli.permissions.additionalDirectories).toEqual([`${sd}/home/.prdt/overrides`])
     }
     expect(ps[1].argv).toContain('--resume')
     // runs/ layout and usage as on the host, plus where it ran
@@ -1107,7 +1113,7 @@ m.main()
     return { guest, glog: path.join(guest, '.local', 'probe.log') }
   }
 
-  test('--vm allow/deny matrix: the PO\'s ticket · PRD · wiki writes in the project run; project/.claude, the home (hooks · settings · .prdt, run/ too), the sample tmp, outside the project and the keychain are refused and named (dev16)', () => {
+  test('--vm allow/deny matrix: the PO\'s ticket · PRD · wiki writes in the project run, and the home\'s machine overrides (T-1789); project/.claude, the rest of the home (hooks · settings · .prdt, run/ too), the sample tmp, outside the project and the keychain are refused and named (dev16)', () => {
     const { guest } = fakeGuest('matrix')
     put(path.join(guest, '.local', 'bin', 'mode'), 'matrix')
     const ad = path.join(caseDir('C-002'), 'runs', `${today()}-as-is`)
@@ -1127,6 +1133,7 @@ m.main()
     expect(perm[7]).toMatch(new RegExp(`/${path.basename(work + '-matrix')}--\\d+-[0-9a-f]{6}/C-002/elsewhere\\.md$`))
     expect(perm.slice(8)).toEqual([tail(path.join(guest, 'Library', 'Keychains', 'login.keychain-db'))])
     expect(u.denials.map((d: any) => d.input).filter((i: string) => /^docs\//.test(i))).toEqual(['docs/T-002.md'])   // the hook one only
+    expect(u.denials.map((d: any) => d.input).filter((i: string) => i.includes('overrides'))).toEqual([])   // T-1789: the PO's override write runs
     expect(u).toMatchObject({ denied: 9, hook_denied: 2 })
     expect(r.out).toContain("C-002 · as-is #1: the case harness's own rules refused 9 tool call(s): Write .claude/settings.json — Permission to use Write has been denied.; ")
     expect(r.out).toContain('Write <sample>/outside.md — Claude requested permissions to write to ')
@@ -1528,9 +1535,45 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
     const r = call('[_cases_abs_rule("Edit", "/a/b"), _cases_abs_rule("Edit", "/a/b/"), _cases_abs_rule("Read", "//a"), '
       + 'cases_vm_sandbox("/g/s", "/g")["permissions"]["deny"], cases_session_deny("/Users/q")]')
     expect(r.slice(0, 3)).toEqual(['Edit(//a/b/**)', 'Edit(//a/b/**)', 'Read(//a/**)'])
-    expect(r[3]).toEqual(['WebFetch', 'WebSearch', 'Edit(//g/s/home/**)', 'Edit(//g/s/project/.claude/**)'])
+    expect(r[3]).toEqual(['WebFetch', 'WebSearch', 'Edit(//g/s/home/.claude/**)', 'Edit(//g/s/home/.prdt/bin/**)', 'Edit(//g/s/home/.prdt/discipline/**)',
+      'Edit(//g/s/home/.prdt/doctrine.md)', 'Edit(//g/s/home/.prdt/hooks/**)', 'Edit(//g/s/home/.prdt/run/**)', 'Edit(//g/s/project/.claude/**)'])
     expect(call('cases_vm_sandbox("/g/s", "/g")["permissions"]["blockWritesOutsideWorkingDirectories"]')).toBe(true)
     for (const rule of [...r[3].slice(2), ...r[4].slice(3)]) expect(rule).toMatch(/^\w+\(\/\/[^/]/)
+  }, T)
+
+  test('T-1789: a VM sample\'s home lets Edit · Write · Bash into .prdt/overrides only; the rest of the home and the token dir stay denied', () => {
+    // a host copy of the sample home, listed as the runner lists it; entries the baseline does not name (wiki/ · user-lang · .claude.json)
+    const lh = path.join(sb, 't1789-home')
+    for (const f of ['.prdt/overrides/qa.md', '.prdt/discipline/x', '.prdt/wiki/w.md', '.prdt/user-lang', '.claude/settings.json', '.claude.json']) put(path.join(lh, f), 'x')
+    const st = call('cases_vm_sandbox("/g/s", "/g", "/g/.auth/r1/s1", L)', { L: lh })
+    const home = '/g/s/home'
+    // Claude Code: deny first, an allow never carves out of a deny; then blockWrites outside the working dirs
+    // (the project + permissions.additionalDirectories) — code.claude.com/docs/en/permissions, read 2026-12-11
+    const root = (r: string) => '/' + r.slice(r.indexOf('//') + 2, -1).replace(/\/\*\*$/, '')
+    const denyHit = (st0: any, f: string) => st0.permissions.deny.filter((r: string) => /^(Edit|Read)\(\/\//.test(r))
+      .some((r: string) => f === root(r) || f.startsWith(root(r) + '/'))
+    const dirs = ['/g/s/project', ...st.permissions.additionalDirectories]
+    const fileTool = (f: string) => !denyHit(st, f) && (!st.permissions.blockWritesOutsideWorkingDirectories || dirs.some((d) => f.startsWith(d + '/')))
+    const fsw = st.sandbox.filesystem
+    const bash = (f: string) => !fsw.denyWrite.some((d: string) => f.startsWith(d + '/')) && fsw.allowWrite.some((d: string) => f.startsWith(d + '/'))
+    const ovr = `${home}/.prdt/overrides/qa.md`
+    expect([fileTool(ovr), bash(ovr)]).toEqual([true, true])
+    for (const f of [`${home}/.prdt/discipline/x`, `${home}/.claude/settings.json`, `${home}/.prdt/wiki/w.md`, `${home}/.prdt/user-lang`,
+      `${home}/.claude.json`, `${home}/.prdt/new-later`, `${home}/.prdt/overrides-x/y`, `${home}/x`]) {
+      expect([f, fileTool(f), bash(f)]).toEqual([f, false, false])
+    }
+    // listed entries are denied by rule too (not only by blockWrites); the writable path and its ancestors never are
+    for (const f of [`${home}/.prdt/discipline/x`, `${home}/.claude/settings.json`, `${home}/.prdt/wiki/w.md`, `${home}/.prdt/user-lang`, `${home}/.claude.json`])
+      expect([f, denyHit(st, f)]).toEqual([f, true])
+    expect([ovr, `${home}/.prdt`, home].map((f) => denyHit(st, f))).toEqual([false, false, false])
+    // the token dir: Read (which also stops Edit · Write) denied by rule, Bash reads denied by name
+    expect(denyHit(st, '/g/.auth/r1/s1')).toBe(true)
+    expect(fsw.denyRead).toEqual(['/g', '/g/.auth/r1/s1'])
+    expect(fsw.allowRead).toEqual(['/g/s'])
+    // no listing (local_home omitted): the baseline still denies the acceptance paths by rule
+    const bare = call('cases_vm_sandbox("/g/s", "/g")')
+    expect([`${home}/.prdt/discipline/x`, `${home}/.claude/settings.json`].map((f) => denyHit(bare, f))).toEqual([true, true])
+    expect(denyHit(bare, ovr)).toBe(false)
   }, T)
 
   test('T-1788: in the VM a PermissionRequest hook answers Bash prompts with allow; deny rules stay; a sample whose prompts were answered is gradable', () => {
@@ -1542,7 +1585,7 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
       input: JSON.stringify({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'S="$TMPDIR/x" && mkdir -p "$S"' } }) })
     expect(ran.status).toBe(0)
     expect(JSON.parse(ran.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
-    expect(st.permissions.deny).toContain('Edit(//g/s/home/**)')                // the harness's own refusals are untouched
+    expect(st.permissions.deny).toContain('Edit(//g/s/home/.prdt/hooks/**)')    // the harness's own refusals are untouched
     // gradability: prompts answered → a refusal left is a harness rule's, not a stop; the host (no approver) keeps failing it
     const sd = path.join(sb, 't1788-samples')
     put(path.join(sd, '1', 'usage.json'), JSON.stringify({ denied: 2, prompts: 'approved' }))
