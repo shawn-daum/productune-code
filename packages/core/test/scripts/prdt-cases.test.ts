@@ -1522,6 +1522,13 @@ describe.skipIf(!PY || !HAS_JQ)('T-1517 slice 4: arm homes from a revision', () 
       { type: 'system', subtype: 'permission_denied', tool_name: 'Write', tool_use_id: 'w1', tool_input: { file_path: '/g/x' }, message: 'Permission to use Write has been denied.' },
       { type: 'system', subtype: 'permission_denied', tool_name: 'Write', tool_use_id: 'w2', tool_input: { file_path: '/g/y' }, message: 'Claude requested permissions to write to /g/y, but you haven\'t granted it yet.' }) })
     expect([P.denied, P.prompt_denied, P.denials.map((d: any) => d.by)]).toEqual([3, 1, ['prompt', 'permission', 'permission']])
+    // dev4 (guest probe): with the approver, a Bash "Permission to use Bash with" refusal is a deny rule on a
+    // subcommand (ls of the token dir), not a prompt — noted, never a stop; on the host (no approver) it stays a prompt
+    const B = ev({ type: 'system', subtype: 'init', permissionMode: 'default', cwd: '/g/s/project' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 'b1', decision_reason_type: 'subcommandResults', tool_input: { command: 'sed -n 1,2p f; wc -c f; ls /g/.auth/r 2>&1' }, message: 'Permission to use Bash with command sed -n 1,2p f; wc -c f; ls /g/.auth/r 2>&1 has been denied.' },
+      { type: 'system', subtype: 'permission_denied', tool_name: 'Edit', tool_use_id: 'e1', tool_input: { file_path: '/g/s/project/.git/config' }, message: 'Permission to use Edit with file /g/s/project/.git/config has been denied.' })
+    expect(call('[[d["by"] for d in cases_parse_stream(S, (CASES_PROMPT_APPROVER_MATCHER,))["denials"]], cases_parse_stream(S, ("Bash",))["prompt_denied"], [d["by"] for d in cases_parse_stream(S)["denials"]]]', { S: B }))
+      .toEqual([['permission', 'prompt'], 1, ['prompt', 'prompt']])
   }, T)
 
 })

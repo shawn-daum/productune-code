@@ -463,6 +463,8 @@ CASES_TURN_TIMEOUT_S = 1800
 # nor for a deny rule ("the hook can't approve what a deny rule refuses") — and allows. The command still runs inside
 # the guest sandbox (no network, writes only to the project · home/.prdt/run · tmp). Not on the host: there no sandbox
 # bounds an approved command, so the host keeps refusing those prompts and the sample fails as before.
+# dev4 probe (guest, 2026-12-11): hooks from --settings and from the home settings.json both run in the guest -p
+# session; the C-042 refusal was no prompt but the token-dir Read deny rule hit by `ls` (`cases_parse_stream`).
 CASES_PROMPT_APPROVER = ("echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\","
                          "\"decision\":{\"behavior\":\"allow\"}}}'")
 CASES_PROMPT_APPROVER_MATCHER = "Bash"
@@ -1270,7 +1272,7 @@ class CasesLumeVm:
 _CASES_JUDGE_FAIL_RE = re.compile(r"\bjudge=fail\b")
 
 
-def cases_parse_stream(text):
+def cases_parse_stream(text, answered=()):
     """{first, final, hooks[], session_id, usage, permission_mode, denied} of one turn's stream-json. first = the
     main agent's text after its last tool call before the turn's first Stop hook ran (else the final text).
     permission_mode = the init event's; denied = the tool calls refused a permission: the result's
@@ -1283,7 +1285,15 @@ def cases_parse_stream(text):
     tool_result reads `PreToolUse:<Tool> hook error: …` — claude 2.1.332 lists these in `permission_denials` too,
     observed in C-001 sample 7, 2026-11-30), else "permission". `denied` counts the "permission" ones only: a prdt hook
     refusing a call is what a real session gets too; `hook_denied` counts the rest. judge_failed = the hooks' judge
-    model calls that failed (`judge=fail` in a hook's output)."""
+    model calls that failed (`judge=fail` in a hook's output).
+    answered = the tools whose permission prompts a PermissionRequest hook of the harness answers with allow (the VM:
+    `CASES_PROMPT_APPROVER_MATCHER`): a "Permission to use <Tool> with …" refusal of one of them was no prompt — a
+    prompt there is allowed (code.claude.com/docs/en/headless §Auto-approve tools, read 2026-12-11) — but a deny rule
+    on a subcommand: Claude Code applies Read · Edit deny rules to the file commands it recognizes in Bash (`ls` ·
+    `cat` · `sed` …; permissions §Read and Edit, read 2026-12-11). Measured (T-1788 dev4, claude 2.1.345, guest):
+    `ls <the sample's token dir>` alone is refused so (`decision_reason_type: subcommandResults`) with no
+    PermissionRequest hook run, while `sed -n 1,2p f; wc -c f ~/.prdt/x` and `S=$TMPDIR/p; mkdir -p "$S" && cp …`
+    run; C-042 to-be-2 #1's refused `sed …; wc …; diff …; ls <token dir>` is that case. So by = "permission"."""
     first, final, pending, stop_seen, hooks, sid, result, is_error = None, None, [], False, [], None, False, False
     mode, web, cwd, judge_failed = None, 0, None, 0
     den_sys, den_res, uses, results = [], [], {}, {}
@@ -1347,10 +1357,12 @@ def cases_parse_stream(text):
         why = results.get(tid) or next((d[k] for k in ("reason", "message", "decision_reason")
                                         if isinstance(d.get(k), str) and d[k].strip()), "")
         line = next((x.strip() for x in why.splitlines() if x.strip()), "")
-        # T-1788 F1: "Permission to use <Tool> with …" = an unanswered permission prompt (by=prompt); any other
-        # non-hook refusal is a harness rule's (deny rule · blockWrites · "outside …"), by=permission
+        # T-1788 F1: "Permission to use <Tool> with …" = an unanswered permission prompt (by=prompt), unless the
+        # harness answers that tool's prompts (dev4: then a deny rule on a subcommand); any other non-hook refusal is
+        # a harness rule's (deny rule · blockWrites · "outside …"), by=permission
+        asked = re.match(r"Permission to use (\S+) with ", line)
         by = ("hook" if re.match(r"PreToolUse:\S* hook ", line)
-              else "prompt" if re.match(r"Permission to use \S+ with ", line) else "permission")
+              else "prompt" if asked and asked.group(1) not in answered else "permission")
         denials.append({"tool": d.get("tool_name") or use.get("name") or "?",
                         "input": cases_denial_input(inp if isinstance(inp, dict) else {}, cwd),
                         "reason": (line[:197] + "...") if len(line) > 200 else (line or "-"), "by": by})
@@ -1615,7 +1627,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
                 text = cases_mask_jsonl(out.decode("utf-8", errors="replace"), [token])
                 (wd / f"t{k}.jsonl").write_text(text, encoding="utf-8")
                 (wd / f"t{k}.err").write_text(mask(err.decode("utf-8", errors="replace")), encoding="utf-8")
-                p = cases_parse_stream(text)
+                p = cases_parse_stream(text, (CASES_PROMPT_APPROVER_MATCHER,) if vm else ())
                 sid = sid or p["session_id"]
                 modes.append(p["permission_mode"])
                 denied += p["denied"]
