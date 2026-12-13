@@ -3331,7 +3331,7 @@ def main():
                                      "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
                                      "waits as `ID · 후보` and runs nowhere until accepted; this clears the mark")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
-    p.add_argument("action", choices=("plan", "run", "record", "accept"))
+    p.add_argument("action", choices=("plan", "run", "record", "accept", "pin"))
     p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
     p.add_argument("--repo", default=None, metavar="DIR")
@@ -3367,6 +3367,7 @@ def main():
     p.add_argument("--commit", default=None, metavar="SHA")
     p.add_argument("--guards", default=None, metavar="TEXT", help="accept: the guards cell (`path` 「quote」 …)")
     p.add_argument("--moment", default=None, metavar="TEXT", help="accept: the moment cell (a · b)")
+    p.add_argument("--all", action="store_true", help="pin: no id = re-pin every case whose pin is the pre-T-1790 whole-file hash")
     p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "

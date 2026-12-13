@@ -1955,3 +1955,78 @@ OUT = {"rc": [rc[0], rc[1].decode()], "close": last}
     expect(c.indexOf('kill "$p"')).toBeLessThan(c.indexOf('rm -f '))
   }, T)
 })
+
+describe.skipIf(!PY)('T-1790 grading pin ignores the base-commit record · prdt cases pin', () => {
+  const B = 'a'.repeat(40)
+  const B2 = 'b'.repeat(40)
+  const TEMPLATE = '# grading\nright: cites T-001\n`B` = the base commit, recorded before the first run: `B = ________`.\n'
+  const filled = (b: string) => TEMPLATE.replace('________', b)
+  const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8)
+  let proj: string, led: string, gmd: (id: string) => string
+  const cli = (args: string[]) => {
+    const r = spawnSync('python3', [CLI, 'cases', ...args], { cwd: proj, encoding: 'utf-8', input: '',
+      env: { ...process.env, PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' }, timeout: subprocessTimeout('cli') * 2 })
+    return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
+  }
+  const ledger = (pins: Record<string, string>) => ['# Case ledger', '',
+    '| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|',
+    ...Object.entries(pins).map(([id, p]) => `| ${id} | \`scripts/hooks/q.sh\` 「x」 | \`Stop\` | r | rule · ${p} · human | session |  |`), ''].join('\n')
+
+  beforeAll(() => {
+    const sb = fs.realpathSync(tmpDir('cases-1790-'))
+    proj = path.join(sb, 'proj')
+    fs.mkdirSync(path.join(proj, 'docs', '_shared'), { recursive: true })
+    fs.mkdirSync(path.join(proj, 'docs', 'p', 'prd'), { recursive: true })
+    put(path.join(proj, '.prdt', 'po-state.json'), '{}\n')
+    put(path.join(proj, '.prdt', 'config.json'), '{"slug":"p"}\n')
+    led = path.join(proj, 'docs', 'p', 'cases', 'ledger.md')
+    gmd = (id) => path.join(proj, 'docs', 'p', 'cases', id, 'grading.md')
+  }, T)
+
+  test('filling B keeps the pin; any other edit changes it; a text without B hashes as before', () => {
+    const pin = (t: string, legacy = false) => call('cases_grading_sha8(T.encode(), legacy=L)', { T: t, L: legacy })
+    expect(pin(filled(B))).toBe(pin(TEMPLATE))
+    expect(pin(filled(B2))).toBe(pin(filled(B)))
+    expect(pin(filled(B))).not.toBe(pin(filled(B), true))
+    expect(pin(filled(B) + 'edited\n')).not.toBe(pin(filled(B)))
+    expect(pin(filled(B).replace('right: cites', 'right: omits'))).not.toBe(pin(filled(B)))
+    expect(pin('# grading\nright\n')).toBe(sha('# grading\nright\n'))
+    // a 39-hex or prose "B = x" is grading text, not the base record
+    expect(pin(TEMPLATE.replace('________', 'a'.repeat(39)))).not.toBe(pin(TEMPLATE))
+  }, T)
+
+  test('check: a B fill passes, a real grading change refuses with the grading_changed message', () => {
+    put(gmd('C-001'), TEMPLATE)
+    const dir = path.dirname(gmd('C-001'))
+    const cell = `rule · ${call('cases_grading_sha8(T.encode())', { T: TEMPLATE })} · human`
+    expect(call('cases_check_grading(D, C, "C-001")', { D: dir, C: cell })).toBe('human')
+    put(gmd('C-001'), filled(B))
+    expect(call('cases_check_grading(D, C, "C-001")', { D: dir, C: cell })).toBe('human')
+    put(gmd('C-001'), filled(B) + 'edited\n')
+    expect(call('ERR(lambda: cases_check_grading(D, C, "C-001"))', { D: dir, C: cell })).toMatchObject({ key: 'cases.error.grading_changed' })
+  }, T)
+
+  test('pin: re-pins one case on purpose and prints old -> new; --all migrates only pre-T-1790 whole-file pins', () => {
+    put(gmd('C-001'), filled(B))                 // legacy pin = whole-file hash of the filled text
+    put(gmd('C-002'), filled(B) + 'edited\n')    // pinned on the unedited text: a real change
+    put(gmd('C-003'), TEMPLATE)                  // already right
+    const norm = call('cases_grading_sha8(T.encode())', { T: TEMPLATE })
+    put(led, ledger({ 'C-001': sha(filled(B)), 'C-002': sha(filled(B)), 'C-003': norm }))
+    const after = (id: string) => fs.readFileSync(led, 'utf-8').split('\n').find((l) => l.startsWith(`| ${id} `))!
+
+    const all = cli(['pin', '--all'])
+    expect(all.code, all.err).toBe(0)
+    expect(all.out.trim()).toBe(`C-001 grading pin: ${sha(filled(B))} -> ${norm}`)
+    expect(after('C-001')).toContain(` · ${norm} · human`)
+    expect(after('C-002')).toContain(` · ${sha(filled(B))} · human`)   // a sweep never accepts a real change
+    expect(cli(['run', '--case', 'C-002', '--host']).code).toBe(2)
+
+    const one = cli(['pin', 'C-002'])
+    expect(one.code, one.err).toBe(0)
+    expect(one.out.trim()).toBe(`C-002 grading pin: ${sha(filled(B))} -> ${call('cases_grading_sha8(T.encode())', { T: filled(B) + 'edited\n' })}`)
+    expect(cli(['pin', 'C-003']).out).toContain('nothing to re-pin')
+    expect(cli(['pin']).code).toBe(2)
+    expect(cli(['pin', 'C-999']).code).toBe(2)
+    expect(fs.readFileSync(led, 'utf-8')).toContain('| C-003 |')
+  }, T)
+})

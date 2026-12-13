@@ -523,16 +523,76 @@ def cases_grading_parts(cell):
     return " · ".join(parts[:-2]), parts[-2], parts[-1]
 
 
+# The pin covers grading.md minus the base-commit record (T-1790): filling a case's `B` is not a grading change.
+# Excluded = the exact token `B = <40-hex>` (or the unfilled `B = ___…`), backticked or bare, replaced by
+# `B = _` before hashing; every other byte of grading.md is pinned. Chosen over a separate base.txt: no reader
+# changes, the PO keeps writing B where the prose already explains it, and the exclusion is this one regex.
+CASES_BASE_RE = re.compile(r"\bB = (?:[0-9a-f]{40}|_{3,})(?![0-9a-f_])")
+
+
+def cases_grading_sha8(data, legacy=False):
+    """The 8-hex pin of grading.md bytes: sha256 over the text with the base-commit token normalised (`legacy` =
+    the pre-T-1790 whole-file hash)."""
+    if not legacy:
+        data = CASES_BASE_RE.sub("B = _", data.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
+    return hashlib.sha256(data).hexdigest()[:8]
+
+
 def cases_check_grading(case_dir, cell, cid):
-    """Grading is fixed before runs: grading.md's sha256 head must equal the cell's."""
+    """Grading is fixed before runs: grading.md's pin (base-commit token excluded) must equal the cell's."""
     _rule, want, judge = cases_grading_parts(cell)
     try:
-        got = hashlib.sha256((Path(case_dir) / "grading.md").read_bytes()).hexdigest()[:8]
+        got = cases_grading_sha8((Path(case_dir) / "grading.md").read_bytes())
     except OSError:
         got = "(none)"
     if got != want:
         raise CasesError("cases.error.grading_changed", id=cid, want=want, got=got)
     return judge
+
+
+def cases_pin(root, ids=(), migrate=False):
+    """Re-pin cases on purpose: rewrite each ledger `grading` cell's sha8 to grading.md's current pin. Returns
+    [(id, old, new)] for the cases it wrote. `migrate` (every case) re-pins only a case whose old pin is the
+    pre-T-1790 whole-file hash, so a real grading change is never accepted by a sweep."""
+    todo = {}
+    for led in cases_ledger_paths(root):
+        for r in cases_parse_ledger(led.read_text(encoding="utf-8")):
+            if r.get("candidate") or not (migrate or r["id"] in ids):
+                continue
+            todo.setdefault(led, []).append(r)
+    found = {r["id"] for rs in todo.values() for r in rs}
+    for cid in ids:
+        if cid not in found:
+            cases_find(root, cid)          # unknown / candidate -> its refusal
+    out = []
+    for led, rs in todo.items():
+        text = led.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        for r in rs:
+            _rule, old, _j = cases_grading_parts(r["grading"])
+            try:
+                data = (led.parent / r["id"] / "grading.md").read_bytes()
+            except OSError:
+                raise CasesError("cases.error.grading_changed", id=r["id"], want=old, got="(none)")
+            new = cases_grading_sha8(data)
+            if new == old or (migrate and old != cases_grading_sha8(data, legacy=True)):
+                continue
+            for i, ln in enumerate(lines):
+                if ln.lstrip().startswith("|") and _cases_split_row(ln)[:1] == [r["id"]] and f" · {old} · " in ln:
+                    lines[i] = ln.replace(f" · {old} · ", f" · {new} · ", 1)
+                    break
+            else:
+                raise CasesError("cases.error.last_rewrite", path=str(led))
+            out.append((r["id"], old, new))
+        newtext = "\n".join(lines)
+        pins = {i: (o, n) for i, o, n in out}
+        want = [{**r, "grading": r["grading"].replace(f" · {pins[r['id']][0]} · ", f" · {pins[r['id']][1]} · ", 1)
+                 if r["id"] in pins else r["grading"]} for r in cases_parse_ledger(text)]
+        if cases_parse_ledger(newtext) != want:
+            raise CasesError("cases.error.last_rewrite", path=str(led))
+        if newtext != text:
+            led.write_text(newtext, encoding="utf-8")
+    return out
 
 
 def cases_run_list(view, case=None, arm=None, n=None):
@@ -1971,7 +2031,7 @@ def cases_candidate_add(root, persona, pattern, quote, turn, rid, project, ticke
     case_dir.mkdir(parents=True)
     state_write(root, case_dir / "request.txt", request + "\n")
     state_write(root, case_dir / "grading.md", grading_md)
-    sha8 = hashlib.sha256(grading_md.encode("utf-8")).hexdigest()[:8]
+    sha8 = cases_grading_sha8(grading_md.encode("utf-8"))
     guards = f"후보 · {persona}/{pattern}"
     cells = [f"{cid} · 후보", guards, "", request, f"{rule} · {sha8} · human", "session", "—"]
     row = "| " + " | ".join(_cases_cell(c) for c in cells) + " |"
@@ -2247,8 +2307,19 @@ def _cases_cmd_accept(args, root, mt, say):
     return 0
 
 
+def _cases_cmd_pin(args, root, mt, say):
+    if not args.ids and not args.all:
+        raise CasesError("cases.error.pin_args")
+    out = cases_pin(root, args.ids, migrate=args.all and not args.ids)
+    for cid, old, new in out:
+        say("cases.pin.done", id=cid, old=old, new=new)
+    if not out:
+        say("cases.pin.none")
+    return 0
+
+
 def cmd_cases(args):
-    """`prdt cases plan|run|record` (T-1517). plan: exit 1 on a stale guard. Refusals exit 2."""
+    """`prdt cases plan|run|record|accept|pin` (T-1517). plan: exit 1 on a stale guard. Refusals exit 2."""
     mt = load_messages()
     say = lambda key, **kw: print(msg(mt, key, **kw))
     root = require_root()
@@ -2257,11 +2328,11 @@ def cmd_cases(args):
         print(msg(mt, "cases.error.one_rev", got=" ".join(targets)), file=sys.stderr)
         sys.exit(2)
     args.rev = targets[0] if args.action in ("plan", "run") and targets else getattr(args, "rev", None)
-    args.ids = targets if args.action in ("record", "accept") else []
+    args.ids = targets if args.action in ("record", "accept", "pin") else []
     if args.action == "accept" and len(targets) != 1:
         print(msg(mt, "cases.error.accept_one", got=" ".join(targets) or "(none)"), file=sys.stderr)
         sys.exit(2)
-    fn = {"plan": _cases_cmd_plan, "run": _cases_cmd_run, "record": _cases_cmd_record, "accept": _cases_cmd_accept}[args.action]
+    fn = {"plan": _cases_cmd_plan, "run": _cases_cmd_run, "record": _cases_cmd_record, "accept": _cases_cmd_accept, "pin": _cases_cmd_pin}[args.action]
     try:
         rc = fn(args, root, mt, say)
     except CasesError as e:
