@@ -1648,6 +1648,40 @@ def cases_agent(case_dir, arm, override=None):
     return found.get("agent." + arm) or found.get("agent") or CASES_DEFAULT_AGENT
 
 
+CASES_SETUP_FILE = "setup.txt"
+CASES_SETUP_TIMEOUT_S = 600
+CASES_SETUP_KEEP = 4000       # the tail of a setup's output kept in usage.json
+
+
+def cases_setup(case_dir):
+    """The one-line setup command of a case (`setup.txt`), or None (T-1793). It builds what a fixture cannot hold —
+    C-050 · C-051 make their `.git` (the meta repo cannot carry one) — and the session sandbox would refuse."""
+    f = Path(case_dir) / CASES_SETUP_FILE
+    if not f.is_file():
+        return None
+    lines = [ln.strip() for ln in f.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise CasesError("cases.error.setup_lines", path=str(f), n=len(lines))
+    return lines[0]
+
+
+def cases_run_setup(cmd, proj, env, mask):
+    """Run a case's setup command once in a sample's project copy, on this machine and outside every session
+    sandbox, before turn 1 (in a VM run, before the sample dir is sent in). `env` = the session's env without the
+    login token. Returns {command, exit (int | "timeout" | "error"), output} — both masked; output = stdout +
+    stderr, its last CASES_SETUP_KEEP chars."""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", cmd], cwd=str(proj), env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CASES_SETUP_TIMEOUT_S)
+        rc, out = r.returncode, r.stdout or b""
+    except subprocess.TimeoutExpired as e:
+        rc, out = "timeout", e.stdout or b""
+    except (OSError, subprocess.SubprocessError) as e:
+        rc, out = "error", e.__class__.__name__.encode()
+    text = mask(out.decode("utf-8", errors="replace"))
+    return {"command": mask(cmd), "exit": rc, "output": text[-CASES_SETUP_KEEP:]}
+
+
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent=None,
                  max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None,
                  campaign=None, sources=None):
@@ -1679,6 +1713,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         campaign[(cid, arm)] = arm_dir       # a second entry of the same case and arm in this run joins it
     turns = [ln for ln in (case_dir / "request.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
     fixture = case_dir / "fixture"
+    setup = cases_setup(case_dir)
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1
     mask = lambda t: cases_mask(t, [token])
@@ -1703,6 +1738,14 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             links += cases_copy_tree(fixture, proj)
         else:
             proj.mkdir()
+        failed, ran_setup = None, None
+        if setup:          # T-1793: on this machine, outside the session sandbox, before turn 1 and before a VM send
+            ran_setup = cases_run_setup(setup, proj, cases_session_env(home, tmp, real_home, None), mask)
+            tail = (ran_setup["output"].strip().splitlines() or ["-"])[-1]
+            say("cases.run.setup", id=cid, arm=arm, i=sample, rc=ran_setup["exit"], last=tail)
+            if ran_setup["exit"] != 0:
+                failed = {"turn": 0, "reason": "setup exit %s" % ran_setup["exit"]}
+        void = failed is not None
         if vm:
             env = cases_session_env(f"{gwd}/home", f"{gwd}/tmp", vm.home, None, base=vm.base_env(), scrub=False)
             env["PATH"] = f"{gwd}/bin:" + env["PATH"]          # the shim first: what a hook's `claude` resolves to
@@ -1710,17 +1753,18 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             (wd / "bin" / "claude").write_text(cases_vm_shim(tokf, vm.claude), encoding="utf-8")
             (wd / "bin" / "claude").chmod(0o755)
             vm.local.append(wd)
-            vm.put_tree(wd, gwd)
+            if not void:
+                vm.put_tree(wd, gwd)
         else:
             env = cases_session_env(home, tmp, real_home, token)
         od = arm_dir / str(sample)
         od.mkdir(parents=True)
-        sid, failed, modes, denied, web, denials, judge_failed = None, None, [], 0, 0, [], 0
+        sid, modes, denied, web, denials, judge_failed = None, [], 0, 0, [], 0
         sess = {"cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "api_turns": 0, "secs": 0}
         try:
-            if vm:   # once per sample, inside the try: a failed write is removed by the finally, not left for close()
+            if vm and not void:   # once per sample, inside the try: a failed write is removed by the finally
                 vm.put_token(tokf, token)
-            for k, req in enumerate(turns, 1):
+            for k, req in enumerate([] if void else turns, 1):
                 argv = [f"{gwd}/bin/claude" if vm else claude, "-p", req] + (["--resume", sid] if sid else []) + [
                     "--model", model, "--agent", agent, "--strict-mcp-config", "--tools", CASES_TOOLS,
                     "--allowedTools", CASES_TOOLS,
@@ -1761,12 +1805,13 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
                     failed = {"turn": k, "reason": why}
                     break
         finally:
-            if vm:
+            if vm and not void:
                 vm.drop_token(tokf)
         (od / "usage.json").write_text(json.dumps({
             "case": cid, "arm": arm, "sample": sample, "session_id": sid, "turns": len(turns), "model": model, "agent": agent,
             "arm_home": _cases_shown_home(src, real_home), "fixture": fixture.is_dir(), "hooks_dropped": dropped,
             "links_skipped": links, "transcripts": rel, **({"failed": failed} if failed else {}),
+            **({"setup": ran_setup} if ran_setup else {}),
             **({"role": run["role"]} if run.get("role") else {}),
             **({"user_settings_from": _cases_shown_home(user_src, real_home)} if user_src is not None else {}),
             "judge_failed": judge_failed,
@@ -1779,6 +1824,10 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             "prompt_denied": sum(1 for d in denials if d["by"] == "prompt"), "denials": denials,
             **{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in sess.items()}}, indent=1, ensure_ascii=False),
             encoding="utf-8")
+        if void:           # no session started: nothing to count
+            say("cases.run.setup_failed", id=cid, arm=arm, i=sample, reason=failed["reason"], path=str(od / "usage.json"))
+            tot["failed"] = 1
+            break
         tot["sessions"] += 1
         for key in ("cost_usd", "input", "output", "cache_read", "cache_write"):
             tot[key] += sess[key]
@@ -2176,6 +2225,9 @@ def _cases_cmd_run(args, root, mt, say):
             say("cases.run.fixture", id=r["id"], path=_cases_rel(fx, root), n=cases_fixture_files(fx))
         else:
             say("cases.run.no_fixture", id=r["id"])
+        st_cmd = cases_setup(fx.parent)
+        if st_cmd:
+            say("cases.run.setup_cmd", id=r["id"], cmd=st_cmd)
     basis = {cid: cases_cost_basis(cases_find(root, cid)[0].parent / cid) for cid in {r["id"] for r in sessions}}
     _cases_say_cost(say, sum(r["n"] for r in sessions), cases_cost(sessions, basis))
     if args.dry_run:
