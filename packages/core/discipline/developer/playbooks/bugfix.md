@@ -11,7 +11,7 @@ effort: medium
 1. **Reproduce first.** Turn the report / fail row into a failing test where logic lives (doctrine #3); for env/visual bugs, a reliable manual repro with the exact input/state. Can't reproduce → `blocked` with what you tried — never "fixed" what you never saw fail.
 2. **Root cause, not symptom.** Trace to the actual defect; patching the visible symptom while the cause lives on is a second ticket waiting.
 3. **Minimal fix.** Smallest change that kills the cause. Refactor urges → separate commit or `unresolved[]` (Tidy First).
-4. **Prove it.** The repro test now passes; the relevant suite still green; DoD self-verify. For a Ship patch: state what the PO should live re-verify. Fix over several lines → revert each alone, rerun the repro; one staying green → add a case or drop the line.
+4. **Prove it.** The repro test now passes; the relevant suite still green; DoD self-verify. For a Ship patch: state what the PO should live re-verify.
 5. **Sibling sweep.** Same pattern elsewhere in the codebase? Check the obvious siblings; hits → `unresolved[]`, don't drive-by-fix them.
 
 ## Rules
