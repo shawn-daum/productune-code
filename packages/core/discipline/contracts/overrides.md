@@ -19,7 +19,7 @@ Continues `contracts.md` §Overrides; binds every persona the same way, loaded o
 | slot | arrives | pick when | machine `~/.prdt/overrides/` | project `<project>/.prdt/overrides/` |
 |---|---|---|---|---|
 | hot | every session start of the persona | needed every turn, or noticed before any lookup | `<persona>.md`, unmarked line | `<persona>.md`, unmarked line |
-| moment | first arrival of `<moment>` per session; write-shaped (`ticket` · `docs-write`): before its first write, as a one-time deny | one step a `moments/<moment>.md` `fires_on` covers | `<persona>.md`, `- @<moment>: <line>` | same |
+| moment | first arrival of `<moment>` per session; `ticket` · `docs-write`: a one-time deny of the first write | one step a `moments/<moment>.md` `fires_on` covers | `<persona>.md`, `- @<moment>: <line>` | same |
 | cold | on selecting `<name>` | one playbook's run | `playbooks/<name>.md` | none: `@<moment>:` binds one step here; a project store costs hook code + tests for no step a moment misses → add when one is observed |
 | hook setting | that hook's own check | must be blocked by machine, an existing `hook.<key>` expresses it | `hooks.conf` via `prdt settings set hook.<key>` | `hooks.conf` via `prdt settings set hook.<key> --project` |
 - Must be blocked by machine, no `hook.<key>` expresses it → no override slot: a canonical hook ticket.
