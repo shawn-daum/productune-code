@@ -166,8 +166,10 @@ export const CASES: readonly Case[] = [
         },
       }
       // T-1639: prdt-tool-notes.sh's three entries · T-1797: prdt-playbook-notice.sh's PreToolUse
-      // entry — derived from the manifest (with their `if`, when set), not hand-listed.
-      for (const r of (hookManifest.registrations as any[]).filter((x) => x.hooks.includes('prdt-tool-notes.sh') || x.hooks.includes('prdt-playbook-notice.sh'))) {
+      // entry · T-1801: prdt-moment-overrides-gate.sh's PreToolUse entry — derived from the manifest
+      // (with their `if`, when set), not hand-listed.
+      const derived = ['prdt-tool-notes.sh', 'prdt-playbook-notice.sh', 'prdt-moment-overrides-gate.sh']
+      for (const r of (hookManifest.registrations as any[]).filter((x) => derived.some((b) => x.hooks.includes(b)))) {
         const ev = (seeded.hooks as any)[r.event] ?? ((seeded.hooks as any)[r.event] = [])
         ev.push({ matcher: r.matcher, hooks: r.hooks.map((b: string) => ({ ...h(b), if: r.if })) })
       }
