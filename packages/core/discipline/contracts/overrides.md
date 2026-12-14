@@ -26,7 +26,8 @@ Continues `contracts.md` §Overrides; binds every persona the same way, loaded o
 
 ## Record — written with every override line
 - Where: `docs/_shared/wiki/log.md` of the project it was asked in, either layer, one entry naming the line's slot + text: why = the user's words verbatim (curate-wiki #2: the occurrences) · case = situation → the phrase or act that should change there · check = `replay k/n` (old vs new override, same input, 1~3 runs, scratch `HOME` + `PRDT_HOME`) or 「다음에 그 상황이 오면 확인」 naming that step.
-- Marked situation next arrives → the PO checks the line's act there, appends `확인: <held|missed> (<date>)` to that entry; missed → an `amend` proposal.
+- Marked situation next arrives → the PO checks the line's act there, appends `확인: <held|missed> (<date>)` to that entry.
+- Why recurs (`확인: missed`, or the same complaint after the line) → propose the line one slot on, the recurrence as reason: hot → `@<moment>:` / cold → hook setting → canonical hook ticket (§Slots). Moved = deleted from its old place; a reword in the same slot is no move; no second line for that why at any persona.
 
 ## Moment-bound lines — `@<moment>:`
 - Line form `- @<moment>: <line>`, `<moment>` = a `discipline/moments/<moment>.md` name, both layers, every persona file. Unmarked line → session start, as before.
