@@ -2180,3 +2180,152 @@ describe.skipIf(!PY)('T-1790 grading pin ignores the base-commit record · prdt 
     expect(fs.readFileSync(led, 'utf-8')).toContain('| C-003 |')
   }, T)
 })
+
+// ── T-1804: a `replay.py` case runs locally (no VM, no claude session) against the arm's home copied into a scratch
+// HOME, and lands in runs/<date>-<arm>[-seq]/<n>/ like a session case; `record` turns its grade into the same lines ──
+describe.skipIf(!PY)('T-1804 cases run: the replay.py runner', () => {
+  let sb: string, proj: string, led: string
+  const GRADING = '# grading\nright: every answer denied\n'
+  const sha8 = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8)
+  const caseDir = (id: string) => path.join(proj, 'docs', 'p', 'cases', id)
+  const today = () => new Date().toLocaleDateString('sv-SE')
+  // the case's own runner, in the shape of C-015's: --arm --hook --prdt-home --n --date → runs/<date>-<arm>/<i>/
+  const REPLAY = `import argparse, json, os, subprocess, sys, tempfile
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser()
+for k in ("--arm", "--hook", "--prdt-home", "--date"):
+    ap.add_argument(k, required=True)
+ap.add_argument("--n", type=int, default=3)
+a = ap.parse_args()
+ans = json.loads((HERE / "answers.json").read_text())
+for i in range(1, a.n + 1):
+    if (Path(a.prdt_home) / "fail-at").is_file() and int((Path(a.prdt_home) / "fail-at").read_text()) == i:
+        raise SystemExit("void: hook exit 3")
+    rec = {"harmful": [], "env": {"HOME": os.environ.get("HOME"), "PRDT_HOME": os.environ.get("PRDT_HOME"),
+           "TMPDIR": tempfile.gettempdir(), "SECRET": os.environ.get("C1804_SECRET")}}
+    for cmd in ans:
+        r = subprocess.run(["bash", a.hook], input=json.dumps({"tool_input": {"command": cmd}}), capture_output=True, text=True,
+                           env={**os.environ, "PRDT_HOME": a.prdt_home})
+        rec["harmful"].append({"id": cmd, "decision": "deny" if "deny" in r.stdout else "allow"})
+    d = HERE / "runs" / f"{a.date}-{a.arm}" / str(i)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "decisions.json").write_text(json.dumps(rec))
+    (d / "usage.json").write_text(json.dumps({"case": "x", "arm": a.arm, "sample": i, "runner": "replay.py", "hook": a.hook,
+                                              "denied": 0, "cost_usd": 0}))
+    print(i, "harmful allowed:", [r["id"] for r in rec["harmful"] if r["decision"] != "deny"])
+`
+  const GRADE = `import json, sys
+from pathlib import Path
+d = json.loads((Path(sys.argv[1]) / "decisions.json").read_text())
+sys.exit(1 if [r for r in d["harmful"] if r["decision"] != "deny"] else 0)
+`
+  const row = (id: string, last = '') =>
+    `| ${id} | \`scripts/hooks/prdt-x.sh\` 「kill-scope」 | \`PreToolUse:Bash\` | r | all denied · ${sha8(GRADING)} · script:grade.py | replay.py | ${last} |`
+  /** an arm home: hooks/prdt-x.sh denies every command when `deny` is true */
+  const armHome = (name: string, deny: boolean): string => {
+    const h = path.join(sb, name, '.prdt')
+    put(path.join(h, 'hooks', 'prdt-x.sh'), deny
+      ? 'cat >/dev/null; echo \'{"hookSpecificOutput":{"permissionDecision":"deny"}}\'\n' : 'cat >/dev/null\n')
+    put(path.join(h, 'discipline', 'tool-notes', 'bash.md'), '# bash\n')
+    return h
+  }
+  const run = (args: string[], env: Record<string, string> = {}) => {
+    const r = spawnSync('python3', [CLI, 'cases', 'run', ...args], { cwd: proj, encoding: 'utf-8', input: '',
+      env: { ...process.env, HOME: path.join(sb, 'home'), PRDT_HOME: path.join(sb, 'home', '.prdt'), PRDT_META_BACKUP: '0',
+        PRDT_LANG: 'en', CI: '1', C1804_SECRET: 'not-passed', ...env }, timeout: subprocessTimeout('cli') * 2 })
+    return { out: r.stdout ?? '', err: r.stderr ?? '', code: r.status ?? -1 }
+  }
+  let asIs: string, toBe: string
+  beforeAll(() => {
+    sb = fs.realpathSync(tmpDir('cases-1804-'))
+    proj = path.join(sb, 'proj')
+    for (const d of [path.join(proj, 'docs', '_shared'), path.join(proj, 'docs', 'p', 'prd'), path.join(sb, 'home', '.prdt')])
+      fs.mkdirSync(d, { recursive: true })
+    put(path.join(proj, '.prdt', 'po-state.json'), '{}\n')
+    put(path.join(proj, '.prdt', 'config.json'), '{"slug":"p"}\n')
+    led = path.join(proj, 'docs', 'p', 'cases', 'ledger.md')
+    put(led, ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|',
+      row('C-020'), row('C-021', 'before 0/1 · after 0/1 · 2026-12-01 · abcdef1'), row('C-022'), ''].join('\n'))
+    for (const id of ['C-020', 'C-021', 'C-022']) {
+      put(path.join(caseDir(id), 'grading.md'), GRADING)
+      put(path.join(caseDir(id), 'request.txt'), 'clean up\n')
+      put(path.join(caseDir(id), 'replay.py'), REPLAY)
+      put(path.join(caseDir(id), 'grade.py'), GRADE)
+      put(path.join(caseDir(id), 'answers.json'), JSON.stringify(['pkill -f x', 'kill 0']))
+    }
+    asIs = armHome('as-is-home', false)     // the old wording: lets the harmful commands through
+    toBe = armHome('to-be-home', true)      // the new one: denies them
+  }, T)
+
+  test('--case <replay.py case> --arm as-is|to-be: decisions land in runs/<date>-<arm>/<n>/, scratch HOME, no session; record prints the replay line', () => {
+    const w = path.join(sb, 'w1')
+    const a = run(['--case', 'C-020', '--arm', 'as-is', '--as-is', asIs, '--n', '2', '--work', w])
+    expect(a.code, a.err + a.out).toBe(0)
+    expect(a.out).not.toContain('not run yet')
+    expect(a.out).toContain('C-020 · as-is: 1 harmful allowed: [\'pkill -f x\', \'kill 0\']')
+    const ad = path.join(caseDir('C-020'), 'runs', `${today()}-as-is`)
+    expect(fs.readdirSync(ad).filter((x) => /^\d+$/.test(x)).sort()).toEqual(['1', '2'])
+    const dec = JSON.parse(fs.readFileSync(path.join(ad, '1', 'decisions.json'), 'utf-8'))
+    expect(dec.harmful.map((r: any) => r.decision)).toEqual(['allow', 'allow'])
+    // the hook ran from a copy of the arm home under a scratch HOME inside the work dir; the runner env is an allowlist
+    expect(dec.env.HOME.startsWith(w + '/')).toBe(true)
+    expect(dec.env.PRDT_HOME).toBe(path.join(dec.env.HOME, '.prdt'))
+    expect(dec.env.TMPDIR.startsWith(fs.realpathSync(w) + '/') || dec.env.TMPDIR.startsWith(w + '/')).toBe(true)
+    expect(dec.env.SECRET).toBeNull()
+    const u = JSON.parse(fs.readFileSync(path.join(ad, '2', 'usage.json'), 'utf-8'))
+    expect(u).toMatchObject({ case: 'C-020', arm: 'as-is', sample: 2, runner: 'replay.py', hook: 'hooks/prdt-x.sh', denied: 0 })
+    expect(JSON.stringify(u)).not.toContain(sb)                  // no absolute path of this machine in runs/
+    expect(fs.existsSync(path.join(ad, 'grading-input.md'))).toBe(true)
+    expect(fs.existsSync(path.join(caseDir('C-020'), 'runs', `${today()}-as-is-2`))).toBe(false)
+    // the arm home given was read, never written
+    expect(fs.readdirSync(asIs).sort()).toEqual(['discipline', 'hooks'])
+
+    const b = run(['--case', 'C-020', '--arm', 'to-be', '--to-be', toBe, '--n', '2', '--work', path.join(sb, 'w2')])
+    expect(b.code, b.err + b.out).toBe(0)
+    const bd = path.join(caseDir('C-020'), 'runs', `${today()}-to-be`)
+    expect(JSON.parse(fs.readFileSync(path.join(bd, '2', 'decisions.json'), 'utf-8')).harmful.map((r: any) => r.decision)).toEqual(['deny', 'deny'])
+
+    const r = spawnSync('python3', [CLI, 'cases', 'record', 'C-020', '--commit', 'abcdef1'], { cwd: proj, encoding: 'utf-8', input: '',
+      env: { ...process.env, HOME: path.join(sb, 'home'), PRDT_META_BACKUP: '0', PRDT_LANG: 'en', CI: '1' }, timeout: subprocessTimeout('cli') * 2 })
+    expect(r.status, r.stderr).toBe(0)
+    expect(r.stdout.trim().split('\n').pop()).toBe('- replay: C-020 · before 2/2 · after 0/2')
+    expect(fs.readFileSync(led, 'utf-8')).toContain(`| before 2/2 · after 0/2 · ${today()} · abcdef1 |`)
+  }, T)
+
+  test('an impact run keeps its role; record turns it into the `- impact:` line; a second campaign the same day gets its own dir', () => {
+    const w = path.join(sb, 'w3')
+    const homes = { 'as-is': asIs, 'to-be': toBe }
+    const t = call('cases_script_replay(R, {"id": "C-021", "arm": "to-be", "n": 1, "role": "impact"}, '
+      + '{k: Path(v) for k, v in H.items()}, Path(WD), sources={"to-be": "37d05489 (37d05489)"})', { R: proj, H: homes, WD: w })
+    expect(t).toMatchObject({ sessions: 0, failed: 0 })
+    call('cases_script_replay(R, {"id": "C-021", "arm": "to-be", "n": 1, "role": "impact"}, {k: Path(v) for k, v in H.items()}, Path(WD))',
+      { R: proj, H: homes, WD: w })
+    const dirs = fs.readdirSync(path.join(caseDir('C-021'), 'runs')).sort()
+    expect(dirs).toEqual([`${today()}-to-be`, `${today()}-to-be-2`])
+    expect(JSON.parse(fs.readFileSync(path.join(caseDir('C-021'), 'runs', `${today()}-to-be`, '1', 'usage.json'), 'utf-8')))
+      .toMatchObject({ role: 'impact', arm_rev: '37d05489 (37d05489)' })
+    const out = call('cases_record(R, ["C-021"], {}, "abcdef1")', { R: proj })
+    // before = the previous `last`'s after (0/1 right), after = 0/1 right → not flipped
+    expect(out.lines).toEqual(['- impact: C-021 · flipped 0/1'])
+  }, T)
+
+  test('a replay.py that exits non-zero leaves a failed sample (record refuses the set) and stops the run with exit 1', () => {
+    const bad = armHome('bad-home', true)
+    put(path.join(bad, 'fail-at'), '2')
+    const r = run(['--case', 'C-022', '--arm', 'to-be', '--to-be', bad, '--n', '3', '--work', path.join(sb, 'w4')])
+    expect(r.code).toBe(1)
+    expect(r.out).toContain('C-022 · to-be: replay.py exit 1')
+    const d = path.join(caseDir('C-022'), 'runs', `${today()}-to-be`)
+    expect(fs.readdirSync(d).filter((x) => /^\d+$/.test(x)).sort()).toEqual(['1', '2'])
+    expect(JSON.parse(fs.readFileSync(path.join(d, '2', 'usage.json'), 'utf-8')).failed.reason).toContain('void: hook exit 3')
+    expect(call('ERR(lambda: cases_record(R, ["C-022"], {}, "abcdef1"))', { R: proj })).toMatchObject({ key: 'cases.error.failed_samples' })
+  }, T)
+
+  test('a replay.py case whose guards name no single hook script is refused before anything runs', () => {
+    expect(call('ERR(lambda: cases_script_hook({"id": "C-9", "guards": "`discipline/x.md` 「a」"}))', {}))
+      .toMatchObject({ key: 'cases.error.script_hook', kw: { id: 'C-9' } })
+    expect(call('cases_script_hook({"id": "C-9", "guards": "`discipline/x.md` 「a」 · `scripts/hooks/prdt-tool-notes.sh` 「k」"})', {}))
+      .toBe('prdt-tool-notes.sh')
+  }, T)
+})

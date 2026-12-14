@@ -54,6 +54,20 @@ function commit(key: string, subject: string, files: Record<string, string>): vo
   hash[key] = git(['log', '-1', '--format=%h'])
 }
 
+/** One code commit dated `when` (author and committer); its short hash is kept under `key`. */
+function commitAt(key: string, subject: string, when: string, files: Record<string, string>): void {
+  for (const [rel, body] of Object.entries(files)) put(rel, body)
+  git(['add', '-A'])
+  execFileSync('git', ['commit', '-q', '-m', subject], { cwd: code, env: { ...GIT_ENV(), GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } })
+  hash[key] = git(['log', '-1', '--format=%h'])
+}
+/** One meta repo commit of `rel` (project-relative), committer date `when`. */
+function metaCommitAt(rel: string, when: string, subject: string): void {
+  const args = ['--git-dir', path.join(root, '.prdt', 'meta.git'), '--work-tree', root]
+  execFileSync('git', [...args, 'add', rel], { cwd: root, env: GIT_ENV() })
+  execFileSync('git', [...args, 'commit', '-q', '-m', subject], { cwd: root, env: { ...GIT_ENV(), GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } })
+}
+
 const PROBLEM = '첫 응답이 질문을 다시 묻는다 (r3 사례)'
 interface Tk { status?: string; created?: string; closed?: string | null; type?: string; evidence?: string; problem?: string; extra?: string }
 function text(id: string, o: Tk = {}): string {
@@ -1117,6 +1131,9 @@ describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
       '|---|---|---|---|---|---|---|',
       '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |',
       '| C-011 | `scripts/hooks/q.sh` 「other」 | `Stop` | r | rule · abcd1234 · human | session |  |', ''].join('\n'), root)
+    // T-1804: the cases a close asks for are the ones the meta repo held at the ticket's last commit — this ledger
+    // is committed there well before T-1700's commit
+    metaCommitAt('docs/cases/ledger.md', '2026-01-01T00:00:00+00:00', 'meta: ledger')
   }, T)
   afterAll(() => { fs.rmSync(LED(), { force: true }) })
 
@@ -1173,6 +1190,63 @@ describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
 
   test('no ledger hit → no impact line required (a part file arrives at no moment)', () => {
     expect(close('T-1590', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
+  }, T)
+})
+
+// ── T-1804: the impact cases a close asks for = the ledger as the meta repo held it at the ticket's last commit ──
+// Date source: the committer date (%cI) of the ticket's newest scope commit in the code repo; the ledger version =
+// the meta repo's last commit touching the ledger at or before that date. A case added to the meta ledger after the
+// ticket's last commit is not asked for; one there by then is.
+describe.skipIf(!PY)('T-1804 impact cases bounded by the ticket\'s last commit', () => {
+  const LED = () => path.join(root, 'docs', 'cases', 'ledger.md')
+  const HEAD = ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|']
+  const C10 = '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |'
+  const C12 = '| C-012 | `discipline/po/playbooks/y.md` 「later」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session |  |'
+  const ONLY_10 = `- replay: ${PROBLEM} · before 3/3 · after 0/3\n- impact: C-010 · flipped 0/1`
+  const ADDED = '2026-12-14T10:00:00+09:00'      // C-012 enters the meta ledger here
+  beforeAll(() => {
+    put('docs/cases/ledger.md', [...HEAD, C10, ''].join('\n'), root)
+    metaCommitAt('docs/cases/ledger.md', '2026-12-09T09:00:00+09:00', 'meta: ledger C-010')
+    put('docs/cases/ledger.md', [...HEAD, C10, C12, ''].join('\n'), root)
+    metaCommitAt('docs/cases/ledger.md', ADDED, 'meta: ledger C-012')
+    commitAt('T-1810', 'docs: habit wording (T-1810)', '2026-12-10T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1810\n' })
+    commitAt('T-1811', 'docs: habit wording (T-1811)', ADDED, { 'packages/core/discipline/po/habit.md': '# po habit\n- 1811\n' })
+    commitAt('T-1812', 'docs: habit wording (T-1812)', '2026-12-14T10:00:01+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1812\n' })
+    // T-1813: an early commit and a later one — the later one sets the date
+    commitAt('T-1813a', 'docs: habit wording (T-1813)', '2026-12-08T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1813a\n' })
+    commitAt('T-1813b', 'docs: habit wording again (T-1813)', '2026-12-15T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1813b\n' })
+  }, T)
+  afterAll(() => { fs.rmSync(LED(), { force: true }) })
+
+  test('commits before the case entered the meta ledger: only the cases there then are asked for', () => {
+    expect(close('T-1810', { closed: '2026-12-14', evidence: ONLY_10 })).toBe('')
+    const d = denyOf(close('T-1810', { closed: '2026-12-14', evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` }))
+    expect(d).toContain('impact case(s) C-010 and')
+    expect(d).not.toContain('C-012')
+  }, T)
+
+  test('the boundary: a last commit at the same second as the ledger commit, or after it, needs the added case', () => {
+    expect(denyOf(close('T-1811', { closed: '2026-12-14', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+    expect(denyOf(close('T-1812', { closed: '2026-12-14', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+    expect(close('T-1812', { closed: '2026-12-14', evidence: `${ONLY_10.replace('C-010 ·', 'C-010, C-012 ·').replace('0/1', '0/2')}` })).toBe('')
+    // the ticket's newest commit sets the date, not its first
+    expect(denyOf(close('T-1813', { closed: '2026-12-15', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+  }, T)
+
+  test('in-process: the ledger ids at a date; no meta history of the ledger yet → none existed', () => {
+    const py = (expr: string) => execFileSync('python3', ['-c', `
+import importlib.machinery, importlib.util, sys, json
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+from pathlib import Path
+R = Path(sys.argv[2])
+print(json.dumps(eval(sys.argv[3])))
+`, CLI_PY, root, expr], { encoding: 'utf-8', env: { ...process.env, HOME: home, PRDT_HOME: prdtHome } })
+    const L = `R / "docs" / "cases" / "ledger.md"`
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2026-12-14T09:59:59+09:00"))`))).toEqual(['C-010'])
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2026-12-14T10:00:00+09:00"))`))).toEqual(['C-010', 'C-012'])
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2025-06-01T00:00:00+00:00"))`))).toEqual([])
   }, T)
 })
 

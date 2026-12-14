@@ -1378,9 +1378,41 @@ def _effect_ticket_commits(croot, tid):
     return hs
 
 
+def effect_cases_at(root, led, when):
+    """T-1804: the case ids (candidates left out) of ledger `led` as the meta repo held it at `when` (an ISO date):
+    the ledger in the meta repo's newest commit touching it at or before `when`. No such commit → set() (no case
+    existed then). None → no meta repo to read (a project without the meta split): the caller keeps every case.
+    _EffectGitError / CasesError pass through."""
+    gd = meta_git_dir(root)
+    if not (gd / "HEAD").exists():
+        return None
+    rel = Path(led).resolve().relative_to(Path(root).resolve()).as_posix()
+    loc = ["--git-dir", str(gd), "--work-tree", str(root)]
+    h = _effect_git([*loc, "log", "-1", f"--until={when}", "--format=%H", "--", rel], root).strip()
+    if not h:
+        return set()
+    text = _effect_git([*loc, "show", "--no-textconv", f"{h}:{rel}"], root)
+    return {r["id"] for r in cases_parse_ledger(text) if not r.get("candidate")}
+
+
+def _effect_last_commit_date(croot, hs):
+    """T-1804: the newest committer date (strict ISO) among commits `hs`, or None."""
+    out = _effect_git(["-C", str(croot), "show", "-s", "--format=%cI", *hs], croot)
+    dates = []
+    for x in out.split():
+        try:
+            dates.append(datetime.fromisoformat(x))
+        except ValueError:
+            continue
+    return max(dates).isoformat() if dates else None
+
+
 def effect_impact_cases(root, tid):
     """T-1517: (impact case ids, errors) — the ids `prdt cases plan` lists as impact cases for the changes of
-    ticket `tid`'s own commits, over every case ledger. No ledger, or no commit → ([], [])."""
+    ticket `tid`'s own commits, over every case ledger. No ledger, or no commit → ([], []).
+    T-1804: only cases the ledger held in the meta repo at the ticket's last commit count — date source: the newest
+    committer date of the ticket's own commits (code repo), against the meta repo's commit dates of the ledger
+    (`effect_cases_at`). A case added to the meta ledger later is not asked for."""
     ledgers = cases_ledger_paths(root)
     croot = code_root(root)
     if not ledgers or not (croot / ".git").exists():
@@ -1404,13 +1436,25 @@ def effect_impact_cases(root, tid):
             return None
     hooks = cases_hook_moments(cases_hook_registrations(croot))
     ids, errors = [], []
+    try:
+        when = _effect_last_commit_date(croot, hs)
+    except _EffectGitError as e:
+        when = None
+        errors.append(f"case ledger: the ticket's last commit date unread ({e}); every case counted")
     for led in ledgers:
         try:
             rows = cases_parse_ledger(led.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, CasesError) as e:
             errors.append(f"case ledger {led.name}: unreadable ({getattr(e, 'key', e.__class__.__name__)})")
             continue
-        ids += [c for c in cases_plan(rows, changes, read_new, hooks)["impact"] if c not in ids]
+        then = None
+        if when:
+            try:
+                then = effect_cases_at(root, led, when)
+            except (_EffectGitError, CasesError, ValueError) as e:
+                errors.append(f"case ledger {led.name}: meta history unread ({getattr(e, 'key', e)}); every case counted")
+        ids += [c for c in cases_plan(rows, changes, read_new, hooks)["impact"]
+                if c not in ids and (then is None or c in then)]
     return ids, errors
 
 
