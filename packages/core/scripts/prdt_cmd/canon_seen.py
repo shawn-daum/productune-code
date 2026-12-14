@@ -287,16 +287,17 @@ def canon_notice(hits, olds, new):
     def clause(rel, heading):
         h = heading if len(heading) <= 70 else heading[:69] + "…"
         return f"{rel}" + (f" § {h}" if h else "")
-    head = (f"[prdt canon update — override lines to re-review]\n"
-            f"Installed canon changed since these override lines were last reviewed ({' · '.join(olds)} → {new}); "
-            f"a changed canon clause now covers or contradicts each:\n")
-    tail = ("Re-review each against that clause (keep · amend · drop as covered), put the verdicts to the user, "
-            "then run `prdt canon-seen reviewed` to record the installed canon as reviewed.")
+    head = (f"Canon changed since these override lines were last reviewed ({' · '.join(olds)} → {new}); "
+            f"each shares key terms with a changed clause:\n")
+    tail = ("First reply, beside the user's ask: per line, Read it and its clause, name both, "
+            "propose keep · amend · drop as covered, ask the user; change only on their word, per "
+            "`contracts/overrides.md` §Record. Then `prdt canon-seen reviewed`; until then the lines return "
+            "at the next canon update.")
     rows, used = [], len(head.encode("utf-8")) + len(tail.encode("utf-8"))
     for i, (scope, shown, n, clauses) in enumerate(hits):
         row = f"- {scope} {shown} L{n} ↔ " + " · ".join(clause(r, h) for r, h in clauses) + "\n"
         if i >= CANON_NOTICE_MAX or used + len(row.encode("utf-8")) > CANON_NOTICE_MAX_BYTES:
-            rows.append(f"- +{len(hits) - i} more line(s): run `prdt canon-seen check` to list them all\n")
+            rows.append(f"- +{len(hits) - i} more: `prdt canon-seen check` lists all\n")
             break
         rows.append(row)
         used += len(row.encode("utf-8"))
