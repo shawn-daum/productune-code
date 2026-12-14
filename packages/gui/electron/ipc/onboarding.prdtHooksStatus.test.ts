@@ -165,8 +165,9 @@ export const CASES: readonly Case[] = [
           MessageDisplay: [{ hooks: [h('prdt-message-display-autolink.sh')] }],
         },
       }
-      // T-1639: prdt-tool-notes.sh's three entries, derived from the manifest (with their `if`).
-      for (const r of (hookManifest.registrations as any[]).filter((x) => x.hooks.includes('prdt-tool-notes.sh'))) {
+      // T-1639: prdt-tool-notes.sh's three entries · T-1797: prdt-playbook-notice.sh's PreToolUse
+      // entry — derived from the manifest (with their `if`, when set), not hand-listed.
+      for (const r of (hookManifest.registrations as any[]).filter((x) => x.hooks.includes('prdt-tool-notes.sh') || x.hooks.includes('prdt-playbook-notice.sh'))) {
         const ev = (seeded.hooks as any)[r.event] ?? ((seeded.hooks as any)[r.event] = [])
         ev.push({ matcher: r.matcher, hooks: r.hooks.map((b: string) => ({ ...h(b), if: r.if })) })
       }
