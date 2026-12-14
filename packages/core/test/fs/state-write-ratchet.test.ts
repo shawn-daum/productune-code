@@ -144,6 +144,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
   'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
   'core/scripts/prdt::cases_replay': 6, // per-turn script, jsonl, err, reply, usage in the work/output dirs + the VM sample's claude shim (work dir, no secret; T-1679)
+  'core/scripts/prdt::cases_script_replay': 4, // T-1804: run.log in the replay work dir + usage.json and the samples moved into the run's arm output dir (scratch/work + cases runs dir, never .prdt/)
   'core/scripts/prdt::cases_record': 1, // grade.json in the run's arm output dir
   'core/scripts/prdt::_cases_write_last': 1, // the cases ledger doc (docs text), not .prdt state
   'core/scripts/prdt::cases_pin': 1, // T-1790: re-pins the `grading` cell in the cases ledger doc (docs text, not .prdt state); the `last` writer above is locked to cases_record, so a pin is its own site
