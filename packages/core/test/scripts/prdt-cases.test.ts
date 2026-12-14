@@ -1492,6 +1492,72 @@ m.main()
     expect(rec.out).not.toContain('- replay: C-001')
     expect(fs.readFileSync(led, 'utf-8')).toContain(`| before 1/1 · after 0/1 · ${today()} · abcdef3 |`)
   }, T * 3)
+  test('T-1795: a case\'s home/ is the machine layer of every arm of every run (impact range, --as-is or not); a case without one keeps the copied layer', () => {
+    put(led, RUN_LEDGER())
+    const cd = caseDir('C-001')
+    const ov = path.join(real, '.prdt', 'overrides', 'qa.md')
+    const wk = path.join(real, '.prdt', 'wiki', 'fact--m.md')
+    const given = path.join(sb, 'home-given-1795')
+    put(ov, '# QA overrides\n- machine line one\n- machine line two\n')
+    put(wk, 'machine wiki\n')
+    put(path.join(given, 'hooks', 'q.sh'), 'A\n')
+    put(path.join(given, 'overrides', 'qa.md'), '# QA overrides\n- given line\n')
+    put(path.join(given, 'overrides', 'po.md'), '# PO overrides\n- given po\n')
+    put(path.join(cd, 'home', 'overrides', 'qa.md'), '# QA overrides\n')
+    const sampleHome = (w: string, arm: string) => path.join(w, 'C-001', path.basename(newest('C-001', arm)), '1', 'home', '.prdt')
+    const layer = 'machine layer: case folder C-001/home (overrides: qa.md · wiki: -), in place of the installed one'
+    try {
+      fs.rmSync(path.join(cd, 'runs'), { recursive: true, force: true })
+      const { repo, diffFile } = impactRepo()
+      const dry = run2(['run', '--diff-file', diffFile, '--repo', repo, '--case', 'C-001', '--to-be', homeB, '--dry-run'])
+      expect(dry.code, dry.err).toBe(0)
+      expect(dry.out).toContain(`C-001 · to-be ${layer}`)
+      expect(dry.out).toContain(`C-001 · as-is ${layer}`)
+      // an impact run with no --as-is: both arms get the case's layer, not the installed one
+      const w = `${work}-1795`
+      const r = run2(['run', '--diff-file', diffFile, '--repo', repo, '--case', 'C-001', '--to-be', homeB, '--work', w])
+      expect(r.code, r.err).toBe(0)
+      for (const arm of ['as-is', 'to-be']) {
+        expect(r.out).toContain(`C-001 · ${arm} ${layer}`)
+        const h = sampleHome(w, arm)
+        expect(fs.readdirSync(path.join(h, 'overrides'))).toEqual(['qa.md'])
+        expect(fs.readFileSync(path.join(h, 'overrides', 'qa.md'), 'utf-8').split('\n').filter(Boolean)).toHaveLength(1)   // wc -l = 1
+        expect(fs.existsSync(path.join(h, 'wiki'))).toBe(false)
+        const u = JSON.parse(fs.readFileSync(path.join(newest('C-001', arm), '1', 'usage.json'), 'utf-8'))
+        expect(u).toMatchObject({ machine_layer: 'home/ (case)', role: 'impact' })
+      }
+      expect(fs.readFileSync(path.join(sampleHome(w, 'to-be'), 'hooks', 'q.sh'), 'utf-8')).toBe('B\n')   // the arm's wording stays
+      // --as-is HOME carrying its own overrides: the case's layer still wins
+      clearArm('C-001', 'as-is')
+      const w2 = `${work}-1795-given`
+      const g = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--as-is', given, '--work', w2])
+      expect(g.code, g.err).toBe(0)
+      expect(fs.readdirSync(path.join(sampleHome(w2, 'as-is'), 'overrides'))).toEqual(['qa.md'])
+      expect(fs.readFileSync(path.join(sampleHome(w2, 'as-is'), 'overrides', 'qa.md'), 'utf-8')).toBe('# QA overrides\n')
+      expect(fs.readFileSync(path.join(given, 'overrides', 'qa.md'), 'utf-8')).toBe('# QA overrides\n- given line\n')   // source untouched
+      // a case without home/: the layer copied from the user's home, as before
+      clearArm('C-002', 'as-is')
+      const w3 = `${work}-1795-none`
+      const n = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--work', w3])
+      expect(n.code, n.err).toBe(0)
+      expect(n.out).toContain('C-002 · as-is machine layer: copied from ~/.prdt')
+      const h3 = path.join(w3, 'C-002', path.basename(newest('C-002', 'as-is')), '1', 'home', '.prdt')
+      expect(fs.readFileSync(path.join(h3, 'overrides', 'qa.md'), 'utf-8')).toBe('# QA overrides\n- machine line one\n- machine line two\n')
+      expect(fs.readFileSync(path.join(h3, 'wiki', 'fact--m.md'), 'utf-8')).toBe('machine wiki\n')
+      expect(JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8')).machine_layer).toBe('~/.prdt')
+      // a home/ holding anything but overrides/ · wiki/ is refused before any spend
+      put(path.join(cd, 'home', 'discipline', 'x.md'), 'x\n')
+      const bad = run2(['run', '--case', 'C-001', '--arm', 'as-is', '--dry-run'])
+      expect(bad.code).toBe(2)
+      expect(bad.err).toContain('may hold only overrides/ · wiki/ dirs, overrides/ required')
+    } finally {
+      fs.rmSync(path.join(cd, 'home'), { recursive: true, force: true })
+      fs.rmSync(path.join(real, '.prdt', 'overrides'), { recursive: true, force: true })
+      fs.rmSync(path.join(real, '.prdt', 'wiki'), { recursive: true, force: true })
+      clearArm('C-001', 'as-is'); clearArm('C-001', 'to-be'); clearArm('C-002', 'as-is')
+    }
+  }, T * 4)
+
   test('T-1687 (3): two runs of one case and arm on the same day land in two campaign dirs; record grades only the second', () => {
     clearArm('C-002', 'to-be')
     expect(run2(['run', '--case', 'C-002', '--arm', 'to-be', '--to-be', homeB, '--n', '2', '--work', work + '-day1']).code).toBe(0)
