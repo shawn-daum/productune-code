@@ -14,6 +14,7 @@ effort: medium
 
 ## During
 - Smallest change that meets acceptance (doctrine #1). No drive-by fixes — out-of-scope finds go to `unresolved[]`.
+- Limit written as a code comment → a check measuring it in the same diff, or in `summary` why none can.
 - Reuse before writing: search the repo (and its deps) for the existing helper/pattern before adding your own.
 - Mixed refactor+behavior work → split into separate commits (Tidy First); genuinely experimental direction → tell the PO a worktree trigger may apply instead of churning main.
 
