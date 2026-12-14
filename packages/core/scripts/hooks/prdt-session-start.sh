@@ -1193,6 +1193,35 @@ $(quote_body "$FLAG" "migration record")
   fi
 fi
 
+# T-1802: the canon-update re-review notice, PO SessionStart part 1 only, same reserve as the
+# blocks around it (an EXTRA inside a constant, never an input to the split). `prdt canon-seen check
+# --session-start` compares the installed canon with the record of the canon the machine / this
+# project's override lines were last reviewed against ($PRDT_HOME/run/canon-seen/) and prints the
+# override lines a changed clause covers or contradicts — at most once per canon change, nothing when
+# none match. Cost gate in pure bash (no process): the project's stamp exists and the installed
+# discipline/ dir is not newer than it → no spawn. A migration session (onboarding block present) skips
+# the check, so the notice never competes with that block for the reserve; the next session runs it.
+CANON_BLOCK=""
+if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
+   && [ -z "$SELF_LOAD" ] && [ -z "$ONBOARD" ]; then
+  CS_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
+  CS_KEY="${CS_ROOT:--}"; CS_KEY="${CS_KEY//%/%25}"; CS_KEY="${CS_KEY//\//%2F}"
+  CS_STAMP="$PRDT_HOME/run/canon-seen/stamps/$CS_KEY"
+  CS_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
+  if [ -d "$DISC" ] && [ -x "$CS_CLI" ] && { [ ! -f "$CS_STAMP" ] || [ "$DISC" -nt "$CS_STAMP" ]; }; then
+    CS_OUT="$(cd "${CS_ROOT:-$PRDT_HOME}" 2>/dev/null && "$CS_CLI" canon-seen check --session-start 2>/dev/null)"
+    if [ -n "$CS_OUT" ]; then
+      CANON_BLOCK="----- BEGIN CANON UPDATE (this session) -----
+$CS_OUT
+----- END CANON UPDATE -----
+
+"
+      [ "$(printf '%s' "$CANON_BLOCK" | wc -c | tr -d ' ')" -gt "$PRDT_ONBOARD_RESERVE_BYTES" ] && CANON_BLOCK=""
+    fi
+  fi
+fi
+ONBOARD="${ONBOARD}${CANON_BLOCK}"
+
 # T-1105: the docs-layout proposal, PO SessionStart part 1 only (never SubagentStart
 # — a sub-agent or an in-flight dispatch never sees it; design ④ ⑥). The block rides
 # the same reserve as the onboarding block above: it is an EXTRA inside a constant,

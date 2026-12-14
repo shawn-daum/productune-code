@@ -136,7 +136,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud", "canon_seen")
 
 
 def _cli_part(name):
@@ -2784,6 +2784,9 @@ _cli_part("discipline_delivery")  # T-1585: discipline delivery (T-577) → prdt
 _cli_part("moment")  # T-1585: moment (T-1552) → prdt_cmd/moment.py
 
 
+_cli_part("canon_seen")  # T-1802: canon-last-seen record · override re-review notice → prdt_cmd/canon_seen.py
+
+
 _cli_part("discipline_caps")  # T-1585: discipline caps (T-577/T-701) → prdt_cmd/discipline_caps.py
 
 
@@ -2901,6 +2904,16 @@ def main():
                    help="create the mark O_EXCL: exit 0 only when THIS call made it, "
                         "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
+    p = sub.add_parser("canon-seen", help="which installed canon the override lines were last reviewed against "
+                                          "($PRDT_HOME/run/canon-seen/, T-1802): check: override lines a canon "
+                                          "change since then covers or contradicts · reviewed: record the "
+                                          "installed canon (or --rev) as reviewed — the notice stops")
+    p.add_argument("action", choices=["check", "reviewed"])
+    p.add_argument("--session-start", action="store_true", dest="session_start",
+                   help="check: for the PO session-start hook — at most once per canon change, never fails")
+    p.add_argument("--rev", help="reviewed: record this git revision's canon instead of the installed one")
+    p.add_argument("--repo", help="reviewed --rev: a path inside the git repo holding packages/core (default: cwd)")
+    p.set_defaults(fn=cmd_canon_seen)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
                                      "never hand-maintained")
