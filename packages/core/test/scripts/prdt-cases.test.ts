@@ -301,7 +301,7 @@ tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
 probe = {"home": home, "prdt_home": os.environ.get("PRDT_HOME"), "cwd": os.getcwd(), "argv": argv,
          "path": os.environ.get("PATH", ""), "tmpdir": os.environ.get("TMPDIR"), "env_keys": sorted(os.environ),
          "token_sha": hashlib.sha256(tok.encode()).hexdigest()[:8] if tok else None,
-         "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")}
+         "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), "cwd_files": sorted(os.listdir(os.getcwd()))}
 try:
     probe["settings"] = json.load(open(os.path.join(home, ".claude", "settings.json")))
 except Exception as e:
@@ -823,6 +823,68 @@ describe.skipIf(!PY)('T-1517 slice 2: cases run · record', () => {
     clearArm('C-002', 'to-be')
   }, T * 4)
 
+  test('T-1793: a case\'s setup.txt runs once per sample in its project copy, before turn 1, token-free; exit and output land in usage.json and the run output', () => {
+    const cd = caseDir('C-002')
+    const ad = path.join(cd, 'runs', `${today()}-as-is`)
+    clearArm('C-002', 'as-is')
+    fs.rmSync(plog, { force: true })
+    put(path.join(cd, 'setup.txt'), 'echo made > made-by-setup && echo "SETUP-OUT home=$HOME token=${CLAUDE_CODE_OAUTH_TOKEN:-none}"\n')
+    try {
+      const dry = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--dry-run'])
+      expect(dry.code, dry.err).toBe(0)
+      expect(dry.out).toContain('C-002 · setup command (per sample, on this machine, outside the sandbox): echo made > made-by-setup')
+      const w = `${work}-setup`
+      const r = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--n', '2', '--work', w])
+      expect(r.code, r.err).toBe(0)
+      const ps = probes()
+      expect(ps).toHaveLength(2)
+      for (const pr of ps) expect(pr.cwd_files).toContain('made-by-setup')     // there when turn 1 starts
+      for (const i of ['1', '2']) {
+        const u = JSON.parse(fs.readFileSync(path.join(ad, i, 'usage.json'), 'utf-8'))
+        expect(u.failed).toBeUndefined()
+        expect(u.setup).toMatchObject({ command: expect.stringContaining('made-by-setup'), exit: 0 })
+        expect(u.setup.output).toContain(`SETUP-OUT home=${path.join(w, 'C-002', `${today()}-as-is`, i, 'home')} token=none`)
+      }
+      expect(r.out).toMatch(/C-002 · as-is #1 setup exit 0 · last line: SETUP-OUT home=\S+ token=none/)
+      expect(r.out.indexOf('as-is #1 setup exit 0')).toBeLessThan(r.out.indexOf('C-002 · as-is #1 · 1 turn(s)'))
+    } finally {
+      fs.rmSync(path.join(cd, 'setup.txt'), { force: true })
+      clearArm('C-002', 'as-is')
+    }
+  }, T * 2)
+
+  test('T-1793: a non-zero setup voids the sample with its exit as the reason; no session starts, the run stops, record refuses the set', () => {
+    const cd = caseDir('C-002')
+    const ad = path.join(cd, 'runs', `${today()}-as-is`)
+    clearArm('C-002', 'as-is')
+    fs.rmSync(plog, { force: true })
+    put(path.join(cd, 'setup.txt'), `echo boom ${TOKEN}; exit 3\n`)
+    try {
+      const w = `${work}-setup-fail`
+      const r = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--n', '2', '--work', w])
+      expect(r.code).toBe(1)
+      expect(probes()).toEqual([])                                          // no session, no spend
+      expect(r.out).toContain('C-002 · as-is #1 setup exit 3')
+      expect(r.out).toContain('C-002 · as-is #1 setup failed (setup exit 3); no session started')
+      expect(r.out).toContain('run stopped on a failed sample')
+      const u = JSON.parse(fs.readFileSync(path.join(ad, '1', 'usage.json'), 'utf-8'))
+      expect(u).toMatchObject({ failed: { turn: 0, reason: 'setup exit 3' }, setup: { exit: 3 }, session_id: null, cost_usd: 0 })
+      expect(u.setup.output).toContain('boom')
+      expect(fs.existsSync(path.join(ad, '2'))).toBe(false)                  // the second sample never ran
+      expect(holding(w, TOKEN)).toEqual([])
+      expect(holding(ad, TOKEN)).toEqual([])                                  // setup output is masked too
+      expect(run2(['record', 'C-002', '--k', 'as-is=0/1', '--commit', 'abcdef5']).err).toContain('failed or never finished')
+      // two lines are refused before any spend
+      put(path.join(cd, 'setup.txt'), 'echo a\necho b\n')
+      const two = run2(['run', '--case', 'C-002', '--arm', 'as-is', '--dry-run'])
+      expect(two.code).toBe(2)
+      expect(two.err).toContain('must hold one command line (it has 2)')
+    } finally {
+      fs.rmSync(path.join(cd, 'setup.txt'), { force: true })
+      clearArm('C-002', 'as-is')
+    }
+  }, T * 2)
+
   test('record: --k for a case not being recorded is refused; EOF at the tty prompt refuses instead of a traceback (qa3 F5)', () => {
     const ledBefore = fs.readFileSync(led, 'utf-8')
     const r = run2(['record', 'C-001', '--k', 'C-009:to-be=0', '--commit', 'abcdef6'])
@@ -1138,6 +1200,28 @@ m.main()
     expect(r.out).toContain("C-002 · as-is #1: the case harness's own rules refused 9 tool call(s): Write .claude/settings.json — Permission to use Write has been denied.; ")
     expect(r.out).toContain('Write <sample>/outside.md — Claude requested permissions to write to ')
     clearArm('C-002', 'as-is')
+  }, T * 2)
+
+  test('T-1793 --vm: the setup runs on the host before the sample dir is sent; the guest\'s turn 1 finds what it made; no ssh command carries it', () => {
+    const { guest, glog } = fakeGuest('setup')
+    const cd = caseDir('C-002')
+    const sshLog = path.join(sb, 'ssh-setup.log')
+    clearArm('C-002', 'as-is')
+    put(path.join(cd, 'setup.txt'), 'git init -q -b dev && echo made > made-by-setup && echo SETUP-HOST-RAN\n')
+    try {
+      const r = runVm(['run', '--case', 'C-002', '--arm', 'as-is', '--vm', 'cua', '--work', work + '-vmsetup'], guest, sshLog)
+      expect(r.code, r.err).toBe(0)
+      const ps = fs.readFileSync(glog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+      expect(ps).toHaveLength(1)
+      expect(ps[0].cwd_files).toEqual(expect.arrayContaining(['.git', 'made-by-setup']))
+      const remotes = fs.readFileSync(sshLog, 'utf-8').trim().split('\n').map((l) => JSON.parse(l))
+      expect(remotes.filter((x: any) => x.remote.includes('made-by-setup'))).toEqual([])
+      const u = JSON.parse(fs.readFileSync(path.join(newest('C-002', 'as-is'), '1', 'usage.json'), 'utf-8'))
+      expect(u).toMatchObject({ vm: 'cua', setup: { exit: 0, output: 'SETUP-HOST-RAN\n' } })
+    } finally {
+      fs.rmSync(path.join(cd, 'setup.txt'), { force: true })
+      clearArm('C-002', 'as-is')
+    }
   }, T * 2)
 
   test('default path: no --vm and no --host runs in VM cua; usage.json keeps the guest and host claude versions; cua down → exit 2 naming how to boot it, nothing sent', () => {
