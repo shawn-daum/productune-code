@@ -891,11 +891,13 @@ def _cases_rel(path, root):
 
 
 def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, session_home=None, deny_home=None,
-                       user_src=None):
+                       user_src=None, machine_src=None):
     """Build one sample's scratch HOME at `home`; returns (hooks dropped from the settings source, symlinks skipped).
     `session_home` = the path the session will see it at (default `home`; in the VM, its copy in the guest) — the
     settings and agent stubs name that path. `user_src` (a non-as-is arm: the as-is home): its prdt home minus
-    `CASES_ARM_TREE` is copied first, then the arm's `CASES_ARM_TREE` entries only (one the arm lacks stays absent)."""
+    `CASES_ARM_TREE` is copied first, then the arm's `CASES_ARM_TREE` entries only (one the arm lacks stays absent).
+    `machine_src` (a case's `home/`, T-1795): every `CASES_MACHINE_LAYER` entry of the copied prdt home is replaced by
+    the case's own (one the case lacks stays absent)."""
     home = Path(home)
     seen = str(session_home or home)
     if user_src is not None and Path(user_src).is_dir():
@@ -912,6 +914,12 @@ def cases_scratch_home(home, arm_src, settings_src, agents_src, real_home, sessi
                 shutil.copy2(p, home / ".prdt" / name, follow_symlinks=False)
     else:
         links = cases_copy_tree(arm_src, home / ".prdt", _CASES_HOME_SKIP)
+    if machine_src is not None:
+        for name in CASES_MACHINE_LAYER:
+            if (home / ".prdt" / name).is_dir():
+                shutil.rmtree(home / ".prdt" / name)
+            if (Path(machine_src) / name).is_dir():
+                links += cases_copy_tree(Path(machine_src) / name, home / ".prdt" / name)
     settings, dropped = cases_session_settings(settings_src, real_home, seen, arm_src, deny_home)
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1665,6 +1673,36 @@ def cases_setup(case_dir):
     return lines[0]
 
 
+CASES_MACHINE_DIR = "home"
+CASES_MACHINE_LAYER = ("overrides", "wiki")
+
+
+def cases_machine_home(case_dir):
+    """The machine layer a case declares (T-1795): its `home/` dir, holding `overrides/` and optionally `wiki/` and
+    nothing else, or None. Every arm of every run of that case — as-is, to-be, reduced; with or without `--as-is` —
+    gets exactly that layer in its sample home in place of the one copied from the user's prdt home, so a grading
+    precondition on the machine overrides (C-023: `overrides/qa.md` = its header line) holds on an impact run too."""
+    d = Path(case_dir) / CASES_MACHINE_DIR
+    if not d.exists() and not d.is_symlink():
+        return None
+    extra = sorted(x.name for x in d.iterdir()) if d.is_dir() and not d.is_symlink() else None
+    if extra is None or not (d / "overrides").is_dir() or (d / "overrides").is_symlink() or \
+            any(n not in CASES_MACHINE_LAYER or (d / n).is_symlink() or not (d / n).is_dir() for n in extra):
+        raise CasesError("cases.error.machine_home", path=str(d), allowed=" · ".join(n + "/" for n in CASES_MACHINE_LAYER))
+    return d
+
+
+def cases_machine_desc(mt, case_dir, machine, user_home, real_home):
+    """One line naming the machine layer a run of the case uses: the case's `home/` (its files listed) or the one
+    copied from the user's prdt home."""
+    if machine is None:
+        return msg(mt, "cases.run.machine_user", home=_cases_shown_home(user_home, real_home))
+    files = lambda n: " ".join(sorted(str(f.relative_to(machine / n)) for f in (machine / n).rglob("*") if f.is_file())) \
+        if (machine / n).is_dir() else "-"
+    return msg(mt, "cases.run.machine_case", path=f"{Path(case_dir).name}/{CASES_MACHINE_DIR}",
+               overrides=files("overrides") or "-", wiki=files("wiki") or "-")
+
+
 def cases_run_setup(cmd, proj, env, mask):
     """Run a case's setup command once in a sample's project copy, on this machine and outside every session
     sandbox, before turn 1 (in a VM run, before the sample dir is sent in). `env` = the session's env without the
@@ -1684,7 +1722,7 @@ def cases_run_setup(cmd, proj, env, mask):
 
 def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, model="opus", agent=None,
                  max_turns=30, budget_usd=3.0, today=None, say=None, claude="claude", token=None, vm=None,
-                 campaign=None, sources=None):
+                 campaign=None, sources=None, mt=None):
     """Replay one run list entry ({id, arm, n}) n times; returns the usage totals of its sessions plus `failed`
     (0/1). A failed turn ends its sample and the run (no further spend): the sample is written as failed.
     `vm` (an opened `CasesLumeVm`): each sample's dir is built here, sent to the guest, and claude runs there; the
@@ -1714,6 +1752,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     turns = [ln for ln in (case_dir / "request.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
     fixture = case_dir / "fixture"
     setup = cases_setup(case_dir)
+    machine = cases_machine_home(case_dir)
     tot = {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "failed": 0}
     start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1
     mask = lambda t: cases_mask(t, [token])
@@ -1721,6 +1760,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     # an arm whose home is not that one (to-be · reduced · an as-is built from a revision, T-1788) copies them from it
     user = homes.get("user") or homes.get("as-is")
     user_src = user if user is not None and os.path.realpath(src) != os.path.realpath(user) else None
+    say("cases.run.machine", id=cid, arm=arm,
+        layer=cases_machine_desc(mt if mt is not None else load_messages(), case_dir, machine, user_src if user_src is not None else src, real_home))
     for sample in range(start, start + n):
         rel = f"{cid}/{arm_dir.name}/{sample}"
         wd = Path(work) / rel
@@ -1733,7 +1774,7 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
         tokf = vm.token_path(rel) if vm else None
         dropped, links = cases_scratch_home(home, src, settings_src, agents_src, real_home,
                                             session_home=f"{gwd}/home" if vm else None, deny_home=vm.home if vm else None,
-                                            user_src=user_src)
+                                            user_src=user_src, machine_src=machine)
         if fixture.is_dir():
             links += cases_copy_tree(fixture, proj)
         else:
@@ -1814,6 +1855,8 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
             **({"setup": ran_setup} if ran_setup else {}),
             **({"role": run["role"]} if run.get("role") else {}),
             **({"user_settings_from": _cases_shown_home(user_src, real_home)} if user_src is not None else {}),
+            "machine_layer": (f"{CASES_MACHINE_DIR}/ (case)" if machine is not None
+                              else _cases_shown_home(user_src if user_src is not None else src, real_home)),
             "judge_failed": judge_failed,
             **({"arm_rev": (sources or {}).get(arm)} if (sources or {}).get(arm) else {}),
             **({"prompts": "approved"} if vm else {}),
@@ -2228,6 +2271,9 @@ def _cases_cmd_run(args, root, mt, say):
         st_cmd = cases_setup(fx.parent)
         if st_cmd:
             say("cases.run.setup_cmd", id=r["id"], cmd=st_cmd)
+        mh = cases_machine_home(fx.parent)
+        if mh is not None:
+            say("cases.run.machine", id=r["id"], arm=r["arm"], layer=cases_machine_desc(mt, fx.parent, mh, None, Path.home()))
     basis = {cid: cases_cost_basis(cases_find(root, cid)[0].parent / cid) for cid in {r["id"] for r in sessions}}
     _cases_say_cost(say, sum(r["n"] for r in sessions), cases_cost(sessions, basis))
     if args.dry_run:
@@ -2279,7 +2325,8 @@ def _cases_cmd_run(args, root, mt, say):
             st, ag = arm_cfg.get(r["arm"], (args.settings_src, args.agents_src))
             t = cases_replay(root, r, homes, work, st, ag, args.model, args.agent,
                              args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm, campaign=campaign,
-                             sources={a: f"{sp['rev']} ({sp['sha']})" for a, sp in specs.items() if sp and sp.get("kind") == "rev"})
+                             sources={a: f"{sp['rev']} ({sp['sha']})" for a, sp in specs.items() if sp and sp.get("kind") == "rev"},
+                             mt=mt)
             for k in tot:
                 tot[k] += t[k]
             if t["failed"]:
