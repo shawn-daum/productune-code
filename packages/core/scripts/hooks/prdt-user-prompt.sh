@@ -882,10 +882,10 @@ def form_outline_bound():
 # (prdt-session-start.sh, `word list <lang>`) and the Stop no longer returns a word-list hit.
 # `prdt wordlist check` stays a CLI for drafts and files.
 # The reason = this line + the command's own fork lines (`<stdin>:L:C: fork lacks … → …`).
-# Wording: T-1743 inject-edit. %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
+# Wording: T-1743 inject-edit; tag [prdt fork shape] since T-1800 (fork lines only). %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
 # the same output (its "Send it again now in that language" would contradict "rest unchanged").
 WORDLIST_STOP_NOTICE = (
-    "[prdt wordlist] reply above: hits below. Send it again now, each hit \u2192 one replacement after its \u2192%s."
+    "[prdt fork shape] reply above: forks below lack parts. Send it again now, each fork reshaped as its \u2192 says%s."
 )
 WORDLIST_STOP_KEEP = "; rest unchanged"
 WORDLIST_STOP_TIMEOUT_S = 5

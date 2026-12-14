@@ -1155,7 +1155,7 @@ def rule_draft_block(ev, root_hint):
 # recommendation · options or ticket id); the whole shape (what it does · example result ·
 # gain · cost · recommendation + why · ticket id) stays in moments/reply.md §Answer, hot in
 # the PO's set — the hit points there, never restates it. Same line at the draft check and at
-# Stop (WORDLIST_STOP_NOTICE's "replacement after its →" = this pointer).
+# Stop (WORDLIST_STOP_NOTICE's "reshaped as its → says" = this pointer).
 FORK_SHAPE_LABEL = "fork lacks %s"
 FORK_SHAPE_REPL = "reshape it per moments/reply.md §Answer"
 _FS_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")

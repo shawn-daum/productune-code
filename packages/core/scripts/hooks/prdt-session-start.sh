@@ -647,8 +647,9 @@ for label, path in docs:
 # never per turn; this replaced the Stop rejection that matched surface text
 # (T-1743). Canon only: a project list arrives with a clone and is not hook data.
 # Any read or shape failure leaves the set as it was (say_list null in --plan).
-# Header wording: designer inject-edit.
-SAY_HEADER = "[prdt say] In user-chat (%s), name each concept below with one of the words after its colon."
+# Header wording: designer inject-edit (T-1800): the list binds the concept, never the letters.
+SAY_HEADER = ("[prdt say] In user-chat (%s), where the reply means a concept below, name it with a word after its colon. "
+              "The same letters as an ordinary word or a term of another project stay: \u300c\uc0ac\uac74 \uce35\u300d (a story layer) is not the \uce35 row.")
 say_list = None
 def one(s):
     return "".join(" " if c in BREAKS else c for c in s).strip()

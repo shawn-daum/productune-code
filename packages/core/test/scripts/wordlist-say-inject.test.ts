@@ -26,7 +26,7 @@ const SESSION_HOOK = path.join(HOOKS, 'prdt-session-start.sh')
 const COMPACT_HOOK = path.join(HOOKS, 'prdt-post-compact.sh')
 const PROMPT_HOOK = path.join(HOOKS, 'prdt-user-prompt.sh')
 
-const HEADER = '[prdt say] In user-chat (ko), name each concept below with one of the words after its colon.'
+const HEADER = "[prdt say] In user-chat (ko), where the reply means a concept below, name it with a word after its colon. The same letters as an ordinary word or a term of another project stay: 「사건 층」 (a story layer) is not the 층 row."
 const KO = JSON.parse(fs.readFileSync(path.join(CORE_ROOT, 'discipline', 'wordlist', 'ko.json'), 'utf8'))
 
 const homes: string[] = []
