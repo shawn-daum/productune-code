@@ -1900,6 +1900,101 @@ def cases_replay(root, run, homes, work, settings_src=None, agents_src=None, mod
     return tot
 
 
+# ── run: a product-script case (`replay.py`, T-1804) ──
+#
+# A case whose runner is `replay.py` sends deterministic hook events itself (its grading.md names the unit): no claude
+# session, no VM, no token. The runner calls the case's own `replay.py --arm A --hook H --prdt-home P --n N --date D`
+# (the interface C-015 · C-017 share) on a copy of the case folder (runs/ left out) in the work dir, with the arm home
+# copied into a scratch HOME there (`<home>/.prdt`, the same copy a session sample gets: no env/, run/ or symlink) and
+# the CASES_ENV_PASS allowlist + HOME · PRDT_HOME · TMPDIR pointing inside it. The hook = the one
+# `scripts/hooks/<name>.sh` the case's guards name, taken from the arm home. The samples it writes move into a
+# campaign dir of their own (`cases_campaign_dir`), usage.json gets the run's role · arm_rev and loses absolute
+# paths, so `prdt cases record` grades them (script judge) and prints the same `- replay:` / `- impact:` lines.
+CASES_SCRIPT_RUNNER = "replay.py"
+
+
+def cases_script_hook(row):
+    """The hook file name a replay.py case's events go to: the one `scripts/hooks/<name>.sh` its guards name."""
+    names = sorted({m.group(1) for p, _q in cases_parse_guards(row.get("guards")) for m in [_CASES_HOOK_RE.search(p)] if m})
+    if len(names) != 1:
+        raise CasesError("cases.error.script_hook", id=row.get("id", "-"), got=", ".join(names) or "-")
+    return names[0]
+
+
+def cases_script_replay(root, run, homes, work, today=None, say=None, sources=None, campaign=None):
+    """Run one replay.py case entry ({id, arm, n[, role]}) once (its n samples); returns the usage totals shape of
+    `cases_replay` (sessions 0) with `failed` 0/1. A non-zero exit keeps the samples written before it and writes the
+    next one as failed (record then refuses the set)."""
+    say = say or (lambda key, **kw: None)
+    cid, arm, n = run["id"], run["arm"], run["n"]
+    led, _rows, row = cases_find(root, cid)
+    case_dir = led.parent / cid
+    cases_check_grading(case_dir, row["grading"], cid)
+    script = case_dir / CASES_SCRIPT_RUNNER
+    if not script.is_file():
+        raise CasesError("cases.error.no_file", path=str(script))
+    hook = cases_script_hook(row)
+    src = homes.get(arm)
+    if src is None or not (Path(src) / "hooks" / hook).is_file():
+        raise CasesError("cases.error.arm_home", arm=arm, path=str(src or "-"))
+    today = today or datetime.now().strftime("%Y-%m-%d")
+    arm_dir = (campaign or {}).get((cid, arm)) or cases_campaign_dir(case_dir, arm, today, work)
+    if campaign is not None:
+        campaign[(cid, arm)] = arm_dir
+    wd = Path(work) / cid / arm_dir.name
+    wd.mkdir(parents=True, exist_ok=True)
+    k = 1
+    while (wd / f"s{k}").exists():
+        k += 1
+    wd = wd / f"s{k}"                                   # this entry's own scratch (a second entry joins the campaign)
+    home, copy, tmp = wd / "home", wd / "case", wd / "tmp"
+    cases_copy_tree(src, home / ".prdt", top_skip=_CASES_HOME_SKIP)
+    cases_copy_tree(case_dir, copy, top_skip=re.compile(r"^runs$"))
+    tmp.mkdir(parents=True)
+    prdt = home / ".prdt"
+    env = {k2: os.environ[k2] for k2 in CASES_ENV_PASS if k2 in os.environ}
+    env.update(HOME=str(home), PRDT_HOME=str(prdt), TMPDIR=str(tmp))
+    argv = [sys.executable, str(copy / CASES_SCRIPT_RUNNER), "--arm", arm, "--hook", str(prdt / "hooks" / hook),
+            "--prdt-home", str(prdt), "--n", str(n), "--date", today]
+    try:
+        r = subprocess.run(argv, cwd=str(copy), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=CASES_TURN_TIMEOUT_S)
+        rc, out, err = r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as e:
+        rc, out, err = "timeout", (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), ""
+    (wd / "run.log").write_text(f"$ {' '.join(argv)}\nexit {rc}\n--- stdout\n{out}\n--- stderr\n{err}\n", encoding="utf-8")
+    for ln in out.splitlines():
+        if ln.strip():
+            say("cases.run.script_out", id=cid, arm=arm, line=ln.strip())
+    start = max([int(d.name) for d in arm_dir.iterdir() if d.name.isdigit()], default=0) + 1
+    made = _cases_sample_dirs(copy / "runs" / f"{today}-{arm}")
+    extra = {**({"role": run["role"]} if run.get("role") else {}),
+             **({"arm_rev": (sources or {}).get(arm)} if (sources or {}).get(arm) else {}),
+             "arm_home": _cases_shown_home(src, Path.home())}
+    i = start - 1
+    for i, d in enumerate(made, start):
+        dest = arm_dir / str(i)
+        shutil.move(str(d), str(dest))
+        u = read_json(dest / "usage.json") if (dest / "usage.json").is_file() else None
+        if isinstance(u, dict):
+            u.update(case=cid, arm=arm, sample=i, runner=CASES_SCRIPT_RUNNER, hook=f"hooks/{hook}", **extra)
+            (dest / "usage.json").write_text(json.dumps(u, indent=1, ensure_ascii=False), encoding="utf-8")
+        say("cases.run.script_sample", id=cid, arm=arm, i=i, path=str(dest))
+    failed = rc != 0 or len(made) < n
+    if failed:
+        last = next((ln.strip() for ln in reversed((err or out).splitlines()) if ln.strip()), "-")
+        reason = f"{CASES_SCRIPT_RUNNER} exit {rc}: {last}" if rc != 0 else f"{CASES_SCRIPT_RUNNER} wrote {len(made)} of {n} sample(s)"
+        fd = arm_dir / str(i + 1)
+        fd.mkdir()
+        (fd / "usage.json").write_text(json.dumps({"case": cid, "arm": arm, "sample": i + 1, "runner": CASES_SCRIPT_RUNNER,
+                                                   "hook": f"hooks/{hook}", **extra, "failed": {"reason": reason}},
+                                                  indent=1, ensure_ascii=False), encoding="utf-8")
+        say("cases.run.script_failed", id=cid, arm=arm, reason=reason, log=str(wd / "run.log"))
+    cases_grading_input(case_dir, cid, arm, arm_dir, row)
+    return {"sessions": 0, "cost_usd": 0.0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+            "failed": 1 if failed else 0}
+
+
 # ── record: the only writer of `last` ──
 
 def cases_latest_arm_dir(case_dir, arm):
@@ -2253,6 +2348,7 @@ def _cases_cmd_run(args, root, mt, say):
     descs = {a: cases_arm_desc(mt, specs.get(a), "--reduced-rev | --reduced-patch" if a == "reduced" else "--" + a)
              for a in CASES_ARMS}
     sessions = [r for r in runs if r["runner"] == "session"]
+    scripted = [r for r in runs if r["runner"] == CASES_SCRIPT_RUNNER]   # T-1804: run locally, no session
     vm_name = None if args.host else (args.vm or CASES_VM_DEFAULT)
     warn = lambda key, **kw: print(msg(mt, key, **kw), file=sys.stderr)
     if args.host and sessions:
@@ -2279,7 +2375,7 @@ def _cases_cmd_run(args, root, mt, say):
     if args.dry_run:
         say("cases.run.dry")
         return 0
-    missing = sorted({r["arm"] for r in sessions if specs.get(r["arm"]) is None})
+    missing = sorted({r["arm"] for r in sessions + scripted if specs.get(r["arm"]) is None})
     if missing:
         raise CasesError("cases.error.arm_home", arm=", ".join(missing), path="-")
     token = None
@@ -2292,7 +2388,7 @@ def _cases_cmd_run(args, root, mt, say):
     _work_lock = cases_work_lock(work)    # held to the process's end: arms/ and the samples there are this run's
     say("cases.run.work", path=str(work))
     arm_cfg = {}               # arm → its built settings + agent stubs (a built arm never reads ~/.claude)
-    for arm in sorted({r["arm"] for r in sessions}, key=CASES_ARMS.index):
+    for arm in sorted({r["arm"] for r in sessions + scripted}, key=CASES_ARMS.index):
         spec = specs[arm]
         if spec["kind"] in built_kinds:
             say("cases.run.building", arm=arm, src=descs[arm])
@@ -2318,15 +2414,21 @@ def _cases_cmd_run(args, root, mt, say):
             if off:
                 warn("cases.warn.version_mismatch", guest=off[0], host=off[1])
             say("cases.run.vm", name=vm_name, version=info["version"], path=info["work"])
+        rev_sources = {a: f"{sp['rev']} ({sp['sha']})" for a, sp in specs.items() if sp and sp.get("kind") == "rev"}
         for r in runs:
+            if r["runner"] == CASES_SCRIPT_RUNNER:
+                t = cases_script_replay(root, r, homes, work, say=say, sources=rev_sources, campaign=campaign)
+                tot["failed"] += t["failed"]
+                if t["failed"]:
+                    break
+                continue
             if r["runner"] != "session":
                 say("cases.run.skip_script", id=r["id"], arm=r["arm"], runner=r["runner"])
                 continue
             st, ag = arm_cfg.get(r["arm"], (args.settings_src, args.agents_src))
             t = cases_replay(root, r, homes, work, st, ag, args.model, args.agent,
                              args.max_turns, args.max_budget_usd, say=say, token=token, vm=vm, campaign=campaign,
-                             sources={a: f"{sp['rev']} ({sp['sha']})" for a, sp in specs.items() if sp and sp.get("kind") == "rev"},
-                             mt=mt)
+                             sources=rev_sources, mt=mt)
             for k in tot:
                 tot[k] += t[k]
             if t["failed"]:
