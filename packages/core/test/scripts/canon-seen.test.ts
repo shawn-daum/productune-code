@@ -65,8 +65,8 @@ function realHome(): string {
   fs.mkdirSync(path.join(h, 'overrides'), { recursive: true })
   return h
 }
-function project(lines = [L1, L2]): string {
-  const root = fs.realpathSync(tmpDir('prdt-t1802-proj-'))
+function project(lines = [L1, L2], at?: string): string {
+  const root = at ?? fs.realpathSync(tmpDir('prdt-t1802-proj-'))
   fs.mkdirSync(path.join(root, '.prdt', 'overrides'), { recursive: true })
   fs.writeFileSync(path.join(root, '.prdt', 'po-state.json'), '{"stage":"build","version":"v1.1"}\n')
   fs.writeFileSync(path.join(root, '.prdt', 'overrides', 'po.md'), ['# PO — project overrides (lunch)', ...lines].join('\n') + '\n')
@@ -91,6 +91,30 @@ function runHook(root: string, h: string, o: { event?: string; persona?: string;
 }
 const check = (h: string, root: string | null, latch = true) =>
   py(`canon_seen_check(${JSON.stringify(h)}, ${root ? `Path(${JSON.stringify(root)})` : 'None'}, latch=${latch ? 'True' : 'False'})`, { PRDT_HOME: h, HOME: h }) as string
+/** A project root whose path is exactly `bytes` long (the encoded key then exceeds 200 B → `sha-` name). */
+function longRoot(bytes: number): string {
+  let root = fs.realpathSync(tmpDir('prdt-t1802-long-'))
+  while (Buffer.byteLength(root) < bytes) {
+    const left = bytes - Buffer.byteLength(root) - 1
+    root = path.join(root, 'd'.repeat(Math.max(1, Math.min(100, left > 101 ? 100 : left))))
+  }
+  fs.mkdirSync(root, { recursive: true })
+  return root
+}
+const recPath = (h: string, root: string) =>
+  path.join(h, 'run', 'canon-seen', 'projects', root.replace(/%/g, '%25').replace(/\//g, '%2F') + '.json')
+/** The installed discipline dir dated `s` seconds from now (negative = the past). */
+const discAt = (h: string, s: number) => { const t = new Date(Date.now() + s * 1000); fs.utimesSync(path.join(h, 'discipline'), t, t) }
+function fakeBin(h: string): { bin: string; spawned: () => boolean } {
+  const mark = path.join(h, 'spawned')
+  const bin = path.join(h, 'fake-prdt')
+  fs.writeFileSync(bin, `#!/bin/sh\n: > ${JSON.stringify(mark)}\n`, { mode: 0o755 })
+  return { bin, spawned: () => { const s = fs.existsSync(mark); if (s) fs.rmSync(mark); return s } }
+}
+function cli(root: string, h: string, ...args: string[]) {
+  return spawnSync('python3', [PRDT_CLI, 'canon-seen', ...args],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: h, HOME: h, PRDT_META_BACKUP: '0' }, timeout: subprocessTimeout('cli') })
+}
 const reviewed = (h: string, root: string) =>
   py(`canon_seen_reviewed(${JSON.stringify(h)}, Path(${JSON.stringify(root)}))`, { PRDT_HOME: h, HOME: h })
 
@@ -177,10 +201,53 @@ describe.skipIf(!READY)('canon-seen record and check', () => {
       { cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: h, HOME: h }, timeout: subprocessTimeout('cli') })
     expect(r.status, r.stderr).toBe(0)
     expect(r.stdout).toContain(`정본 ${p.slice(0, 8)}: 검토 완료로 기록했어요 (machine · project)`)
-    const rec = JSON.parse(fs.readFileSync(path.join(h, 'run', 'canon-seen', 'projects', root.replace(/%/g, '%25').replace(/\//g, '%2F') + '.json'), 'utf8'))
+    const rec = JSON.parse(fs.readFileSync(recPath(h, root), 'utf8'))
     expect(rec.commit).toBe(p)
+    expect(fs.existsSync(path.join(h, 'run', 'canon-seen', 'stamps', root.replace(/%/g, '%25').replace(/\//g, '%2F')))).toBe(false)
     expect(check(h, root)).toContain(`(${p.slice(0, 8)} → `)
   })
+
+  test('a project copied to another path keeps its reviewed record: the notice still fires there (C-063 host setup → guest)', () => {
+    const h = home(); const root = project()
+    check(h, root)
+    expect(fs.existsSync(path.join(root, '.prdt', 'canon-seen.json'))).toBe(false)   // session start writes no project file
+    reviewed(h, root)                                           // the case setup: the canon before the clause
+    expect(fs.existsSync(path.join(root, '.prdt', 'canon-seen.json'))).toBe(true)
+    update(h)
+    const copy = path.join(fs.realpathSync(tmpDir('prdt-t1802-copy-')), 'lunch')
+    fs.cpSync(root, copy, { recursive: true })
+    const n = check(h, copy)
+    expect(n).toContain('- project .prdt/overrides/po.md L2 ↔ discipline/moments/dispatch.md § Think')
+    expect(check(h, copy)).toBe('')                             // once there too
+  })
+
+  // A record that exists but cannot be used keeps the pending state: the check matches against an empty
+  // baseline (every canon line counts as changed), names the old canon `?`, and never rewrites the record.
+  const BAD: Array<[string, (f: string) => void]> = [
+    ['truncated', (f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').slice(0, 40))],
+    ['wrong shape (lines a list)', (f) => fs.writeFileSync(f, '{"v":1,"canon":"abc","lines":[]}\n')],
+    ['wrong shape (line hashes a string)', (f) => fs.writeFileSync(f, '{"v":1,"canon":"abc","lines":{"doctrine.md":"x"}}\n')],
+    ['unreadable (chmod 000)', (f) => fs.chmodSync(f, 0o000)],
+  ]
+  for (const [name, spoil] of BAD) {
+    test(`a ${name} project record is not re-baselined: the notice still names L1, the record stays as it is`, () => {
+      const h = home(); const root = project()
+      check(h, root)
+      const f = recPath(h, root)
+      spoil(f)
+      const st = fs.statSync(f); const before = st.mode & 0o777 ? fs.readFileSync(f) : null
+      update(h)
+      const n = check(h, root)
+      expect(n).toContain('- project .prdt/overrides/po.md L2 ↔ discipline/moments/dispatch.md § Think')
+      expect(n).toContain('(? → ')
+      expect(fs.statSync(f).mode & 0o777).toBe(st.mode & 0o777)
+      expect(fs.statSync(f).mtimeMs).toBe(st.mtimeMs)
+      if (before) expect(fs.readFileSync(f)).toEqual(before)
+      fs.chmodSync(f, 0o600)
+      expect(reviewed(h, root)).toEqual([expect.any(String), ['machine', 'project']])   // the way out
+      expect(check(h, root, false)).toBe('')
+    })
+  }
 })
 
 describe.skipIf(!READY)('canon-seen on PO session start', () => {
@@ -200,6 +267,69 @@ describe.skipIf(!READY)('canon-seen on PO session start', () => {
     fs.writeFileSync(bin, `#!/bin/sh\n: > ${JSON.stringify(mark)}\n`, { mode: 0o755 })
     expect(runHook(root, h, { bin })).not.toContain('CANON UPDATE')
     expect(fs.existsSync(mark)).toBe(false)
+  })
+
+  test('plain `reviewed` writes the stamp: the next PO session start spawns nothing', () => {
+    const h = realHome(); const root = project()
+    runHook(root, h); update(h)
+    expect(runHook(root, h)).toContain('CANON UPDATE')
+    discAt(h, -60)
+    const r = cli(root, h, 'reviewed')
+    expect(r.status, r.stderr).toBe(0)
+    const f = fakeBin(h)
+    expect(runHook(root, h, { bin: f.bin })).not.toContain('CANON UPDATE')
+    expect(f.spawned()).toBe(false)
+  })
+
+  test('a 301 B project path (sha- key): the bash gate finds the python stamp, steady state spawns nothing', () => {
+    const h = realHome(); const root = project([L1, L2], longRoot(301))
+    expect(Buffer.byteLength(root)).toBe(301)
+    expect(py(`canon_key(${JSON.stringify(root)})`)).toMatch(/^sha-[0-9a-f]{32}$/)
+    runHook(root, h)                                                  // baseline + stamp
+    discAt(h, -60)
+    const f = fakeBin(h)
+    runHook(root, h, { bin: f.bin }); runHook(root, h, { bin: f.bin })
+    expect(f.spawned()).toBe(false)
+    update(h)                                                         // a canon change still reaches it
+    expect(runHook(root, h)).toContain('L2 ↔ discipline/moments/dispatch.md § Think')
+  })
+
+  test('an install in the same whole second as the stamp write still triggers the check', () => {
+    const h = realHome(); const root = project()
+    runHook(root, h)
+    const stamp = path.join(h, 'run', 'canon-seen', 'stamps', root.replace(/%/g, '%25').replace(/\//g, '%2F'))
+    expect(fs.existsSync(stamp)).toBe(true)
+    const T = Math.floor(Date.now() / 1000) - 30
+    fs.utimesSync(stamp, T + 0.1, T + 0.1)
+    fs.utimesSync(path.join(h, 'discipline'), T + 0.8, T + 0.8)
+    const f = fakeBin(h)
+    runHook(root, h, { bin: f.bin })
+    expect(f.spawned()).toBe(true)
+  })
+
+  test('read-only run/: no spawn on any session; `reviewed` prints a catalog line, never a raw Errno', () => {
+    const h = realHome(); const root = project()
+    fs.mkdirSync(path.join(h, 'run'), { mode: 0o555 }); fs.chmodSync(path.join(h, 'run'), 0o555)
+    try {
+      const f = fakeBin(h)
+      for (let i = 0; i < 2; i++) expect(runHook(root, h, { bin: f.bin })).toContain('Act per the discipline above.')
+      expect(f.spawned()).toBe(false)
+      const r = cli(root, h, 'reviewed')
+      expect(r.status).not.toBe(0)
+      expect(r.stdout + r.stderr).toContain('정본 검토 기록을 쓰지 못했어요')
+      expect(r.stdout + r.stderr).not.toContain('Errno')
+    } finally { fs.chmodSync(path.join(h, 'run'), 0o755) }
+  })
+
+  test('a corrupt record leaves session start whole: the notice still rides part 1', () => {
+    const h = realHome(); const root = project()
+    runHook(root, h)
+    fs.writeFileSync(recPath(h, root), '{"v":1,"can')
+    update(h)
+    const ctx = runHook(root, h)
+    expect(ctx).toContain('.prdt/overrides/po.md L2 ↔ discipline/moments/dispatch.md § Think')
+    expect(ctx).toContain('Act per the discipline above.')
+    expect(fs.readFileSync(recPath(h, root), 'utf8')).toBe('{"v":1,"can')
   })
 
   test('only the PO SessionStart: a sub-agent start and the other personas get nothing and spawn nothing', () => {

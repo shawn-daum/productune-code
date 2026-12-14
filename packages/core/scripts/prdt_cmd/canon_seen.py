@@ -8,10 +8,19 @@
 # Record (tooling-owned home run/, contracts/runtime-writes.md: a new file under run/ needs no carve-out):
 #   $PRDT_HOME/run/canon-seen/machine.json            machine override lines (~/.prdt/overrides/**)
 #   $PRDT_HOME/run/canon-seen/projects/<key>.json     one project's lines (<root>/.prdt/overrides/*.md)
-#   $PRDT_HOME/run/canon-seen/stamps/<key>            session-start gate: absent, or older than the
-#                                                     installed discipline/ dir → the hook runs `check`
-# <key> = the project root path with `%` → `%25` and `/` → `%2F` (bash computes the same with builtins);
-# `-` = no project. A record holds the canon's line hashes (no text), so the diff needs no git.
+#   <root>/.prdt/canon-seen.json                      the copy `reviewed` (only) leaves in the project: read when the
+#                                                     home has no record for this path, so a moved or copied project
+#                                                     (a case sample sent to the VM guest) keeps its pending lines.
+#                                                     Session start never writes into the project.
+#   $PRDT_HOME/run/canon-seen/stamps/<key>            session-start gate: present and newer (whole seconds) than
+#                                                     the installed discipline/ dir → the hook spawns nothing
+#   $PRDT_HOME/run/canon-seen/stamp-index             `<sha-key> <encoded root>` per line, for the roots whose
+#                                                     encoded key is over 200 B (bash has no hash; it reads this)
+# <key> = the project root path with `%` → `%25`, `/` → `%2F`, newline → `%0A` (bash computes the same with
+# builtins); over 200 B → `sha-` + 32 hex of the root; `-` = no project. A record holds the canon's line hashes
+# (no text), so the diff needs no git. A record that exists but is unreadable, not JSON or the wrong shape is
+# never rewritten by `check`: it counts as an empty baseline (every canon line changed, old canon shown `?`),
+# so its lines stay pending until `prdt canon-seen reviewed` replaces it.
 # Matching rule ("shares key terms with"), cheap and stated: a canon line that is new or edited since the
 # record, and an override bullet line, share >= CANON_MIN_SHARED key terms AND those shared terms are at
 # least CANON_MIN_RATIO of the override line's key terms. Key term = a lowercased word of >= 4 chars (or a
@@ -36,11 +45,15 @@ once twice prdt user users persona personas override overrides
 """.split())
 
 
+def _canon_enc(root):
+    return str(root).replace("%", "%25").replace("/", "%2F").replace("\n", "%0A")
+
+
 def canon_key(root):
-    """The record / stamp name of a project root (None → `-`, the machine-only check)."""
+    """The stamp name of a project root (None → `-`, the machine-only check)."""
     if not root:
         return "-"
-    k = str(root).replace("%", "%25").replace("/", "%2F")
+    k = _canon_enc(root)
     return k if len(k.encode("utf-8")) <= 200 else "sha-" + hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:32]
 
 
@@ -190,26 +203,61 @@ class CanonSeenError(Exception):
     """A record that could not be read from a revision or written; `cmd_canon_seen` exits with it."""
 
 
-def _canon_rec_path(home, scope, root):
+def _canon_rec_at(home, scope, root):
+    """(anchor, path) of a scope's record; `anchor` is the state_write root the path sits under."""
     base = Path(home).joinpath(*CANON_SEEN_PARTS)
-    return base / "machine.json" if scope == "machine" else base / "projects" / f"{canon_key(root)}.json"
+    return Path(home), (base / "machine.json" if scope == "machine" else base / "projects" / f"{canon_key(root)}.json")
+
+
+def _canon_rec_carried(root):
+    return Path(root), Path(root) / ".prdt" / "canon-seen.json"
+
+
+CANON_BAD = "bad"     # canon_record_read: a record exists but cannot be used (see the header)
+
+
+def _canon_rec_ok(rec):
+    lines = rec.get("lines") if isinstance(rec, dict) else None
+    return (isinstance(rec.get("canon") if isinstance(rec, dict) else None, str) and bool(rec["canon"])
+            and isinstance(lines, dict)
+            and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(h, str) for h in v)
+                    for k, v in lines.items()))
 
 
 def canon_record_read(home, scope, root):
-    p = _canon_rec_path(home, scope, root)
+    """The record, None when there is none, or CANON_BAD (unreadable · not JSON · wrong shape · a link).
+    A project with no record under this path falls back to the copy `reviewed` left in the project."""
+    rec = _canon_rec_load(_canon_rec_at(home, scope, root)[1])
+    if rec is None and scope == "project":
+        rec = _canon_rec_load(_canon_rec_carried(root)[1])
+    return rec
+
+
+def _canon_rec_load(p):
     try:
-        if p.is_symlink():
-            return None
-        rec = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        st = os.lstat(p)
+    except FileNotFoundError:
         return None
-    return rec if isinstance(rec, dict) and isinstance(rec.get("lines"), dict) and rec.get("canon") else None
+    except OSError:
+        return CANON_BAD
+    if not stat.S_ISREG(st.st_mode):
+        return CANON_BAD
+    try:
+        rec = json.loads(p.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return CANON_BAD
+    return rec if _canon_rec_ok(rec) else CANON_BAD
+
+
+def _canon_rec_put(home, scope, root, rec):
+    anchor, p = _canon_rec_at(home, scope, root)
+    state_write(anchor, p, json.dumps(rec, sort_keys=True) + "\n", mode=0o600)
 
 
 def canon_record_write(home, scope, root, files, commit, notified=None):
     rec = {"v": 1, "canon": canon_digest(files), "commit": commit, "seen_at": now_iso(),
            "lines": canon_lines(files), "notified": notified}
-    state_write(Path(home), _canon_rec_path(home, scope, root), json.dumps(rec, sort_keys=True) + "\n", mode=0o600)
+    _canon_rec_put(home, scope, root, rec)
     return rec
 
 
@@ -224,7 +272,12 @@ def _canon_install_commit(home):
 
 
 def _canon_stamp(home, root, remove=False):
-    p = Path(home).joinpath(*CANON_SEEN_PARTS, "stamps", canon_key(root))
+    """Write (or remove) the session-start stamp of `root`. The hook skips the check only while the stamp is
+    strictly newer than the installed discipline/ dir in whole seconds (bash 3.2 `-nt`), so an install in the
+    same second as this write still triggers the next check. A `sha-` name gets its row in stamp-index."""
+    home = Path(home)
+    name = canon_key(root)
+    p = home.joinpath(*CANON_SEEN_PARTS, "stamps", name)
     if remove:
         try:
             if p.is_file() or p.is_symlink():
@@ -232,7 +285,26 @@ def _canon_stamp(home, root, remove=False):
         except OSError:
             pass
         return
-    state_write(Path(home), p, now_iso() + "\n", mode=0o600)
+    if name.startswith("sha-"):
+        idx = home.joinpath(*CANON_SEEN_PARTS, "stamp-index")
+        row = f"{name} {_canon_enc(root)}"
+        try:
+            rows = idx.read_text(encoding="utf-8").splitlines() if idx.is_file() and not idx.is_symlink() else []
+        except (OSError, UnicodeDecodeError):
+            rows = []
+        if row not in rows:
+            state_write(home, idx, "".join(r + "\n" for r in rows + [row] if r), mode=0o600)
+    state_write(home, p, now_iso() + "\n", mode=0o600)
+
+
+def _canon_try(fn, *a, **kw):
+    """A record or stamp write from the session-start check: a failure (read-only run/ or project) skips the
+    write, never the notice."""
+    try:
+        fn(*a, **kw)
+        return True
+    except OSError:
+        return False
 
 
 def canon_seen_check(home, root, latch=True):
@@ -253,9 +325,12 @@ def canon_seen_check(home, root, latch=True):
         rec = canon_record_read(home, scope, root)
         if rec is None:
             if latch:
-                canon_record_write(home, scope, root, cur, commit)
+                _canon_try(canon_record_write, home, scope, root, cur, commit)
             continue
-        if rec["canon"] == dig or (latch and rec.get("notified") == dig):
+        bad = rec == CANON_BAD
+        if bad:
+            rec = {"canon": "?", "lines": {}}        # empty baseline; the record itself is left untouched
+        elif rec["canon"] == dig or (latch and rec.get("notified") == dig):
             continue
         changed = canon_changed(rec["lines"], cur)
         found = []
@@ -270,16 +345,16 @@ def canon_seen_check(home, root, latch=True):
                     best = sorted(clauses.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
                     found.append((scope, shown, n, [c for c, _ in best]))
         if not found:
-            if latch:
-                canon_record_write(home, scope, root, cur, commit)
+            if latch and not bad:
+                _canon_try(canon_record_write, home, scope, root, cur, commit)
             continue
-        if latch:
+        if latch and not bad:
             rec["notified"] = dig
-            state_write(home, _canon_rec_path(home, scope, root), json.dumps(rec, sort_keys=True) + "\n", mode=0o600)
+            _canon_try(_canon_rec_put, home, scope, root, rec)
         hits += found
         olds.add((rec.get("commit") or rec["canon"])[:8])
     if latch:
-        _canon_stamp(home, root)
+        _canon_try(_canon_stamp, home, root)
     return canon_notice(hits, sorted(olds), (commit or dig)[:8]) if hits else ""
 
 
@@ -306,8 +381,10 @@ def canon_notice(hits, olds, new):
 
 def canon_seen_reviewed(home, root, rev=None, repo=None):
     """Record a canon as reviewed for the machine scope and, inside a project, that project's scope:
-    the installed one, or `rev` of `repo` (a case setup places an older canon this way). Clears the
-    project's stamp so the next PO session start compares again. Returns (commit or digest, scopes)."""
+    the installed one, or `rev` of `repo` (a case setup places an older canon this way). The project scope
+    also leaves its copy in <root>/.prdt/canon-seen.json (read where the home has no record). The installed
+    canon writes the stamp (the next PO session start has nothing to compare, so it spawns nothing); `rev`
+    removes it so the next one compares. Returns (commit or digest, scopes)."""
     home = Path(home)
     if rev:
         files, commit = canon_files_from_rev(repo or ".", rev)
@@ -317,8 +394,11 @@ def canon_seen_reviewed(home, root, rev=None, repo=None):
         raise CanonSeenError(f"prdt canon-seen: no canon found ({'rev ' + rev if rev else home})")
     scopes = ("machine", "project") if root else ("machine",)
     for scope in scopes:
-        canon_record_write(home, scope, root, files, commit)
-    _canon_stamp(home, root, remove=True)
+        rec = canon_record_write(home, scope, root, files, commit)
+        if scope == "project":
+            anchor, p = _canon_rec_carried(root)
+            state_write(anchor, p, json.dumps(rec, sort_keys=True) + "\n", mode=0o600)
+    _canon_stamp(home, root, remove=bool(rev))
     return (commit or canon_digest(files))[:8], scopes
 
 
@@ -338,5 +418,9 @@ def cmd_canon_seen(args):
             return
         what, scopes = canon_seen_reviewed(home, root, rev=args.rev, repo=args.repo)
         print(msg(load_messages(), "canon_seen.reviewed", what=what, scopes=" · ".join(scopes)))
-    except (CanonSeenError, OSError) as e:
+    except CanonSeenError as e:
         sys.exit(str(e))
+    except OSError as e:
+        where = getattr(e, "filename", None) or Path(home).joinpath(*CANON_SEEN_PARTS)
+        sys.exit(msg(load_messages(), "canon_seen.write_failed", path=str(where),
+                     reason=getattr(e, "strerror", None) or e.__class__.__name__))

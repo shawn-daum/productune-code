@@ -1196,19 +1196,38 @@ fi
 # T-1802: the canon-update re-review notice, PO SessionStart part 1 only, same reserve as the
 # blocks around it (an EXTRA inside a constant, never an input to the split). `prdt canon-seen check
 # --session-start` compares the installed canon with the record of the canon the machine / this
-# project's override lines were last reviewed against ($PRDT_HOME/run/canon-seen/) and prints the
+# project's override lines were last reviewed against ($PRDT_HOME/run/canon-seen/; a moved project falls
+# back to the copy `reviewed` left in <project>/.prdt/canon-seen.json) and prints the
 # override lines that share key terms with a changed clause — at most once per canon change, nothing when
-# none match. Cost gate in pure bash (no process): the project's stamp exists and the installed
-# discipline/ dir is not newer than it → no spawn. A migration session (onboarding block present) skips
-# the check, so the notice never competes with that block for the reserve; the next session runs it.
+# none match. Cost gate in pure bash (no process): the project's stamp exists and is strictly newer
+# than the installed discipline/ dir → no spawn. Strictly newer, because bash 3.2 `-nt` compares whole
+# seconds: an install in the same second as the stamp write leaves them equal, and equal spawns. The stamp
+# name is canon_key() in prdt_cmd/canon_seen.py; an encoded root over 200 B has a `sha-` name that bash
+# cannot hash, so it is looked up in stamp-index (builtin read). A stamp dir nobody can write (read-only
+# run/) → no spawn either: the check could never latch, so it would run every session. A migration
+# session (onboarding block present) skips the check, so the notice never competes with that block for the
+# reserve; the next session runs it.
 CANON_BLOCK=""
 if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
    && [ -z "$SELF_LOAD" ] && [ -z "$ONBOARD" ]; then
   CS_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
-  CS_KEY="${CS_ROOT:--}"; CS_KEY="${CS_KEY//%/%25}"; CS_KEY="${CS_KEY//\//%2F}"
-  CS_STAMP="$PRDT_HOME/run/canon-seen/stamps/$CS_KEY"
+  CS_DIR="$PRDT_HOME/run/canon-seen"
+  CS_KEY="${CS_ROOT:--}"; CS_KEY="${CS_KEY//%/%25}"; CS_KEY="${CS_KEY//\//%2F}"; CS_KEY="${CS_KEY//$'\n'/%0A}"
+  CS_STAMP="$CS_DIR/stamps/$CS_KEY"
+  if [ ! -f "$CS_STAMP" ] && [ -f "$CS_DIR/stamp-index" ]; then
+    while IFS= read -r CS_L; do
+      [ "${CS_L#* }" = "$CS_KEY" ] || continue
+      case "${CS_L%% *}" in */*) ;; sha-*) CS_STAMP="$CS_DIR/stamps/${CS_L%% *}" ;; esac
+      break
+    done < "$CS_DIR/stamp-index"
+  fi
+  CS_W=""
+  for CS_D in "$CS_DIR/stamps" "$CS_DIR" "$PRDT_HOME/run" "$PRDT_HOME"; do
+    if [ -d "$CS_D" ]; then [ -w "$CS_D" ] && CS_W=1; break; fi
+  done
   CS_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
-  if [ -d "$DISC" ] && [ -x "$CS_CLI" ] && { [ ! -f "$CS_STAMP" ] || [ "$DISC" -nt "$CS_STAMP" ]; }; then
+  if [ -d "$DISC" ] && [ -x "$CS_CLI" ] && [ -n "$CS_W" ] \
+     && { [ ! -f "$CS_STAMP" ] || ! [ "$CS_STAMP" -nt "$DISC" ]; }; then
     CS_OUT="$(cd "${CS_ROOT:-$PRDT_HOME}" 2>/dev/null && "$CS_CLI" canon-seen check --session-start 2>/dev/null)"
     if [ -n "$CS_OUT" ]; then
       CANON_BLOCK="----- BEGIN CANON UPDATE (this session) -----
