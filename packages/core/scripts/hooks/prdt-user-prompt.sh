@@ -166,8 +166,7 @@ FORM_OUTLINE_HOT_LINE = (
 # po/habit.md lines 51/54 point here.
 REPLY_HOT_LINE = (
     "[prdt reply] Final user-chat reply only, over one line \u2192 "
-    "`prdt wordlist check --lang <user_lang> -` on the draft first, "
-    "each hit (`\u2014` \u00b7 합치기 \u00b7 모름) \u2192 a listed replacement."
+    "`prdt wordlist check --lang <user_lang> -` on the draft first."
 )
 # T-869: the second form=outline notice — top-level point blocks run together with
 # no blank line between them (form-outline.md: "One blank line after each point's
@@ -873,22 +872,28 @@ def form_outline_bound():
         return False
 
 
-# T-1743: the final-reply word-list check (Stop, PO only). The PO ran `prdt wordlist check -`
-# on a draft, often a partial one, and the final reply was never checked (C-016, QA
-# d-v118-t1726-qa2: 「main에 합치」 shipped). Here the same engine runs on the reply itself;
-# hits → sent back once, same channel and `stop_hook_active` cap as the lang check.
-# The reason = this line + the command's own hit lines (`<stdin>:L:C: word (label) → a · b`).
-# Wording: T-1743 inject-edit. %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
+# T-1743: the final-reply check (Stop, PO only). The PO ran `prdt wordlist check -` on a
+# draft, often a partial one, and the final reply was never checked (C-016). Here the same
+# engine runs on the reply itself; hits → sent back once, same channel and
+# `stop_hook_active` cap as the lang check.
+# T-1800 (T-1799 D): only the fork-shape lines (T-617) are sent back now. Word-list hits
+# matched surface text, not the concept (「사건 층」 + 「표」, 「10층 표지판」 were sent
+# back), so the PO gets the concept → say list at session start instead
+# (prdt-session-start.sh, `word list <lang>`) and the Stop no longer returns a word-list hit.
+# `prdt wordlist check` stays a CLI for drafts and files.
+# The reason = this line + the command's own fork lines (`<stdin>:L:C: fork lacks … → …`).
+# Wording: T-1743 inject-edit; tag [prdt fork shape] since T-1800 (fork lines only). %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
 # the same output (its "Send it again now in that language" would contradict "rest unchanged").
 WORDLIST_STOP_NOTICE = (
-    "[prdt wordlist] reply above: hits below. Send it again now, each hit \u2192 one replacement after its \u2192%s."
+    "[prdt fork shape] reply above: forks below lack parts. Send it again now, each fork reshaped as its \u2192 says%s."
 )
 WORDLIST_STOP_KEEP = "; rest unchanged"
 WORDLIST_STOP_TIMEOUT_S = 5
 
 
-def final_reply_wordlist_hits(reply, lang):
-    """T-1743: the hit lines `prdt wordlist check [--lang <lang>] -` prints for `reply`, or [].
+def final_reply_fork_hits(reply, lang):
+    """T-1743 · T-1800: the fork-shape lines `prdt wordlist check --json [--lang <lang>] -`
+    reports for `reply` (its `forks`), or []; word-list hits are never returned.
     A reply of one non-blank line is not checked (the `[prdt reply]` line's 'over one line').
     The CLI is the mirror's (hooks/../bin/prdt), the checkout's (hooks/../prdt) or
     $PRDT_HOME/bin/prdt; none, a timeout or any failure → [] (fails open)."""
@@ -902,13 +907,14 @@ def final_reply_wordlist_hits(reply, lang):
         cli = next((c for c in cands if os.path.isfile(c)), None)
         if not cli:
             return []
-        cmd = [sys.executable, cli, "wordlist", "check"] + (["--lang", lang] if lang else []) + ["-"]
+        cmd = [sys.executable, cli, "wordlist", "check", "--json"] + (["--lang", lang] if lang else []) + ["-"]
         cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and os.path.isdir(ev.get("cwd")) else None
         r = subprocess.run(cmd, input=reply, capture_output=True, text=True, cwd=cwd,
                            timeout=WORDLIST_STOP_TIMEOUT_S)
         if r.returncode != 1:  # 0 = no hits, 3 = error
             return []
-        return [ln for ln in r.stdout.split("\n") if ln.startswith("<stdin>:")]
+        files = json.loads(r.stdout).get("files") or []
+        return [f for x in files for f in (x.get("forks") or []) if isinstance(f, str) and f.startswith("<stdin>:")]
     except Exception:
         return []
 
@@ -935,7 +941,7 @@ def stop_main():
                 notices.append(LANG_CHECK_NOTICE % lang)
         except Exception:
             pass
-        hits = final_reply_wordlist_hits(reply, lang)  # T-1743
+        hits = final_reply_fork_hits(reply, lang)  # T-1743 · T-1800: fork lines only
         if hits:
             notices.append("\n".join([WORDLIST_STOP_NOTICE % ("" if notices else WORDLIST_STOP_KEEP)] + hits))
         if notices:
@@ -2168,7 +2174,7 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# dec = open `type: decision` tickets with no answer in `## outcome` (T-1803, `prdt_lanes.decision_path_answered`); req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
 # assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
 # the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
 # every version directory, `backlog` and any non-version-shaped
@@ -2217,7 +2223,9 @@ def waiting_lists(root):
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
-                dec.add(tid)
+                # T-1803: an answered decision (outcome filled) stays open for the PO, no longer waits on the user
+                if _pl is None or not _pl.decision_path_answered(os.path.join(dpath, fn)):
+                    dec.add(tid)
             elif _pl is not None and tid not in cand:
                 mw = re.search(r"^type:\s*(\S+)", head, re.M)
                 cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
@@ -2352,7 +2360,7 @@ def _product_counts(root, names, st):
             counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
                          sum(1 for r in rows if r["state"] == "waiting-user"))
         else:
-            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision" and r["state"] == "waiting-user"),   # T-1803: answered ones are state po
                          sum(1 for r in rows if r["state"] == "in-flight"))
     try:
         sfs = _moment_safe_fs()

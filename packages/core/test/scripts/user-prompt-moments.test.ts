@@ -332,6 +332,8 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt wordlist check x' }, tool_response: '', tool_use_id: 't' },
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt tickets fmt T-1' }, tool_response: '', tool_use_id: 't' },
   ]
+  // T-1800: the [prdt reply] line dropped its hit clause since the base ref; only that tail is normalized.
+  const norm = (o: string) => o.replace(/ on the draft first, each hit[^"]*?a listed replacement\./, ' on the draft first.')
   for (const variant of ['no moments dir', 'empty moments dir']) {
     test(variant, () => {
       setup([])
@@ -346,7 +348,7 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
         const e = ev0.hook_event_name === 'PostToolUse' ? { ...ev0, session_id: `bi-${i}` } : ev0
         const now = run(e)
         expect(now.length).toBeGreaterThan(0)
-        expect(now).toBe(run(e, {}, baseFile))
+        expect(now).toBe(norm(run(e, {}, baseFile)))
       }
     })
   }

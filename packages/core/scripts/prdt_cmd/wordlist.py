@@ -1122,7 +1122,7 @@ def rule_draft_block(ev, root_hint):
 # option set — the table or list beside it, or, when the ask names labels (`A · B 중`) or a
 # choice (`어느 쪽`), the nearest earlier set carrying them, never past an earlier ask.
 # Runs on `prdt wordlist check -` (a chat reply: the PO's draft check, and the T-1743 Stop
-# check of the final reply in prdt-user-prompt.sh), never on a file path: one engine, both
+# check of the final reply in prdt-user-prompt.sh, which since T-1800 returns only these lines), never on a file path: one engine, both
 # moments, the same turn, no new hook.
 # WHAT IS A FORK. A decision ask (`…할까요` · `골라/정해 주세요` · `어느 쪽` · `…할지, 아니면`)
 #   that names 2+ labels with a choice word, carries a choice in itself (`A 와 B 중 어느` ·
@@ -1155,7 +1155,7 @@ def rule_draft_block(ev, root_hint):
 # recommendation · options or ticket id); the whole shape (what it does · example result ·
 # gain · cost · recommendation + why · ticket id) stays in moments/reply.md §Answer, hot in
 # the PO's set — the hit points there, never restates it. Same line at the draft check and at
-# Stop (WORDLIST_STOP_NOTICE's "replacement after its →" = this pointer).
+# Stop (WORDLIST_STOP_NOTICE's "reshaped as its → says" = this pointer).
 FORK_SHAPE_LABEL = "fork lacks %s"
 FORK_SHAPE_REPL = "reshape it per moments/reply.md §Answer"
 _FS_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
@@ -1458,7 +1458,14 @@ def cmd_wordlist(args):
                     print(msg(mt, "wordlist.error.cannot_read", name=name, err=e), file=sys.stderr)
                     sys.exit(3)
             warns = []
-            lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
+            # T-1800: a chat draft (stdin) gets the fork-shape check only; the word scan
+            # (a send-back to rewrite domain terms) runs on files, or on stdin with --words.
+            if name == "-" and not args.words:
+                lang, hits = args.lang or wordlist_detect_lang(text, root), []
+                if not wordlist_lang_ok(lang):
+                    raise WordlistError(f"prdt wordlist: {one_line(repr(lang))} is not a BCP-47 language tag (e.g. ko, en, zh-Hant)")
+            else:
+                lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
             for w in warns:
                 print(one_line(w), file=sys.stderr)
             # T-617: a chat reply (stdin) also gets the fork-shape check

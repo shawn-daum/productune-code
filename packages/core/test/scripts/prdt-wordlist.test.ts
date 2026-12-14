@@ -163,7 +163,7 @@ describe('prdt wordlist check', () => {
   })
 
   test('stdin (`-`) checks text that is not a file (e.g. a chat reply)', () => {
-    const r = cli(['check', '--lang', 'ko', '-'], { input: '빌드는 뒤에서 도는 중이고 결과는 모름\n' })
+    const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '빌드는 뒤에서 도는 중이고 결과는 모름\n' })
     expect(r.code).toBe(1)
     expect(r.out).toContain('백그라운드 작업')
   })
@@ -189,7 +189,7 @@ describe('prdt wordlist check', () => {
   test('a malformed project list is named on stderr and skipped; canon still applies', () => {
     write('.prdt/wordlist/ko.json', '{ not json')
     try {
-      const r = cli(['check', '--lang', 'ko', '-'], { input: '모름\n' })
+      const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '모름\n' })
       expect(r.code).toBe(1)
       expect(r.out).toContain('모름 →')
       expect(r.err).toContain('.prdt/wordlist/ko.json')
@@ -217,7 +217,7 @@ describe('grill fixes (d-T977-fix)', () => {
   })
 
   test('one span is reported once, the longer entry wins (사람 손으로)', () => {
-    const j = JSON.parse(cli(['check', '--json', '--lang', 'ko', '-'], { input: '사람 손으로 했다\n' }).out)
+    const j = JSON.parse(cli(['check', '--json', '--lang', 'ko', '--words', '-'], { input: '사람 손으로 했다\n' }).out)
     expect(j.files[0].hits.map((h: any) => h.word)).toEqual(['사람 손'])
   })
 
@@ -395,7 +395,7 @@ describe('T-1080 — a cloned project word list cannot forge hook context or tra
       const exp = cli(['export', '--lang', '../../evil'])
       expect(exp.code).toBe(3)
       // `prdt wordlist check --lang <lang> -` (the [prdt reply] hot line, T-1072)
-      const ok = cli(['check', '--lang', 'ko', '-'], { input: '상태 모름\n' })
+      const ok = cli(['check', '--lang', 'ko', '--words', '-'], { input: '상태 모름\n' })
       expect(ok.code).toBe(1)
       expect(ok.out).toMatch(/<stdin>:1:\d+: 모름 → /)
       expect(ok.out).toMatch(/wordlist: 1 hits · 1 file checked \(ko\)/)
@@ -513,7 +513,7 @@ describe('T-1262 — schema 2 (concept · say · avoid[] · except_line · scope
       const ex = cli(['export', '--lang', 'ko'])
       expect(ex.code).toBe(3)
       expect(ex.err).toMatch(/different `flags`/)
-      const ck = cli(['check', '--lang', 'ko', '-'], { input: 'AA\n' })
+      const ck = cli(['check', '--lang', 'ko', '--words', '-'], { input: 'AA\n' })
       expect(ck.code).toBe(1)
     } finally { clear() }
   })
@@ -521,7 +521,7 @@ describe('T-1262 — schema 2 (concept · say · avoid[] · except_line · scope
   test('schema 1 and 2 entries merge by concept = word: the project entry replaces the canon one', () => {
     proj([{ concept: '착지', say: ['내려앉다'], avoid: [{ pattern: '착지' }] }])
     try {
-      const r = cli(['check', '--lang', 'ko', '-'], { input: '착지 했다\n' })
+      const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '착지 했다\n' })
       expect(r.out).toMatch(/<stdin>:1:1: 착지 → 내려앉다/)
       expect(r.out).not.toContain('도착하다')
     } finally { clear() }
@@ -530,15 +530,15 @@ describe('T-1262 — schema 2 (concept · say · avoid[] · except_line · scope
   test('surface filter: `scope` limits an entry; no `scope` = every surface; the hook derives the surface from the path', () => {
     proj([SCOPED])
     try {
-      const inPrd = cli(['check', '--lang', 'ko', '--surface', 'prd', '-'], { input: '범위어\n' })
+      const inPrd = cli(['check', '--lang', 'ko', '--surface', 'prd', '--words', '-'], { input: '범위어\n' })
       expect(inPrd.code).toBe(1)
-      const inChat = cli(['check', '--lang', 'ko', '--surface', 'user-chat', '-'], { input: '범위어\n' })
+      const inChat = cli(['check', '--lang', 'ko', '--surface', 'user-chat', '--words', '-'], { input: '범위어\n' })
       expect(inChat.code).toBe(0)
-      expect(cli(['check', '--lang', 'ko', '-'], { input: '범위어\n' }).code).toBe(1)   // no --surface: every entry
+      expect(cli(['check', '--lang', 'ko', '--words', '-'], { input: '범위어\n' }).code).toBe(1)   // no --surface: every entry
       // canon entries have no scope: they apply on every surface
-      expect(cli(['check', '--lang', 'ko', '--surface', 'user-chat', '-'], { input: '상태 모름\n' }).code).toBe(1)
+      expect(cli(['check', '--lang', 'ko', '--surface', 'user-chat', '--words', '-'], { input: '상태 모름\n' }).code).toBe(1)
       expect(cli(['export', '--lang', 'ko', '--surface', 'artifacts']).out).not.toContain('범위 시험')
-      const bad = cli(['check', '--lang', 'ko', '--surface', 'nope', '-'], { input: 'x\n' })
+      const bad = cli(['check', '--lang', 'ko', '--surface', 'nope', '--words', '-'], { input: 'x\n' })
       expect(bad.code).toBe(3)
       expect(bad.err).toMatch(/not a surface/)
       const run = (rel: string) => spawnSync('bash', [path.join(prdtHome, 'hooks', 'prdt-wordlist-check.sh')], {
@@ -554,7 +554,7 @@ describe('T-1262 — schema 2 (concept · say · avoid[] · except_line · scope
   test('a broken schema-2 project entry is skipped with a warning, canon still applies; schema 1 files raise nothing new', () => {
     proj([{ concept: '깨짐', say: ['x'], avoid: [] }, { concept: '범위밖', say: ['x'], avoid: [{ pattern: 'q' }], scope: ['chat'] }])
     try {
-      const r = cli(['check', '--lang', 'ko', '-'], { input: '상태 모름\n' })
+      const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '상태 모름\n' })
       expect(r.code).toBe(1)
       expect(r.err).toMatch(/schema 2 entry needs/)
       expect(r.err).toMatch(/`scope` lists only/)
@@ -610,7 +610,7 @@ describe('T-1263 — canon lists in schema 2, and the loader refuses three laten
   })
 
   test('전후 표기 hit line in the check output and in lines export', () => {
-    const r = cli(['check', '--lang', 'ko', '-'], { input: '옛 → 새 로 바꿔요\n' })
+    const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '옛 → 새 로 바꿔요\n' })
     expect(r.out).toMatch(/<stdin>:1:1: 옛 → 새 \(전후 표기\) → As-Is · To-Be/)
     expect(cli(['export', '--lang', 'ko', '--format', 'lines']).out.split('\n')[0]).toBe('- 전후 표기 → As-Is · To-Be')
   })
@@ -637,7 +637,7 @@ describe('T-1263 — canon lists in schema 2, and the loader refuses three laten
   test.each(BAD)('project list: %s → warning, entry skipped, the rest still applies, no runner KeyError', (_name, entry, msg) => {
     proj([entry, GOOD])
     try {
-      const r = cli(['check', '--lang', 'ko', '-'], { input: '좋은말 이다\n상태 모름\n' })
+      const r = cli(['check', '--lang', 'ko', '--words', '-'], { input: '좋은말 이다\n상태 모름\n' })
       expect(r.err).toMatch(msg)
       expect(r.err).toMatch(/entry skipped/)
       expect(r.out).toMatch(/<stdin>:1:1: 좋은말 \(좋은항목\) → x/)   // a sibling entry in the same file applies
@@ -756,7 +756,7 @@ describe('T-1304 — a malformed canon entry warns instead of silencing the hook
   })
 
   test('prdt wordlist check on the same malformed canon still fails loudly (exit 3)', () => {
-    const r = spawnSync('python3', [PRDT_CLI, 'wordlist', 'check', '--lang', 'ko', '-'], {
+    const r = spawnSync('python3', [PRDT_CLI, 'wordlist', 'check', '--lang', 'ko', '--words', '-'], {
       cwd: project, env: denv(), encoding: 'utf-8', input: '상태 모름\n', timeout: subprocessTimeout('cli'),
     })
     expect(r.status).toBe(3)
@@ -766,7 +766,7 @@ describe('T-1304 — a malformed canon entry warns instead of silencing the hook
 
 describe('T-1266 — the track adopt step is `merge`: land / 합치다 in that sense are hits', () => {
   const ko = () => JSON.parse(fs.readFileSync(path.join(CANON, 'ko.json'), 'utf-8')).entries
-  const check = (text: string) => cli(['check', '--lang', 'ko', '-'], { input: text + '\n' })
+  const check = (text: string) => cli(['check', '--lang', 'ko', '--words', '-'], { input: text + '\n' })
 
   test('one canon entry says merge and replaces the old 합치다 (브랜치) entry', () => {
     const es = ko().filter((e: any) => e.say.includes('merge'))
@@ -928,5 +928,29 @@ describe('T-1557 — one parser, one claim, dev-identical without a moment file'
     expect(fs.readFileSync(path.join(prdtHome, 'run', 'moments', 's-race', 'docs-write'), 'utf-8')).toMatch(/^\d{4}-/)
     const cli = (extra: string[]) => spawnSync('python3', [path.join(prdtHome, 'bin', 'prdt'), 'moment', 'mark', 'docs-write', '--session', 's-race', ...extra], { env: env() }).status
     expect(cli(['--claim'])).toBe(3)
+  })
+})
+
+describe('T-1800 — a chat draft (stdin) gets no word-list send-back; files and --words do', () => {
+  const DRAFTS = ['요약 문서의 사건 층 표를 고쳤어요', '10층 표지판을 봤어요', '문 틈으로 봤어요', '손으로 썼어요']
+  test.each(DRAFTS)('stdin: %s → exit 0, no hit line', (d) => {
+    const r = cli(['check', '--lang', 'ko', '-'], { input: d + '\n' })
+    expect(r.code).toBe(0)
+    expect(r.out).not.toContain('→')
+    expect(r.out).toContain('0 hits')
+  })
+  test('stdin --json: hits empty, forks still reported shape', () => {
+    const j = JSON.parse(cli(['check', '--json', '--lang', 'ko', '-'], { input: '사람 손으로 했다\n' }).out)
+    expect(j.files[0].hits).toEqual([])
+    expect(Array.isArray(j.files[0].forks)).toBe(true)
+  })
+  test('the same drafts as a file argument and as stdin --words report hits as before', () => {
+    const f = write('t1800-draft.md', DRAFTS.join('\n\n') + '\n')
+    const asFile = cli(['check', '--lang', 'ko', f])
+    const viaWords = cli(['check', '--lang', 'ko', '--words', '-'], { input: DRAFTS.join('\n\n') + '\n' })
+    expect(asFile.code).toBe(1)
+    expect(viaWords.code).toBe(1)
+    expect(asFile.out).toContain('→')
+    expect(viaWords.out).toContain('→')
   })
 })

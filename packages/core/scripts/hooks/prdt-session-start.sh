@@ -639,6 +639,37 @@ for label, path in docs:
     if not raw.strip():
         continue
     loaded.append((label, path, raw.decode("utf-8", "replace").rstrip("\n")))
+# T-1800 (T-1799 D): the words to use, up front. The PO (the one persona whose
+# user-chat the word list governs) gets the canon `wordlist/<lang>.json` as
+# `concept: say · say` lines, one document right after its habit, for the stored
+# chat language (PRDT_SS_SAY_LANG, from $PRDT_HOME/user-lang; none → no document).
+# A set document, so it arrives at SessionStart and again on the compact slot,
+# never per turn; this replaced the Stop rejection that matched surface text
+# (T-1743). Canon only: a project list arrives with a clone and is not hook data.
+# Any read or shape failure leaves the set as it was (say_list null in --plan).
+# Header wording: designer inject-edit (T-1800): the list binds the concept, never the letters.
+SAY_HEADER = ("[prdt say] In user-chat (%s), where the reply means a concept below, name it with a word after its colon. "
+              "The same letters as an ordinary word or a term of another project stay: \u300c\uc0ac\uac74 \uce35\u300d (a story layer) is not the \uce35 row.")
+say_list = None
+def one(s):
+    return "".join(" " if c in BREAKS else c for c in s).strip()
+try:
+    say_lang = os.environ.get("PRDT_SS_SAY_LANG") or ""
+    if persona == "po" and re.fullmatch(r"[a-z]{2,3}", say_lang):
+        say_path = disc + "/wordlist/" + say_lang + ".json"
+        rows = []
+        for e in json.load(open(say_path, encoding="utf-8")).get("entries") or []:
+            c, s = e.get("concept"), e.get("say")
+            s = [s] if isinstance(s, str) else s
+            if isinstance(c, str) and c.strip() and isinstance(s, list) and s and all(isinstance(x, str) for x in s):
+                rows.append("%s: %s" % (one(c), " · ".join(one(x) for x in s)))
+        if rows:
+            body = "\n".join(rows)
+            say_list = {"lang": say_lang, "path": shown(say_path), "entries": len(rows), "bytes": nbytes(body)}
+            at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "po habit"), len(loaded))
+            loaded[at:at] = [("word list " + say_lang, say_path, SAY_HEADER % say_lang + "\n" + body)]
+except Exception:
+    say_list = None
 # T-1552 moment registry: discipline/moments/<moment>.md, frontmatter keys
 # moment · persona · event · hook · fires_on · hot_for · menu_rows (M1 draft
 # schema). A moment file is NOT part of any session start by default — the hook
@@ -1039,7 +1070,9 @@ if mode == "plan":
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
                         "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
                         "sections": m["sections"]} for m in moments],
-           "moments_error": moments_error, "menus_at_moment": menus_at_moment}
+           "moments_error": moments_error, "menus_at_moment": menus_at_moment,
+           # T-1800: the concept → say document (null = not in this set)
+           "say_list": say_list}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):
@@ -1052,6 +1085,12 @@ if 1 <= part <= min(len(parts), slots):
 SS_PO_STATE=""
 [ -n "$(find_proj "${EVENT_CWD:-$PWD}")" ] && SS_PO_STATE=1
 export PRDT_SS_PO_STATE="$SS_PO_STATE"
+
+# T-1800: the stored chat language picks the PO's concept → say document (the
+# renderer reads only a 2-3 letter lowercase tag; anything else → no document).
+SS_SAY_LANG=""
+[ -f "$PRDT_HOME/user-lang" ] && [ ! -L "$PRDT_HOME/user-lang" ] && SS_SAY_LANG="$(head -c 16 "$PRDT_HOME/user-lang" 2>/dev/null | tr -d '[:space:]')"
+export PRDT_SS_SAY_LANG="$SS_SAY_LANG"
 
 if [ -n "$PLAN_PERSONA" ]; then
   python3 -I -c "$PRDT_PARTS_PY" plan "$PLAN_PERSONA" "prdt-$PLAN_PERSONA" 1 "$SLOTS" \
