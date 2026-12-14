@@ -1,6 +1,6 @@
 /**
  * T-1802 — canon-last-seen record + the PO session-start notice naming override lines a canon update
- * covers or contradicts. Functions are called through the CLI's own module (SourceFileLoader); the hook
+ * shares key terms with. Functions are called through the CLI's own module (SourceFileLoader); the hook
  * is spawned only for the session-start wiring (part 1, PO SessionStart, once per canon change, the
  * pure-bash stamp gate). No test reads or writes the real ~/.prdt: PRDT_HOME / HOME are tmp dirs.
  */
@@ -176,7 +176,7 @@ describe.skipIf(!READY)('canon-seen record and check', () => {
     const r = spawnSync('python3', [PRDT_CLI, 'canon-seen', 'reviewed', '--rev', p.slice(0, 8), '--repo', path.join(repo, 'packages', 'core')],
       { cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: h, HOME: h }, timeout: subprocessTimeout('cli') })
     expect(r.status, r.stderr).toBe(0)
-    expect(r.stdout).toContain(`canon ${p.slice(0, 8)} recorded as reviewed — machine · project`)
+    expect(r.stdout).toContain(`정본 ${p.slice(0, 8)}: 검토 완료로 기록했어요 (machine · project)`)
     const rec = JSON.parse(fs.readFileSync(path.join(h, 'run', 'canon-seen', 'projects', root.replace(/%/g, '%25').replace(/\//g, '%2F') + '.json'), 'utf8'))
     expect(rec.commit).toBe(p)
     expect(check(h, root)).toContain(`(${p.slice(0, 8)} → `)

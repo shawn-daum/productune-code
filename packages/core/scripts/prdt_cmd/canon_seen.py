@@ -12,7 +12,7 @@
 #                                                     installed discipline/ dir → the hook runs `check`
 # <key> = the project root path with `%` → `%25` and `/` → `%2F` (bash computes the same with builtins);
 # `-` = no project. A record holds the canon's line hashes (no text), so the diff needs no git.
-# Matching rule ("covers or contradicts"), cheap and stated: a canon line that is new or edited since the
+# Matching rule ("shares key terms with"), cheap and stated: a canon line that is new or edited since the
 # record, and an override bullet line, share >= CANON_MIN_SHARED key terms AND those shared terms are at
 # least CANON_MIN_RATIO of the override line's key terms. Key term = a lowercased word of >= 4 chars (or a
 # hangul run of >= 2), outside CANON_STOP, one plural/tense suffix stripped. A canon line only removed is
@@ -150,7 +150,7 @@ def canon_terms(s):
 
 
 def canon_match(override_line, canon_line):
-    """The shared key terms when `canon_line` covers or contradicts `override_line` (rule above), else None."""
+    """The shared key terms when `canon_line` shares key terms with `override_line` (rule above), else None."""
     o = canon_terms(override_line)
     shared = o & canon_terms(canon_line)
     if o and len(shared) >= CANON_MIN_SHARED and len(shared) >= CANON_MIN_RATIO * len(o):
@@ -337,6 +337,6 @@ def cmd_canon_seen(args):
                 print(out)
             return
         what, scopes = canon_seen_reviewed(home, root, rev=args.rev, repo=args.repo)
-        print(f"prdt canon-seen: canon {what} recorded as reviewed — {' · '.join(scopes)}")
+        print(msg(load_messages(), "canon_seen.reviewed", what=what, scopes=" · ".join(scopes)))
     except (CanonSeenError, OSError) as e:
         sys.exit(str(e))

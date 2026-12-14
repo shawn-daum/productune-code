@@ -1197,7 +1197,7 @@ fi
 # blocks around it (an EXTRA inside a constant, never an input to the split). `prdt canon-seen check
 # --session-start` compares the installed canon with the record of the canon the machine / this
 # project's override lines were last reviewed against ($PRDT_HOME/run/canon-seen/) and prints the
-# override lines a changed clause covers or contradicts — at most once per canon change, nothing when
+# override lines that share key terms with a changed clause — at most once per canon change, nothing when
 # none match. Cost gate in pure bash (no process): the project's stamp exists and the installed
 # discipline/ dir is not newer than it → no spawn. A migration session (onboarding block present) skips
 # the check, so the notice never competes with that block for the reserve; the next session runs it.

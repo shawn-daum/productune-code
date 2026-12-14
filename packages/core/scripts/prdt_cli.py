@@ -2905,8 +2905,8 @@ def main():
                         "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
     p = sub.add_parser("canon-seen", help="which installed canon the override lines were last reviewed against "
-                                          "($PRDT_HOME/run/canon-seen/, T-1802): check: override lines a canon "
-                                          "change since then covers or contradicts · reviewed: record the "
+                                          "($PRDT_HOME/run/canon-seen/, T-1802): check: override lines that "
+                                          "share key terms with a clause changed since then · reviewed: record the "
                                           "installed canon (or --rev) as reviewed — the notice stops")
     p.add_argument("action", choices=["check", "reviewed"])
     p.add_argument("--session-start", action="store_true", dest="session_start",
