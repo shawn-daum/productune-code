@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# prdt — playbook-unopened notice (T-1797). Registered (hook-manifest.json) on PreToolUse, matcher
+# `Edit|Write|MultiEdit|NotebookEdit|Bash`; exercised by test/scripts/playbook-notice-hook.test.ts.
+#
+# WHY (T-1794, docs/productune/artifacts/v1.18/playbook-read-rate.md): default playbooks are named in
+# `playbooks_run` but their bodies are not opened (implement 0/12, smoke without grill 0/39), and no hook
+# injects a playbook body. User decision T-1796 「c」: one notice at the first write, never a block.
+#
+# RULE: a `prdt-developer` / `prdt-qa` session (Agent-spawned: agent_type + agent_id; `claude --agent`:
+# agent_type, no agent_id) whose transcript shows no Read / Bash read of a file under
+# `discipline/<persona>/playbooks/` (an `_`-prefixed menu such as `_index.md` is not a body) gets ONE
+# PreToolUse additionalContext naming that persona's default playbook by absolute path, on its first
+#   developer: Edit · Write · MultiEdit · NotebookEdit
+#   qa:        the same, or a Bash command that is not read-only
+# Default: developer implement.md (plan-first.md when `[ctx]` risk_flags is non-empty); qa smoke.md
+# (grill.md when non-empty). `[ctx]` = the first user message of the session transcript. Never a deny.
+# At most once per session: a marker under $PRDT_HOME/run/playbook-notice/ (tooling-owned run/, as
+# prdt-call-governor.sh's run/call-governor/), written when the notice is sent OR when a playbook is
+# found opened, so the transcript is scanned at most until then.
+#
+# TIMING (observed in a worker transcript, 2026-11-17, PreToolUse context of prdt-call-governor.sh): the
+# harness records the PreToolUse additionalContext before the tool runs, but the model reads it in the next
+# request together with that call's tool_result — i.e. after this first write has already happened.
+#
+# LATENCY: fires on every write-tool and Bash call of every session. The cheap path is bash builtins only,
+# no fork: not developer/qa → exit; developer Bash → exit; marker present → exit. Only the call that may
+# notify starts python3 (transcript scan).
+#
+# Fails OPEN everywhere (python3 missing, unparsable event, no transcript yet): silence, no marker.
+
+set +e
+LC_ALL=C
+IFS= read -r -d '' EV 2>/dev/null
+[ -n "$EV" ] || exit 0
+
+# Leftmost occurrence: the real top-level keys precede tool_input in the payload. A forged key only
+# misroutes to python, which re-reads every value structurally.
+case "$EV" in *'"agent_type"'*) ;; *) exit 0 ;; esac
+pn_at=${EV#*'"agent_type":'}; pn_at=${pn_at#' '}; pn_at=${pn_at#'"'}; pn_at=${pn_at%%'"'*}
+case "$pn_at" in
+  prdt-developer)
+    case "$EV" in *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) exit 0 ;; esac ;;
+  prdt-qa) ;;
+  *) exit 0 ;;
+esac
+pn_id=""
+case "$EV" in
+  *'"agent_id"'*) pn_id=${EV#*'"agent_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="a-${pn_id%%'"'*}" ;;
+  *'"session_id"'*) pn_id=${EV#*'"session_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="s-${pn_id%%'"'*}" ;;
+esac
+pn_id=${pn_id:0:120}; pn_id=${pn_id//[^A-Za-z0-9_.-]/_}
+PN_DIR="${PRDT_HOME:-$HOME/.prdt}/run/playbook-notice"
+[ -n "$pn_id" ] && [ -e "$PN_DIR/$pn_id" ] && exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+
+PN_HOOK_DIR=${BASH_SOURCE[0]%/*}
+[ "$PN_HOOK_DIR" = "${BASH_SOURCE[0]}" ] && PN_HOOK_DIR=.
+PRDT_PN_DIR="$PN_DIR" PRDT_PN_HOOKS="$PN_HOOK_DIR" PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
+import json, os, re, sys, time
+
+try:
+    ev = json.loads(os.environ.get("PRDT_EVENT_JSON", ""))
+except Exception:
+    sys.exit(0)
+if not isinstance(ev, dict):
+    sys.exit(0)
+
+PERSONAS = {"prdt-developer": "developer", "prdt-qa": "qa"}
+DEFAULTS = {"developer": ("implement", "plan-first"), "qa": ("smoke", "grill")}
+WRITES = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+atype, aid, sid = ev.get("agent_type"), ev.get("agent_id"), ev.get("session_id")
+persona = PERSONAS.get(atype)
+if not persona:
+    sys.exit(0)
+if "agent_id" in ev:
+    if not (isinstance(aid, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", aid)):
+        sys.exit(0)
+    key = "a-" + aid
+else:
+    if not (isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", sid)):
+        sys.exit(0)
+    key = "s-" + sid
+mdir = os.environ.get("PRDT_PN_DIR", "")
+if not mdir or os.path.exists(os.path.join(mdir, key)):
+    sys.exit(0)
+
+tool = ev.get("tool_name")
+tin = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+PB = re.compile(r"discipline/" + persona + r"/playbooks/(?!_)[^/\s'\"`;|&<>]+\.md")
+
+# Read-only Bash for qa: every simple command starts with a reading verb and nothing is redirected to a
+# file. Anything else (a test run, an install, a write) counts as the first non-read Bash.
+READ_VERBS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "ls", "wc", "jq", "echo",
+              "printf", "pwd", "stat", "file", "diff", "cmp", "awk", "sort", "uniq", "cut", "tr", "date",
+              "which", "type", "command", "test", "[", "[[", "true", "basename", "dirname", "realpath",
+              "readlink", "tree", "du", "df", "env-check-none", "nl", "column", "shasum", "md5", "od",
+              "xxd", "hexdump", "strings", "cd", "find", "sed", "git"}
+GIT_READ = {"status", "log", "diff", "show", "rev-parse", "branch", "ls-files", "blame", "grep",
+            "cat-file", "describe", "remote", "merge-base", "shortlog", "worktree", "config"}
+
+
+def bash_read_only(cmd):
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    # a redirect to anything but /dev/null or an fd is a write
+    for m in re.finditer(r"(?<![<>&\d])\d*>>?\s*([^\s;&|]+)", cmd):
+        t = m.group(1)
+        if t != "/dev/null" and not t.startswith("&"):
+            return False
+    for part in re.split(r"\|\||&&|[;|\n]", cmd):
+        words = part.strip().split()
+        while words and re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+            words = words[1:]
+        if not words:
+            continue
+        verb = words[0].lstrip("(")
+        if verb not in READ_VERBS:
+            return False
+        if verb == "sed" and any(w.startswith("-i") or w == "--in-place" for w in words[1:]):
+            return False
+        if verb == "find" and any(w in ("-delete", "-exec", "-execdir", "-ok", "-fprint") for w in words[1:]):
+            return False
+        if verb == "git":
+            sub = next((w for w in words[1:] if not w.startswith("-")), None)
+            if sub not in GIT_READ:
+                return False
+    return True
+
+
+if tool in WRITES:
+    pass
+elif tool == "Bash" and persona == "qa":
+    cmd = tin.get("command")
+    if isinstance(cmd, str) and PB.search(cmd):
+        sys.exit(0)  # this very command reads a playbook — no notice; the next call's scan marks it
+    if bash_read_only(cmd):
+        sys.exit(0)
+else:
+    sys.exit(0)
+
+tp = ev.get("transcript_path")
+if not (isinstance(tp, str) and tp.startswith("/")):
+    sys.exit(0)
+if key.startswith("a-"):
+    if os.path.basename(tp) != f"agent-{aid}.jsonl":
+        if not (isinstance(sid, str) and sid and "/" not in sid):
+            sys.exit(0)
+        tp = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+
+
+def mark():
+    try:
+        os.makedirs(mdir, exist_ok=True)
+        fd = os.open(os.path.join(mdir, key), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        os.close(fd)
+    except FileExistsError:
+        return False
+    except Exception:
+        return False
+    # prune markers older than 14 days (one empty file per session)
+    try:
+        cut = time.time() - 14 * 86400
+        for n in os.listdir(mdir):
+            p = os.path.join(mdir, n)
+            if os.path.getmtime(p) < cut:
+                os.unlink(p)
+    except Exception:
+        pass
+    return True
+
+
+ctx, opened = None, False
+try:
+    with open(tp, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            if ctx is None and '"user"' in raw or "tool_use" in raw:
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+            else:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            content = (msg.get("message") or {}).get("content") if isinstance(msg.get("message"), dict) else None
+            if msg.get("type") == "user" and ctx is None:
+                text = content
+                if isinstance(content, list):
+                    texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    text = texts[0] if texts else None
+                if isinstance(text, str):
+                    ctx = {}
+                    for line in text.split("\n"):
+                        if line.startswith("[ctx] {"):
+                            try:
+                                o = json.loads(line[len("[ctx] "):])
+                                ctx = o if isinstance(o, dict) else {}
+                            except Exception:
+                                pass
+                            break
+                continue
+            if msg.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            for b in content:
+                if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+                    continue
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                s = inp.get("file_path") if b.get("name") == "Read" else (inp.get("command") if b.get("name") == "Bash" else None)
+                if isinstance(s, str) and PB.search(s):
+                    opened = True
+                    break
+            if opened:
+                break
+except Exception:
+    sys.exit(0)
+
+if opened:
+    mark()
+    sys.exit(0)
+
+rf = (ctx or {}).get("risk_flags")
+if rf is None:
+    cm = (ctx or {}).get("change_meta")
+    rf = cm.get("risk_flags") if isinstance(cm, dict) else None
+name = DEFAULTS[persona][1 if (isinstance(rf, list) and rf) else 0]
+home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
+path = os.path.join(home, "discipline", persona, "playbooks", name + ".md")
+
+FALLBACK = "[prdt playbook] First write, no playbook body opened. Next tool call = Read {path}; check this write against it, then go on. Not a denial."
+tmpl = None
+hooks = os.environ.get("PRDT_PN_HOOKS", ".")
+for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
+    try:
+        with open(cand, encoding="utf-8") as f:
+            t = (json.load(f).get("en") or {}).get("hooks.playbook-unopened.notice")
+        if isinstance(t, str) and "{path}" in t:
+            tmpl = t
+            break
+    except Exception:
+        continue
+
+if not mark():
+    sys.exit(0)  # a parallel call of the same session already notified
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                         "additionalContext": (tmpl or FALLBACK).replace("{path}", path)}}))
+PYEOF
+exit 0
