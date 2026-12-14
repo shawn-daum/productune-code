@@ -519,7 +519,9 @@ if [ -n "$CW_SNAP" ]; then
   exec 3<<<"$EV"
   EVJ=""
 fi
-PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
+WG_HOOK_DIR=${BASH_SOURCE[0]%/*}
+[ "$WG_HOOK_DIR" = "${BASH_SOURCE[0]}" ] && WG_HOOK_DIR=.
+PRDT_WG_HOOKS="$WG_HOOK_DIR" PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
 import fnmatch, glob, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
@@ -3378,6 +3380,44 @@ def scratch_run_gate(words, name, args, base, lv, stdin_files=()):
     sys.exit(0)
 
 
+# T-1808 F3: `prdt settings set|unset hook.*` switches a prdt hook on or off. runtime-writes.md allows it only on
+# the user's explicit instruction, and the one gate the CLI meets (the keychain allow dialog) does not say who
+# asked. So an event that carries an agent_type (any persona, the PO included, any other subagent) is denied, and
+# the user runs it in their own terminal (no hook event there). An event with no agent_type is left as it was.
+def settings_hook_gate(name, args):
+    if CW_SNAP or not (isinstance(atype, str) and atype):
+        return
+    if any("$" in a or "`" in a for a in [name] + args):
+        name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
+    ops = [a for a in args if not a.startswith("-")]
+    if name == "prdt":
+        pa = ops
+    elif INTERP_RE.match(name) and ops and os.path.basename(ops[0]) == "prdt":
+        pa = ops[1:]
+    else:
+        return
+    if len(pa) < 3 or pa[0] != "settings" or pa[1] not in ("set", "unset") or not pa[2].lower().startswith("hook."):
+        return
+    msg = None
+    hd = os.environ.get("PRDT_WG_HOOKS") or "."
+    for cand in (os.path.join(hd, "..", "bin", "prdt-messages.json"), os.path.join(hd, "..", "prdt-messages.json")):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                t = (json.load(f).get("en") or {}).get("hooks.worktree-guard.settings-hook")
+            if isinstance(t, str) and t:
+                msg = t
+                break
+        except Exception:
+            continue
+    msg = msg or ("[prdt write guard] Denied: `prdt settings set|unset hook.*` switches prdt hooks, and an agent "
+                  "session (the PO included) never runs it (T-1808). If the user wants this change, they run the "
+                  "same command in their own terminal. Tell the user that.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
 # T-1768 #71: a meta file (`.prdt/config.json` `meta.allowlist`, under a root holding `.prdt/meta.git` and a
 # `code.dir`) belongs to the meta repository; `git add|commit` naming one without a meta git-dir writes it into the
 # code repository.
@@ -3649,6 +3689,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
         scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
+        settings_hook_gate(name, args)   # T-1808 F3
         if name in ("read", "mapfile", "readarray"):
             LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
