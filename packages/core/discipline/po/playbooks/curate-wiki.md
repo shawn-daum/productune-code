@@ -11,8 +11,8 @@ Stage boundary = mainly Retro entry. Return-hook appends to `docs/_shared/wiki/i
 
 ## Mid-flight writes
 - `memory_notes[]` reach the inbox by the return hook, never by hand; stage boundary (mostly Retro) = this playbook: every line → one of four quadrants (wiki × override, project × machine). Override line moments, only: #1 · #2 · Retro on the user's confirm.
-- **#1 — the user says so.** They name a rule AND its scope → designer `inject-edit` drafts it from their words + the why; put it to them as text, write it to that quadrant on their yes, their words to `docs/_shared/wiki/log.md`. Scope ambiguous → one-line read-back first. Inferred or assumed instruction → no write.
-- **#2 — you propose, they confirm.** Trigger = the SAME pattern a second time in returns/inbox/`prdt feedback` — one occurrence is an inbox line, not a rule. Put quadrant + persona + the `inject-edit`-drafted line as a text question, write only on an explicit yes, then log the confirming turn. Register class (voice · form · structure · address) → `inject-edit` on its canonical text, never an override line.
+- **#1 — the user says so.** They name a rule AND its scope → designer `inject-edit` drafts it from their words + the why, slot by `contracts/overrides.md` §Slots; put it to them as text, write it to that quadrant's slot on their yes, its §Record (their words · case · check) to `docs/_shared/wiki/log.md`. Scope ambiguous → one-line read-back first. Inferred or assumed instruction → no write.
+- **#2 — you propose, they confirm.** Trigger = the SAME pattern a second time in returns/inbox/`prdt feedback` — one occurrence is an inbox line, not a rule. Put quadrant + persona + the `inject-edit`-drafted line as a text question, write only on an explicit yes, then log the confirming turn with its §Record. Register class (voice · form · structure · address) → `inject-edit` on its canonical text, never an override line.
 
 ## Route each inbox line — four quadrants: wiki × override, project × machine
 You answer these yourself; none of them needs the user, and "unclear" is not one of the answers.
