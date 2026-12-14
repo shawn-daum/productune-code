@@ -17,11 +17,17 @@
 # gutter as the moment render, nothing else of either file). The retry proceeds. Acts — the moment's own
 # fires_on, judged on the call before it runs:
 #   ticket     Write · Edit · MultiEdit of a `docs/**/tickets/**.md` path; Bash `prdt tickets new|fmt|options|carry`
-#              (not `--check` / `--dry-run`), or a command naming a tickets `.md` path with a write
-#              operator (`>`, tee, sed -i, perl -i, mv, cp, an interpreter). The PostToolUse moment judges the
-#              changed FILES after the call; before it, only the command text exists — a Bash that writes a
-#              ticket any other way is not caught here.
-#   docs-write Write · Edit · MultiEdit under `docs/**`, tickets excluded (the docs-write moment's own split).
+#              as a command (not `--check` / `--dry-run`, not inside a quoted string), or a command whose WRITE
+#              TARGET is a ticket: a `>`/`>>`/`&>` file, tee's files, sed -i · perl -i files, mv's operands, cp ·
+#              install · ln · rsync's destination, `git checkout|restore` paths, a `.md` literal in an interpreter's
+#              heredoc or -c/-e code. A relative target resolves against the payload cwd, moved by each `cd <dir>`
+#              (and `git -C`) before it; a dynamic target (`"$f"`) counts once that dir is inside a tickets dir.
+#              A ticket as a SOURCE operand (cp <ticket> /tmp/x, grep <ticket> > /tmp/o) is a read (T-1801 QA).
+#              The PostToolUse moment judges the changed FILES after the call; before it, only the command text
+#              exists — a Bash that writes a ticket any other way, or that shlex cannot split, is not caught here.
+#   docs-write Write · Edit · MultiEdit of a `docs/**` path under the session's project root (the outermost
+#              .prdt/po-state.json dir, or the nearest dir above cwd holding .git · .prdt · docs/_shared),
+#              tickets excluded (the docs-write moment's own split); a docs/ path elsewhere leaves the marker.
 # Other moments are not write-shaped (dispatch: its act is the Agent call, after the PostToolUse trigger, with
 # its own deny backstop; stage · rule-text · reply · return arrive with a prompt or before their act; git has
 # no renderer).
@@ -93,7 +99,8 @@ done
 mo_has() {
   [ -f "$1" ] || return 1
   local body re
-  IFS= read -r -d '' body < "$1" 2>/dev/null
+  [ -r "$1" ] || return 1
+  IFS= read -r -d '' body 2>/dev/null < "$1"
   re="(^|"$'\n'")[[:blank:]]*[-*][[:blank:]]+@$2:([[:blank:]]|"$'\n'"|$)"
   [[ $body =~ $re ]]
 }
@@ -108,7 +115,7 @@ command -v python3 >/dev/null 2>&1 || exit 0
 
 MO_HOOK_DIR=${BASH_SOURCE[0]%/*}
 [ "$MO_HOOK_DIR" = "${BASH_SOURCE[0]}" ] && MO_HOOK_DIR=.
-PRDT_MO_DIR="$MO_DIR" PRDT_MO_KEY="$mo_id" PRDT_MO_WANT="$mo_want" PRDT_MO_HOOKS="$MO_HOOK_DIR" PRDT_MO_CWD="$mo_cwd" \
+PRDT_MO_DIR="$MO_DIR" PRDT_MO_KEY="$mo_id" PRDT_MO_WANT="$mo_want" PRDT_MO_HOOKS="$MO_HOOK_DIR" PRDT_MO_CWD="$mo_cwd" PRDT_MO_ROOT="$mo_root" \
   PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
 import json, os, re, subprocess, sys, time
 
@@ -127,10 +134,148 @@ if not (mdir and re.fullmatch(r"[as]-[A-Za-z0-9_.-]{1,120}", key)):
 tool = ev.get("tool_name")
 tin = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
 TICKET_MD = re.compile(r"(?:\A|/)docs/(?:[^/]+/)*tickets/.+\.md\Z")
-# Bash: the ticket writers of the CLI, or a tickets .md path named with a write operator
-TICKET_CLI = re.compile(r"\bprdt\s+tickets\s+(?:new|fmt|options|carry)\b")
-TICKET_ARG = re.compile(r"docs/(?:[^/\s'\"]+/)*tickets/[^\s'\";|&<>]*\.md")
-WRITE_OP = re.compile(r"(?<![<>&\d-])>(?!&)|\btee\b|\bsed\s+-i|\bperl\s+-[a-z]*i|\bmv\b|\bcp\b|\bpython3?\b|\bnode\b")
+TICKET_DIR = re.compile(r"(?:\A|/)docs/(?:[^/]+/)*tickets(?:/|\Z)")
+TICKET_SUBS = {"new", "fmt", "options", "carry"}
+INTERP = re.compile(r"\A(?:python[0-9.]*|node|ruby|perl|bash|sh|zsh)\Z")
+MD_LIT = re.compile(r"""(['"])([^'"\n]*\.md)\1""")
+
+
+def proj_roots():
+    """The session's project roots: the outermost .prdt/po-state.json dir (bash walk, passed in) and the
+    nearest dir above cwd holding .git, .prdt or docs/_shared."""
+    out = [r for r in os.environ.get("PRDT_MO_ROOT", "").split("\n") if r]
+    d = os.path.normpath(cwd) if cwd.startswith("/") else ""
+    while d and d != "/":
+        if any(os.path.exists(os.path.join(d, x)) for x in (".git", ".prdt", os.path.join("docs", "_shared"))):
+            out.append(d)
+            break
+        d = os.path.dirname(d)
+    return out
+
+
+def heredocs(cmd):
+    """(shell text without heredoc bodies, [bodies])"""
+    lines, shell, bodies, pend = cmd.split("\n"), [], [], []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        shell.append(ln)
+        pend = [(m.group(1) == "-", m.group(3)) for m in re.finditer(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2", ln)]
+        i += 1
+        for strip, word in pend:
+            body = []
+            while i < len(lines) and (lines[i].lstrip("\t") if strip else lines[i]) != word:
+                body.append(lines[i]); i += 1
+            i += 1
+            bodies.append("\n".join(body))
+    return "\n".join(shell), bodies
+
+
+def commands(text):
+    """simple commands as token lists (shlex, punctuation split); None when it cannot be tokenized"""
+    import shlex
+    text = text.replace("\\\n", " ")
+    try:
+        lx = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+        lx.whitespace, lx.whitespace_split = " \t\r", True
+        lx.commenters = ""
+        toks = list(lx)
+    except ValueError:
+        return None
+    cmds, cur = [], []
+    for t in toks:
+        if re.fullmatch(r"[;&|()\n]+", t):
+            if cur:
+                cmds.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        cmds.append(cur)
+    return cmds
+
+
+def is_ticket(target, base):
+    """the write target names a ticket: resolved against base; a dynamic name ($f) counts inside a tickets dir"""
+    if not target or target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+        return False
+    if "$" in target or "`" in target or "*" in target:
+        return bool(TICKET_DIR.search(base + "/")) or bool(TICKET_MD.search(target.replace("$", "x")))
+    fp = os.path.normpath(target if target.startswith("/") else os.path.join(base or "/", target))
+    return bool(TICKET_MD.search(fp))
+
+
+def bash_ticket(cmd):
+    shell, bodies = heredocs(cmd)
+    cmds = commands(shell)
+    if cmds is None:
+        return False
+    base = os.path.normpath(cwd) if cwd.startswith("/") else "/"
+    for c in cmds:
+        targets = []
+        # redirections: `>`/`>>`/`&>`/`>|` + a file; `N>&M` is a dup, not a file
+        args, j = [], 0
+        while j < len(c):
+            t = c[j]
+            if "<" in t or ">" in t:
+                if args and re.fullmatch(r"\d+", args[-1]):
+                    args.pop()   # the `2` of `2>`, split off by shlex
+            if t in (">", ">>", ">|", "&>", "&>>", ">>&") and j + 1 < len(c):
+                targets.append(c[j + 1]); j += 2; continue
+            if t == ">&" and j + 1 < len(c):
+                if not re.fullmatch(r"\d+-?|-", c[j + 1]):
+                    targets.append(c[j + 1])
+                j += 2; continue
+            if t in ("<", "<<", "<<-", "<<<", "<>") and j + 1 < len(c):
+                j += 2; continue
+            args.append(t); j += 1
+        while args and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", args[0], re.S):
+            args.pop(0)
+        if args and args[0] in ("env", "command", "builtin", "nohup", "time", "sudo", "do", "then", "else"):
+            args.pop(0)
+        name = os.path.basename(args[0]) if args else ""
+        rest = args[1:]
+        ops = [a for a in rest if not a.startswith("-")]
+        if name == "cd":
+            d = ops[0] if ops else ""
+            if d and "$" not in d and not d.startswith("~"):
+                base = os.path.normpath(d if d.startswith("/") else os.path.join(base, d))
+        elif name == "prdt":
+            if len(rest) >= 2 and rest[0] == "tickets" and rest[1] in TICKET_SUBS and not any(
+                    a in ("--check", "--dry-run", "--help", "-h") for a in rest):
+                return True
+        elif name == "tee":
+            targets += ops
+        elif name in ("sed", "gsed", "perl") and any(a.startswith("-i") or a == "--in-place" or
+                                                     (name == "perl" and re.fullmatch(r"-[a-zA-Z]*i\S*", a)) for a in rest):
+            targets += [a for a in ops if a.endswith(".md") or "$" in a]
+        elif name in ("mv",):
+            targets += ops   # the source leaves its place too
+        elif name in ("cp", "install", "ln", "rsync") and ops:
+            targets.append(ops[-1])
+        elif name == "git":
+            g, k = rest, 0
+            while k < len(g) and g[k].startswith("-"):
+                if g[k] == "-C" and k + 1 < len(g):
+                    gd = g[k + 1]
+                    base = os.path.normpath(gd if gd.startswith("/") else os.path.join(base, gd))
+                    k += 1
+                k += 1
+            g = g[k:]
+            if g and g[0] in ("checkout", "restore"):
+                tail = g[g.index("--") + 1:] if "--" in g else [a for a in g[1:] if not a.startswith("-")]
+                targets += tail
+        elif INTERP.match(name):
+            code = " ".join(bodies) if "-" in rest or not ops or "<<" in c or "<<-" in c else ""
+            for flag in ("-c", "-e"):
+                if flag in rest and rest.index(flag) + 1 < len(rest):
+                    code += "\n" + rest[rest.index(flag) + 1]
+            targets += [m.group(2) for m in MD_LIT.finditer(code)]
+            if any(TICKET_MD.search(os.path.normpath(os.path.join(base, a))) for a in ops if a.endswith(".md")):
+                targets += [a for a in ops if a.endswith(".md")]
+        if any(is_ticket(t, base) for t in targets):
+            return True
+    return False
 
 
 def act():
@@ -143,16 +288,13 @@ def act():
         fp = os.path.normpath(fp)
         if TICKET_MD.search(fp):
             return "ticket"
-        return "docs-write" if "/docs/" in fp + "/" else None
+        for r in proj_roots():
+            if os.path.relpath(fp, r).startswith("docs" + os.sep):
+                return "docs-write"
+        return None
     if tool == "Bash":
         cmd = tin.get("command")
-        if not isinstance(cmd, str):
-            return None
-        for m in TICKET_CLI.finditer(cmd):
-            seg = re.split(r"&&|\|\||[;|\n]", cmd[m.start():], maxsplit=1)[0]
-            if not re.search(r"(?:^|\s)--(?:check|dry-run|help)\b|(?:^|\s)-h\b", seg):
-                return "ticket"
-        if TICKET_ARG.search(cmd) and WRITE_OP.search(re.sub(r"\d*>&\d*-?|[12]?>\s*/dev/null", " ", cmd)):
+        if isinstance(cmd, str) and bash_ticket(cmd):
             return "ticket"
     return None
 

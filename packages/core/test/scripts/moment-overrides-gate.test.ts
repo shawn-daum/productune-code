@@ -41,9 +41,9 @@ function put(file: string, body: string): void {
 const machine = (persona = 'po') => path.join(home, 'overrides', `${persona}.md`)
 const project = (persona = 'po') => path.join(proj, '.prdt', 'overrides', `${persona}.md`)
 
-interface Ev { atype?: string | null; aid?: string; tool: string; input: Record<string, unknown> }
-function run(e: Ev): { out: string; ms: number } {
-  const ev: Record<string, unknown> = { session_id: SID, transcript_path: path.join(sb, 't.jsonl'), cwd: proj }
+interface Ev { atype?: string | null; aid?: string; tool: string; input: Record<string, unknown>; cwd?: string }
+function run(e: Ev): { out: string; err: string; ms: number } {
+  const ev: Record<string, unknown> = { session_id: SID, transcript_path: path.join(sb, 't.jsonl'), cwd: e.cwd ?? proj }
   if (e.aid) ev.agent_id = e.aid
   if (e.atype !== null) ev.agent_type = e.atype ?? 'prdt-po'
   Object.assign(ev, { hook_event_name: 'PreToolUse', tool_name: e.tool, tool_input: e.input, tool_use_id: `toolu_${++n}` })
@@ -51,7 +51,7 @@ function run(e: Ev): { out: string; ms: number } {
   const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', cwd: proj, env: { ...process.env, PRDT_HOME: home } })
   const ms = Number(process.hrtime.bigint() - t0) / 1e6
   expect(r.status).toBe(0)
-  return { out: r.stdout, ms }
+  return { out: r.stdout, err: r.stderr, ms }
 }
 function deny(out: string): string {
   const j = JSON.parse(out)
@@ -61,7 +61,7 @@ function deny(out: string): string {
 }
 const ticketWrite = () => ({ tool: 'Write', input: { file_path: path.join(proj, 'docs', 'p', 'tickets', 'v1.0', 'T-1.md'), content: '---\nid: T-1\n---\n' } })
 const docWrite = () => ({ tool: 'Write', input: { file_path: path.join(proj, 'docs', 'p', 'artifacts', 'v1.0', 'a.md'), content: 'x' } })
-const bash = (command: string) => ({ tool: 'Bash', input: { command } })
+const bash = (command: string, cwd?: string) => ({ tool: 'Bash', input: { command }, ...(cwd ? { cwd } : {}) })
 
 const PO_MACHINE = `# PO overrides — this machine.
 - plain machine rule
@@ -102,6 +102,79 @@ describe.skipIf(!READY)('T-1801 — moment override lines before the first write
       mk(); put(machine(), PO_MACHINE)
       expect(deny(run(bash(c)).out), c).toContain('| - TICKET-LINE')
       expect(run(bash(c)).out, c).toBe('')
+    }
+  })
+
+  test('ticket via Bash, relative paths: a `cd <dir> &&` / `cd <dir>;` prefix or the payload cwd resolves the target (the PO\'s real shapes)', () => {
+    const T = () => path.join(proj, 'docs', 'p', 'tickets')
+    const shapes: Array<[string, string?]> = [
+      [`cd ${T()} && echo '- 2026-12-01 PO: dev1 → e07b3567 (land)' >> v1.0/T-1.md`],
+      [`cd ${T()}/v1.0 && echo '- 2026-12-01 PO: x' >> T-1.md`],
+      [`cd ${T()}; printf '%s\\n' '- x' >> v1.0/T-1.md`],
+      [`cd ${T()} && python3 -I - <<'EOF'\np='v1.17/T-1.md'; s=open(p).read()\ns=s.replace('## problem\\n','## problem\\nx\\n')\nopen(p,'w').write(s)\nEOF`],
+      [`cd ${T()} && python3 -I - <<'EOF'\np='backlog/T-1688.md'; s=open(p).read()\ns=s.replace('assignee: po','assignee: user')\nopen(p,'w').write(s)\nEOF`],
+      [`cd ${T()}/v1.0 && sed -i '' 's/status: open/status: done/' T-1.md`],
+      [`cd ${T()} && for t in T-1525 T-1534; do f=$(ls */$t.md 2>/dev/null | head -1); echo "- 2026-12-01 PO: x" >> "$f"; done`],
+      [`echo '- x' >> T-1.md`, `${T()}/v1.0`],
+      [`python3 -I - <<'EOF'\np='v1.0/T-1.md'; s=open(p).read()\nopen(p,'w').write(s+'x')\nEOF`, T()],
+      [`sed -i '' 's/a/b/' v1.0/T-1.md`, T()],
+      ['git checkout -- docs/p/tickets/v1.0/T-1.md'],
+      ['git restore docs/p/tickets/v1.0/T-1.md'],
+      [`cd ${T()} && git restore --source=HEAD v1.0/T-1.md`],
+      ['git checkout HEAD -- T-1.md', `${T()}/v1.0`],
+    ]
+    put(machine(), PO_MACHINE)
+    shapes.forEach(([c, cwd], i) => {   // one PO key per shape (agent_id): each its own first ticket act
+      expect(run({ ...bash(c, cwd), aid: `po-${i}` }).out, `${cwd ?? ''} $ ${c}`).not.toBe('')
+      expect(run({ ...bash(c, cwd), aid: `po-${i}` }).out, c).toBe('')
+    })
+    expect(deny(run(bash(shapes[0][0])).out)).toContain('| - TICKET-LINE')
+  }, 120_000)
+
+  test('ticket via Bash, read shapes: a ticket as a source operand is no ticket act, the write target is elsewhere', () => {
+    const T = path.join(proj, 'docs', 'p', 'tickets')
+    const t1 = 'docs/p/tickets/v1.0/T-1.md'
+    put(machine(), PO_MACHINE)
+    for (const [c, cwd] of [
+      [`cp ${t1} /tmp/t1.md`], [`cp ${path.join(proj, t1)} /tmp/x/`], [`grep -n status ${t1} > /tmp/out`],
+      [`cat ${t1} | tee /tmp/x`], [`cat ${t1} | tee -a /tmp/x >/dev/null`], [`diff ${t1} docs/p/tickets/v1.0/T-2.md > /tmp/d`],
+      [`git log -p -- ${t1} > /tmp/log`], ['echo "prdt tickets new is the command"'], ["echo 'run prdt tickets fmt T-1' > /tmp/note"],
+      [`python3 -I -c "print(1)" > /tmp/o; cat ${t1}`], [`cd ${T} && cp v1.0/T-1.md /tmp/x`], [`cd ${T} && grep x v1.0/T-1.md > /tmp/o`],
+      ['grep -c x T-1.md > /tmp/o 2>/dev/null', `${T}/v1.0`], ['cat T-1.md 2>&1 | head', `${T}/v1.0`],
+      [`git diff -- ${t1} > /tmp/p`], ['echo x >> /tmp/T-1.md', T], [`mv /tmp/a.md /tmp/b.md; cat ${t1}`],
+    ] as Array<[string, string?]>)
+      expect(run(bash(c, cwd)).out, `${cwd ?? ''} $ ${c}`).toBe('')
+    expect(fs.existsSync(path.join(home, 'run', 'moment-overrides', `s-${SID}.ticket`))).toBe(false)
+  })
+
+  test('docs-write: only a file under the session\'s project root; a docs/ path elsewhere neither denies nor takes the marker', () => {
+    put(machine(), PO_MACHINE)
+    const elsewhere = ['/tmp/x/node_modules/pkg/docs/README.md', path.join(sb, 'x', 'node_modules', 'pkg', 'docs', 'README.md'),
+      path.join(sb, 'other', 'docs', 'a.md')]
+    for (const fp of elsewhere) expect(run({ tool: 'Write', input: { file_path: fp, content: 'x' } }).out, fp).toBe('')
+    expect(fs.existsSync(path.join(home, 'run', 'moment-overrides', `s-${SID}.docs-write`))).toBe(false)
+    expect(deny(run(docWrite()).out)).toContain('| - DOCS-LINE')
+    // no po-state.json: the nearest dir holding docs/_shared or .prdt is the root
+    for (const mark of [['docs', '_shared'], ['.prdt']]) {
+      mk(); put(machine(), PO_MACHINE)
+      const root = path.join(sb, 'meta')
+      fs.mkdirSync(path.join(root, ...mark), { recursive: true })
+      const cwd = path.join(root, 'code')
+      fs.mkdirSync(cwd, { recursive: true })
+      expect(run({ tool: 'Write', input: { file_path: '/tmp/x/node_modules/pkg/docs/README.md', content: 'x' }, cwd }).out).toBe('')
+      expect(deny(run({ tool: 'Write', input: { file_path: path.join(root, 'docs', 'p', 'a.md'), content: 'x' }, cwd }).out), mark.join('/')).toContain('DOCS-LINE')
+    }
+  })
+
+  test('an unreadable po.md prints nothing to stderr and denies nothing', () => {
+    for (const f of [machine, project]) {
+      mk(); put(f(), PO_MACHINE); fs.chmodSync(f(), 0o000)
+      for (const s of [ticketWrite(), docWrite(), bash('prdt tickets new --type impl --slug x')]) {
+        const r = run(s)
+        expect(r.err, JSON.stringify(s)).toBe('')
+        expect(r.out).toBe('')
+      }
+      fs.chmodSync(f(), 0o600)
     }
   })
 
