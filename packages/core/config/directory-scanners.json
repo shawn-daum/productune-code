@@ -20,7 +20,8 @@
         "test/scripts/question-check-hook.test.ts",
         "test/scripts/session-start-moments.test.ts",
         "test/scripts/session-start-parts.test.ts",
-        "test/scripts/session-start-self-load.test.ts"
+        "test/scripts/session-start-self-load.test.ts",
+        "test/scripts/wordlist-say-inject.test.ts"
       ],
       "exempt": {
         "test/scripts/install-atomic-write.test.ts": "lists the files of a sandbox PRDT_HOME and of payload copies it built in a temp dir, not a repo directory",

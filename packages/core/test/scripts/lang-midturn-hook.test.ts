@@ -73,7 +73,7 @@ function write(sb: Sb, recs: Rec[]) {
   fs.writeFileSync(sb.transcript, recs.map(r => JSON.stringify(r)).join('\n') + '\n')
 }
 
-const HOT_KO = '[prdt reply] Final user-chat reply only, over one line → `prdt wordlist check --lang ko -` on the draft first, each hit (`—` · 합치기 · 모름) → a listed replacement.'
+const HOT_KO = '[prdt reply] Final user-chat reply only, over one line → `prdt wordlist check --lang ko -` on the draft first.'
 const HOT_EN = HOT_KO.replace('--lang ko', '--lang en')
 const NOTICE = (lang: string) =>
   `[prdt lang check] your text before this tool call is not in lang=${lang}. Write this turn's remaining user-chat text in that language; code, paths, ids, quoted text unchanged.`
@@ -532,7 +532,7 @@ describe('T-1726: hot-line schedule', () => {
     bindForm(sb)
     prompt(sb)
     expect(bash(sb, 'ls')).toBeNull()
-    const out = bash(sb, 'prdt wordlist check --lang ko -') as string
+    const out = bash(sb, 'prdt wordlist check --lang ko --words -') as string
     expect(out.startsWith(HOT_KO + '\n' + FORM)).toBe(true)
     expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
     expect(bash(sb, 'ls')).toBeNull()

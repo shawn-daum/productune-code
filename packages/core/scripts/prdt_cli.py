@@ -3378,6 +3378,7 @@ def main():
     p.add_argument("paths", nargs="*", metavar="FILE")
     p.add_argument("--lang", default=None, help="BCP-47 list key (default: project wordlist.lang, else the text's script)")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--words", action="store_true", help="stdin (`-`) also reports word-list hits (default: fork-shape lines only)")
     p.add_argument("--format", choices=("json", "lines"), default="json")
     p.add_argument("--surface", default=None, help="contracts §Language surface (user-chat|prd|artifacts|ticket-body): "
                                                    "only the entries whose `scope` lists it (default: every entry)")

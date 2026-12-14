@@ -1458,7 +1458,14 @@ def cmd_wordlist(args):
                     print(msg(mt, "wordlist.error.cannot_read", name=name, err=e), file=sys.stderr)
                     sys.exit(3)
             warns = []
-            lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
+            # T-1800: a chat draft (stdin) gets the fork-shape check only; the word scan
+            # (a send-back to rewrite domain terms) runs on files, or on stdin with --words.
+            if name == "-" and not args.words:
+                lang, hits = args.lang or wordlist_detect_lang(text, root), []
+                if not wordlist_lang_ok(lang):
+                    raise WordlistError(f"prdt wordlist: {one_line(repr(lang))} is not a BCP-47 language tag (e.g. ko, en, zh-Hant)")
+            else:
+                lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
             for w in warns:
                 print(one_line(w), file=sys.stderr)
             # T-617: a chat reply (stdin) also gets the fork-shape check

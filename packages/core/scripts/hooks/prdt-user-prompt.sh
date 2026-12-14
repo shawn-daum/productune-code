@@ -166,8 +166,7 @@ FORM_OUTLINE_HOT_LINE = (
 # po/habit.md lines 51/54 point here.
 REPLY_HOT_LINE = (
     "[prdt reply] Final user-chat reply only, over one line \u2192 "
-    "`prdt wordlist check --lang <user_lang> -` on the draft first, "
-    "each hit (`\u2014` \u00b7 합치기 \u00b7 모름) \u2192 a listed replacement."
+    "`prdt wordlist check --lang <user_lang> -` on the draft first."
 )
 # T-869: the second form=outline notice — top-level point blocks run together with
 # no blank line between them (form-outline.md: "One blank line after each point's
