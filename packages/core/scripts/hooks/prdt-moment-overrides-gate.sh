@@ -342,8 +342,8 @@ if not blocks:
     mark()   # the marked text bound to nothing renderable: it rides the session start; stop looking
     sys.exit(0)
 
-FALLBACK = ("[prdt moment {moment}] Not run yet: this step's override lines arrive before its first write, "
-            "once. Apply them, then make the same call again.")
+FALLBACK = ("[prdt moment {moment}] Call not run: the override lines below bind this act. "
+            "Apply them, then send the same call again; it proceeds.")
 lead = None
 for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
     try:

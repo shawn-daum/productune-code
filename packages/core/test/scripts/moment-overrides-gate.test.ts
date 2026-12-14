@@ -267,6 +267,15 @@ describe('T-1801 — registration', () => {
     for (const l of ['en', 'ko']) expect(c[l]['hooks.moment-overrides.deny']).toContain('{moment}')
   })
 
+  test('the script FALLBACK lead equals the catalog en text, so they cannot drift', () => {
+    const c = JSON.parse(fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'prdt-messages.json'), 'utf8'))
+    const src = fs.readFileSync(HOOK, 'utf8')
+    const m = src.match(/FALLBACK = \(([\s\S]*?)\)\n/)
+    expect(m).not.toBeNull()
+    const fallback = [...m![1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(x => JSON.parse(`"${x[1]}"`)).join('')
+    expect(fallback).toBe(c.en['hooks.moment-overrides.deny'])
+  })
+
   test.skipIf(!hasJq())('install.sh mirrors it executable and registers it at the mirrored path', () => {
     const { settings, prdtHome: h } = installedMachine()
     const script = path.join(h, 'hooks', 'prdt-moment-overrides-gate.sh')
