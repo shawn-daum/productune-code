@@ -132,6 +132,33 @@ describe.skipIf(!PY)('T-1797 — playbook-unopened notice', () => {
     expect(notice(q('echo x > out.txt'))).toContain(pb('qa', 'grill'))
   })
 
+  test('a [ctx] line with prose after the JSON still yields its risk_flags (C-048 · C-057)', () => {
+    const ctx = { slug: 's', change_meta: { risk_flags: ['data-migration'] } }
+    transcript(agentTranscript, JSON.stringify({ type: 'user', message: { role: 'user',
+      content: `[ctx] ${JSON.stringify(ctx)} — grill the migration, then report.\n\ndo it` } }) + '\n')
+    expect(notice(run({ atype: 'prdt-qa', ...edit }).out)).toContain(pb('qa', 'grill'))
+  })
+
+  test('read-only Bash shapes from the impact grading stay silent; real writes and test runs still count', () => {
+    const d = (command: string, atype = 'prdt-qa') => run({ atype, tool: 'Bash', input: { command } }).out
+    transcript(agentTranscript, prompt())
+    for (const c of [
+      'for f in src/*.ts; do echo "== $f"; cat "$f"; done',                                  // C-047
+      'ls docs/tickets; cat docs/tickets/T-1.md; prdt resource ls',                          // C-048
+      "cat package.json; node -e 'console.log(require(\"./package.json\").scripts)'; npm run", // C-049
+      "cat src/a.ts; grep -n 'export' src/*.ts | head -20",                                  // C-059
+      "grep -E 'a|b' f.txt 2>&1 | sort | uniq -c",
+      "cat <<'EOF'\nnot a > write\nEOF",
+    ]) expect(d(c), c).toBe('')
+    for (const c of ['echo x | tee out.txt', "sed -i '' s/a/b/ f", 'cp a b', 'mv a b', 'rm -f a',
+      "git commit -m 'x'", 'npm run test', 'npm test', 'node build.js',
+      "node -e 'require(\"fs\").writeFileSync(\"x\", \"1\")'", "cat > f <<'EOF'\nx\nEOF"]) {
+      mk()
+      transcript(agentTranscript, prompt())
+      expect(notice(d(c, 'prdt-developer')), c).toContain('implement.md')
+    }
+  })
+
   test('po, designer, a non-prdt subagent and the plain main session are never notified', () => {
     transcript(agentTranscript, prompt())
     for (const atype of ['prdt-po', 'prdt-designer', 'general-purpose', null])

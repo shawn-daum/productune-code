@@ -93,38 +93,90 @@ PB = re.compile(r"discipline/" + persona + r"/playbooks/(?!_)[^/\s'\"`;|&<>]+\.m
 # file. Anything else (a test run, an install, a write) counts as the first non-read Bash.
 READ_VERBS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "ls", "wc", "jq", "echo",
               "printf", "pwd", "stat", "file", "diff", "cmp", "awk", "sort", "uniq", "cut", "tr", "date",
-              "which", "type", "command", "test", "[", "[[", "true", "basename", "dirname", "realpath",
-              "readlink", "tree", "du", "df", "env-check-none", "nl", "column", "shasum", "md5", "od",
-              "xxd", "hexdump", "strings", "cd", "find", "sed", "git"}
+              "which", "type", "command", "test", "[", "[[", "true", "false", "basename", "dirname", "realpath",
+              "readlink", "tree", "du", "df", "nl", "column", "shasum", "md5", "od", "sleep",
+              "xxd", "hexdump", "strings", "cd", "find", "sed", "git", "prdt", "node", "python3", "python",
+              "npm", "pnpm", "yarn", "npx", "xargs", "local", "set", "export", "read", "exit", "return"}
+KEYWORD_PREFIX = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{", "(", "exec"}
+KEYWORD_ALONE = {"done", "fi", "esac", "}", ")", ";;"}
+KEYWORD_HEADER = {"for", "case", "select", "function"}
 GIT_READ = {"status", "log", "diff", "show", "rev-parse", "branch", "ls-files", "blame", "grep",
-            "cat-file", "describe", "remote", "merge-base", "shortlog", "worktree", "config"}
+            "cat-file", "describe", "remote", "merge-base", "shortlog", "worktree", "config", "ls-tree"}
+# `prdt <noun> <verb>`: a listing / check verb anywhere in the words keeps it a read
+PRDT_READ = {"ls", "list", "show", "status", "check", "get", "plan", "prior", "help", "--help", "-h",
+             "--dry-run", "--version", "doctor", "--link"}
+# package managers: listing / inspection only. `npm run` WITH a script name runs project code (test, build,
+# a dev server) and counts; `npm run` alone only lists the scripts.
+PM_READ = {"ls", "list", "view", "info", "outdated", "why", "--version", "-v", "config", "bin", "root", "prefix"}
+# `node -e` / `python3 -c`: the inline script is judged by its text — a file-system write or a child
+# process call counts, anything else (parse a JSON file, print a value) reads. A script FILE
+# (`node x.js`) cannot be judged from the command, so it counts.
+INLINE_WRITE = re.compile(r"writeFile|appendFile|createWriteStream|mkdir|rmSync|rmdir|unlink|rename|copyFile|"
+                          r"child_process|execSync|spawn|open\([^)]*['\"][wax]|\.write\(|shutil|os\.remove|subprocess|os\.system")
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
+
+
+def strip_heredocs(cmd):
+    """Drop heredoc bodies (their lines are data, not commands); the `<<TAG` operator itself stays."""
+    lines, out, tags = cmd.split("\n"), [], []
+    for ln in lines:
+        if tags:
+            if ln.strip() == tags[0]:
+                tags.pop(0)
+            continue
+        out.append(ln)
+        tags.extend(HEREDOC.findall(QUOTED.sub("Q", ln)))
+    return "\n".join(out)
 
 
 def bash_read_only(cmd):
     if not isinstance(cmd, str) or not cmd.strip():
         return False
-    # a redirect to anything but /dev/null or an fd is a write
-    for m in re.finditer(r"(?<![<>&\d])\d*>>?\s*([^\s;&|]+)", cmd):
+    body = strip_heredocs(cmd)
+    masked = QUOTED.sub("Q", body)
+    # a redirect to anything but /dev/null or an fd is a write (quoted text masked: `grep '>' f` reads)
+    for m in re.finditer(r"(?<![<>&\d])\d*>>?\|?\s*([^\s;&|)]+)", masked):
         t = m.group(1)
         if t != "/dev/null" and not t.startswith("&"):
             return False
-    for part in re.split(r"\|\||&&|[;|\n]", cmd):
+    masked = re.sub(r"\d*[<>]&\d*-?|&>>?", " ", masked)   # fd duplication (`2>&1`) is no command separator
+    for part in re.split(r"\|\||&&|[;|\n&]", masked.replace("$(", " ").replace("`", " ")):
         words = part.strip().split()
-        while words and re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+        while words and (words[0] in KEYWORD_PREFIX or re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0])):
             words = words[1:]
-        if not words:
+        if not words or words[0] in KEYWORD_ALONE or words[0].rstrip(")") == "":
+            continue
+        if words[0] in KEYWORD_HEADER or words[0].endswith("()"):
             continue
         verb = words[0].lstrip("(")
+        if verb == "xargs":
+            nxt = next((w for w in words[1:] if not w.startswith("-")), None)
+            if nxt is None:
+                continue
+            words, verb = words[words.index(nxt):], nxt
         if verb not in READ_VERBS:
             return False
-        if verb == "sed" and any(w.startswith("-i") or w == "--in-place" for w in words[1:]):
+        args = words[1:]
+        if verb == "sed" and any(w.startswith("-i") or w == "--in-place" for w in args):
             return False
-        if verb == "find" and any(w in ("-delete", "-exec", "-execdir", "-ok", "-fprint") for w in words[1:]):
+        if verb == "find" and any(w in ("-delete", "-exec", "-execdir", "-ok", "-fprint") for w in args):
             return False
         if verb == "git":
-            sub = next((w for w in words[1:] if not w.startswith("-")), None)
+            sub = next((w for w in args if not w.startswith("-")), None)
             if sub not in GIT_READ:
                 return False
+        if verb == "prdt" and not (set(args) & PRDT_READ):
+            return False
+        if verb in ("npm", "pnpm", "yarn", "npx"):
+            sub = next((w for w in args if not w.startswith("-")), None)
+            if verb == "npx" or not (sub in PM_READ or (sub == "run" and len([w for w in args if not w.startswith("-")]) == 1)):
+                return False
+        if verb in ("node", "python3", "python"):
+            if not any(w in ("-e", "-c", "-p", "--eval", "--print", "--version", "-V") for w in args):
+                return False
+    if re.search(r"(?:^|\s)(?:node|python3?)\s", body) and INLINE_WRITE.search(body):
+        return False
     return True
 
 
@@ -192,9 +244,10 @@ try:
                 if isinstance(text, str):
                     ctx = {}
                     for line in text.split("\n"):
-                        if line.startswith("[ctx] {"):
+                        if line.startswith("[ctx]") and "{" in line:
+                            # raw_decode: a request may carry prose after the JSON on the same line (C-048 · C-057)
                             try:
-                                o = json.loads(line[len("[ctx] "):])
+                                o, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
                                 ctx = o if isinstance(o, dict) else {}
                             except Exception:
                                 pass
