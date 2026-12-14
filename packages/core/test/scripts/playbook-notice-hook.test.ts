@@ -79,10 +79,26 @@ describe.skipIf(!PY)('T-1797 — playbook-unopened notice', () => {
     expect(run({ tool: 'Write', input: { file_path: '/x/b.ts', content: 'x' } }).out).toBe('')
   })
 
-  test('developer with risk_flags: names plan-first.md; a developer Bash call is never the trigger', () => {
+  test('developer with risk_flags: names plan-first.md', () => {
     transcript(agentTranscript, prompt(['auth']))
-    expect(run({ tool: 'Bash', input: { command: 'pnpm vitest run' } }).out).toBe('')
     expect(notice(run(edit).out)).toContain(pb('developer', 'plan-first'))
+  })
+
+  test('developer Bash (C-054 shape): a heredoc write triggers once; read-only Bash does not; none after a playbook cat', () => {
+    const d = (command: string) => run({ tool: 'Bash', input: { command } }).out
+    const heredoc = "cat >> src/a.ts <<'EOF'\nexport const a = 1\nEOF\nnpm test"
+    transcript(agentTranscript, prompt())
+    expect(d('cat package.json && ls src | grep ts')).toBe('')
+    expect(d('grep -rn foo src 2>/dev/null')).toBe('')
+    expect(notice(d(heredoc))).toContain(pb('developer', 'implement'))
+    expect(d(heredoc)).toBe('')
+    expect(d('npm test')).toBe('')
+    mk()
+    transcript(agentTranscript, prompt(), toolUse('Bash', { command: 'cat /Users/u/.prdt/discipline/developer/playbooks/implement.md' }))
+    expect(d(heredoc)).toBe('')
+    mk()
+    transcript(agentTranscript, prompt())
+    expect(notice(d('npm test'))).toContain('implement.md')
   })
 
   test('no notice after a playbook Read, a `cat`, or a `sed -n` of one', () => {

@@ -10,8 +10,10 @@
 # agent_type, no agent_id) whose transcript shows no Read / Bash read of a file under
 # `discipline/<persona>/playbooks/` (an `_`-prefixed menu such as `_index.md` is not a body) gets ONE
 # PreToolUse additionalContext naming that persona's default playbook by absolute path, on its first
-#   developer: Edit · Write · MultiEdit · NotebookEdit
-#   qa:        the same, or a Bash command that is not read-only
+#   developer · qa: Edit · Write · MultiEdit · NotebookEdit, or a Bash command that is not read-only
+#   (a redirect or heredoc write, tee, sed -i, a test run, …). Bash counts for developer too: in case C-054
+#   (QA graded 2026-12-14) 6/6 developer samples wrote src and tests only with `cat >> f <<'EOF'` + npm test
+#   in one Bash call, so an Edit/Write-only trigger fired 0/3.
 # Default: developer implement.md (plan-first.md when `[ctx]` risk_flags is non-empty); qa smoke.md
 # (grill.md when non-empty). `[ctx]` = the first user message of the session transcript. Never a deny.
 # At most once per session: a marker under $PRDT_HOME/run/playbook-notice/ (tooling-owned run/, as
@@ -23,7 +25,7 @@
 # request together with that call's tool_result — i.e. after this first write has already happened.
 #
 # LATENCY: fires on every write-tool and Bash call of every session. The cheap path is bash builtins only,
-# no fork: not developer/qa → exit; developer Bash → exit; marker present → exit. Only the call that may
+# no fork: not developer/qa → exit; marker present → exit. Only the call that may
 # notify starts python3 (transcript scan).
 #
 # Fails OPEN everywhere (python3 missing, unparsable event, no transcript yet): silence, no marker.
@@ -38,9 +40,7 @@ IFS= read -r -d '' EV 2>/dev/null
 case "$EV" in *'"agent_type"'*) ;; *) exit 0 ;; esac
 pn_at=${EV#*'"agent_type":'}; pn_at=${pn_at#' '}; pn_at=${pn_at#'"'}; pn_at=${pn_at%%'"'*}
 case "$pn_at" in
-  prdt-developer)
-    case "$EV" in *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) exit 0 ;; esac ;;
-  prdt-qa) ;;
+  prdt-developer|prdt-qa) ;;
   *) exit 0 ;;
 esac
 pn_id=""
@@ -89,7 +89,7 @@ tool = ev.get("tool_name")
 tin = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
 PB = re.compile(r"discipline/" + persona + r"/playbooks/(?!_)[^/\s'\"`;|&<>]+\.md")
 
-# Read-only Bash for qa: every simple command starts with a reading verb and nothing is redirected to a
+# Read-only Bash: every simple command starts with a reading verb and nothing is redirected to a
 # file. Anything else (a test run, an install, a write) counts as the first non-read Bash.
 READ_VERBS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "ls", "wc", "jq", "echo",
               "printf", "pwd", "stat", "file", "diff", "cmp", "awk", "sort", "uniq", "cut", "tr", "date",
@@ -130,7 +130,7 @@ def bash_read_only(cmd):
 
 if tool in WRITES:
     pass
-elif tool == "Bash" and persona == "qa":
+elif tool == "Bash":
     cmd = tin.get("command")
     if isinstance(cmd, str) and PB.search(cmd):
         sys.exit(0)  # this very command reads a playbook — no notice; the next call's scan marks it
