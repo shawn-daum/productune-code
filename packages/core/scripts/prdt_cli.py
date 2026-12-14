@@ -44,6 +44,7 @@ from prdt_lanes import (
     work_ticket_waits_on_options,
     options_linked_ids,
     waits_on_user_now,
+    decision_path_answered,
     dep_open_in,
     LANE_HEADING_RE,
     LANE_NAME_RE,

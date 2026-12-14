@@ -244,7 +244,7 @@ export function buildHomeGraph({ tickets, gatePath = '', riderKey = 'riders' }) 
       rider: key === riderKey && !spine.has(id),
       // a ticket the user must answer or do: an open decision, or `waitsOnUserNow` (assignee: user or an unanswered
       // options fork, T-1491, with every dep closed — T-1583; deps read among this graph's tickets)
-      waits: fm.status === 'open' && (fm.type === 'decision' || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
+      waits: fm.status === 'open' && ((fm.type === 'decision' && !decisionAnswered(byId.get(id).body)) || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
     }
   })
   return { connected, nodes, edges, spine, cp, cpIsSpine, empty: open.length === 0 }
@@ -335,6 +335,17 @@ export function workTicketWaitsOnOptions(type, body) {
  * an unanswered options fork (`optionsWait()`, read only when needed, T-1491), and no id in `deps`
  * is still open (`depOpen(id)`). Parity: packages/core/test/scripts/req-waits-on-user-rule.test.ts.
  */
+/** JS twin of prdt_lanes.decision_answered (T-1803): `## outcome` holds the user's answer — a line that is
+ *  not blank and not a bare `### key` scaffold heading. No body → not answered. */
+export function decisionAnswered(body) {
+  let inOutcome = false
+  for (const ln of String(body || '').split(/\r?\n/)) {
+    if (/^##[ \t]/.test(ln)) inOutcome = /^##[ \t]+outcome[ \t]*$/i.test(ln.trimEnd())
+    else if (inOutcome && ln.trim() && !/^###[ \t]/.test(ln)) return true
+  }
+  return false
+}
+
 export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait = () => false }) {
   if (type === 'decision' || deps.some((d) => depOpen(d))) return false
   return assignee === 'user' || Boolean(optionsWait())
@@ -343,7 +354,7 @@ export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait
 // ---------- wait lists ----------
 /**
  * The decision and user-task wait lists, by the T-849 rule the statusline
- * `dec` / `req` uses: `dec` = every open `type: decision` ticket, `req` = every
+ * `dec` / `req` uses: `dec` = every open `type: decision` ticket whose `## outcome` is still empty (T-1803: an answered one stays open for the PO but is not waiting; `row.body` read for decisions), `req` = every
  * open `assignee: user` ticket that is not a decision and whose `deps` name no
  * open ticket (blocked ones are hidden) — across every version
  * directory, not only the current one (backlog is not a version directory).
@@ -356,11 +367,10 @@ export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait
  */
 export function waitLists(rows, allRows = rows) {
   const open = rows.filter((r) => r.bucket !== 'backlog' && r.fm.status === 'open')
-  const pick = (pred) => open.filter((r) => pred(r.fm)).map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id))
   // req = what the user can do NOW: a ticket whose deps still name an open ticket is blocked and hidden.
   const openIds = new Set(allRows.filter((r) => r.bucket !== 'backlog' && r.fm.status === 'open').map((r) => r.fm.id))
   return {
-    dec: pick((fm) => fm.type === 'decision'),
+    dec: open.filter((r) => r.fm.type === 'decision' && !decisionAnswered(r.body)).map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
     req: open
       .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body) }))
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),

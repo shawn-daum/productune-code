@@ -2174,7 +2174,7 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# dec = open `type: decision` tickets with no answer in `## outcome` (T-1803, `prdt_lanes.decision_path_answered`); req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
 # assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
 # the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
 # every version directory, `backlog` and any non-version-shaped
@@ -2223,7 +2223,9 @@ def waiting_lists(root):
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
-                dec.add(tid)
+                # T-1803: an answered decision (outcome filled) stays open for the PO, no longer waits on the user
+                if _pl is None or not _pl.decision_path_answered(os.path.join(dpath, fn)):
+                    dec.add(tid)
             elif _pl is not None and tid not in cand:
                 mw = re.search(r"^type:\s*(\S+)", head, re.M)
                 cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
@@ -2358,7 +2360,7 @@ def _product_counts(root, names, st):
             counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
                          sum(1 for r in rows if r["state"] == "waiting-user"))
         else:
-            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision" and r["state"] == "waiting-user"),   # T-1803: answered ones are state po
                          sum(1 for r in rows if r["state"] == "in-flight"))
     try:
         sfs = _moment_safe_fs()

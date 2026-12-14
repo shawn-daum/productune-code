@@ -1920,6 +1920,31 @@ def dep_open_in(tickets):
     return dep_open
 
 
+_OUTCOME_H2_RE = re.compile(r"^##[ \t]+outcome[ \t]*$", re.I)
+
+
+def decision_answered(text):
+    """T-1803: True when a decision ticket's `## outcome` holds the user's answer — any line there that
+    is not blank and not a bare `### key` scaffold heading. The ticket stays `open` for the PO to apply
+    it (ticket moment rule); it no longer waits on the user, so `dec` never counts it. JS twin:
+    `decisionAnswered` (packages/viewer/lib/home-graph.mjs)."""
+    in_outcome = False
+    for ln in str(text or "").splitlines():
+        if re.match(r"^##[ \t]", ln):
+            in_outcome = bool(_OUTCOME_H2_RE.match(ln.rstrip()))
+        elif in_outcome and ln.strip() and not re.match(r"^###[ \t]", ln):
+            return True
+    return False
+
+
+def decision_path_answered(path):
+    """`decision_answered` over a ticket file (whole file: the outcome sits past any head read); unreadable → not answered."""
+    try:
+        return decision_answered(read_ticket_text(path))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):
     """True when an OPEN ticket waits on the user now: not a decision (those are `dec`), `assignee: user`
     or an unanswered `## options` fork (`options_wait()`, read only when needed), and no id in `deps`
@@ -2153,8 +2178,10 @@ def _compute_schedule(root, tickets, line):
                      and _version_id_canon(m_ver) == open_vkey else None)
         waits = sorted(preds[t], key=_ticket_num_key)
         opts = lambda r=r, p=p: work_ticket_waits_on_options(r["type"], p)
-        if r["type"] == "decision" or waits_on_user_now(r["type"], r["assignee"], r["deps"], dep_open, opts):
+        if (r["type"] == "decision" and not decision_path_answered(p)) or waits_on_user_now(r["type"], r["assignee"], r["deps"], dep_open, opts):
             state = "waiting-user"   # T-1583: the `req` rule — a user ticket with an open dep waits on that dep
+        elif r["type"] == "decision":
+            state = "po"   # T-1803: answered, open until applied — the PO's, not the user's
         elif r["assignee"] == "user" or opts():
             state = "blocked"
         elif r["assignee"] not in SCHEDULE_DISPATCHABLE:
