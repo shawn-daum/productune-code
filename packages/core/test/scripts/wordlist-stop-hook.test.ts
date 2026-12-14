@@ -1,5 +1,10 @@
 /**
- * prdt-user-prompt.sh on Stop — the final-reply word-list check (T-1743).
+ * prdt-user-prompt.sh on Stop — the final-reply check (T-1743), word-list hits removed (T-1800).
+ *
+ * T-1800 (T-1799 D): the word-list hits matched surface text, not the concept, and sent back
+ * ordinary sentences; the PO now gets the concept → say list at session start
+ * (wordlist-say-inject.test.ts) and the Stop never returns a word-list hit. The same channel
+ * still returns the fork-shape lines (T-617) and the lang check, unchanged.
  *
  * The PO checked a draft with `prdt wordlist check -`, often a partial one, and the final
  * reply was never checked (C-016, QA d-v118-t1726-qa2). At Stop the hook runs the same
@@ -57,53 +62,63 @@ function stop(sb: Sb, reply: string, extra: Record<string, unknown> = {}) {
 }
 
 const INSTRUCTION = '[prdt wordlist] reply above: hits below. Send it again now, each hit → one replacement after its →; rest unchanged.'
-// beside the lang check line: no "rest unchanged" (that line asks for the whole reply in another language)
-const INSTRUCTION_WITH_LANG = '[prdt wordlist] reply above: hits below. Send it again now, each hit → one replacement after its →.'
 
 // C-016's shipped shape: 「main에 합치」 in a multi-line Korean final reply.
 const HIT_REPLY = '**결론:** T-1726 수정이 끝났어요.\n\n**다음:** 확인되면 main에 합치고 배포할게요.'
 const CLEAN_REPLY = '**결론:** T-1726 수정이 끝났어요.\n\n**다음:** 확인되면 main에 merge 하고 배포할게요.'
 
-describe('a PO final reply with word-list hits is sent back once', () => {
-  test('hit → Stop additionalContext: the instruction line + the command\'s own hit line', () => {
-    const r = stop(sandbox('ko'), HIT_REPLY)
-    expect(r).not.toHaveProperty('decision')
-    expect(r.hookSpecificOutput.hookEventName).toBe('Stop')
-    const ctx: string = r.hookSpecificOutput.additionalContext
-    const lines = ctx.split('\n')
-    expect(lines[0]).toBe(INSTRUCTION)
-    expect(lines.slice(1)).toEqual(['<stdin>:3:14: main에 합치 (land · 합치다 (git)) → merge'])
+// A fork with no cost · recommendation at a reply's tail (fork-shape.test.ts shapes).
+const FORK_REPLY = '**결론:** 수정이 끝났어요.\n\n- A. 지금 넣기\n- B. 다음 버전\n\nA · B 중 어느 쪽으로 할까요?'
+
+describe('T-1800: word-list hits are never sent back at Stop', () => {
+  test('C-016 shape (「main에 합치」) → no output', () => {
+    expect(stop(sandbox('ko'), HIT_REPLY)).toBeNull()
   })
 
-  test('the rewritten reply without hits passes', () => {
+  test('the false positives that led here (「사건 층」 + 「표」 · 「10층 표지판」 · 「문 틈으로」 · 「손으로 썼어요」) → no output', () => {
+    const reply = '**구조:** 사건 층 표를 먼저 만들어요.\n\n10층 표지판 앞에서 문 틈으로 쪽지를 넣었고, 편지는 손으로 썼어요.'
+    expect(stop(sandbox('ko'), reply)).toBeNull()
+  })
+
+  test('a clean reply → no output', () => {
     expect(stop(sandbox('ko'), CLEAN_REPLY)).toBeNull()
   })
 
-  test('cap 1: the Stop after the send-back (stop_hook_active) passes even with hits left', () => {
-    expect(stop(sandbox('ko'), HIT_REPLY, { stop_hook_active: true })).toBeNull()
-  })
-
-  test('no stored language → the check still runs (the engine picks the language)', () => {
-    const r = stop(sandbox(null), HIT_REPLY)
-    expect(r.hookSpecificOutput.additionalContext.split('\n')[0]).toBe(INSTRUCTION)
-  })
-
-  test('a lang drift and a hit in one reply → one output carrying both', () => {
+  test('a lang drift with a word-list hit → the lang line alone, no wordlist block', () => {
     const reply = 'Done: the T-1726 fix landed and QA passed on every place it touched today.\n\nNext I will main에 합치 it.'
     const ctx: string = stop(sandbox('ko'), reply).hookSpecificOutput.additionalContext
     expect(ctx).toContain('[prdt lang check] reply above is not in lang=ko.')
-    expect(ctx.split('\n')).toContain(INSTRUCTION_WITH_LANG)
-    expect(ctx).not.toContain('rest unchanged')
+    expect(ctx).not.toContain('[prdt wordlist]')
+    expect(ctx).not.toContain('main에 합치')
+  })
+})
+
+describe('the fork-shape lines still ride the same send-back (T-617)', () => {
+  test('fork hit → the instruction line + the fork line, word-list hits left out', () => {
+    const r = stop(sandbox('ko'), FORK_REPLY + '\n\n확인되면 main에 합치고 배포할게요.')
+    expect(r).not.toHaveProperty('decision')
+    const lines: string[] = r.hookSpecificOutput.additionalContext.split('\n')
+    expect(lines[0]).toBe(INSTRUCTION)
+    expect(lines.slice(1).length).toBeGreaterThan(0)
+    for (const l of lines.slice(1)) expect(l).toMatch(/^<stdin>:\d+:\d+: fork lacks .* → reshape it per moments\/reply\.md §Answer$/)
+  })
+
+  test('cap 1: the Stop after the send-back (stop_hook_active) passes', () => {
+    expect(stop(sandbox('ko'), FORK_REPLY, { stop_hook_active: true })).toBeNull()
+  })
+
+  test('no stored language → the fork check still runs', () => {
+    expect(stop(sandbox(null), FORK_REPLY).hookSpecificOutput.additionalContext.split('\n')[0]).toBe(INSTRUCTION)
   })
 })
 
 describe('untouched', () => {
   test('a one-line reply', () => {
-    expect(stop(sandbox('ko'), '확인되면 main에 합치고 배포할게요.')).toBeNull()
+    expect(stop(sandbox('ko'), 'A · B 중 어느 쪽으로 할까요?')).toBeNull()
   })
 
   test('a non-PO persona', () => {
-    expect(stop(sandbox('ko'), HIT_REPLY, { agent_type: 'prdt-developer' })).toBeNull()
+    expect(stop(sandbox('ko'), FORK_REPLY, { agent_type: 'prdt-developer' })).toBeNull()
   })
 
   test('a subagent Stop: the hook is never registered on SubagentStop (that event resumes the worker)', () => {
@@ -114,6 +129,6 @@ describe('untouched', () => {
   })
 
   test('no prdt CLI beside the hook or under PRDT_HOME → fails open', () => {
-    expect(stop(sandbox('ko', false), HIT_REPLY)).toBeNull()
+    expect(stop(sandbox('ko', false), FORK_REPLY)).toBeNull()
   })
 })

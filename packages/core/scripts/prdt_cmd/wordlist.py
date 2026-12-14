@@ -1122,7 +1122,7 @@ def rule_draft_block(ev, root_hint):
 # option set — the table or list beside it, or, when the ask names labels (`A · B 중`) or a
 # choice (`어느 쪽`), the nearest earlier set carrying them, never past an earlier ask.
 # Runs on `prdt wordlist check -` (a chat reply: the PO's draft check, and the T-1743 Stop
-# check of the final reply in prdt-user-prompt.sh), never on a file path: one engine, both
+# check of the final reply in prdt-user-prompt.sh, which since T-1800 returns only these lines), never on a file path: one engine, both
 # moments, the same turn, no new hook.
 # WHAT IS A FORK. A decision ask (`…할까요` · `골라/정해 주세요` · `어느 쪽` · `…할지, 아니면`)
 #   that names 2+ labels with a choice word, carries a choice in itself (`A 와 B 중 어느` ·
