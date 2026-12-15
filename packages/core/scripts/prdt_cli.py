@@ -992,6 +992,13 @@ def _read_text_nofollow(p):
         return fh.read()
 
 
+def is_wiki_chunk_dir_name(name):
+    """T-1809: only `<type>--<slug>` (type in WIKI_TYPES) names a chunk directory;
+    any other subdirectory of a wiki store (e.g. `ref/`) is not a page."""
+    head, sep, slug = name.partition("--")
+    return bool(sep and slug) and head in WIKI_TYPES
+
+
 def _wiki_store_files(wdir, no_links):
     """(name, path, type-from-name or None) for every page file of ONE store, in
     name order. T-1703: a page with one case is `<page>.md`; a page with several
@@ -1002,7 +1009,7 @@ def _wiki_store_files(wdir, no_links):
     file that is one (T-1079)."""
     out = [(p.stem, p, None) for p in wdir.glob("*.md")]
     for d in wdir.iterdir():
-        if d.name.startswith(".") or d.name.endswith(".md"):
+        if d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name):
             continue
         try:
             st = os.lstat(d)
@@ -1861,7 +1868,8 @@ def wiki_store_shape_warnings(wdir, label, pages):
     except OSError:
         entries = []
     for d in entries:
-        if d.name.startswith(".") or d.name.endswith(".md") or d.is_symlink() or not d.is_dir():
+        if (d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name)
+                or d.is_symlink() or not d.is_dir()):
             continue
         if (wdir / f"{d.name}.md").exists():
             out.append(f"wiki: error: {label}{d.name}.md and {label}{d.name}/ both exist — "
