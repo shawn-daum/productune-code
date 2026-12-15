@@ -198,6 +198,52 @@ describe.skipIf(!PY)('#47 scratch run — a worker runs scripts only from its ow
     denied(w(`bash ${other}/x.sh`), '[prdt scratch guard]')
   })
 
+  test('T-1807 QA: the last command of a subshell keeps every guard; a case arm still drops only its pattern', () => {
+    const other = path.join(scratch, 'other')
+    fs.mkdirSync(other, { recursive: true })
+    const home = path.join(sb, 'home')
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
+    const g = (command: string, o: Partial<Ev> = {}) => {
+      const ev: Record<string, unknown> = { session_id: SID, transcript_path: parentTranscript, cwd: sb,
+        hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, tool_use_id: 'toolu_1' }
+      const aid = o.aid === undefined ? 'agent-w' : o.aid
+      const atype = o.atype === undefined ? 'prdt-developer' : o.atype
+      if (aid !== null) ev.agent_id = aid
+      if (atype !== null) ev.agent_type = atype
+      const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8',
+        env: { ...process.env, PRDT_HOME: prdtHome, HOME: home }, timeout: subprocessTimeout('hook') })
+      expect(r.status).toBe(0)
+      return r.stdout
+    }
+    const isDeny = (out: string) => out !== '' && JSON.parse(out).hookSpecificOutput.permissionDecision === 'deny'
+    const scripts = path.join(CORE_ROOT, 'scripts')
+    const deny = [
+      `(cd /tmp && rm -rf ${prdtHome}/hooks)`,
+      `(true; cp /etc/hosts ${prdtHome}/hooks/prdt-worktree-guard.sh)`,
+      `(true; ln -sf /tmp/x ~/.claude/settings.json)`,
+      `(true; bash ${prdtHome}/install.sh)`,
+      `(cd ${scripts} && bash install.sh)`,
+      `(true; bash ${other}/x.sh)`,
+      `(true && bash ${other}/x.sh)`,
+      // reverse check: a case arm's command and a case inside a subshell keep the other guards
+      `case x in *) bash ${other}/x.sh ;; esac`,
+      `case x in *) rm -rf ${prdtHome}/hooks ;; esac`,
+      `case x in a) true ;;\n b) rm -rf ${prdtHome}/hooks ;; esac`,
+      `(case x in a) true ;; esac; rm -rf ${prdtHome}/hooks)`,
+      `case x in a) true ;; esac; (true; bash ${other}/x.sh)`,
+      `case x in a|b) true ;; *) bash ${prdtHome}/install.sh ;; esac`,
+    ]
+    for (const c of deny) expect(isDeny(g(c)), c).toBe(true)
+    expect(isDeny(g(`(cd /tmp && rm -rf ${prdtHome}/hooks)`, { aid: null, atype: null })), 'main session').toBe(true)
+    denied(g(`(true; bash ${other}/x.sh)`), '[prdt scratch guard]')
+    denied(g(`case x in *) bash ${other}/x.sh ;; esac`), '[prdt scratch guard]')
+    for (const c of [
+      `S=${scratch}/other; case "$S/tn" in "$S"/*) rm -rf "$S/tn" ;; esac`,
+      `S=${scratch}/other; case "$S/tn" in\n "$S"/a) true ;;\n "$S"/*) rm -rf "$S/tn" ;;\n esac`,
+      `(S=${scratch}/other; case "$S/tn" in "$S"/*|b) echo ok ;; esac)`,
+    ]) expect(g(c), c).toBe('')
+  })
+
   test('near-misses: own folder, reads, inline programs, other dirs, unknown id, main session', () => {
     for (const c of [
       `bash ${own}/run.sh`,
