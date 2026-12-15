@@ -3390,10 +3390,15 @@ def settings_hook_gate(name, args):
     if any("$" in a or "`" in a for a in [name] + args):
         name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
     ops = [a for a in args if not a.startswith("-")]
-    if name == "prdt":
+    # `prdt_cli.py` has a __main__ and runs the same settings command; an interpreter flag may take a value
+    # (`python3 -X utf8 prdt_cli.py`), so the script is the first operand whose basename matches
+    if name in ("prdt", "prdt_cli.py"):
         pa = ops
-    elif INTERP_RE.match(name) and ops and os.path.basename(ops[0]) == "prdt":
-        pa = ops[1:]
+    elif INTERP_RE.match(name):
+        k = next((i for i, o in enumerate(ops) if os.path.basename(o) in ("prdt", "prdt_cli.py")), None)
+        if k is None:
+            return
+        pa = ops[k + 1:]
     else:
         return
     if len(pa) < 3 or pa[0] != "settings" or pa[1] not in ("set", "unset") or not pa[2].lower().startswith("hook."):

@@ -735,6 +735,11 @@ describe.skipIf(!PY)('T-1808 F3: `prdt settings set|unset hook.*` from an event 
     'bash -c "prdt settings set hook.lane-check off"',
     'cd /tmp && p\'\'rdt settings set hook.lane-check off',
     'echo hi; prdt settings set HOOK.lane-check off',
+    'python3 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',   // QA F3
+    'prdt_cli.py settings unset hook.lane-check',
+    '~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',
+    'python3 -X utf8 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',
+    'python3 -I -W ignore prdt_cli.py settings set --project hook.meta-backup off',
   ]
   const who: [string, string | null][] = [['prdt-po', null], ['prdt-developer', 'agent-w'], ['prdt-qa', 'agent-w'],
     ['prdt-designer', 'agent-w'], ['general-purpose', 'agent-x']]
@@ -754,6 +759,8 @@ describe.skipIf(!PY)('T-1808 F3: `prdt settings set|unset hook.*` from an event 
   test('the user\'s own call (no agent_type on the event) is unaffected', () => {
     expect(as(null, null, 'prdt settings set hook.lane-check off')).toBe('')
     expect(as(null, null, 'prdt settings unset hook.question-check')).toBe('')
+    expect(as(null, null, 'python3 -X utf8 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off')).toBe('')
+    expect(as(null, null, 'prdt_cli.py settings set hook.lane-check off')).toBe('')
   })
   test('the catalog line carries no em dash and has a ko twin', () => {
     expect(MSG).not.toContain('—')

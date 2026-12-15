@@ -1114,7 +1114,7 @@ sub judge_command {
     # signing-key (settings.py HOOK_CONF_ITEM). Only `prdt settings set|unset hook.*`, run by the user, reads it;
     # an agent `security` call that can reach it is denied before the macOS allow dialog shows, because one
     # Allow click would print the private key into the transcript. Reaching it: find-generic-password naming the
-    # item (service, account or label, any flag order, attached `-sNAME` too) or naming no item at all with
+    # item (service, account or label, any flag order, attached `-sNAME` too) or naming no item at all, or only by comment/kind/creator/type attributes, with
     # -w/-g (the first item may be this one); dump-keychain -d; `security -i` (or no subcommand) fed a line
     # that names the item. The whole subject text is searched for the name, since `-i` reads its line from a
     # pipe, a here-string or a heredoc body.
@@ -1126,12 +1126,14 @@ sub judge_command {
       my @rest = @a[$j + 1 .. $#a];
       my $names = (join("\n", @a) =~ /prdt-hooks-conf|signing-key|hooks\.conf signing key/i) ? 1 : 0;
       my $raw_names = ($SUBJECT_RAW =~ /prdt-hooks-conf|signing-key|hooks\.conf signing key/i) ? 1 : 0;
-      if ($sub eq "find-generic-password") {
+      if ($sub eq "find-generic-password" || $sub eq "find-internet-password") {
         deny_key() if $names;
+        # only -s/-a/-l (service, account, label) can name a different item; -j (comment), -D, -c, -C, -G
+        # match attributes the pinned public key or the item kind also carries (QA grill F2), so they do not
         my ($sel, $out) = (0, 0);
         for my $f (@rest) {
-          $sel = 1 if $f =~ /\A-[aslDjcCG]/;
-          $out = 1 if $f =~ /\A-[a-zA-Z]*[wg]/ && $f !~ /\A-[aslDjcCG]/;
+          $sel = 1 if $f =~ /\A-[asl]/;
+          $out = 1 if $f =~ /\A-[a-zA-Z]*[wg]/ && $f !~ /\A-[asl]/;
         }
         deny_key() if $out && !$sel;
       } elsif ($sub eq "dump-keychain") {

@@ -1360,6 +1360,11 @@ describe('T-1808 F2: a keychain read of the hooks.conf signing key is denied for
     'K=$(security find-generic-password -s prdt-hooks-conf -w); echo ok',
     'bash -c "security find-generic-password -s prdt-hooks-conf -w"',
     'security find-generic-password -w',                                             // the first item may be this one
+    'security find-generic-password -j MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEabc= -w',   // QA F2: the pinned public key selects it
+    "security find-generic-password -D 'application password' -w",
+    'security find-generic-password -c aapl -C genp -G x -g',
+    'security find-internet-password -j MFkwEw== -w',
+    'security find-internet-password -w',
     'security dump-keychain -d',
     "echo 'find-generic-password -s prdt-hooks-conf -w' | security -i",
     "security -i <<'EOF'\nfind-generic-password -s prdt-hooks-conf -w\nEOF",
@@ -1371,6 +1376,8 @@ describe('T-1808 F2: a keychain read of the hooks.conf signing key is denied for
   test.each([
     'security find-generic-password -s some-other-service -w',   // another item: the user's business, not this key
     'security find-generic-password -s prdt-x',
+    'security find-generic-password -s other-svc -w',
+    'security find-internet-password -s other-host -a me -w',
     'security find-certificate -a',
     'security list-keychains',
     'security dump-keychain',
