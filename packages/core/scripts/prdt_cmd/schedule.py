@@ -64,18 +64,42 @@ def _dispatch_caps_over(persona=None, project_root=None):
     except (OSError, subprocess.SubprocessError):
         return None
     axes, last = {}, None
-    _SUITE_APPLIES.clear()
+    _AXIS_AT.clear()
     for ln in out.splitlines():
         m = _CAPS_AXIS_RE.match(ln)
         if m:
             last = m.group(2)
             axes[last] = m.group(1) == "OVER"
-        elif last is not None and ln.strip().startswith("applies to:") and "developer" in ln:
-            _SUITE_APPLIES.add(last)   # the gate's own `suite: true` axes (load · suites)
+        elif last is not None and ln.strip().startswith("applies to:"):
+            _AXIS_AT[last] = _axis_at(ln)
     return axes or None
 
 
-_SUITE_APPLIES = set()   # T-1272: axis names the last caps report said apply to developer/qa only
+def _axis_at(applies_line):
+    """T-1812: what an axis holds, from the gate's own `applies to:` line — `start` (a full test suite
+    start, never a dispatch) · `info` (shown only) · `test` (developer/qa dispatches: CPU load) ·
+    `dispatch` (every dispatch: memory · VMs)."""
+    t = applies_line.split("applies to:", 1)[1]
+    if "suite start" in t:
+        return "start"
+    if "shown only" in t:
+        return "info"
+    if "developer" in t:
+        return "test"
+    return "dispatch"
+
+
+_AXIS_AT = {}   # T-1272 / T-1812: axis name → what it holds, from the last caps report
+SUITES_AXIS = "running full test suites"   # the gate's suites axis name (`prdt dispatch caps`)
+
+
+def suite_slot_over(project_root=None):
+    """T-1812: the gate's suites line for a full-suite START of this project — (True, short) when held
+    (running >= suites_max, or the T-1248 priority yield), (False, "") otherwise or when unmeasured."""
+    axes = _dispatch_caps_over("developer", project_root)
+    if not axes or not axes.get(SUITES_AXIS):
+        return False, ""
+    return True, SUITES_AXIS
 
 
 # T-1272: per-project run state, tooling-owned under `<PRDT_HOME>/run/` (contracts/runtime-writes.md:
@@ -204,24 +228,30 @@ def cmd_dispatch_wait(args):
     gate cap over at start (the caps that denied) clears, then exits 0 naming them.
     Meant for the PO's Bash `run_in_background`: its exit re-invokes the PO.
     `--persona <p>` (T-1272): only the axes that apply to that persona (developer/qa: all;
-    designer/po: not CPU load or full test suites); default = all.
+    designer/po: not CPU load); default = all. T-1812: a dispatch waits only on CPU load · memory ·
+    VMs; `--suite` waits instead for a full-suite slot (the suites count at suite start).
     `--timeout` passed first → exit 2. Writes only its own marker (`run/lane-waits/`), removed on exit."""
     interval = max(1.0, float(args.interval))
     root = find_project_root()
     if root:
         _register_wait_marker(root)
     deadline = None if args.timeout is None else time.monotonic() + max(0.0, float(args.timeout))
-    persona = getattr(args, "persona", None)
+    suite = bool(getattr(args, "suite", False))
+    persona = "developer" if suite else getattr(args, "persona", None)
     measure = lambda: _dispatch_caps_over(persona, root)   # noqa: E731  T-1290: the yield needs persona + root
     axes = measure()
     if axes is None:
         sys.exit("prdt dispatch wait: the dispatch gate's caps could not be measured "
                  "(`prdt dispatch caps` shows why)")
-    suite_work = persona in (None, "developer", "qa")   # load · suites apply to developer/qa only (gate T-1004)
-    applies = lambda n: suite_work or n not in _SUITE_APPLIES   # noqa: E731
+    suite_work = persona in (None, "developer", "qa")   # CPU load applies to developer/qa only (gate T-1004)
+    if suite:
+        applies = lambda n: _AXIS_AT.get(n) == "start"   # noqa: E731
+    else:   # T-1812: a dispatch waits on Mac resources only — never the suites count or in-flight counts
+        applies = lambda n: _AXIS_AT.get(n, "dispatch") in (("dispatch", "test") if suite_work else ("dispatch",))   # noqa: E731
+    now = "start the suite now" if suite else "dispatch now"
     waiting = [n for n, over in axes.items() if over and applies(n)]
     if not waiting:
-        print("prdt dispatch wait: no dispatch cap is over — dispatch now")
+        print("prdt dispatch wait: " + ("a full-suite slot is free" if suite else "no dispatch cap is over") + f" — {now}")
         return
     print("prdt dispatch wait: waiting for " + ", ".join(waiting), flush=True)
     cleared = []
@@ -231,7 +261,7 @@ def cmd_dispatch_wait(args):
                 waiting.remove(n)
                 cleared.append(n)
         if not waiting:
-            print("prdt dispatch wait: cleared " + ", ".join(cleared) + " — re-dispatch now")
+            print("prdt dispatch wait: cleared " + ", ".join(cleared) + (" — start the suite now" if suite else " — re-dispatch now"))
             return
         if deadline is not None and time.monotonic() >= deadline:
             print("prdt dispatch wait: timeout — still over: " + ", ".join(waiting)

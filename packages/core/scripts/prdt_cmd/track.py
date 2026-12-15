@@ -1777,6 +1777,15 @@ def _track_closes_lane(root, tid):
 
 
 
+def _track_suite_slot(root):
+    """T-1812: a whole-suite merge is a full test suite START — the subprocess it runs is no Bash call
+    prdt-suite-gate.sh sees, so the merge asks the same gate (its suites count, `suites_max`, T-1248
+    yield) before it locks or merges anything; held → refused with the wait instruction."""
+    held, _why = suite_slot_over(root)
+    if held:
+        _track_die(msg(load_messages(), "track.error.suite_slot"))
+
+
 def cmd_track_merge(args):
     root, code, tid, wt, branch = _track_ctx(args)
     _track_require_open(code, wt, branch, tid)
@@ -1824,6 +1833,8 @@ def cmd_track_merge(args):
             cmd = failed_setup or _track_setup_cmd(root, wt) or msg(load_messages(), "track.setup_cmd_fallback")
             _track_die(msg(load_messages(), "track.error.setup_earlier", tid=tid)
                        + _track_setup_recovery(tid, branch, wt, cmd, args.base))
+    if whole:
+        _track_suite_slot(root)
     lock = _track_lock(code)
     trace_dir = None
     try:

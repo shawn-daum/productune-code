@@ -183,7 +183,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-audience-inject.sh': 2,
   'core/scripts/hooks/prdt-auto-open.sh': 1,
   'core/scripts/hooks/prdt-call-governor.sh': 6,
-  'core/scripts/hooks/prdt-dispatch-gate.sh': 7, // T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
+  'core/scripts/hooks/prdt-dispatch-gate.sh': 6, // T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
   'core/scripts/hooks/prdt-identity-guard.sh': 2,
   'core/scripts/hooks/prdt-inbox-inject.sh': 2, // T-1300: +1 = the per-session seen record under $PRDT_HOME/run/inbox-seen/ (home, never .prdt/), tmp + os.replace
   'core/scripts/hooks/prdt-lane-check.sh': 3, // T-1439: +1 = os.write into an os.pipe() fd for the hooks.conf signature check (a pipe, never a file); T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace

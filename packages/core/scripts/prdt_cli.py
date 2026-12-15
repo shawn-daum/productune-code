@@ -3147,8 +3147,8 @@ def main():
     p = sub.add_parser("dispatch", help="in-flight dispatch markers, every project (T-695): "
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
                                         "gives it (live · phantom · stale · stopped); caps — every gate axis "
-                                        "with value · cap · source · remedy (T-893); wait — block until "
-                                        "every cap over now clears, exit 0 naming them (T-1272); ctx <T-NNN> — the "
+                                        "with value · cap · source · remedy (T-893); wait [--suite] — block until "
+                                        "every cap over now clears (--suite: a full-suite slot, T-1812), exit 0 naming them (T-1272); ctx <T-NNN> — the "
                                         "filled `[ctx]` line for that ticket (T-1599); read-only")
     p.add_argument("action", choices=("ls", "caps", "wait", "ctx"))
     p.add_argument("ticket", nargs="?", help="ctx (T-1599): the ticket id whose filled `[ctx]` line to print")
@@ -3159,6 +3159,8 @@ def main():
     p.add_argument("--interval", type=float, default=30.0, help="wait: seconds between measurements (default 30)")
     p.add_argument("--persona", choices=("po", "designer", "developer", "qa"), default=None,
                    help="wait: only the axes that apply to this persona's dispatch (default: all)")
+    p.add_argument("--suite", action="store_true",
+                   help="wait (T-1812): wait for a full-test-suite slot instead of the dispatch axes")
     p.set_defaults(fn=cmd_dispatch)
     p = sub.add_parser("lanes", help="the user's stop as a recorded state (T-1272): pause [<lane>…] · resume "
                                      "[<lane>…] — no lane named = every lane; prdt-lane-check.sh reads it, "
