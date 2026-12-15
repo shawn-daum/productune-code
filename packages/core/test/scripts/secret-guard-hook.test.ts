@@ -1332,3 +1332,63 @@ describe('T-1109 r6: default-value expansion class, key=value arguments, ditto/g
     'dd if=/dev/zero of=/tmp/o bs=1 count=1', 'dd if=a.iso of=/dev/null', 'ditto a b', 'gsed -i s/a/b/ file.txt', 'gsed -i s/a/b/ .env.local', 'echo x > ${PRDT_HOME:-$HOME/.prdt}/other',
   ])('allowed: %s', (c) => { expect(run(c)).toBe('allow') })
 })
+
+describe('T-1808 F2: a keychain read of the hooks.conf signing key is denied for every event (PO and workers)', () => {
+  const CATALOG = JSON.parse(fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'prdt-messages.json'), 'utf8'))
+  const KEY_MSG: string = CATALOG.en['hooks.secret-guard.signing-key']
+  // a scratch HOME / PRDT_HOME: the hook reads neither, and nothing here reaches a real keychain (the hook only judges text)
+  const sb = tmpDir('secret-guard-1808-')
+  const env = { ...process.env, HOME: sb, PRDT_HOME: path.join(sb, '.prdt') }
+  const reason = (c: string, extra: Record<string, unknown> = {}) => {
+    const res = spawnSync('bash', [HOOK], { input: JSON.stringify({ ...bashEvent(c), ...extra }), encoding: 'utf8', timeout: subprocessTimeout('hook'), env })
+    expect(res.status).toBe(0)
+    expect(res.stderr).toBe('')
+    return res.stdout === '' ? null : JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason as string
+  }
+  const denied = [
+    'security find-generic-password -s prdt-hooks-conf -a signing-key -w',          // the QA probe
+    'security find-generic-password -a signing-key -s prdt-hooks-conf -w',
+    'security find-generic-password -w -s prdt-hooks-conf',
+    'security find-generic-password -s prdt-hooks-conf -g',
+    'security find-generic-password -s prdt-hooks-conf',                             // no -w/-g: still the item
+    'security find-generic-password -sprdt-hooks-conf -w',
+    "security find-generic-password -s 'prdt-hooks-conf' -w ~/Library/Keychains/login.keychain-db",
+    'security find-generic-password -a signing-key -w',
+    'security find-generic-password -l "prdt hooks.conf signing key" -w',
+    '/usr/bin/security find-generic-password -s prdt-hooks-conf -w',
+    'env -i /usr/bin/security find-generic-password -s prdt-hooks-conf -w',
+    'K=$(security find-generic-password -s prdt-hooks-conf -w); echo ok',
+    'bash -c "security find-generic-password -s prdt-hooks-conf -w"',
+    'security find-generic-password -w',                                             // the first item may be this one
+    'security find-generic-password -j MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEabc= -w',   // QA F2: the pinned public key selects it
+    "security find-generic-password -D 'application password' -w",
+    'security find-generic-password -c aapl -C genp -G x -g',
+    'security find-internet-password -j MFkwEw== -w',
+    'security find-internet-password -w',
+    'security dump-keychain -d',
+    "echo 'find-generic-password -s prdt-hooks-conf -w' | security -i",
+    "security -i <<'EOF'\nfind-generic-password -s prdt-hooks-conf -w\nEOF",
+  ]
+  test.each(denied)('denied: %s', (c) => { expect(reason(c)).toBe(KEY_MSG) })
+  test.each(['prdt-po', 'prdt-developer', 'prdt-qa', 'prdt-designer'])('denied the same for agent_type %s', (a) => {
+    expect(reason(denied[0], { agent_type: a, ...(a === 'prdt-po' ? {} : { agent_id: 'a1' }) })).toBe(KEY_MSG)
+  })
+  test.each([
+    'security find-generic-password -s some-other-service -w',   // another item: the user's business, not this key
+    'security find-generic-password -s prdt-x',
+    'security find-generic-password -s other-svc -w',
+    'security find-internet-password -s other-host -a me -w',
+    'security find-certificate -a',
+    'security list-keychains',
+    'security dump-keychain',
+    'git commit -m "fix: security find-generic-password -s prdt-hooks-conf is denied (T-1808)"',
+    'grep -rn "prdt-hooks-conf" packages/core/scripts',
+    'prdt settings set hook.lane-check off',                  // this hook judges keychain reads only (F3 is the write guard)
+  ])('allowed: %s', (c) => { expect(reason(c)).toBeNull() })
+  test('the catalog line is used, carries no em dash, and the fallback names the same act', () => {
+    expect(KEY_MSG).toContain('hooks.conf signing key')
+    expect(KEY_MSG).not.toContain('—')
+    expect(CATALOG.ko['hooks.secret-guard.signing-key']).toBeTruthy()
+    expect(fs.readFileSync(HOOK, 'utf8')).toContain('[prdt secret guard] Denied: this security call can read the hooks.conf signing key')
+  })
+})

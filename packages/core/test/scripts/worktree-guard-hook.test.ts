@@ -713,3 +713,57 @@ describe.skipIf(!PY)('T-834 — no worker writes the track records', () => {
     expect(bash(`touch ${wt}/x.ts`)).toBe('')
   })
 })
+
+describe.skipIf(!PY)('T-1808 F3: `prdt settings set|unset hook.*` from an event carrying agent_type is denied', () => {
+  const CATALOG = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'scripts', 'prdt-messages.json'), 'utf8'))
+  const MSG: string = CATALOG.en['hooks.worktree-guard.settings-hook']
+  beforeEach(() => {
+    mk()
+    workerTranscript('agent-w', { slug: 's', dispatch_id: 'd-1', worktree: wt })
+  })
+  // scratch HOME too: nothing here may read the user's real home
+  const env = () => ({ ...process.env, PRDT_HOME: prdtHome, HOME: sb })
+  const as = (atype: string | null, aid: string | null, command: string) =>
+    run({ tool: 'Bash', input: { command }, atype, aid, cwd: wt, env: env() })
+  const cmds = [
+    'prdt settings set hook.lane-check off',                    // the QA probe
+    'prdt settings unset hook.question-check',
+    'prdt settings set --project hook.meta-backup off',
+    'PRDT_LANG=en prdt settings set hook.viewer-ensure 0',
+    '~/.prdt/bin/prdt settings set hook.lane-check off',
+    'python3 ~/.prdt/bin/prdt settings set hook.lane-check off',
+    'bash -c "prdt settings set hook.lane-check off"',
+    'cd /tmp && p\'\'rdt settings set hook.lane-check off',
+    'echo hi; prdt settings set HOOK.lane-check off',
+    'python3 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',   // QA F3
+    'prdt_cli.py settings unset hook.lane-check',
+    '~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',
+    'python3 -X utf8 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off',
+    'python3 -I -W ignore prdt_cli.py settings set --project hook.meta-backup off',
+  ]
+  const who: [string, string | null][] = [['prdt-po', null], ['prdt-developer', 'agent-w'], ['prdt-qa', 'agent-w'],
+    ['prdt-designer', 'agent-w'], ['general-purpose', 'agent-x']]
+  test.each(who.flatMap(([a, i]) => cmds.map((c) => [a, i, c] as const)))('%s: denied: %s', (a, i, c) => {
+    const r = denied(as(a, i, c))
+    expect(r).toBe(MSG)
+    expect(r).toContain('in their own terminal')
+  })
+  test.each([
+    'prdt settings set viewer.auto-open on',   // not a hook key: other rules decide, this one is silent
+    'prdt settings',
+    'prdt settings list',
+    'prdt settings set',
+    'git commit -m "fix: prdt settings set hook.lane-check is denied (T-1808)"',
+    'grep -rn "prdt settings set hook." docs',
+  ])('PO: allowed: %s', (c) => { expect(as('prdt-po', null, c)).toBe('') })
+  test('the user\'s own call (no agent_type on the event) is unaffected', () => {
+    expect(as(null, null, 'prdt settings set hook.lane-check off')).toBe('')
+    expect(as(null, null, 'prdt settings unset hook.question-check')).toBe('')
+    expect(as(null, null, 'python3 -X utf8 ~/.prdt/bin/prdt_cli.py settings set hook.lane-check off')).toBe('')
+    expect(as(null, null, 'prdt_cli.py settings set hook.lane-check off')).toBe('')
+  })
+  test('the catalog line carries no em dash and has a ko twin', () => {
+    expect(MSG).not.toContain('—')
+    expect(CATALOG.ko['hooks.worktree-guard.settings-hook']).toBeTruthy()
+  })
+})

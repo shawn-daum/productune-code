@@ -1212,8 +1212,13 @@ class CasesLumeVm:
         self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         ask = self.work / ".vm-askpass"
-        ask.write_text("#!/bin/sh\necho %s\n" % self.USER, encoding="utf-8")
-        ask.chmod(0o700)
+        # T-1808: a link (or file) already at that name is removed, never written through: a symlink placed in the
+        # --work dir would otherwise point this write at any file the user owns (a guard hook script included)
+        ask.unlink(missing_ok=True)
+        fd = os.open(ask, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o700)    # the mode exactly, whatever the umask
+            f.write("#!/bin/sh\necho %s\n" % self.USER)
         self.gwork = None
         probe = ('export PATH="$HOME/.local/bin:%s"; echo "$HOME"; command -v claude || echo -; '
                  'claude --version 2>/dev/null | head -1 || echo -' % CASES_VM_GUEST_PATH)

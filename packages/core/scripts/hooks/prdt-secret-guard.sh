@@ -294,6 +294,7 @@ IFS= read -r -d '' EV 2>/dev/null
 shopt -s nocasematch
 case "$EV" in
   *.env*|*.pem*|*.key*|*.p12*|*credentials.json*|*prdt*env*) _hit=1 ;; # T-1109: `prdt env set|unset` and ~/.prdt/env/ paths
+  *security*) _hit=1 ;; # T-1808 F2: a keychain read of the hooks.conf signing key
   *) _hit=0 ;;
 esac
 shopt -u nocasematch
@@ -816,6 +817,9 @@ my %WRAPPERS = map { $_ => 1 } qw(sudo command time nice env exec nohup timeout 
 my @SUBST;
 sub deny { print "deny"; exit 0 }
 sub deny_write { print "deny-write"; exit 0 }
+sub deny_key { print "deny-key"; exit 0 }
+# T-1808 F2: the whole Bash subject as the hook got it (a `security -i` line can sit in a heredoc body)
+our $SUBJECT_RAW = "";
 
 # T-1109 r4: the commands an agent habitually uses to edit a file, judged when
 # one of their arguments is a path under the machine env store. `cb` = the
@@ -1106,6 +1110,38 @@ sub judge_command {
     # at a hidden prompt — an agent Bash call naming either is denied (the CLI
     # itself also refuses without a terminal; this is the first layer).
     if ($cmdbase eq "prdt" && $idx + 2 < $ntok && $T[$idx + 1] eq "env" && $T[$idx + 2] =~ /\A(?:set|unset)\z/) { print "deny-write"; exit 0 }
+    # T-1808 F2: the hooks.conf signing key is the secret of the login-keychain item prdt-hooks-conf /
+    # signing-key (settings.py HOOK_CONF_ITEM). Only `prdt settings set|unset hook.*`, run by the user, reads it;
+    # an agent `security` call that can reach it is denied before the macOS allow dialog shows, because one
+    # Allow click would print the private key into the transcript. Reaching it: find-generic-password naming the
+    # item (service, account or label, any flag order, attached `-sNAME` too) or naming no item at all, or only by comment/kind/creator/type attributes, with
+    # -w/-g (the first item may be this one); dump-keychain -d; `security -i` (or no subcommand) fed a line
+    # that names the item. The whole subject text is searched for the name, since `-i` reads its line from a
+    # pipe, a here-string or a heredoc body.
+    if ($cmdbase eq "security") {
+      my @a = map { strip_quotes($_) } @T[$idx + 1 .. $ntok - 1];
+      my $j = 0;
+      $j++ while $j < @a && $a[$j] =~ /\A-/;
+      my $sub = $j < @a ? $a[$j] : "";
+      my @rest = @a[$j + 1 .. $#a];
+      my $names = (join("\n", @a) =~ /prdt-hooks-conf|signing-key|hooks\.conf signing key/i) ? 1 : 0;
+      my $raw_names = ($SUBJECT_RAW =~ /prdt-hooks-conf|signing-key|hooks\.conf signing key/i) ? 1 : 0;
+      if ($sub eq "find-generic-password" || $sub eq "find-internet-password") {
+        deny_key() if $names;
+        # only -s/-a/-l (service, account, label) can name a different item; -j (comment), -D, -c, -C, -G
+        # match attributes the pinned public key or the item kind also carries (QA grill F2), so they do not
+        my ($sel, $out) = (0, 0);
+        for my $f (@rest) {
+          $sel = 1 if $f =~ /\A-[asl]/;
+          $out = 1 if $f =~ /\A-[a-zA-Z]*[wg]/ && $f !~ /\A-[asl]/;
+        }
+        deny_key() if $out && !$sel;
+      } elsif ($sub eq "dump-keychain") {
+        for my $f (@rest) { deny_key() if $f =~ /\A-[a-zA-Z]*d/ }
+      } elsif ($sub eq "" || grep { $_ eq "-i" } @a[0 .. $j - 1]) {
+        deny_key() if $raw_names;
+      }
+    }
 
     # read/mapfile/readarray/done with `< target` (QA grill S2b MEDIUM): none
     # of these are printers, so a target fed to them via stdin redirection was
@@ -1279,6 +1315,7 @@ my $tool = defined $ARGV[0] ? $ARGV[0] : "";
 my $in;
 { local $/; $in = <STDIN>; }
 $in = "" unless defined $in;
+$SUBJECT_RAW = $in;
 
 if ($tool eq "Read") {
   deny() if is_target(basename($in));
@@ -1323,6 +1360,18 @@ if [ -z "$PERL" ]; then
 fi
 VERDICT="$(printf '%s' "$SUBJECT" | "$PERL" -C0 -e "$PRDT_JUDGE" -- "$TOOL_NAME" 2>/dev/null)"
 [ "$VERDICT" = "deny" ] && deny_and_exit
+if [ "$VERDICT" = "deny-key" ]; then
+  # T-1808 F2: the catalog line (hooks.secret-guard.signing-key, en) beside this hook, installed or in the repo
+  _hd=${BASH_SOURCE[0]%/*}; [ "$_hd" = "${BASH_SOURCE[0]}" ] && _hd=.
+  DENY_MSG=""
+  for _c in "$_hd/../bin/prdt-messages.json" "$_hd/../prdt-messages.json"; do
+    [ -f "$_c" ] || continue
+    DENY_MSG="$(jq -r '.en["hooks.secret-guard.signing-key"] // empty' "$_c" 2>/dev/null)"
+    [ -n "$DENY_MSG" ] && break
+  done
+  [ -n "$DENY_MSG" ] || DENY_MSG='[prdt secret guard] Denied: this security call can read the hooks.conf signing key from the login keychain; one Allow click in the macOS dialog would put the private key into the session record (T-1808). Only `prdt settings set|unset hook.<key>`, which the user runs in their own terminal, reads it.'
+  deny_and_exit
+fi
 [ "$VERDICT" = "deny-write" ] && { DENY_MSG='[prdt secret guard] Denied: the machine env store (~/.prdt/env/.env) is written only by the user own `prdt env set <KEY>` / `prdt env unset <KEY>`, typed in a terminal at a hidden prompt — a redirect, tee, sed -i, cp/mv or an editor tool on that file is denied the same way, and a credential value never enters agent context (T-1109). Ask the user to run it; check what is stored with `prdt env ls`.'; deny_and_exit; }
 
 exit 0
