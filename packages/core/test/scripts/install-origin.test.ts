@@ -229,58 +229,17 @@ describe('T-608 a worker cannot run the installer', () => {
   test.each([
     'bash code/packages/core/scripts/install.sh',
     'cd code/packages/core/scripts && ./install.sh --statusline',
-    'sh /x/packages/core/scripts/prdt-install.sh',
+    'sh /x/prdt-install.sh',
     'prdt update',
-    'env PRDT_HOME=/real/home/.prdt bash /x/packages/core/scripts/install.sh',
+    'env PRDT_HOME=/real/home/.prdt bash /x/install.sh',
   ])('denied for a developer worker: %s', (cmd) => {
     const out = guard(cmd)
     expect(isDeny(out)).toBe(true)
     expect(JSON.parse(out).hookSpecificOutput.permissionDecisionReason).toMatch(/T-608/)
   })
 
-  test('T-1807: another product\'s install.sh and a `bash -n` check pass; the prdt installer stays denied', () => {
-    const scratch = fs.realpathSync(tmpDir('prdt-t1807-'))
-    try {
-      fs.writeFileSync(path.join(scratch, 'install.sh'), 'echo hi\n')
-      const g = (cmd: string, type = 'prdt-developer') => {
-        const ev = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: scratch, agent_type: type, agent_id: 'agent-w', tool_input: { command: cmd } }
-        return spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', env: { ...process.env, PRDT_HOME: real + '/.prdt', HOME: real } }).stdout
-      }
-      for (const c of ['bash ./install.sh', 'bash -n install.sh', './install.sh', 'sh install.sh --flag']) expect(g(c), c).toBe('')
-      const core = path.join(scratch, 'code', 'packages', 'core', 'scripts')
-      fs.mkdirSync(core, { recursive: true })
-      fs.writeFileSync(path.join(core, 'install.sh'), 'echo hi\n')
-      for (const c of [`bash ${core}/install.sh`, `cd ${core} && bash ./install.sh`, `cd ${core} && ./install.sh`]) {
-        expect(isDeny(g(c)), c).toBe(true)
-        expect(isDeny(g(c, 'prdt-qa')), c).toBe(true)
-      }
-    } finally { fs.rmSync(scratch, { recursive: true, force: true }) }
-  })
-
-  test('T-1807 QA: a copy or link of packages/core is the prdt installer; another product\'s install.sh passes', () => {
-    const dir = fs.realpathSync(tmpDir('prdt-t1807-copy-'))
-    try {
-      const ev = (cmd: string) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, agent_type: 'prdt-developer', agent_id: 'agent-w', tool_input: { command: cmd } })
-      const g = (cmd: string) => spawnSync('bash', [HOOK], { input: JSON.stringify(ev(cmd)), encoding: 'utf8', env: { ...process.env, PRDT_HOME: real + '/.prdt', HOME: real } }).stdout
-      // same command: the copy / link does not exist yet
-      expect(isDeny(g(`cp -R ${CORE_ROOT} ${dir}/pc2 && bash ${dir}/pc2/scripts/install.sh`))).toBe(true)
-      expect(isDeny(g(`ln -s ${CORE_ROOT} ${dir}/pc && bash ${dir}/pc/scripts/install.sh`))).toBe(true)
-      // two calls: the copy (core layout) and the link exist
-      for (const d of ['discipline', 'scripts/hooks']) fs.mkdirSync(path.join(dir, 'pc2', d), { recursive: true })
-      fs.writeFileSync(path.join(dir, 'pc2', 'scripts', 'install.sh'), 'echo hi\n')
-      fs.symlinkSync(CORE_ROOT, path.join(dir, 'pc'))
-      for (const c of [`bash ${dir}/pc2/scripts/install.sh`, `cd ${dir}/pc2/scripts && ./install.sh`, `bash ${dir}/pc/scripts/install.sh`,
-        `bash ${dir}/nope/install.sh`, `bash ${dir}/prdt-install.sh`]) expect(isDeny(g(c)), c).toBe(true)
-      // another product: an existing install.sh outside a prdt core layout
-      fs.writeFileSync(path.join(dir, 'install.sh'), 'echo hi\n')
-      for (const c of ['bash ./install.sh', 'bash -n install.sh', `bash -n ${dir}/pc2/scripts/install.sh`]) expect(g(c), c).toBe('')
-      // reverse check: the relaxed shape still meets the runtime-mirror guard
-      expect(isDeny(g(`bash ./install.sh > ${real}/.prdt/hooks/x`))).toBe(true)
-    } finally { fs.rmSync(dir, { recursive: true, force: true }) }
-  })
-
   test('denied for a QA worker too', () => {
-    expect(isDeny(guard('bash /x/packages/core/scripts/install.sh', { type: 'prdt-qa' }))).toBe(true)
+    expect(isDeny(guard('bash /x/install.sh', { type: 'prdt-qa' }))).toBe(true)
   })
 
   test.each([

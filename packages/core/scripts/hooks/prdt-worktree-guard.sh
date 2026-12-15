@@ -1013,36 +1013,6 @@ def deny_tracks(rp, how):
     sys.exit(0)
 
 
-def is_prdt_installer(op, base, lv):
-    """T-1807: may the install.sh / prdt-install.sh operand be the prdt installer? Only an install.sh that resolves
-    to an existing file outside a prdt core layout is not: an operand that cannot be resolved yet (a link or copy
-    made in the same command) counts, as does prdt-install.sh, a file under the runtime mirror, and a script whose
-    directory's parent holds `discipline/` and `scripts/hooks/` (install.sh sets ROOT=dirname($0)/.., so a copy or
-    symlink of packages/core anywhere installs in full)."""
-    op = sub_var(op, lv)
-    if has_unresolved_ref(op):
-        return True
-    p = os.path.expanduser(expand_pwd(op, base))
-    if not p.startswith("/"):
-        if not base:
-            return True
-        p = os.path.join(base, p)
-    rp = os.path.realpath(p)
-    if os.path.basename(p) == "prdt-install.sh" or os.path.basename(rp) == "prdt-install.sh":
-        return True
-    if not os.path.isfile(rp):
-        return True
-    if rp.endswith("/packages/core/scripts/install.sh"):
-        return True
-    if rp == prdt_home_abs or rp.startswith(prdt_home_abs.rstrip("/") + "/"):
-        return True
-    for d in {os.path.dirname(os.path.dirname(os.path.normpath(p))), os.path.dirname(os.path.dirname(rp))}:
-        for r in {d, os.path.realpath(d)}:
-            if os.path.isdir(os.path.join(r, "discipline")) and os.path.isdir(os.path.join(r, "scripts", "hooks")):
-                return True
-    return False
-
-
 def deny_install(how):
     msg = (f"prdt install guard (T-608): install.sh rewrites the runtime mirror {prdt_home_abs} (hooks, discipline, "
            f"bin/prdt, settings.json) for EVERY project on this machine, and the runtime root is read-only for a worker "
@@ -2724,9 +2694,6 @@ def _env_split(s, words):
     words[:0] = parts
 
 
-CASE_ENDS = (";;", ";&", ";;&")
-
-
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -2737,9 +2704,7 @@ def strip_prefixes(words, assigns=None):
     while changed and words:
         changed = False
         if words[0] in KEYWORDS:
-            kw = words.pop(0)
-            if kw == "case" and words:
-                words.pop(0)   # T-1807: the case subject is a word to match, never a command or script operand
+            words.pop(0)
             changed = True
             continue
         if "=" in words[0] and not words[0].startswith("=") and words[0].split("=", 1)[0].isidentifier():
@@ -3515,14 +3480,11 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     toks = [x for t in toks for x in (
         re.findall(r"[()]|[^()]+", t) if t and set(t) <= set(";&|()") and set(t) & set("()") else [t])]
     segs, cur, piped, pipe_next = [], [], set(), False   # piped: indexes of segs fed by a `|` (T-1564)
-    sep_of, last_sep = {}, None   # T-1807: the separator before each seg (a `;;` survives the newline's ` ; `)
     for t in toks:
         if t in ("(", ")"):
             if cur:
                 segs.append(cur)
                 cur = []
-            sep_of[len(segs)] = last_sep
-            last_sep = None
             segs.append([t])
             continue
         if t in SEPS or (t and set(t) <= set(";&|()") and not set(t) & set("<>")):
@@ -3530,14 +3492,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 segs.append(cur)
             cur = []
             pipe_next = t in ("|", "|&")
-            if t in CASE_ENDS or last_sep not in CASE_ENDS:
-                last_sep = t
         else:
             if not cur and pipe_next:
                 piped.add(len(segs))
-            if not cur:
-                sep_of[len(segs)] = last_sep
-                last_sep = None
             pipe_next = False
             cur.append(t)
     if cur:
@@ -3592,13 +3549,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
         lv[k] = sub_var(v, lv)
 
     last = None   # (args, stdin texts) of the previous simple command — a pipe's producer (T-1564)
-    # T-1807: open `case … in` statements, innermost last — "pat" while reading an arm's pattern, "body" after its `)`
-    case_st = []
     for si, seg in enumerate(segs):
-        if case_st and case_st[-1] == "body" and sep_of.get(si) in CASE_ENDS:
-            case_st[-1] = "pat"
-        if seg == [")"] and case_st and case_st[-1] == "pat":
-            case_st[-1] = "body"
         if seg == ["("]:
             paren_stack.append((ecwd, dict(sh), dict(ch), dict(lv)))
             continue
@@ -3646,18 +3597,6 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 continue
             words.append(t)
             i += 1
-        # T-1807: a seg read while an unmatched `case … in` waits for an arm's pattern holds pattern words only
-        # (`"$S"/*` · `a | b`), as does the `case … in` seg's tail; those are dropped from the scratch-run read
-        # alone — every other guard still reads the seg
-        pat_seg = False
-        _kw = next((w for w in words if w not in KEYWORDS or w in ("case", "esac")), None)
-        if _kw == "esac" and case_st:
-            case_st.pop()
-        elif case_st and case_st[-1] == "pat":
-            pat_seg = True
-        elif _kw == "case":
-            case_st.append("pat")
-            pat_seg = True
         assigns = []
         words = strip_prefixes(words, assigns)
         if not words:
@@ -3709,8 +3648,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             continue
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
-        if not pat_seg:
-            scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
+        scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
         if name in ("read", "mapfile", "readarray"):
             LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
@@ -3816,16 +3754,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # `prdt-install.sh` run directly, through a shell or interpreter, or via `prdt update`
             # (which re-runs install.sh). A scratch PRDT_HOME / HOME (installer tests) is silent.
             _ib = lambda w: os.path.basename(w) in ("install.sh", "prdt-install.sh")
-            _hit = None
-            if _ib(words[0]):
-                _hit = words[0]
-            elif (name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1]):
-                _hit = ops[0]
-            # T-1807: only the prdt installer is denied (see is_prdt_installer: a copy or link of the
-            # prdt core layout counts); another product's install.sh and a `bash -n` syntax check run nothing of it
-            _syntax = name in SHELLS and _hit is not None and any(
-                a[:1] == "-" and not a.startswith("--") and "n" in a[1:] for a in args[:args.index(_hit)])
-            if _hit is not None and not _syntax and is_prdt_installer(_hit, ecwd, lv):
+            if _ib(words[0]) or ((name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1])):
                 deny_install(f"Bash {name} {' '.join(ops[:1])}".strip())
             if name == "prdt" and [a for a in args if not a.startswith("-")][:1] == ["update"]:
                 deny_install("Bash prdt update (re-runs install.sh)")
