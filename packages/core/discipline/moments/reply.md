@@ -22,9 +22,9 @@ hot_for: {skill: [po], think: [po], answer: [po]}
 - Alternatives for what work produces · body to confirm (`3-2`, 1+ groups) → one `type: decision` per ask; work ticket's `deps` + `## options` = its id only.
 - Other asks — whether · when · order of a step, read-back, lettered or not → chat question + recommendation; the reply lands where it already does.
 - Options, first mention this session: every option (A/B/C…) — what it does · example result · gain · cost — + recommendation + one-line why + ticket id. Later: question + ticket id, only when the user's message touches it; an ask in `dec` is never re-appended.
-- Chat answer → verbatim into `outcome` + close; then proceed.
+- Chat answer → decision frontmatter `answer: [<id>]` · `answered: <date>` · `answer_quote:` verbatim, and verbatim into `outcome`; close; then proceed.
 - Body to confirm = confirmed only by a reply to the message carrying it, or ticket link + group numbers. `a` to a body lacking both → show it again; nothing proceeds.
 - Result path to the user (CLI-only) = a link each, plain form, no custom escape code: PRD · artifact · wiki page · feature spec → `prdt viewer --no-open <path>…`; other → `[label](file://<absolute-path>)`. Several in one reply or list → EVERY item its own full link (short label fine), shared directory prefix and later items included.
 - `prdt viewer` link = what it printed, path never composed. Doc written by shell (`python3` · `sed`), not Edit/Write or a `prdt` command → only links printed after its last write.
 - PRD · HTML artifact · image you wrote this turn → the hook auto-opens it; leave it. A file you did NOT write this turn → open it yourself: viewer-carried → drop `--no-open`; else Bash `open <path>` (light, single) or `open -R <path>` (Finder reveal — installers · heavy · multiple), gated on `~/.prdt/auto-open` (cat it first; `off` → skip; default on).
-- Ticket id in prose: plain `T-NNN`, outside code spans and hand-made links — the MessageDisplay hook links it on screen.
+- Ticket id in prose: plain `T-NNN`, outside code spans and hand-made links.
