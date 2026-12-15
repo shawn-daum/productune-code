@@ -1085,7 +1085,7 @@ describe('T-695: the machine resource cap', () => {
     expect(r).toContain('to free: free memory: stop a VM whose job is done (`prdt resource ls` names its owner)')
     expect(r).toContain('ok    in-flight dispatches: 0 / cap 5')
     expect(r).toContain('written within 30 min')
-    expect(r).toContain('ok    running full test suites: 0 / cap 1')
+    expect(r).toContain('ok    running full test suites: 0 / cap 2')
     expect(r).toContain('to free: wait for a full test suite to finish')
     expect(r).toContain('ok    resident VMs: 0 / cap 2')
     expect(r).toContain('to free: stop a VM whose job is done')
