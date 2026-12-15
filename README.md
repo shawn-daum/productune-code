@@ -45,17 +45,26 @@ prdt doctor                 # non-blocking lint: state·ticket·wiki·discipline
 prdt wiki search "질의"     # 위키 검색 (FTS5 trigram, 한글)
 prdt wiki reindex|lint      # 파생 index.md 재생성 / 위키 lint
 prdt tickets [--ready|--backlog|--version v1|--feature auth]
-prdt tickets --link T-NNN   # 그 티켓이 선택된 뷰어를 여는 file:// 링크 (기본 자동 오픈, --no-open이면 링크만)
-prdt viewer [TARGET ...]    # 정적 뷰어 생성 — TARGET(티켓 id·문서 경로)이 선택된 채로 열림
+prdt tickets --link T-NNN   # 그 티켓이 선택된 뷰어를 여는 file:// 링크를 출력 (PO 세션 안에서 부르면 hook이 열어 줌, --no-open이면 링크만)
+prdt viewer [TARGET ...]    # 정적 뷰어 재생성 + TARGET(티켓 id·문서 경로)이 선택된 채로 열리는 링크 출력
 prdt schedule                # 열린 티켓을 critical path 순으로 잰 다음 발주 순서 — 읽기 전용, 아무것도 쓰지 않음
-prdt track open|review|merge|drop T-NNN  # 트랙별 worktree(tracks/T-NNN, branch track/T-NNN) — merge는 테스트 뒤 base로 fast-forward, drop은 폐기, 둘 다 push 안 함 (land는 merge의 옛 이름 별칭, v1.17에서 제거)
+prdt track open|review|merge|drop T-NNN  # 트랙별 worktree(tracks/T-NNN, branch track/T-NNN) — merge는 테스트 뒤 base로 fast-forward, drop은 폐기, 둘 다 push 안 함
 prdt history                # 버전별 티켓 집계 + retro 포인터
 prdt wordlist check <파일|->   # UX 문구 금지 목록 검사: 줄:칸: 낱말 → 대체어 (export --format json|lines = 제품 프롬프트용 목록)
 prdt settings [set <키> <값>|unset <키>]  # register.*·viewer.auto-open·plan.tier 등 기기 설정 한 곳 (prdt register set도 그대로 동작)
 prdt meta log|remote|split  # 메타 git 조작 (v1.2 — 아래 참고)
 prdt env check|set|unset|ls|run  # 기기 env 저장소 — 값은 화면·로그에 나오지 않고 이름·설정 여부만 보임
 prdt layout check|migrate   # docs 폴더 구조 점검 / 예전 구조 → 제품별 구조 이전 (migrate는 목록만, --apply가 있어야 실제로 옮김)
-prdt update                  # 설치판 → 새 버전 + 그 사이 릴리스 노트를 보여주고 1/2(update/skip)로 물은 뒤에만 pull+재설치
+prdt update                  # 설치판 → 새 버전 + 그 사이 릴리스 노트를 보여준 뒤 pull+재설치 (새 커밋이 없으면 재설치만)
+prdt decisions find <낱말…>  # 기록된 결정(결정 티켓·위키 decision 페이지·log.md의 사용자 인용)을 한 줄씩 찾음
+prdt dispatch ls|caps|wait|ctx  # 진행 중인 디스패치 · 발주 한도와 현재값 · 한도가 풀릴 때까지 대기 · 티켓의 [ctx] 줄 — 읽기 전용
+prdt lanes pause|resume [레인 ...]  # 레인 멈춤/재개를 기록 (레인 이름이 없으면 전부) — prdt schedule이 멈춘 레인을 보여 줌
+prdt deploy record|merge|push|promote  # 배포 기록(DEPLOY.md) · 배포 결정 커밋을 main에 반영 + 버전 태그 · Vercel promote — 사용자가 배포에 동의한 뒤에만
+prdt usage [--since 7d]      # 이 기기의 prdt 프로젝트 전체 비용 합계
+prdt feedback record|list    # 페르소나 행동 불만을 프로젝트를 넘어 패턴별로 집계
+prdt resource ls|sweep       # 에이전트가 띄운 서버·VM 같은 기기 자원 표시 보기 / 프로젝트가 사라진 표시 정리
+prdt attest prepush --blocks-main yes|no --hotfix-escape yes|no --reason "..."  # 남의 pre-push hook을 사람이 읽은 결과를 그 hook의 sha256에 고정 — doctor가 참고
+prdt canon-seen check|reviewed  # 설치된 규율이 바뀐 뒤 다시 볼 override 줄 / 검토 완료 기록 (알림 멈춤)
 ```
 
 프로젝트 측 구조(prdt가 관리하는 프로젝트에 생기는 것들):
@@ -84,6 +93,8 @@ pnpm dev          # GUI 개발 서버 (vite — @productune/gui)
 pnpm test         # 전체 테스트 (turbo run test — core·gui vitest)
 pnpm build        # 전체 빌드
 pnpm lint         # locale 키 체크 등
+packages/core/scripts/prdt menus  # playbook frontmatter → 각 _index.md 메뉴 재생성 (이 checkout 대상, install.sh는 설치본에 매번 다시 돌림)
+prdt cases plan|run|record|accept  # 규율 문구 diff의 재현 케이스: 고를 케이스 · 격리 세션 실행 · 채점 기록 · 후보 케이스 승인
 ```
 
 ```
