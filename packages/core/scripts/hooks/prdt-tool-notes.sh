@@ -2738,5 +2738,5 @@ except Exception:
     pass
 PYEOF
 
-printf '%s' "$payload" | python3 -c "$PY" "$notes" 2>/dev/null
+printf '%s' "$payload" | python3 -I -c "$PY" "$notes" 2>/dev/null
 exit 0

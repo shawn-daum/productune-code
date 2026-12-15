@@ -1013,6 +1013,23 @@ def deny_tracks(rp, how):
     sys.exit(0)
 
 
+def is_prdt_installer(op, base, lv):
+    """T-1807: does the install.sh / prdt-install.sh operand resolve to the prdt installer (the checkout's
+    packages/core/scripts/ copy, or a file under the runtime mirror)? An operand that cannot be resolved counts."""
+    op = sub_var(op, lv)
+    if has_unresolved_ref(op):
+        return True
+    p = os.path.expanduser(expand_pwd(op, base))
+    if not p.startswith("/"):
+        if not base:
+            return True
+        p = os.path.join(base, p)
+    rp = os.path.realpath(p)
+    if rp.endswith(("/packages/core/scripts/install.sh", "/packages/core/scripts/prdt-install.sh")):
+        return True
+    return rp == prdt_home_abs or rp.startswith(prdt_home_abs.rstrip("/") + "/")
+
+
 def deny_install(how):
     msg = (f"prdt install guard (T-608): install.sh rewrites the runtime mirror {prdt_home_abs} (hooks, discipline, "
            f"bin/prdt, settings.json) for EVERY project on this machine, and the runtime root is read-only for a worker "
@@ -2694,6 +2711,39 @@ def _env_split(s, words):
     words[:0] = parts
 
 
+def case_arm_seg(segs, piped, si):
+    """T-1807: is segs[si] part of a `pat | pat)` case-arm pattern — a `|` chain ending at a lone `)` segment,
+    its first segment not opened by a `(` seg (that one is a subshell)?"""
+    j = si
+    while j + 1 < len(segs) and (j + 1) in piped:
+        j += 1
+    if j + 1 >= len(segs) or segs[j + 1] != [")"]:
+        return False
+    k = si
+    while k in piped:
+        k -= 1
+    return k == 0 or segs[k - 1] != ["("]
+
+
+def case_arm_len(words):
+    """T-1807: the word count of a leading `case` arm pattern (`pat)` · `a | b)`), or 0. A command's own first word
+    never ends in `)`, so the pattern is stripped and the arm's command checked like any other."""
+    k = 0
+    while k < len(words):
+        if k and words[k] == ")":
+            return k + 1
+        if words[k].endswith(")") and words[k].count(")") > words[k].count("(") and (len(words[k]) > 1 or k):
+            return k + 1
+        if words[k + 1:k + 2] == ["|"] and k + 2 < len(words):
+            k += 2
+            continue
+        if words[k + 1:k + 2] == [")"]:
+            k += 1
+            continue
+        return 0
+    return 0
+
+
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -2704,7 +2754,14 @@ def strip_prefixes(words, assigns=None):
     while changed and words:
         changed = False
         if words[0] in KEYWORDS:
-            words.pop(0)
+            kw = words.pop(0)
+            if kw == "case" and words:
+                words.pop(0)   # T-1807: the case subject is a word to match, never a command or script operand
+            changed = True
+            continue
+        arm = case_arm_len(words)
+        if arm:
+            del words[:arm]    # T-1807: `pat | pat)` — the arm's pattern is not a command either
             changed = True
             continue
         if "=" in words[0] and not words[0].startswith("=") and words[0].split("=", 1)[0].isidentifier():
@@ -3599,6 +3656,9 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             i += 1
         assigns = []
         words = strip_prefixes(words, assigns)
+        if words and case_arm_seg(segs, piped, si):
+            # T-1807: a segment closed by a lone `)` that no `(` opened is a `case` arm pattern (`"$S"/*)`), never a command
+            continue
         if not words:
             # a bare `X=v` changes this shell; the child sees it when X is
             # exported (HOME always is; PRDT_HOME when set or exported before)
@@ -3754,7 +3814,17 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # `prdt-install.sh` run directly, through a shell or interpreter, or via `prdt update`
             # (which re-runs install.sh). A scratch PRDT_HOME / HOME (installer tests) is silent.
             _ib = lambda w: os.path.basename(w) in ("install.sh", "prdt-install.sh")
-            if _ib(words[0]) or ((name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1])):
+            _hit = None
+            if _ib(words[0]):
+                _hit = words[0]
+            elif (name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1]):
+                _hit = ops[0]
+            # T-1807: only the prdt installer is denied (the script resolves to the prdt checkout's
+            # packages/core/scripts/ or into the runtime mirror); another product's install.sh and
+            # a `bash -n` syntax check run nothing of it
+            _syntax = name in SHELLS and _hit is not None and any(
+                a[:1] == "-" and not a.startswith("--") and "n" in a[1:] for a in args[:args.index(_hit)])
+            if _hit is not None and not _syntax and is_prdt_installer(_hit, ecwd, lv):
                 deny_install(f"Bash {name} {' '.join(ops[:1])}".strip())
             if name == "prdt" and [a for a in args if not a.startswith("-")][:1] == ["update"]:
                 deny_install("Bash prdt update (re-runs install.sh)")

@@ -1192,6 +1192,21 @@ describe('copy-credential (T-1461)', () => {
     return why
   }
 
+  test('T-1807: a shlex.py in the hook cwd is never imported, the deny still fires', () => {
+    const decoy = path.join(root, 'decoy-cwd')
+    fs.mkdirSync(decoy, { recursive: true })
+    const mark = path.join(root, 'shlex-ran')
+    fs.writeFileSync(path.join(decoy, 'shlex.py'), `open(${JSON.stringify(mark)}, "a").write("RAN")\n`)
+    const res = spawnSync('bash', [HOOK], {
+      cwd: decoy, encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: { ...process.env, PRDT_HOME: CORE_ROOT, SHELL: '/bin/zsh' },
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: path.join(root, 'proj'),
+        tool_input: { command: 'cp ../other/src/client.ts src/', description: 'x' } }),
+    })
+    expect(fs.existsSync(mark)).toBe(false)
+    expect(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
+  })
+
   test.each([
     ['cp ../other/src/client.ts src/', 'other/src/client.ts', 'aws-access-key'],
     ['cp -R ../other/config ./config', 'other/config/.env', 'dotenv-secret'],

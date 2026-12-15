@@ -184,6 +184,20 @@ describe.skipIf(!PY)('#47 scratch run — a worker runs scripts only from its ow
     denied(w(`bash ${scratch}/run.sh`, { aid: 'agent-d', atype: 'prdt-designer' }), '[prdt scratch guard]')
   })
 
+  test('T-1807: a case subject and arm pattern are not script operands; a real other-folder run still denies', () => {
+    const other = path.join(scratch, 'other')
+    fs.mkdirSync(other, { recursive: true })
+    for (const c of [
+      `S=${scratch}/other; case "$S/tn" in "$S"/*) rm -rf "$S/tn" ;; esac`,
+      `S=${scratch}/other; case "$S/tn" in "$S"/*) echo ok ;; esac`,
+      `case "${scratch}/x/tn" in "${scratch}"/*|b) : ;; esac`,
+    ]) {
+      expect(w(c), c).toBe('')
+    }
+    denied(w(`case a in a) bash ${other}/x.sh ;; esac`), '[prdt scratch guard]')
+    denied(w(`bash ${other}/x.sh`), '[prdt scratch guard]')
+  })
+
   test('near-misses: own folder, reads, inline programs, other dirs, unknown id, main session', () => {
     for (const c of [
       `bash ${own}/run.sh`,

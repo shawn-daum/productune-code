@@ -229,17 +229,36 @@ describe('T-608 a worker cannot run the installer', () => {
   test.each([
     'bash code/packages/core/scripts/install.sh',
     'cd code/packages/core/scripts && ./install.sh --statusline',
-    'sh /x/prdt-install.sh',
+    'sh /x/packages/core/scripts/prdt-install.sh',
     'prdt update',
-    'env PRDT_HOME=/real/home/.prdt bash /x/install.sh',
+    'env PRDT_HOME=/real/home/.prdt bash /x/packages/core/scripts/install.sh',
   ])('denied for a developer worker: %s', (cmd) => {
     const out = guard(cmd)
     expect(isDeny(out)).toBe(true)
     expect(JSON.parse(out).hookSpecificOutput.permissionDecisionReason).toMatch(/T-608/)
   })
 
+  test('T-1807: another product\'s install.sh and a `bash -n` check pass; the prdt installer stays denied', () => {
+    const scratch = fs.realpathSync(tmpDir('prdt-t1807-'))
+    try {
+      fs.writeFileSync(path.join(scratch, 'install.sh'), 'echo hi\n')
+      const g = (cmd: string, type = 'prdt-developer') => {
+        const ev = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: scratch, agent_type: type, agent_id: 'agent-w', tool_input: { command: cmd } }
+        return spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', env: { ...process.env, PRDT_HOME: real + '/.prdt', HOME: real } }).stdout
+      }
+      for (const c of ['bash ./install.sh', 'bash -n install.sh', './install.sh', 'sh install.sh --flag']) expect(g(c), c).toBe('')
+      const core = path.join(scratch, 'code', 'packages', 'core', 'scripts')
+      fs.mkdirSync(core, { recursive: true })
+      fs.writeFileSync(path.join(core, 'install.sh'), 'echo hi\n')
+      for (const c of [`bash ${core}/install.sh`, `cd ${core} && bash ./install.sh`, `cd ${core} && ./install.sh`]) {
+        expect(isDeny(g(c)), c).toBe(true)
+        expect(isDeny(g(c, 'prdt-qa')), c).toBe(true)
+      }
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }) }
+  })
+
   test('denied for a QA worker too', () => {
-    expect(isDeny(guard('bash /x/install.sh', { type: 'prdt-qa' }))).toBe(true)
+    expect(isDeny(guard('bash /x/packages/core/scripts/install.sh', { type: 'prdt-qa' }))).toBe(true)
   })
 
   test.each([
