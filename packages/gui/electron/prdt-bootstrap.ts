@@ -64,6 +64,8 @@ export interface BootstrapPaths {
   appVersion: string
   /** Test-only injection — replaces the python3 preflight. */
   checkPython?: () => boolean
+  /** Test-only injection — replaces the git preflight (CLT / non-stub git) for install-origin. */
+  checkGit?: () => boolean
 }
 
 export type BootstrapDecision =
@@ -116,23 +118,26 @@ export function resolveDefaultPaths(app: {
  * CLT installed (`xcode-select -p` exit 0) counts, and any non-/usr/bin python3
  * (Homebrew, python.org, pyenv) counts. Non-darwin: plain PATH lookup.
  */
-function pythonUsable(): boolean {
+function pythonUsable(): boolean { return toolUsable('python3') }
+
+/** Same no-dialog check for any CLT-stubbed tool (python3, git). */
+function toolUsable(tool: string): boolean {
   if (process.platform === 'darwin') {
     try {
       execFileSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore' })
       return true
     } catch { /* no CLT — check for a real (non-stub) python3 below */ }
-    const fixed = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']
+    const fixed = [`/opt/homebrew/bin/${tool}`, `/usr/local/bin/${tool}`]
     const fromPath = (process.env.PATH ?? '')
       .split(':')
       .filter((d) => d && d !== '/usr/bin')
-      .map((d) => path.join(d, 'python3'))
+      .map((d) => path.join(d, tool))
     return [...fixed, ...fromPath].some((p) => {
       try { return fs.existsSync(p) } catch { return false }
     })
   }
   try {
-    execFileSync(process.platform === 'win32' ? 'where' : 'which', ['python3'], { stdio: 'ignore' })
+    execFileSync(process.platform === 'win32' ? 'where' : 'which', [tool], { stdio: 'ignore' })
     return true
   } catch {
     return false
@@ -208,10 +213,25 @@ function gitOut(root: string, args: string[]): string | null {
   } catch { return null }
 }
 
-/** The install-origin record text, field-for-field what install.sh §7 writes. */
-export function installOriginText(payloadRoot: string): string {
+/** True when payloadRoot sits inside a git checkout (a `.git` dir or worktree file up the tree).
+ *  The app bundle's payload has none — then git is never spawned. */
+function insideGitCheckout(payloadRoot: string): boolean {
+  let d = path.resolve(payloadRoot)
+  for (;;) {
+    if (fs.existsSync(path.join(d, '.git'))) return true
+    const up = path.dirname(d)
+    if (up === d) return false
+    d = up
+  }
+}
+
+/** The install-origin record text, field-for-field what install.sh §7 writes.
+ *  git runs only for a checkout payload AND after the same CLT/non-stub check the python3
+ *  preflight uses (/usr/bin/git on a CLT-less Mac pops Apple's install dialog, T-1810). */
+export function installOriginText(payloadRoot: string, checkGit: () => boolean = () => toolUsable('git')): string {
   const lines: string[] = []
-  const commit = gitOut(payloadRoot, ['rev-parse', '--git-dir']) !== null ? gitOut(payloadRoot, ['rev-parse', 'HEAD']) : null
+  const gitOk = insideGitCheckout(payloadRoot) && checkGit()
+  const commit = gitOk && gitOut(payloadRoot, ['rev-parse', '--git-dir']) !== null ? gitOut(payloadRoot, ['rev-parse', 'HEAD']) : null
   if (commit) {
     const tag = gitOut(payloadRoot, ['describe', '--tags', '--abbrev=0']) ?? ''
     // T-1731: commits from that tag to HEAD (install.sh §7 `ahead=`), only when a tag exists
@@ -392,7 +412,7 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
 
     // §7 install-origin — written last among the mirror steps, atomically (temp in the same dir + rename)
     // T-908: through the sanctioned link-refusing writer (tmp + rename by default), rooted at $PRDT_HOME
-    stateWriteFileSync(prdtHome, 'install-origin', installOriginText(payloadRoot), { mode: 0o644 })
+    stateWriteFileSync(prdtHome, 'install-origin', installOriginText(payloadRoot, paths.checkGit), { mode: 0o644 })
 
     // marker — records this ~/.prdt as app-managed so app updates refresh it
     fs.writeFileSync(guiMarkerPath(homeDir), JSON.stringify({
