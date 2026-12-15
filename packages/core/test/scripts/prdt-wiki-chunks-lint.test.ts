@@ -121,6 +121,19 @@ describe.skipIf(!CAN_RUN)('wiki lint — chunk directories (T-1723)', () => {
   })
 })
 
+describe.skipIf(!CAN_RUN)('wiki store — only <type>--<slug> directories are chunk dirs (T-1809)', () => {
+  test('machine `ref/` (dir + file) is skipped: no page row, no lint line; fact--a/ is read', () => {
+    page(mwiki(), 'ref/x/inner', 'never read')
+    page(mwiki(), 'ref/y', 'never read')
+    page(mwiki(), 'fact--a/one', 'one', '[[fact--a/one]]')
+    const names = probe('print(json.dumps([p["name"] for p in m.scan_machine_wiki()]))')
+    expect(names).toEqual(['machine:fact--a/one'])
+    expect(lint().filter((l) => /ref/.test(l))).toEqual([])
+    const files = probe(`print(json.dumps([n for n, _p, _t in m._wiki_store_files(m.machine_wiki_root(), False)]))`)
+    expect(files).toEqual(['fact--a/one'])
+  })
+})
+
 describe.skipIf(!CAN_RUN)('wiki index — chunk lines grouped under their page (T-1723)', () => {
   test('a chunk directory line: shared version kept, superseded only when every chunk is', () => {
     const out = probe(`
