@@ -26,6 +26,7 @@ import {
   ensurePrdtProvisioned,
   guiMarkerPath,
   cliPartsPresent,
+  installOriginText,
 } from './prdt-bootstrap'
 import hookManifest from '../../core/scripts/hook-manifest.json'
 
@@ -627,3 +628,46 @@ test('T-719: GUI-path upgrade over the shipped payload → po.md holds the new 1
     fs.rmSync(fixture, { recursive: true, force: true })
   }
 }, 2 * INSTALL_SH_TEST_TIMEOUT_MS)
+
+// T-1810: install-origin must not spawn git unless it is a checkout payload AND git passes the CLT/non-stub check
+function withStubGit(fn: (calls: string) => void): void {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-stubgit-'))
+  const oldPath = process.env.PATH
+  try {
+    const bin = path.join(fixture, 'bin')
+    fs.mkdirSync(bin)
+    const calls = path.join(fixture, 'git-calls')
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho "$@" >> "${calls}"\nexit 1\n`, { mode: 0o755 })
+    process.env.PATH = `${bin}:${oldPath}`
+    fn(calls)
+  } finally {
+    process.env.PATH = oldPath
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+}
+
+test('T-1810: payload outside a git checkout (app bundle) → git never called, commit=none', () => {
+  withStubGit((calls) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-nogit-'))
+    try {
+      const t = installOriginText(root, () => true)
+      expect(t).toMatch(/^commit=none\n/)
+      expect(fs.existsSync(calls)).toBe(false)
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+test('T-1810: checkout payload but git fails the CLT check → install-origin written, git not called', () => {
+  withStubGit((calls) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prdt-gitdir-'))
+    try {
+      fs.mkdirSync(path.join(root, '.git'))
+      const t = installOriginText(root, () => false)
+      expect(t).toMatch(/^commit=none\ninstalled_at=/)
+      expect(fs.existsSync(calls)).toBe(false)
+      // control: the same payload with the check passing does call git
+      installOriginText(root, () => true)
+      expect(fs.existsSync(calls)).toBe(true)
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  })
+})

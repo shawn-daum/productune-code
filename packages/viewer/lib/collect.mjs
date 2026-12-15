@@ -141,11 +141,16 @@ export function readPoState(repoRoot) {
 }
 
 // null when the file's real path leaves the repo (callers skip the entry).
-function readDoc(repoRoot, absPath) {
+// T-1811: `typeFromName` (wiki pages only) — no frontmatter `type` falls back to the file name's `<type>--` head, the rule readChunkPage uses.
+function readDoc(repoRoot, absPath, { typeFromName = false } = {}) {
   const real = containedFile(repoRoot, absPath)
   if (!real) return null
   const raw = fs.readFileSync(real, 'utf8')
   const { data, body } = parseFrontmatter(raw)
+  if (typeFromName && !data.type) {
+    const base = path.basename(absPath, '.md')
+    if (base.includes('--') && base.split('--')[0]) data.type = base.split('--')[0]
+  }
   return { rel: path.relative(repoRoot, absPath).split(path.sep).join('/'), frontmatter: data, body }
 }
 
@@ -245,7 +250,7 @@ function collectLayered(repoRoot, layout, kind, skip = () => false, chunkDirs = 
     for (const e of entries) {
       // a product page shadows the shared page of that name in either shape
       if ((!e.dir && skip(e.name)) || seen.has(e.page)) continue
-      const doc = e.dir ? readChunkPage(repoRoot, path.join(dir, e.name)) : readDoc(repoRoot, path.join(dir, e.name))
+      const doc = e.dir ? readChunkPage(repoRoot, path.join(dir, e.name)) : readDoc(repoRoot, path.join(dir, e.name), { typeFromName: kind === 'wiki' })
       if (!doc) continue
       seen.add(e.page)
       out.push(doc)
