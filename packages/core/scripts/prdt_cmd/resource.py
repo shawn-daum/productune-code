@@ -62,6 +62,9 @@ def cmd_resource(args):
         print(msg(load_messages(), "resource.sweep.total", n=len(removed)))
         return
 
+    if action == "kill":
+        return resource_kill(args.rest, args.dispatch)   # T-1460: own section below, outside the marker code
+
     if action == "register-stop":
         rest = list(args.rest or [])
         if len(rest) != 2:
@@ -555,3 +558,74 @@ def resource_stop_failure_warnings():
         warns.append(f"resource stop: {safe_label(name)} FAILED to stop (since {since}): {detail} — "
                      f"retry with `prdt resource down {safe_label(name)} --dispatch <id>` once fixed")
     return warns
+
+
+# ── kill (T-1460, T-1718 B'): the one pattern cleanup a worker may run ──
+
+def resource_kill_pattern(d, dispatch):
+    """`<dir>/` — the pattern `prdt resource kill` matches — or None when <dir> is not absolute or, closed with
+    `/`, holds no `/<dispatch>/` component (a shared path, another dispatch, an id prefix, an empty variable)."""
+    if not isinstance(d, str) or not d.startswith("/") or not RE_DISPATCH_ID.match(dispatch or ""):
+        return None
+    pat = os.path.normpath(d).rstrip("/") + "/"
+    return pat if pat.find(f"/{dispatch}/") > 0 else None   # > 0: `$S/<id>` with S empty is `/<id>`
+
+
+def _resource_ps():
+    """{pid: (ppid, command line)} of every process."""
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
+                         timeout=10).stdout
+    procs = {}
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            procs[int(f[0])] = (int(f[1]), f[2] if len(f) > 2 else "")
+    return procs
+
+
+def resource_kill_targets(pats, procs, me):
+    """PIDs whose command line holds one of `pats`, minus `me`'s own ancestry (the calling shell holds the same
+    path on its command line) and pid ≤ 1."""
+    mine, p = set(), me
+    while p and p not in mine:
+        mine.add(p)
+        p = procs.get(p, (0, ""))[0]
+    return sorted(pid for pid, (_pp, cl) in procs.items()
+                  if pid > 1 and pid not in mine and any(x in cl for x in pats))
+
+
+def resource_kill_patterns(pat):
+    """`pat`, its realpath, and each one's /tmp ↔ /private/tmp spelling (macOS links /tmp to /private/tmp: a
+    process started through either spelling holds that one on its command line)."""
+    out = set()
+    for p in (pat, os.path.realpath(pat.rstrip("/")) + "/"):
+        out.add(p)
+        if p.startswith("/private/tmp/"):
+            out.add(p[len("/private"):])
+        elif p.startswith("/tmp/"):
+            out.add("/private" + p)
+    return sorted(out)
+
+
+def resource_kill(rest, dispatch):
+    """`prdt resource kill <dir> --dispatch <id>`: SIGTERM every process whose command line holds `<dir>/`."""
+    import signal
+    m = load_messages()
+    rest = list(rest or [])
+    if len(rest) != 1:
+        sys.exit(msg(m, "resource.kill.usage"))
+    pat = resource_kill_pattern(rest[0], (dispatch or "").strip())
+    if pat is None:
+        sys.exit(msg(m, "resource.kill.refused"))
+    pats = resource_kill_patterns(pat)
+    killed = []
+    for pid in resource_kill_targets(pats, _resource_ps(), os.getpid()):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            print(msg(m, "resource.kill.not_permitted", pid=pid))
+    print(msg(m, "resource.kill.done", n=len(killed), pattern=safe_label(pat, limit=1024),
+              pids=(": " + " ".join(map(str, killed))) if killed else ""))

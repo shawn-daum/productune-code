@@ -1902,8 +1902,8 @@ function ticketIdLinks(escapedText, anchors) {
 }
 
 function allTicketRows(tickets) {
-  // T-1491: `body` rides on open work tickets only (the options-wait rule reads it).
-  const bodyOf = (fm, body) => (fm.status === 'open' && (fm.type === 'design' || fm.type === 'impl' || fm.type === 'qa') ? body : undefined)
+  // T-1491: `body` rides on open work tickets only (the options-wait rule reads it); T-1803: and open decisions (the outcome).
+  const bodyOf = (fm, body) => (fm.status === 'open' && (fm.type === 'design' || fm.type === 'impl' || fm.type === 'qa' || fm.type === 'decision') ? body : undefined)
   const rows = tickets.included.map((t) => ({ bucket: t.bucket, fm: t.frontmatter, body: bodyOf(t.frontmatter, t.body) }))
   for (const b of tickets.omitted) for (const t of b.tickets) rows.push({ bucket: b.bucket, fm: t.frontmatter, body: bodyOf(t.frontmatter, b.bodies?.[t.rel]) })
   return rows
@@ -3107,16 +3107,18 @@ function homeDeployHead(data) {
   return `${head}<hr class="vh-sep"><div class="vh-lines"><div class="vh-lines-h">${V.linesHead}<small>${rows.length}</small></div><table class="vh-table"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div><hr class="vh-sep">`
 }
 
-/** T-1567 (deploy design I6 §4.2): one line per 「먼저」 slice record, above the scope card — `data.schedule.early` as
- *  collect.mjs stored it (`scheduleForView` mapped it once; never re-mapped here). */
+/** T-1567 → T-1720: one line per 「먼저 써 보기」 record, above the scope card (screen set T-1719 screen 1) —
+ *  `data.schedule.early` as collect.mjs stored it (`scheduleForView` mapped it once; never re-mapped here). */
 function homeEarly(data) {
   const rows = Array.isArray(data.schedule?.early) ? data.schedule.early : []
   if (rows.length === 0) return ''
   const E = HOME.early
   const line = (e) => {
-    const cells = e.deployed !== null
-      ? [`${E.head} ${e.version}`, E.shipped(e.deployed), E.measuring(e.ticket)]
-      : [`${E.head} ${e.version} ${e.ticket}`, `${E.depsLabel(e.done, e.total)} (${e.deps.map((d) => `${d.id} ${d.done ? E.done : E.open}`).join(' · ')})`, E.pending]
+    const head = `${E.head} ${E.paths[e.path]}`
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(e.tried || '') ? e.tried.slice(5) : (e.tried || '')
+    const cells = e.tried !== null
+      ? [head, `${E.tried[e.path]}${day ? ` ${day}` : ''}`, E.measuring(e.ticket)]
+      : [head, e.ticket, `${E.depsLabel(e.done, e.total)} (${e.deps.map((d) => `${d.id} ${d.done ? E.done : E.open}`).join(' · ')})`, E.pending]
     return `<div class="home-early">${cells.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</div>`
   }
   return rows.map(line).join('')

@@ -73,8 +73,11 @@ def _edge_rows(root, trows, tickets, pages, st):
                 rows.append((tid, "prd_item", raw, 1 if key in prd_item_cache[version_str] else 0))
 
     for pg in pages:
-        tv = pg.get("ticket")
-        if isinstance(tv, str) and tv.strip():
+        tk = pg.get("ticket")
+        # one id, or a list of ids (T-1723) — one edge per id
+        for tv in ([tk] if isinstance(tk, str) else tk if isinstance(tk, list) else []):
+            if not (isinstance(tv, str) and tv.strip()):
+                continue
             tv = tv.strip()
             resolved = 1 if (TICKET_ID_RE.match(tv) and tv in tickets
                              and tickets[tv]["status"] != "dropped") else 0
@@ -168,9 +171,9 @@ def prd_ticket_link_warnings(root):
     def proj_view(f):
         p = _product_from_docs_path(root, f, prods)
         if p not in views:
-            views[p] = {pg["name"]: pg for pg in scan_wiki(root, p)}
+            views[p] = wiki_name_map(scan_wiki(root, p))   # T-1703: `[[<page>]]` of a chunk directory resolves
         return views[p]
-    mach_pages = {p["name"]: p for p in scan_machine_wiki()}
+    mach_pages = wiki_name_map(scan_machine_wiki())
     warns = []
     for f in _prd_and_ticket_files(root):
         try:

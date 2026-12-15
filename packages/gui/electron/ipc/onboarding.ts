@@ -237,6 +237,8 @@ export function writeOnboardingPending(projectDir: string, source: OnboardingRec
 interface HookRegistration {
   event: string
   matcher?: string
+  /** T-1639: the handler permission-rule filter (`Bash(*)`), copied onto every handler of the entry. */
+  if?: string
   hooks: readonly string[]
 }
 
@@ -384,7 +386,7 @@ export function installPrdtHooks(settingsPath: string, homeDir: string): void {
       .filter((r) => r.event === ev)
       .map((r) => ({
         ...(r.matcher !== undefined ? { matcher: r.matcher } : {}),
-        hooks: r.hooks.map((b) => cmd(h(b))),
+        hooks: r.hooks.map((b) => ({ ...cmd(h(b)), ...(r.if !== undefined ? { if: r.if } : {}) })),
       }))
     H[ev] = [...stripPrdt(H[ev]), ...entries]
   }

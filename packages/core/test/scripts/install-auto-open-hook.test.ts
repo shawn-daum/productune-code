@@ -23,7 +23,7 @@ import path from 'path'
 import fs from 'fs'
 import { execFileSync } from 'child_process'
 import { test, expect } from 'vitest'
-import { installedMachine, freshInstall, hasJq } from '../helpers/install-fixture'
+import { CORE_ROOT, installedMachine, freshInstall, hasJq } from '../helpers/install-fixture'
 
 test.skipIf(!hasJq())('mirrors prdt-auto-open.sh executable', () => {
   const { prdtHome } = installedMachine()
@@ -54,10 +54,15 @@ test.skipIf(!hasJq())('PostToolUse carries the pre-existing Agent entry and BOTH
   expect(byScript('Bash', 'prdt-question-check.sh')).toBeDefined()
   // T-1634: the close watch registers worktree-guard on Bash.
   expect(byScript('Bash', 'prdt-worktree-guard.sh')).toBeDefined()
+  // T-1779: the manifest sync after an artifacts write — Write|Edit|MultiEdit and Bash entries, one script.
+  expect(byScript('Write|Edit|MultiEdit', 'prdt-artifact-sync.sh')).toBeDefined()
+  expect(byScript('Bash', 'prdt-artifact-sync.sh')).toBeDefined()
   expect(byScript(undefined, 'prdt-lane-check.sh')).toBeDefined()
   // T-1471: prdt-prior-tickets.sh as its OWN Write|Edit|MultiEdit entry.
   expect(byScript('Write|Edit|MultiEdit', 'prdt-prior-tickets.sh')).toBeDefined()
-  expect(entries.length).toBe(10) // T-1634: +worktree-guard Bash
+  // T-1639: the entry count is derived from the manifest, never a literal.
+  const manifest = JSON.parse(fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'hook-manifest.json'), 'utf8'))
+  expect(entries.length).toBe((manifest.registrations as any[]).filter((r) => r.event === 'PostToolUse').length)
 })
 
 test.skipIf(!hasJq())('re-running install.sh is idempotent (single auto-open entry per matcher, single command each)', () => {

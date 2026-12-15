@@ -22,7 +22,7 @@ EFFECT_CHECK_LANDING_DATE = "2026-11-11"   # contracts/tickets.md names the same
 # T-1517 qa8: E7/E8 need the case ledger, which exists since 2026-11-30; no ticket closed before this day is bound.
 EFFECT_IMPACT_LANDING_DATE = "2026-12-01"
 EFFECT_TAG = "[prdt effect check]"
-EFFECT_CLASSES = ("discipline", "agent stub", "hook", "hook text", "override")
+EFFECT_CLASSES = ("discipline", "agent stub", "hook", "hook text", "override", "machine override")
 EFFECT_CLI_PATH = "packages/core/scripts/prdt_cli.py"
 EFFECT_CLI_PARTS_DIR = "packages/core/scripts/prdt_cmd"   # T-1585: the CLI body's per-command parts
 EFFECT_CODE_PATHS = ("packages/core/discipline", "packages/core/doctrine.md", "packages/core/agents",
@@ -831,6 +831,299 @@ def _effect_order(cls):
     return [c for c in EFFECT_CLASSES if c in cls]
 
 
+# ── T-1527: machine override change record (~/.prdt/overrides is no git: no commit names the ticket) ──
+# The worktree guard captures each PO write of $PRDT_HOME/overrides/** (`effect-check --override-pre|--override-post`)
+# into run/override-changes.json, one row per file {ts, session, root, tickets, file, before, tool}: a Write/Edit at
+# PreToolUse with the bytes the write will leave (`after`; confirmed — and charged — only once the file is seen
+# holding them, so a write that never landed charges no one), a Bash call by its PreToolUse capture
+# (run/override-watch/<session>-<call>.json, only the override files its command names when it names any) compared at
+# its PostToolUse, or — a call that exited non-zero gets none — at the session's next override call, Bash call or
+# ticket close. `tickets` = the project's open tickets the writing turn names (prompt + tool calls, the call itself
+# included); a turn naming none → no ticket. effect_scopes reads the rows as class `machine override`, so the Edit close, the
+# Bash close watch, `fmt --check` and doctor (this machine only) judge it like a committed override. Accepted
+# gaps: `prdt _override-defaults` (installer), a Bash write whose command text never names `overrides`, a call
+# from a session with no project root. Any failure records nothing (a wrong refusal blocks ordinary closes).
+OVR_RECORD = "override-changes.json"
+OVR_WATCH_DIR = "override-watch"
+OVR_ROWS_MAX = 500
+OVR_TAIL_BYTES = 8 * 1024 * 1024
+OVR_PRE_STALE_S = 86400
+OVR_PRE_KEEP_S = 600   # another call's capture with no change yet: maybe still running — kept this long
+_OVR_NAMED_RE = re.compile(r"overrides/((?:playbooks/)?[\w.-]+\.md)")
+
+
+class OverrideRecordError(OSError):
+    """The record cannot be read or written (run/ a link): the close is `not checked`, never refused."""
+_OVR_ID_RE = re.compile(r"(?<![\w-])([A-Za-z][A-Za-z0-9]*-\d+[A-Za-z]?)(?![\w-])")
+
+
+def _ovr_sha(p):
+    try:
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _ovr_files(home):
+    """{path relative to $PRDT_HOME: sha256} of every regular file under $PRDT_HOME/overrides (links skipped)."""
+    out, base = {}, Path(home) / "overrides"
+    if not base.is_dir() or base.is_symlink():
+        return out
+    for dirpath, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dirpath, d))]
+        for fn in files:
+            p = os.path.join(dirpath, fn)
+            h = _ovr_sha(p)
+            if h:
+                out[os.path.relpath(p, home)] = h
+    return out
+
+
+def _ovr_open_tickets(root):
+    """{id: status} of every ticket file of the project."""
+    out = {}
+    for _prod, tdir in product_docs_dirs(root, "tickets"):
+        if not tdir.is_dir():
+            continue
+        for p in tdir.rglob("*.md"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    fm, _ = parse_frontmatter_text(p.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                tid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else p.stem
+                out.setdefault(tid, fm.get("status"))
+    return out
+
+
+def _ovr_transcript_turns(transcript):
+    """[[mention text, …] per turn] of a session transcript: a turn opens at each user prompt (not a tool result);
+    its texts are the prompt and every tool call's input. Read from the tail (OVR_TAIL_BYTES)."""
+    turns = [[]]
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - OVR_TAIL_BYTES))
+            data = f.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        return turns
+    for line in data.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if rec.get("type") == "user":
+            if rec.get("isMeta"):
+                continue
+            if isinstance(content, str):
+                turns.append([content])
+            elif isinstance(content, list):
+                texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                         and isinstance(b.get("text"), str)]
+                if texts:
+                    turns.append(texts)
+        elif rec.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    turns[-1].append(json.dumps(b.get("input"), ensure_ascii=False))
+    return turns
+
+
+def override_tickets(root, transcript, current=""):
+    """The open tickets of `root` the session's current turn names (`current` = the call being judged, which
+    the transcript may not hold yet), in order; none → the last open one the session named; none → []."""
+    status = _ovr_open_tickets(root)
+    is_open = lambda t: t in status and status[t] != "done"
+    turns = _ovr_transcript_turns(transcript)
+    turns[-1] = turns[-1] + ([current] if current else [])
+    names = lambda texts: [m.group(1) for x in texts for m in _OVR_ID_RE.finditer(x)]
+    return [t for t in dict.fromkeys(names(turns[-1])) if is_open(t)]
+
+
+def _ovr_run_dir(home):
+    run = Path(home) / "run"
+    if run.is_symlink():
+        raise OverrideRecordError("run/ is a link")
+    return run
+
+
+def _ovr_rows_load(home):
+    p = _ovr_run_dir(home) / OVR_RECORD
+    if not p.exists():
+        return []
+    if p.is_symlink():
+        raise OSError("record is a link")
+    rows = json.loads(p.read_text(encoding="utf-8")).get("rows")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _ovr_rows_add(home, new):
+    if not new:
+        return
+    run = _ovr_run_dir(home)
+    run.mkdir(parents=True, exist_ok=True)
+    fd = os.open(run, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:   # one writer at a time: a flock on run/ itself (no lock file to write)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rows = _ovr_confirm(home, _ovr_rows_load(home) + new)[-OVR_ROWS_MAX:]
+        state_write(Path(home), run / OVR_RECORD, json.dumps({"rows": rows}, ensure_ascii=False))
+    finally:
+        os.close(fd)
+
+
+def _ovr_safe(x):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(x))
+
+
+def _ovr_watch_path(home, session, call):
+    return _ovr_run_dir(home) / OVR_WATCH_DIR / f"{_ovr_safe(session)[:120]}-{_ovr_safe(call)[:80]}.json"
+
+
+def _ovr_confirm(home, rows):
+    """A Write/Edit row is `confirmed` once its file is seen holding the bytes it would leave; a row never
+    confirmed charges no one."""
+    for r in rows:
+        if not r.get("confirmed") and r.get("after") and _ovr_sha(os.path.join(home, r.get("file") or "")) == r["after"]:
+            r["confirmed"] = True
+    return rows
+
+
+def _ovr_after(path, tool, tin):
+    """sha256 of the bytes a Write/Edit/MultiEdit would leave, or None when it would fail or change nothing."""
+    if tool == "Write":
+        text = tin.get("content")
+        return hashlib.sha256(text.encode("utf-8")).hexdigest() if isinstance(text, str) else None
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    edits = tin.get("edits") if tool == "MultiEdit" else [tin]
+    if not isinstance(edits, list):
+        return None
+    for e in edits:
+        old, new = (e or {}).get("old_string"), (e or {}).get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str) or not old or old == new:
+            return None
+        n = text.count(old)
+        if n == 0 or (n > 1 and not e.get("replace_all")):
+            return None
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _ovr_named(home, command):
+    """The override files (relative to $PRDT_HOME) a Bash command names, or None when it names none (→ all)."""
+    got = sorted({"overrides/" + m.group(1) for m in _OVR_NAMED_RE.finditer(command or "")})
+    return got or None
+
+
+def _ovr_consume(home, session, call=None):
+    """Compare this session's pending Bash captures with the files now: rows for every changed file. `call`'s own
+    capture is always consumed; another call's (it exited non-zero, so no PostToolUse came, or it still runs) is
+    consumed once it shows a change or is older than OVR_PRE_KEEP_S. Stale captures of any session go after a day."""
+    wdir = _ovr_run_dir(home) / OVR_WATCH_DIR
+    if not wdir.is_dir():
+        return
+    now_t = datetime.now().timestamp()
+    pre_n = _ovr_safe(session)[:120] + "-"
+    own = _ovr_watch_path(home, session, call).name if call else None
+    rows = []
+    for q in sorted(wdir.glob("*.json")):
+        try:
+            if q.is_symlink() or not q.is_file():
+                continue
+            age = now_t - q.stat().st_mtime
+            if not q.name.startswith(pre_n):
+                if age > OVR_PRE_STALE_S:
+                    q.unlink()
+                continue
+            pre = json.loads(q.read_text(encoding="utf-8"))
+            files = pre.get("files") if isinstance(pre, dict) else None
+            if not isinstance(files, dict):
+                q.unlink()
+                continue
+            cur = {f: _ovr_sha(os.path.join(home, f)) for f in files} if pre.get("named") else _ovr_files(home)
+            changed = [f for f in sorted(set(cur) | set(files)) if cur.get(f) != files.get(f)]
+            if q.name != own and not changed and age < OVR_PRE_KEEP_S:
+                continue
+            q.unlink()
+            ts = datetime.now().isoformat(timespec="seconds")
+            rows += [{"ts": ts, "session": session, "root": pre.get("root"), "tickets": pre.get("tickets") or [],
+                      "file": f, "before": files.get(f), "tool": "Bash", "confirmed": True} for f in changed]
+        except (OSError, ValueError):
+            continue
+    _ovr_rows_add(home, rows)
+
+
+def override_record_pre(req):
+    """PreToolUse: a Write/Edit/MultiEdit of $PRDT_HOME/overrides/** → its row now; a Bash call → its capture."""
+    home = os.path.realpath(str(prdt_home()))
+    root = os.path.realpath(req["root"])
+    if not (Path(root) / ".prdt").is_dir():
+        return
+    _ovr_consume(home, req.get("session"))   # an earlier call of this session that exited non-zero
+    tickets = override_tickets(root, req.get("transcript"), req.get("current") or "")
+    tin = req.get("input") if isinstance(req.get("input"), dict) else {}
+    if req.get("tool") == "Bash":
+        named = _ovr_named(home, tin.get("command"))
+        files = {f: _ovr_sha(os.path.join(home, f)) for f in named} if named else _ovr_files(home)
+        p = _ovr_watch_path(home, req.get("session"), req.get("call"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        state_write(Path(home), p, json.dumps({"root": root, "tickets": tickets, "files": files, "named": bool(named)}))
+        return
+    f = os.path.realpath(req.get("file") or "")
+    base = os.path.join(home, "overrides") + os.sep
+    after = _ovr_after(f, req.get("tool"), tin) if f.startswith(base) else None
+    if not after or after == _ovr_sha(f):
+        return
+    _ovr_rows_add(home, [{"ts": datetime.now().isoformat(timespec="seconds"), "session": req.get("session"),
+                          "root": root, "tickets": tickets, "file": os.path.relpath(f, home),
+                          "before": _ovr_sha(f), "after": after, "tool": req.get("tool"), "confirmed": False}])
+
+
+def override_record_post(req):
+    """PostToolUse of a Bash call (`call`), or a ticket close (no `call`): this session's pending captures → rows."""
+    _ovr_consume(os.path.realpath(str(prdt_home())), req.get("session"), req.get("call"))
+
+
+def machine_override_hits(root, tids):
+    """{tid: [file, …]} of the record rows naming each ticket of `root` whose file now differs from the bytes
+    before the write. Raises on an unreadable record."""
+    home = os.path.realpath(str(prdt_home()))
+    rows = _ovr_confirm(home, _ovr_rows_load(home))
+    rr = os.path.realpath(str(root))
+    out = {t: [] for t in tids}
+    for r in rows:
+        if r.get("root") != rr or not isinstance(r.get("tickets"), list) or not isinstance(r.get("file"), str):
+            continue
+        named = [t for t in tids if t in r["tickets"]]
+        if not named or not r.get("confirmed"):
+            continue
+        for t in named:
+            if r["file"] not in out[t]:
+                out[t].append(r["file"])
+    return out
+
+
+def cmd_tickets_override_record(post):
+    """`prdt tickets effect-check --override-pre|--override-post` — prdt-worktree-guard.sh's capture. stdin JSON
+    {root, session, call, tool, file, transcript, current}. Prints nothing, exits 0 always."""
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        (override_record_post if post else override_record_pre)(req)
+    except Exception:
+        pass
+
+
 def effect_scope(root, tid):
     """(classes, ref, errors, hook_text_detail) of ticket `tid` — `effect_scopes` for one id."""
     return effect_scopes(root, [tid])[tid]
@@ -927,6 +1220,15 @@ def effect_scopes(root, tids):
             except _EffectGitError as e:
                 for t in tids:
                     errors[t].append(f"meta repo: {e}")
+    try:   # T-1527: the machine override record (no git) — a write there charged to the ticket
+        for t, files in machine_override_hits(root, tids).items():
+            if files:
+                cls[t].add("machine override")
+                ref[t] = ref[t] or " · ".join(files)
+    except Exception as e:
+        why = str(e) if isinstance(e, OverrideRecordError) else e.__class__.__name__
+        for t in tids:
+            errors[t].append(f"machine override record: {why}")
     return {t: (_effect_order(cls[t]), ref[t], errors[t], detail[t]) for t in tids}
 
 
@@ -1076,9 +1378,41 @@ def _effect_ticket_commits(croot, tid):
     return hs
 
 
+def effect_cases_at(root, led, when):
+    """T-1804: the case ids (candidates left out) of ledger `led` as the meta repo held it at `when` (an ISO date):
+    the ledger in the meta repo's newest commit touching it at or before `when`. No such commit → set() (no case
+    existed then). None → no meta repo to read (a project without the meta split): the caller keeps every case.
+    _EffectGitError / CasesError pass through."""
+    gd = meta_git_dir(root)
+    if not (gd / "HEAD").exists():
+        return None
+    rel = Path(led).resolve().relative_to(Path(root).resolve()).as_posix()
+    loc = ["--git-dir", str(gd), "--work-tree", str(root)]
+    h = _effect_git([*loc, "log", "-1", f"--until={when}", "--format=%H", "--", rel], root).strip()
+    if not h:
+        return set()
+    text = _effect_git([*loc, "show", "--no-textconv", f"{h}:{rel}"], root)
+    return {r["id"] for r in cases_parse_ledger(text) if not r.get("candidate")}
+
+
+def _effect_last_commit_date(croot, hs):
+    """T-1804: the newest committer date (strict ISO) among commits `hs`, or None."""
+    out = _effect_git(["-C", str(croot), "show", "-s", "--format=%cI", *hs], croot)
+    dates = []
+    for x in out.split():
+        try:
+            dates.append(datetime.fromisoformat(x))
+        except ValueError:
+            continue
+    return max(dates).isoformat() if dates else None
+
+
 def effect_impact_cases(root, tid):
     """T-1517: (impact case ids, errors) — the ids `prdt cases plan` lists as impact cases for the changes of
-    ticket `tid`'s own commits, over every case ledger. No ledger, or no commit → ([], [])."""
+    ticket `tid`'s own commits, over every case ledger. No ledger, or no commit → ([], []).
+    T-1804: only cases the ledger held in the meta repo at the ticket's last commit count — date source: the newest
+    committer date of the ticket's own commits (code repo), against the meta repo's commit dates of the ledger
+    (`effect_cases_at`). A case added to the meta ledger later is not asked for."""
     ledgers = cases_ledger_paths(root)
     croot = code_root(root)
     if not ledgers or not (croot / ".git").exists():
@@ -1102,13 +1436,25 @@ def effect_impact_cases(root, tid):
             return None
     hooks = cases_hook_moments(cases_hook_registrations(croot))
     ids, errors = [], []
+    try:
+        when = _effect_last_commit_date(croot, hs)
+    except _EffectGitError as e:
+        when = None
+        errors.append(f"case ledger: the ticket's last commit date unread ({e}); every case counted")
     for led in ledgers:
         try:
             rows = cases_parse_ledger(led.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, CasesError) as e:
             errors.append(f"case ledger {led.name}: unreadable ({getattr(e, 'key', e.__class__.__name__)})")
             continue
-        ids += [c for c in cases_plan(rows, changes, read_new, hooks)["impact"] if c not in ids]
+        then = None
+        if when:
+            try:
+                then = effect_cases_at(root, led, when)
+            except (_EffectGitError, CasesError, ValueError) as e:
+                errors.append(f"case ledger {led.name}: meta history unread ({getattr(e, 'key', e)}); every case counted")
+        ids += [c for c in cases_plan(rows, changes, read_new, hooks)["impact"]
+                if c not in ids and (then is None or c in then)]
     return ids, errors
 
 

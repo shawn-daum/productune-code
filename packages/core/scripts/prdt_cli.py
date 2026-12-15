@@ -44,6 +44,7 @@ from prdt_lanes import (
     work_ticket_waits_on_options,
     options_linked_ids,
     waits_on_user_now,
+    decision_path_answered,
     dep_open_in,
     LANE_HEADING_RE,
     LANE_NAME_RE,
@@ -90,7 +91,9 @@ from prdt_lanes import (
     _ticket_num_key,
     _version_id_canon,
     compute_lanes,
+    lane_pick,
     compute_schedule,
+    FIRST_TRY_PATHS,
     early_lane_cell,
     early_slice_lines,
     current_product,
@@ -104,6 +107,7 @@ from prdt_lanes import (
     norm_assignee,
     parse_frontmatter,
     parse_frontmatter_text,
+    read_ticket_text,
     prdt_home,
     product_dir_name,
     product_docs_dir,
@@ -132,7 +136,7 @@ from importlib.machinery import SourceFileLoader as _SourceFileLoader
 # used to be — so every name, import-time order, `__file__` and an importer's monkeypatching stay what
 # they were when the code lived here. Bytecode is cached in prdt_cmd/__pycache__.
 # CLI_PARTS = every part; install.sh, the GUI mirror and doctor's bin-helper check ship and check them.
-CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud")
+CLI_PARTS = ("menus", "init_prompt", "meta_split", "trust", "meta_doctor", "meta_prepush", "init", "wiki_refs", "index", "wiki", "settings", "tickets", "place_gate", "deploy_target", "effect_check", "cases", "viewer", "tickets_cmd", "po_launch", "decisions", "tickets_prior", "po", "update", "update_check", "release_checks", "update_check_run", "meta_backup", "usage", "meta", "doctor_mirror", "agent_stubs", "test_setup", "artifacts", "features", "ticket_checks", "prd_layout", "doctor_verdict", "edge_checks", "prd_form", "close_drift", "edges_table", "discipline_delivery", "moment", "discipline_caps", "track", "resource_markers", "schedule", "deploy", "schedule_report", "resource", "design_tokens", "shipped_version", "doctor", "layout", "preflight", "env", "wordlist", "env_store", "test_cloud", "canon_seen")
 
 
 def _cli_part(name):
@@ -248,11 +252,17 @@ PO_STATE_OPTIONAL_KEYS = {"checks", "products", "lines"}
 # session start, several may be in force at once, and the delivery gate is
 # ≤8,000 B per hook output — two bodies at 2,000 B stay under half of it.
 CAPS = {"doctrine.md": 20, "contracts.md": 80, "po_habit": 64, "worker_habit": 40,
-        "playbook_body": 80, "menu": 15, "override": 20, "machine_wiki_pages": 15,
+        "playbook_body": 80, "menu": 15, "override": 20, "override_line_bytes": 200,
+        "machine_wiki_pages": 15,
         "register_body_bytes": 2000, "agent_stub_bytes": 2000,
         "doctrine_bytes": 1400, "contracts_bytes": 15700, "po_habit_bytes": 16800,
         "worker_habit_bytes": 5800, "menu_bytes": 1400,
         "persona_total_bytes": {"po": 38000, "designer": 21500, "developer": 20700, "qa": 23500}}
+# T-719: `override_line_bytes` caps each physical line of an override file (machine ·
+# project · playbook-scoped), measured as written, `- ` prefix included. Basis: the
+# naro-proto rewrite carried its rule in 162 B against a ~500 B first draft; 20 lines
+# (`override`) × 200 B = 4,000 B per file per layer = half the 8,000 B hook-output gate.
+# A GATE like the T-701 byte caps (counted as violations), not advisory.
 # T-701: a BYTE budget beside every line cap above that the session-start hook
 # actually injects (doctrine.md · contracts.md · each persona's habit.md · each
 # persona's playbook menu) — `discipline_byte_caps` GATES on these (a real
@@ -599,6 +609,9 @@ CREATE TABLE IF NOT EXISTS ticket_records (id TEXT PRIMARY KEY, bundles TEXT, ca
 CREATE TABLE IF NOT EXISTS wiki_pages (
   name TEXT PRIMARY KEY, title TEXT, type TEXT, status TEXT, version TEXT,
   links TEXT, path TEXT);
+-- T-489: what the project wiki md looked like when its slice was last indexed. A side
+-- table, never a `wiki_pages` column (older prdt binds 7 positional values there).
+CREATE TABLE IF NOT EXISTS index_stamp (slice TEXT PRIMARY KEY, fp TEXT);
 CREATE TABLE IF NOT EXISTS edges (
   src TEXT, rel TEXT CHECK(rel IN ('feature','ticket','version','prd_item','deps',
                                    'artifact_ticket','cites')),
@@ -979,13 +992,47 @@ def _read_text_nofollow(p):
         return fh.read()
 
 
+def is_wiki_chunk_dir_name(name):
+    """T-1809: only `<type>--<slug>` (type in WIKI_TYPES) names a chunk directory;
+    any other subdirectory of a wiki store (e.g. `ref/`) is not a page."""
+    head, sep, slug = name.partition("--")
+    return bool(sep and slug) and head in WIKI_TYPES
+
+
+def _wiki_store_files(wdir, no_links):
+    """(name, path, type-from-name or None) for every page file of ONE store, in
+    name order. T-1703: a page with one case is `<page>.md`; a page with several
+    is a directory `<page>/` holding one `<chunk>.md` per case, named
+    `<page>/<chunk>` and typed by the directory's `<type>--` head. One level
+    only — a directory inside a chunk directory is not read (`prdt wiki lint`
+    reports it). `no_links`: a directory that is a link is skipped like a page
+    file that is one (T-1079)."""
+    out = [(p.stem, p, None) for p in wdir.glob("*.md")]
+    for d in wdir.iterdir():
+        if d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name):
+            continue
+        try:
+            st = os.lstat(d)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and (no_links or not d.is_dir()):
+            continue
+        out += [(f"{d.name}/{p.stem}", p, d.name.split("--")[0]) for p in d.glob("*.md")]
+    # by path, as the flat-only reader sorted (`sorted(wdir.glob("*.md"))`): by
+    # name, `term--lane` sorts before `term--lane-check`, by path after it, and
+    # index.md of an unsplit wiki moved (T-1723 grill)
+    return sorted(out, key=lambda x: x[1])
+
+
 def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_below=None):
-    """Page rows for ONE wiki store. Both stores share the page convention
-    (`<type>--<slug>.md` + frontmatter); only the directory, the name prefix and
-    how a path is reported differ. `no_links_below` (T-1079, the project store —
-    a cloned repository may plant links): every directory from that anchor down
-    to `wdir` must be a plain directory, and a page that is a link is skipped,
-    never read."""
+    """Page rows for ONE wiki store — one row per chunk (T-1703): a one-case
+    page file is its own chunk, a chunk directory gives one row per file. Both
+    stores share the page convention (`<type>--<slug>.md` + frontmatter); only
+    the directory, the name prefix and how a path is reported differ.
+    `no_links_below` (T-1079, the project store — a cloned repository may plant
+    links): every directory from that anchor down to `wdir` must be a plain
+    directory, and a page or chunk directory that is a link is skipped, never
+    read."""
     if no_links_below is not None:
         fd, _problem = state_open_dir(no_links_below, wdir.relative_to(no_links_below).parts, create=False)
         if fd is None:
@@ -994,28 +1041,46 @@ def wiki_store_pages(wdir, relative_to=None, prefix="", reserved=(), no_links_be
     if not wdir.is_dir():
         return []
     pages = []
-    for p in sorted(wdir.glob("*.md")):
-        if p.name in ("index.md", "inbox.md", "log.md") or p.stem.lower() in reserved:
+    for name, p, dir_type in _wiki_store_files(wdir, no_links_below is not None):
+        if dir_type is None and (p.name in ("index.md", "inbox.md", "log.md") or p.stem.lower() in reserved):
+            continue
+        if dir_type is not None and name.split("/")[0].lower() in reserved:
             continue
         if no_links_below is not None:
             text = _read_text_nofollow(p)
             if text is None:
                 continue
-            fm, body = parse_frontmatter_text(text)
         else:
-            fm, body = parse_frontmatter(p)
+            try:   # parse_frontmatter's read, kept: an unreadable page still lists (empty)
+                text = read_ticket_text(p)
+            except OSError:
+                text = ""
+        fm, body = parse_frontmatter_text(text)
         links = set(fm.get("links") or []) | set(WIKILINK.findall(body))
         # Same index-write contract as scan_tickets (T-550): this store feeds the
         # OTHER write into index.db, on the same rebuild_index the doctor run opens
         # with, and `title: [a, b]` used to kill the run identically.
         problems = []
-        f = _index_fields(fm, WIKI_INDEX_FIELDS, problems)
-        pages.append({"name": prefix + p.stem, "title": f["title"] or p.stem,
-                      "type": f["type"] or p.stem.split("--")[0],
+        # T-1723: `ticket:` takes one id or a list of ids (a case several tickets
+        # established — `ticket: [T-640, T-645]`); a list of strings is the row's
+        # value as a list, never through the scalar guard. Any other shape still is.
+        tk = fm.get("ticket")
+        tk_list = (isinstance(tk, list) and tk and all(isinstance(x, str) for x in tk))
+        f = _index_fields(fm, tuple(k for k in WIKI_INDEX_FIELDS if not (k == "ticket" and tk_list)),
+                          problems)
+        # T-1723: a chunk directory has no page file, so the page's own title rides
+        # on one chunk as `page_title:` (prdt_wiki_split.py writes it on the first)
+        pt = fm.get("page_title") if dir_type is not None else None
+        pages.append({"name": prefix + name, "title": f["title"] or p.stem,
+                      "type": dir_type or f["type"] or p.stem.split("--")[0],
                       "status": f["status"] or "live",
-                      "version": f["version"], "ticket": f["ticket"], "links": sorted(links),
+                      "version": f["version"],
+                      "ticket": [x.strip() for x in tk] if tk_list else f["ticket"],
+                      "links": sorted(links),
                       "path": str(p.relative_to(relative_to)) if relative_to else str(p),
-                      "body": body, "problems": problems})
+                      "bytes": len(text.encode("utf-8")),
+                      "body": body, "problems": problems,
+                      "page_title": pt.strip() if isinstance(pt, str) and pt.strip() else None})
     return pages
 
 
@@ -1036,9 +1101,37 @@ def scan_wiki(root, product=None):
         mine = list(wiki_store_pages(wdir, relative_to=root,
                                      prefix="" if prod == cur else f"{prod}:",
                                      no_links_below=Path(root)))
-        names = {pg["name"] for pg in mine}
-        pages = [pg for pg in pages if pg["name"] not in names] + mine
+        # same name → product › _shared, page by page (T-1703): a product's
+        # `<page>.md` or `<page>/` hides every row of the `_shared` page of
+        # that name, its chunks included — never chunk by chunk
+        keys = {wiki_page_key(pg["name"]) for pg in mine}
+        pages = [pg for pg in pages if wiki_page_key(pg["name"]) not in keys] + mine
     return pages
+
+
+def wiki_page_key(name):
+    """The page a row belongs to: `<page>` of a chunk row `<page>/<chunk>`
+    (store prefix kept), a one-case page's own name (T-1703)."""
+    return name.split("/", 1)[0]
+
+
+def wiki_name_map(pages):
+    """name → row for link resolution (T-1703): every row under its own name,
+    plus, for a chunk directory, one page entry under `<page>` — `[[<page>]]`
+    names the whole directory. The entry carries `chunks` (its rows) and is
+    superseded only when every chunk is. A file and a directory of one name
+    (a lint error) leave the file's row under that name."""
+    by = {p["name"]: p for p in pages}
+    groups = {}
+    for p in pages:
+        if "/" in p["name"]:
+            groups.setdefault(wiki_page_key(p["name"]), []).append(p)
+    for k, chunks in groups.items():
+        by.setdefault(k, {"name": k, "chunks": chunks, "links": [],
+                          "path": str(Path(chunks[0]["path"]).parent),
+                          "status": ("superseded" if all(c["status"] == "superseded" for c in chunks)
+                                     else "live")})
+    return by
 
 
 def machine_wiki_root():
@@ -1053,12 +1146,31 @@ def scan_machine_wiki():
 
 
 def render_wiki_index(pages, header):
-    """Derived index — 1 line per page (§11), identical rule for both stores."""
+    """Derived index — 1 line per page (§11), identical rule for both stores.
+    T-1723 slice 5: a chunk directory is ONE line, `[[<page>]] <type> · <page
+    title> · N chunks` (version when every chunk shares it, ⚠superseded when
+    every chunk is; the title from a chunk's `page_title:`) — no
+    chunk lines. The PO reads index.md every turn; listing chunks grew it 5.4×
+    (12,937 → 69,752 B), and a chunk is reached through `prdt wiki refs`."""
     lines = [header, ""]
+    groups = {}
     for pg in pages:
-        mark = " ⚠superseded" if pg["status"] == "superseded" else ""
-        ver = f" · {pg['version']}" if pg["version"] else ""
-        lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
+        groups.setdefault(wiki_page_key(pg["name"]), []).append(pg)
+    for key, rows in groups.items():
+        for pg in rows:
+            if "/" in pg["name"]:
+                continue
+            mark = " ⚠superseded" if pg["status"] == "superseded" else ""
+            ver = f" · {pg['version']}" if pg["version"] else ""
+            lines.append(f"- [[{pg['name']}]] {pg['type']}{ver}{mark} — {pg['title']}")
+        chunks = [r for r in rows if "/" in r["name"]]
+        if chunks:
+            vers = {c["version"] for c in chunks}
+            ver = f" · {chunks[0]['version']}" if len(vers) == 1 and chunks[0]["version"] else ""
+            mark = " ⚠superseded" if all(c["status"] == "superseded" for c in chunks) else ""
+            # the page title keeps the line saying what the page covers (T-1723 grill)
+            title = next((f" · {c['page_title']}" for c in chunks if c.get("page_title")), "")
+            lines.append(f"- [[{key}]] {chunks[0]['type']}{ver}{mark}{title} · {len(chunks)} chunk{'s' if len(chunks) > 1 else ''}")
     return "\n".join(lines) + "\n"
 
 
@@ -1076,13 +1188,56 @@ def index_wiki_rows(con, pages, machine):
     con.commit()
 
 
+def wiki_fingerprint(root):
+    """Digest of (path, mtime_ns, size) over every project wiki md — the same dirs
+    scan_wiki reads, walked by stat alone (T-489). A `git pull` rewrites exactly the
+    files it changes, so the digest moves when new or changed wiki md arrives and
+    only then."""
+    root = Path(root)
+    dirs = [shared_docs_dir(root) / "wiki"] + [root / "docs" / p / "wiki" for p in project_products(root)]
+    rows = []
+    for d in dirs:
+        for base, _ds, fs in os.walk(d):
+            for f in fs:
+                if f.endswith(".md"):
+                    fp = os.path.join(base, f)
+                    try:
+                        st = os.stat(fp)
+                    except OSError:
+                        continue
+                    rows.append(f"{fp}\0{st.st_mtime_ns}\0{st.st_size}")
+    return hashlib.sha1("\n".join(sorted(rows)).encode("utf-8", "surrogateescape")).hexdigest()
+
+
 def index_project_wiki(root, con):
     """Refresh the project slice of the index from docs/wiki md. Index only — the
     generated `docs/wiki/index.md` page is deliberately NOT written here, so this
-    is safe to run from a read-only command (T-488); `reindex_wiki` adds it."""
+    is safe to run from a read-only command (T-488); `reindex_wiki` adds it.
+    The md fingerprint is taken BEFORE the scan and stamped with the rows (T-489):
+    a file changing mid-scan leaves the stamp behind, so the next check re-indexes."""
+    fp = wiki_fingerprint(root)
     pages = scan_wiki(root)
     index_wiki_rows(con, pages, machine=False)
+    con.execute("INSERT OR REPLACE INTO index_stamp VALUES ('project_wiki', ?)", (fp,))
+    con.commit()
     return pages
+
+
+def refresh_project_wiki_if_stale(root, con):
+    """Re-index the project wiki slice ONLY when its md changed since the slice was
+    last indexed (T-489: a pull brought new or changed pages). True when it did.
+
+    The trigger is "md differs from the stamp", never "rows look missing": a slice
+    that was wiped while its md stayed put has an unchanged fingerprint and stays
+    wiped — healing it here would turn T-480's regression tests green over the very
+    defect they catch (see open_db). No stamp (an index built before T-489, or one a
+    wipe re-created) is unknown, not stale: nothing happens until the next
+    `wiki reindex` / cold derive stamps it. Writes index.db only, never docs/."""
+    row = con.execute("SELECT fp FROM index_stamp WHERE slice='project_wiki'").fetchone()
+    if row is None or row[0] == wiki_fingerprint(root):
+        return False
+    index_project_wiki(root, con)
+    return True
 
 
 def reindex_wiki(root, con):
@@ -1675,14 +1830,14 @@ def _wiki_lint_view(root):
     prods = project_products(root)
     pages = scan_wiki(root, prods[0] if prods else None)
     if len(prods) < 2:
-        by_name = {p["name"]: p for p in pages}
+        by_name = wiki_name_map(pages)
         return pages, lambda pg, l: (l in by_name, by_name.get(l))
     by_path = {p["path"]: p for p in pages}
     views = {}
 
     def view(p):
         if p not in views:
-            views[p] = {x["name"]: x for x in scan_wiki(root, p)}
+            views[p] = wiki_name_map(scan_wiki(root, p))
         return views[p]
 
     def resolve(pg, l):
@@ -1691,8 +1846,43 @@ def _wiki_lint_view(root):
             hit = view(pfx).get(rest)
         else:
             hit = view(_product_from_docs_path(root, pg["path"], prods) or prods[0]).get(l)
+        if hit is not None and "chunks" in hit:   # T-1703: `[[<page>]]` = a chunk directory
+            return True, dict(hit, chunks=[by_path[c["path"]] for c in hit["chunks"] if c["path"] in by_path])
         return (hit is not None, by_path.get(hit["path"]) if hit else None)
     return pages, resolve
+
+
+WIKI_CHUNK_WARN_BYTES = 4096   # T-1703: a chunk is one case — past 4 KB lint warns, never blocks
+
+
+def wiki_store_shape_warnings(wdir, label, pages):
+    """T-1703 chunk-directory shape of ONE store: a file `<page>.md` beside a
+    directory `<page>/` is an error (one page, two shapes); a directory inside
+    a chunk directory is reported (one level only, never read); a chunk over
+    4 KB warns. `pages` = that store's rows; `label` = the path prefix each
+    line names the store by (`docs/_shared/wiki/` · `machine:`). Links are
+    not followed (T-1079) — a linked directory is skipped."""
+    out = []
+    try:
+        entries = sorted(wdir.iterdir()) if wdir.is_dir() else []
+    except OSError:
+        entries = []
+    for d in entries:
+        if (d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name)
+                or d.is_symlink() or not d.is_dir()):
+            continue
+        if (wdir / f"{d.name}.md").exists():
+            out.append(f"wiki: error: {label}{d.name}.md and {label}{d.name}/ both exist — "
+                       f"one page, two shapes; keep the file or the chunk directory")
+        try:
+            subs = sorted(x for x in d.iterdir() if not x.name.startswith(".") and x.is_dir())
+        except OSError:
+            subs = []
+        out += [f"wiki: {label}{d.name}/{x.name}/ is a directory inside a chunk directory — "
+                f"not read (one level only)" for x in subs]
+    out += [f"wiki: chunk {pg['name']} is {pg['bytes'] / 1024:.1f} KB (> 4 KB) — one case per chunk"
+            for pg in pages if "/" in pg["name"] and (pg.get("bytes") or 0) > WIKI_CHUNK_WARN_BYTES]
+    return out
 
 
 def wiki_lint(root):
@@ -1705,7 +1895,7 @@ def wiki_lint(root):
     # linkage §2 C2, T-674 slice 2c) — a project-wiki page citing one is legal
     # (curate-wiki.md's own prescribed form), so it is checked, not just
     # skipped: dead against the RIGHT store instead of the wrong one.
-    mach_by_name = {p["name"]: p for p in scan_machine_wiki()}
+    mach_by_name = wiki_name_map(scan_machine_wiki())
     inbound = set()
     for pg in pages:
         for l in pg["links"]:
@@ -1715,17 +1905,31 @@ def wiki_lint(root):
                                  f"exist (machine wiki)")
                 continue
             found, tgt = resolve(pg, l)
-            if tgt is not None:
-                inbound.add(tgt["path"])
+            if tgt is not None:   # `[[<page>]]` of a chunk directory reaches every chunk
+                inbound.update(c["path"] for c in tgt.get("chunks") or [tgt])
             if not found:
                 warns.append(f"wiki: [[{l}]] referenced from {pg['name']} does not exist")
+    # orphan = a page no link reaches and that links nowhere. A chunk directory
+    # is one page (T-1703): reached when any chunk is, linking when any chunk does.
+    groups = {}
     for pg in pages:
-        if pg["status"] == "live" and pg["path"] not in inbound and not pg["links"]:
-            warns.append(f"wiki: orphan page {pg['name']} (no links in or out)")
+        groups.setdefault(wiki_page_key(pg["name"]), []).append(pg)
+    for key, rows in groups.items():
+        if (any(r["status"] == "live" for r in rows) and not any(r["path"] in inbound for r in rows)
+                and not any(r["links"] for r in rows)):
+            warns.append(f"wiki: orphan page {key} (no links in or out)")
+    for pg in pages:
         for l in pg["links"]:
             tgt = mach_by_name.get(l) if l.startswith(MACHINE) else resolve(pg, l)[1]
             if tgt and tgt["status"] == "superseded" and pg["status"] == "live":
                 warns.append(f"wiki: live page {pg['name']} references superseded [[{l}]]")
+    stores = [(shared_docs_dir(root) / "wiki", docs_rel(root, shared_docs_dir(root) / "wiki") + "/")]
+    stores += [(Path(root) / "docs" / p / "wiki", f"docs/{p}/wiki/") for p in project_products(root)]
+    for wdir, label in dict.fromkeys(stores):
+        if wdir.is_dir():
+            warns += wiki_store_shape_warnings(
+                wdir, label, wiki_store_pages(wdir, relative_to=root, no_links_below=Path(root)))
+    warns += wiki_store_shape_warnings(machine_wiki_root(), MACHINE, scan_machine_wiki())
     inbox = docs_path(root, "wiki") / "inbox.md"
     if inbox.exists():
         n = sum(1 for l in inbox.read_text(encoding="utf-8").splitlines()
@@ -1824,10 +2028,11 @@ def wiki_single_site_warnings(root, trows):
     wiki_dir = docs_path(root, "wiki")
     sites = []  # (slug, path, subject_tokens, claim_tokens)
     if wiki_dir.is_dir():
-        for p in sorted(wiki_dir.glob("*.md")):
+        # T-1703: a chunk `<page>/<chunk>.md` is a site too, slug `<page>/<chunk>`
+        for slug, p, _t in _wiki_store_files(wiki_dir, True):
             subj, claim = _wiki_single_site_tokens(p)
             if subj and claim:
-                sites.append((p.stem, p, subj, claim))
+                sites.append((slug, p, subj, claim))
     if not sites:
         return Skipped("no single_site page")
 
@@ -1849,6 +2054,8 @@ def wiki_single_site_warnings(root, trows):
                     continue  # a page never needs to cite itself
                 if f"[[{slug}]]" in text or f"docs/wiki/{slug}.md" in text:
                     continue
+                if "/" in slug and f"[[{wiki_page_key(slug)}]]" in text:
+                    continue  # citing the whole page cites its chunk
                 if any(t in text for t in subj_tokens) and any(t in text for t in claim_tokens):
                     warns.append(f"wiki-single-site: {rel_path}:{lineno} restates {slug} without citing it")
 
@@ -1892,8 +2099,9 @@ def machine_wiki_warnings():
     warns = []
     for pg in pages:
         warns += [f"machine wiki: {pg['path']}: {x}" for x in pg.get("problems") or []]
-    if len(pages) > CAPS["machine_wiki_pages"]:
-        warns.append(f"machine wiki: {len(pages)} pages (budget ~{CAPS['machine_wiki_pages']}) — "
+    n_pages = len({wiki_page_key(pg["name"]) for pg in pages})   # T-1703: a chunk directory is one page
+    if n_pages > CAPS["machine_wiki_pages"]:
+        warns.append(f"machine wiki: {n_pages} pages (budget ~{CAPS['machine_wiki_pages']}) — "
                      f"merge, split, or move project-scope knowledge back to docs/wiki/")
     if pages:
         idx = wdir / "index.md"
@@ -2584,6 +2792,9 @@ _cli_part("discipline_delivery")  # T-1585: discipline delivery (T-577) → prdt
 _cli_part("moment")  # T-1585: moment (T-1552) → prdt_cmd/moment.py
 
 
+_cli_part("canon_seen")  # T-1802: canon-last-seen record · override re-review notice → prdt_cmd/canon_seen.py
+
+
 _cli_part("discipline_caps")  # T-1585: discipline caps (T-577/T-701) → prdt_cmd/discipline_caps.py
 
 
@@ -2664,7 +2875,7 @@ def main():
     p.set_defaults(fn=cmd_attest)
     p = sub.add_parser("wiki", help="search (both stores; machine hits prefixed `machine:`) | "
                                     "refs <change_meta JSON> (wiki_refs candidates) | reindex | lint | "
-                                    "promote <page> [--section H] [--as NAME] --yes (project → machine move)")
+                                    "promote <page>[/<chunk>] [--section H] [--as NAME] --yes (project → machine move)")
     p.add_argument("action", choices=["search", "refs", "reindex", "lint", "promote"])
     p.add_argument("query", nargs="*")
     p.add_argument("--section", help="promote: move only the section with this heading text")
@@ -2685,6 +2896,9 @@ def main():
     p.add_argument("rest", nargs="*")
     p.add_argument("--ticket", help="record: the ticket in THIS project whose body holds the user's words")
     p.add_argument("--quote", help="record: the user's words, verbatim as that ticket holds them")
+    p.add_argument("--turn", default=None,
+                   help="record: the faulted turn's request sentence, for the case draft (default: the first line "
+                        "under the ticket's ## Request; none → no draft)")
     p.add_argument("--new-pattern", action="store_true",
                    help="record: this persona's complaint is a different behaviour from its existing patterns")
     p.set_defaults(fn=cmd_feedback)
@@ -2698,6 +2912,16 @@ def main():
                    help="create the mark O_EXCL: exit 0 only when THIS call made it, "
                         "3 when it already existed (a lost claim, not an error)")
     p.set_defaults(fn=cmd_moment)
+    p = sub.add_parser("canon-seen", help="which installed canon the override lines were last reviewed against "
+                                          "($PRDT_HOME/run/canon-seen/, T-1802): check: override lines that "
+                                          "share key terms with a clause changed since then · reviewed: record the "
+                                          "installed canon (or --rev) as reviewed — the notice stops")
+    p.add_argument("action", choices=["check", "reviewed"])
+    p.add_argument("--session-start", action="store_true", dest="session_start",
+                   help="check: for the PO session-start hook — at most once per canon change, never fails")
+    p.add_argument("--rev", help="reviewed: record this git revision's canon instead of the installed one")
+    p.add_argument("--repo", help="reviewed --rev: a path inside the git repo holding packages/core (default: cwd)")
+    p.set_defaults(fn=cmd_canon_seen)
     p = sub.add_parser("index", help="rebuild — drop + re-derive `.prdt/index.db` in full "
                                      "(tickets · wiki · edges, T-674); `edges` is derived, "
                                      "never hand-maintained")
@@ -2707,6 +2931,13 @@ def main():
                         help=argparse.SUPPRESS)  # install.sh's own seam (T-601), not a user command
     p.add_argument("label", choices=sorted(SHARED_DERIVED_STATE_WRITERS))
     p.set_defaults(fn=cmd_shared_state_guard)
+    p = sub.add_parser("_override-defaults",
+                        help=argparse.SUPPRESS)  # T-1736: install.sh's and the GUI bootstrap's seam, not a user command
+    p.add_argument("src")
+    p.set_defaults(fn=cmd_override_defaults)
+    p = sub.add_parser("_hooks-conf-key",
+                        help=argparse.SUPPRESS)  # T-1774 A: install.sh's seam, makes the keychain hooks.conf signing key when absent
+    p.set_defaults(fn=cmd_hooks_conf_key)
     p = sub.add_parser("_update-check",
                         help=argparse.SUPPRESS)  # T-1614: the detached once-a-day update check, not a user command
     p.set_defaults(fn=cmd_update_check)
@@ -2753,6 +2984,10 @@ def main():
     p.add_argument("--gate", action="store_true",
                    help="effect-check: judge one close write (stdin JSON {root, path, content, worker}) → JSON "
                         "{deny, notice}; the entry prdt-worktree-guard.sh calls (T-1440)")
+    p.add_argument("--override-pre", action="store_true",
+                   help="effect-check: record a machine override write before it runs (stdin JSON; T-1527 hook entry)")
+    p.add_argument("--override-post", action="store_true",
+                   help="effect-check: confirm a Bash call's machine override change after it ran (T-1527 hook entry)")
     p.add_argument("--version", help="list: filter · new: place the ticket in this version's folder "
                                      "([<product>/]vX.Y, created if absent; T-1084)")
     p.add_argument("--feature", help="list: filter · new: this ticket's `feature`")
@@ -2789,6 +3024,9 @@ def main():
                    help="new: an added product (.prdt/config.json `products`) — the ticket "
                         "lands in that product's tickets/<its version>/; default the first product")
     p.add_argument("--deps", nargs="+", metavar="ID", help="new: `deps` ticket ids")
+    p.add_argument("--lane", metavar="LANE",
+                   help="new: the lane record (id, `lane:` name, or 자투리) whose `deps` the new ticket joins; "
+                        "required for a work ticket in a version with a gate lane (T-1734)")
     p.add_argument("--check", action="store_true",
                    help="fmt: report violations and exit non-zero instead of writing")
     p.add_argument("--target", help="check-place --place deploy: the commit to send; passes when a closed deploy decision's `target:` has the same tree (T-1562)")
@@ -2821,8 +3059,10 @@ def main():
                                          "losslessly — run once per project; --dry-run prints the plan; T-661) "
                                          "| set <path> --ticket T-NNN (hand-fill the E6 edge `sync` cannot "
                                          "derive; refuses an unregistered path or a ticket id that does not "
-                                         "exist; T-674)")
-    p.add_argument("action", choices=("sync", "check", "migrate", "set"))
+                                         "exist; T-674) "
+                                         "| hook (PostToolUse entry prdt-artifact-sync.sh: syncs the product whose "
+                                         "artifacts/ a Write · Edit · Bash call touched; T-1779)")
+    p.add_argument("action", choices=("sync", "check", "migrate", "set", "hook"))
     p.add_argument("path", nargs="?", help="set: manifest-relative path, e.g. v1.10/linkage-design.md "
                                            "or docs/artifacts/v1.10/linkage-design.md")
     p.add_argument("--dry-run", action="store_true", help="migrate: print what would move, write nothing")
@@ -2909,12 +3149,14 @@ def main():
     p.add_argument("action", nargs="?")
     p.add_argument("rest", nargs="*", help="set: <key> <value> · unset: <key>")
     p.add_argument("--json", action="store_true", help="machine mode (list)")
+    p.add_argument("--project", action="store_true", help="set/unset hook.<key> in this project's "
+                                                          ".prdt/overrides/hooks.conf (T-1439)")
     p.set_defaults(fn=cmd_settings)
     p = sub.add_parser("dispatch", help="in-flight dispatch markers, every project (T-695): "
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
                                         "gives it (live · phantom · stale · stopped); caps — every gate axis "
-                                        "with value · cap · source · remedy (T-893); wait — block until "
-                                        "every cap over now clears, exit 0 naming them (T-1272); ctx <T-NNN> — the "
+                                        "with value · cap · source · remedy (T-893); wait [--suite] — block until "
+                                        "every cap over now clears (--suite: a full-suite slot, T-1812), exit 0 naming them (T-1272); ctx <T-NNN> — the "
                                         "filled `[ctx]` line for that ticket (T-1599); read-only")
     p.add_argument("action", choices=("ls", "caps", "wait", "ctx"))
     p.add_argument("ticket", nargs="?", help="ctx (T-1599): the ticket id whose filled `[ctx]` line to print")
@@ -2925,6 +3167,8 @@ def main():
     p.add_argument("--interval", type=float, default=30.0, help="wait: seconds between measurements (default 30)")
     p.add_argument("--persona", choices=("po", "designer", "developer", "qa"), default=None,
                    help="wait: only the axes that apply to this persona's dispatch (default: all)")
+    p.add_argument("--suite", action="store_true",
+                   help="wait (T-1812): wait for a full-test-suite slot instead of the dispatch axes")
     p.set_defaults(fn=cmd_dispatch)
     p = sub.add_parser("lanes", help="the user's stop as a recorded state (T-1272): pause [<lane>…] · resume "
                                      "[<lane>…] — no lane named = every lane; prdt-lane-check.sh reads it, "
@@ -2998,11 +3242,13 @@ def main():
     p.set_defaults(fn=cmd_test)
     p = sub.add_parser("resource", help="agent-started machine resource ownership markers (T-591/T-680): "
                                         "up <name> --dispatch <id> · down <name> --dispatch <id> · "
-                                        "ls [--json] · register-stop <name> <command> · sweep (T-1659: drop dispatch markers whose project root is gone) — up/down record/report; "
+                                        "ls [--json] · register-stop <name> <command> · sweep (T-1659: drop dispatch markers whose project root is gone) · "
+                                        "kill <scratchpad>/<dispatch_id> --dispatch <id> (T-1460: SIGTERM every process whose command line "
+                                        "holds that path + `/`, never its own shell; the path must hold /<id>/) — up/down record/report; "
                                         "the dispatch whose `down` empties a resource's marker count runs that "
                                         "resource's registered stop command itself and reports the result")
-    p.add_argument("action", choices=("up", "down", "ls", "register-stop", "sweep"))
-    p.add_argument("rest", nargs="*", help="up/down: <name> · register-stop: <name> <command>")
+    p.add_argument("action", choices=("up", "down", "ls", "register-stop", "sweep", "kill"))
+    p.add_argument("rest", nargs="*", help="up/down: <name> · register-stop: <name> <command> · kill: <dir>")
     p.add_argument("--dispatch", help="marker id for up/down — required, the PO's [ctx].dispatch_id "
                                       "(contracts §Dispatch: never per session, never this session's own identity); "
                                       "ls/register-stop take none")
@@ -3028,6 +3274,9 @@ def main():
     p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
     p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
     p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
+    p.add_argument("--hotfix", action="store_true",
+                   help="merge/push: emergency hotfix while a version is at define · build: a target copying "
+                        "dev work (cherry-pick · squash · rebase) passes only with this flag; wiki/log.md records it")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "
@@ -3062,10 +3311,14 @@ def main():
                                      "to-be is built from the diff's target revision (A..B → B; else the work tree) and "
                                      "reduced from --reduced-rev / --reduced-patch, each by that revision's install.sh into a "
                                      "scratch HOME under the work dir (never ~/.prdt or ~/.claude); --to-be / --reduced HOME "
-                                     "use a given home instead; as-is = the installed ~/.prdt; --dry-run shows each arm's "
+                                     "use a given home instead; as-is = built from A of an A..B range (or --as-is-rev REV), else the installed "
+                                     "~/.prdt (--as-is HOME names one), each built arm taking the user's settings from that home; "
+                                     "--dry-run shows each arm's "
                                      "source; replay each run in a "
                                      "session isolated per arm (scratch HOME), replies + grading input under "
-                                     "cases/<id>/runs/<date>-<arm>/; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
+                                     "cases/<id>/runs/<date>-<arm>/ — one dir per run (campaign): the day's next run of a case and arm lands in "
+                                     "<date>-<arm>-2, -3, …, and record grades the latest; one run per --work dir at a time (a second is "
+                                     "refused), runs on separate work dirs may share the VM; login = CLAUDE_CODE_OAUTH_TOKEN by key from the "
                                      "project .env.local or the machine store (prdt env set; T-1675), child env = an "
                                      "allowlist (+ CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 on the host), tools = --allowedTools of the PO tool list; "
                                      "a non-as-is arm's prdt home = the as-is home's user settings (register, overrides, …) + "
@@ -3092,11 +3345,17 @@ def main():
                                      "a session writing or reading an absolute path "
                                      "into the real home (the login keychain included) is not stopped by it; the session's "
                                      "settings deny the keychain CLIs (security, secret-tool) and file-tool reads of the "
-                                     "keychain dirs, which stops the plain call form only (not sh -c); a failed sample or "
-                                     "one with a denied tool call exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
-                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines")
+                                     "keychain dirs, which stops the plain call form only (not sh -c); in the VM a "
+                                     "PermissionRequest hook answers Claude Code's Bash permission prompts with allow (a -p run "
+                                     "has no one to answer them; T-1788), and a call a harness rule still refuses is noted in "
+                                     "usage.json and grading-input, never a stop; a failed sample, or on the host "
+                                     "one with a denied tool call, exits 1 · record ID... [--k [ID:]ARM=K[/N]] --commit SHA — "
+                                     "the only writer of `last`; prints the `- replay:` / `- impact:` evidence lines; a campaign dir graded before "
+                                     "keeps its grade.json (k, date, commit) — a different --k for it is refused · "
+                                     "accept ID --guards TEXT --moment TEXT (T-1711) — a case drafted by `prdt feedback record` "
+                                     "waits as `ID · 후보` and runs nowhere until accepted; this clears the mark")
     p.description = p.description or getattr(sub._choices_actions[-1], "help", None)   # `prdt cases --help` too
-    p.add_argument("action", choices=("plan", "run", "record"))
+    p.add_argument("action", choices=("plan", "run", "record", "accept", "pin"))
     p.add_argument("targets", nargs="*", metavar="REV|ID")
     p.add_argument("--diff-file", dest="diff_file", default=None, metavar="FILE")
     p.add_argument("--repo", default=None, metavar="DIR")
@@ -3104,7 +3363,10 @@ def main():
     p.add_argument("--case", default=None, metavar="ID")
     p.add_argument("--arm", default=None, choices=("as-is", "to-be", "reduced"))
     p.add_argument("--n", type=int, default=None)
-    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME", help="as-is prdt home (default ~/.prdt, copied)")
+    p.add_argument("--as-is", dest="as_is", default=None, metavar="HOME",
+                   help="as-is prdt home (default: built from A of an A..B range, else ~/.prdt copied)")
+    p.add_argument("--as-is-rev", dest="as_is_rev", default=None, metavar="REV",
+                   help="build the as-is arm's home from this commit (its install.sh into a scratch HOME; T-1788)")
     p.add_argument("--to-be", dest="to_be", default=None, metavar="HOME")
     p.add_argument("--reduced", default=None, metavar="HOME")
     red = p.add_mutually_exclusive_group()
@@ -3122,11 +3384,14 @@ def main():
     p.add_argument("--settings-src", dest="settings_src", default=None, metavar="FILE")
     p.add_argument("--agents-src", dest="agents_src", default=None, metavar="DIR")
     p.add_argument("--model", default="opus")
-    p.add_argument("--agent", default="prdt-po")
+    p.add_argument("--agent", default=None, help="the session agent; default: the case's agent.txt, else prdt-po")
     p.add_argument("--max-turns", dest="max_turns", type=int, default=30)
     p.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=3.0)
     p.add_argument("--k", action="append", default=[], metavar="[ID:]ARM=K[/N]")
     p.add_argument("--commit", default=None, metavar="SHA")
+    p.add_argument("--guards", default=None, metavar="TEXT", help="accept: the guards cell (`path` 「quote」 …)")
+    p.add_argument("--moment", default=None, metavar="TEXT", help="accept: the moment cell (a · b)")
+    p.add_argument("--all", action="store_true", help="pin: no id = re-pin every case whose pin is the pre-T-1790 whole-file hash")
     p.set_defaults(fn=cmd_cases)
     p = sub.add_parser("wordlist", help="UX-writing word list (T-977, read-only): check <file|-> ... "
                                         "[--lang L] [--json] — each hit as path:line:col: word → plain replacement, "
@@ -3137,6 +3402,7 @@ def main():
     p.add_argument("paths", nargs="*", metavar="FILE")
     p.add_argument("--lang", default=None, help="BCP-47 list key (default: project wordlist.lang, else the text's script)")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--words", action="store_true", help="stdin (`-`) also reports word-list hits (default: fork-shape lines only)")
     p.add_argument("--format", choices=("json", "lines"), default="json")
     p.add_argument("--surface", default=None, help="contracts §Language surface (user-chat|prd|artifacts|ticket-body): "
                                                    "only the entries whose `scope` lists it (default: every entry)")
@@ -3164,9 +3430,11 @@ def main():
     args = ap.parse_args()
     if args.show_version and not args.cmd:
         v = installed_prdt_version()
-        if not v:
+        # T-921: the build line comes from install-origin; a recorded release tag may stand in
+        # for a missing RELEASES.md version — nothing else does (T-941 fail-loud)
+        if not install_build_version(v):
             sys.exit(msg(load_messages(), "cli.error.version-unknown"))
-        print(f"prdt {v}")
+        print(install_build_line(v))
         return
     # T-773: `schedule record` is the dispatch gate's (a per-turn hook's) call —
     # contracts §Git names no per-turn hook as a meta-backup trigger, and a hook
@@ -3179,6 +3447,9 @@ def main():
     hook_call = hook_call or args.cmd == "moment"
     # T-1614: the detached update check is tooling's own background call.
     hook_call = hook_call or args.cmd == "_update-check"
+    # T-1736: the installer's package-default override seam — machine-scoped, no project, no nudge.
+    hook_call = hook_call or args.cmd == "_override-defaults"
+    hook_call = hook_call or args.cmd == "_hooks-conf-key"
     # T-785 F3 / code review #1: the update nudge must be a full no-op — no
     # daily-slot write, no network check, same as `hook_call` above — from any
     # call a hook shells out to (the auto-open hook's own `prdt viewer

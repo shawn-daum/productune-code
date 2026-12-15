@@ -92,7 +92,8 @@
 #         `Workflow` + SubagentStart `workflow-subagent`, no PreToolUse `Agent`).
 #   M5    (T-1555, T-1207 M5) the `dispatch` / `rule-text` moment backstops —
 #         every one OFF until its moment file is installed under
-#         `$PRDT_HOME/discipline/moments/`; see "T-1555" below.
+#         `$PRDT_HOME/discipline/moments/`; see "T-1555" below. D (T-1712):
+#         a rule-text dispatch whose acceptance names no case-ledger id.
 #   NOT HERE — the return/envelope side (slice 3), and the three binary
 #         candidates held under doctrine #5 for zero observed violations
 #         (AskUserQuestion in a worker · worker↔worker calls · discipline-path
@@ -427,7 +428,7 @@ CLAUSE_CTX='One inline `[ctx]` JSON line opens every dispatch:
   `[ctx] {"slug","goal","change_meta":{"files":[],"user_facing":bool,"risk_flags":[],"stage":""},"acceptance","wiki_refs":[],"user_lang":"<BCP-47>","prd_path":"docs/<product>/prd/PRD.md#v<N>.<m>"}`'
 CLAUSE_PRD='`[ctx].prd_path` = `docs/<product>/prd/PRD.md#v<N>.<m>`'
 CLAUSE_LANG='Machine-facing (`envelope` · `ctx-fields` · `ticket-acceptance` · `commit-message` · `dispatch-body` · `discipline`; frontmatter keys, enums, code identifiers and paths everywhere) → English.'
-CLAUSE_DISPATCH_ID='`"dispatch_id"` = the PO'\''s minted id, one per dispatch, never per session and never a harness agent id — it owns that dispatch'\''s resource markers; the gate denies its absence on a `prdt-qa` or `prdt-developer` `subagent_type`.'
+CLAUSE_DISPATCH_ID='`"dispatch_id"` = the PO'\''s minted id, one per dispatch, never per session and never a harness agent id — it owns that dispatch'\''s resource markers.'
 
 # T-1171: the tier a non-prdt, non-fork dispatch with no model is set to (SET ⑦).
 NONPRDT_TIER="sonnet"
@@ -894,7 +895,8 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
           {
             l = $0
             if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-            if (!inprob) next
+            # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
+            # user-started (sym) is still read in `## problem` only.
             if (l ~ /^###[ \t]/) {
               h = tolower(l); kind = ""
               if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
@@ -910,7 +912,7 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
             gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
             u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
             w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
-            if (u) sym = 1
+            if (u && inprob) sym = 1
             if (u || w) {
               if (kind == "why") wq = 1
               else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
@@ -967,6 +969,45 @@ fi
 #      playbook). Untouched: no model (the tier is not visible here) · the
 #      session's last user `/model` (`<local-command-stdout>Set model to …`
 #      in the transcript) naming the requested model — the user's pick wins.
+#   D  (T-1712, `rule-text` installed) a `prdt-designer` / `prdt-developer` /
+#      `prdt-qa` dispatch for a ticket that changes hook-injected text or moves
+#      a rule into a hook is DENIED unless its acceptance names a case-ledger id
+#      (`C-NNN`, existing or new — the moment's Think line: "`acceptance` names
+#      each case it must flip: its case-ledger id … else a new case").
+#      "Its acceptance" = the ticket's `## acceptance` OR `[ctx].acceptance`:
+#      a follow-up dispatch (fix row, merge) need not repeat the ticket's ids.
+#      Rule-text = any of
+#        ① `[ctx].change_meta.files` names injected text: `discipline` ·
+#          `overrides` · `override-defaults` (shipped override lines) — the
+#          dir itself or a path under it — · `agents/<x>.md` · `doctrine.md`:
+#          the files the session-start / moment / override hooks print into a
+#          model's context;
+#        ② the ticket's frontmatter `feature:` holds `discipline`;
+#        ③ a rule moved INTO a hook: `change_meta.files` names
+#          `scripts/hooks/<x>.sh` AND a rule source is named — `discipline/` ·
+#          `overrides/` · `override-defaults/` or an override line address
+#          (`po.md:3`) — in the TICKET's title, `## problem` (with its `###`
+#          subsections) or `## acceptance`, fenced blocks skipped; never the
+#          frontmatter's other keys, `## log` / `## evidence`, nor `[ctx]`
+#          goal/acceptance, so every dispatch of one ticket gets ONE text
+#          verdict (round 2, QA d-v118-t1712-qa1: reading `[ctx]` split T-609
+#          and T-1712 dispatches, and a goal-only mention false-denied).
+#      `## acceptance` = an H2 starting `acceptance` as a word, any case
+#      (`## Acceptance Criteria` · `## acceptance (v2)`); CRLF tolerated.
+#      Known misses, left as is: a C-id inside a negation counts; a generator
+#      file (settings.py · prdt-messages.json) that writes injected text is
+#      not in ①; a lowercase `c-001` is no id.
+#      BASIS (measured 2026-12-03 over the 44 open v1.18 tickets and the 93
+#      v1.18 prdt dispatches recovered from the session transcript): a hook
+#      script alone is NOT rule text — with ③'s rule-source condition dropped,
+#      T-608 qa1 (doctor/install, lists prdt-worktree-guard.sh) and T-1734 qa2
+#      (lane picker, lists this gate) would be denied, and open T-1733 (a guard
+#      false-deny fix) would be at its first dispatch; none touches injected
+#      text. A ticket body merely naming `overrides/` is NOT ① either (open
+#      T-719 byte budget, T-1527 change record, T-632 would be denied). With
+#      ①–③: 0 false positives over both sets. Known miss: a hook change that
+#      adds printed text without naming a rule source (T-1639 dev3 shape) —
+#      a dispatch-time signal cannot see a diff.
 # FAIL OPEN, all of it (T-1552 lesson): no moment file → none of this runs and
 # every decision is the pre-T-1555 one; any unreadable input or failed step →
 # no deny, no raise.
@@ -1005,6 +1046,16 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
             (if (($cm.files // null) | type) == "array"
                 and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides)/|(^|/)agents/[^/]+\\.md$|(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
              then "1" else "" end),
+            # T-1712 D: ① injected-text file · ③ hook script · case id in [ctx].acceptance
+            (if (($cm.files // null) | type) == "array"
+                and ([$cm.files[] | strings | select(test("(^|/)(discipline|overrides|override-defaults)(/|$)|(^|/)agents/[^/]+\\.md$|(^|/)doctrine\\.md$"))] | length) > 0
+             then "1" else "" end),
+            (if (($cm.files // null) | type) == "array"
+                and ([$cm.files[] | strings | select(test("(^|/)scripts/hooks/[^/]+\\.sh$"))] | length) > 0
+             then "1" else "" end),
+            (if ($c | type) == "object"
+                and (($c.acceptance // "") | tostring | test("(^|[^A-Za-z0-9_-])C-[0-9]{3,}($|[^A-Za-z0-9_])"))
+             then "1" else "" end),
             ((.transcript_path // "") | if type == "string" then gsub("[\u0000-\u001f\u007f]"; "") else "" end)
           ] | join("\t")
       end' 2>/dev/null)"
@@ -1013,7 +1064,10 @@ if [ -n "$M5_ON_D$M5_ON_R" ]; then
     M5_P="${M5_RAW%%$'\t'*}"; M5_R="${M5_RAW#*$'\t'}"
     M5_MODEL="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
     M5_RISK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
-    M5_FRULE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
+    M5_FRULE="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_FINJ="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_FHOOK="${M5_R%%$'\t'*}"; M5_R="${M5_R#*$'\t'}"
+    M5_CCASE="${M5_R%%$'\t'*}"; M5_TP="${M5_R#*$'\t'}"
     M5_CLI=""
     M5_HD="${BASH_SOURCE[0]%/*}"; [ "$M5_HD" = "${BASH_SOURCE[0]}" ] && M5_HD="."
     if [ -f "$M5_HD/../bin/prdt" ]; then M5_CLI="$M5_HD/../bin/prdt"; elif [ -f "$M5_HD/../prdt" ]; then M5_CLI="$M5_HD/../prdt"; fi
@@ -1088,7 +1142,7 @@ sys.stdout.write(text)
           if (fence) next
           l = $0
           if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-          if (!inprob) next
+          # T-1734 (T-1460): a 확인 slice under any H2 counts
           if (l ~ /^###[ \t]/) { kind = (tolower(l) ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) ? "c" : ""; next }
           if (kind != "c" || l ~ /^#/) next
           gsub(/`[^`]*`/, " ", l)
@@ -1110,6 +1164,50 @@ sys.stdout.write(text)
         permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
           + " changes rule text (`feature: discipline`, or it names `discipline/` · `overrides/` · `agents/*.md` · `scripts/hooks/*.sh`) but has no user quote under `### 확인` in `## problem`."
           + "\nNext: show the user the As-Is · To-Be lines, end your turn; quote their reply under `### 확인` (*\"…\"* · “…” · 「…」), then re-dispatch.")}}' 2>/dev/null && exit 0
+    fi
+
+    # D (T-1712) — a rule-text dispatch's acceptance names a case-ledger id.
+    if [ -n "$M5_ON_R" ] && [ -z "$M5_CCASE" ] && [ -n "$M5_FINJ$M5_FHOOK$M5_TICKET" ]; then
+      # "<feature-discipline 0|1> <rule-source named 0|1> <case id in ## acceptance 0|1>"; no ticket → "0 0 0"
+      M5_TD="0 0 0"
+      if [ -n "$M5_TICKET" ]; then
+        M5_TD="$(awk '
+          BEGIN { fm = 0; fence = 0; inacc = 0; inprob = 0; feat = 0; src = 0; cs = 0
+                  SRC = "(discipline|overrides|override-defaults)\\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]" }
+          { sub(/\r$/, "") }
+          NR == 1 && /^---[ \t]*$/ { fm = 1; next }
+          fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
+                    if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) feat = 1
+                    if ($0 ~ /^title:/ && $0 ~ SRC) src = 1
+                    next }
+          /^[ \t]*(```|~~~)/ { fence = !fence; next }
+          fence { next }
+          /^##[ \t]/ { h = tolower($0)
+                       inacc = (h ~ /^##[ \t]+acceptance([^a-z0-9_]|$)/)
+                       inprob = (h ~ /^##[ \t]+(problem([^a-z0-9_]|$)|문제)/); next }
+          (inacc || inprob) && $0 ~ SRC { src = 1 }
+          inacc && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
+          END { print feat " " src " " cs }
+        ' "$M5_TICKET" 2>/dev/null)"
+      fi
+      case "$M5_TD" in
+        [01]" "[01]" "[01]) ;;
+        *) M5_TD="" ;;   # unreadable ticket → fail open
+      esac
+      if [ -n "$M5_TD" ] && [ "${M5_TD##* }" = "0" ]; then
+        M5_TSRC="${M5_TD#* }"; M5_TSRC="${M5_TSRC%% *}"
+        if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && [ "$M5_TSRC" = "1" ]; }; then
+          M5_ID="this dispatch"
+          if [ -n "$M5_TICKET" ]; then
+            M5_ID="${M5_TICKET##*/}"; M5_ID="${M5_ID%.md}"
+            [[ "$M5_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || M5_ID="this ticket"
+          fi
+          jq -nc --arg id "$M5_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+            permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
+              + " changes hook-injected text or moves a rule into a hook, but neither the ticket `## acceptance` nor `[ctx].acceptance` names a case id."
+              + "\nNext: add an acceptance line naming each case it must flip — its `C-NNN` row in `docs/<product>/cases/ledger.md`, else a new row at the next free `C-NNN` with `C-NNN/request.txt` · `C-NNN/grading.md` fixed before any run — then re-dispatch.")}}' 2>/dev/null && exit 0
+        fi
+      fi
     fi
 
     # C — raise an explicit model below the menu floor.
@@ -1161,11 +1259,18 @@ else   # T-893 report mode: no dispatch to judge
   GATE=""; WANT_MODEL="default"; WANT_PERSONA=""; WANT_CO=""; WANT_FILES=""; DIR=""; SID=""
   # T-1290: `prdt dispatch wait --persona developer|qa` hands its persona and project root, so the
   # T-1248 priority yield is computed for THAT dispatch kind (a bare report has neither and shows
-  # only the machine axes). Report mode judges and writes nothing either way.
+  # only the machine axes). Report mode judges and writes nothing either way — except suite-start
+  # mode below.
   case "${PRDT_GATE_PERSONA:-}" in developer|qa)
     case "${PRDT_GATE_PROJECT_ROOT:-}" in /*) WANT_PERSONA="$PRDT_GATE_PERSONA"; DIR="$PRDT_GATE_PROJECT_ROOT" ;; esac ;;
   esac
 fi
+# T-1812: suite-start mode — prdt-suite-gate.sh (PreToolUse Bash, a full vitest run about to start)
+# execs this script in report mode with PRDT_GATE_SUITE_START=1. It prints a deny object when the
+# full-suite count (or the T-1248 priority yield) holds the start, nothing otherwise, and keeps the
+# T-1248 waiting record of a listed project (written when held, cleared when it starts).
+SUITE_START=""
+[ -n "$CAPS_REPORT" ] && [ "${PRDT_GATE_SUITE_START:-}" = "1" ] && SUITE_START=1
 
 # ── T-695: machine resource cap ───────────────────────────────────────────────
 # WHY: 2026-09-26 one session ran 5–7 workers + 2 full suites + the cua VM at
@@ -1244,8 +1349,12 @@ fi
 #                         22 pp, and a dispatch right after one still passes.
 #   inflight_max     5    — 5 in flight admits a 6th, 6 in flight denies the
 #                         7th: the 5–7 band is where 2026-09-26 broke.
-#   suites_max       1    — two full suites already running denies: the pair
-#                         that broke both 09-23 and 09-26.
+#   suites_max       2    — T-1812: checked when a full suite STARTS (never at
+#                         dispatch): two running hold a third — the pair that
+#                         broke both 09-23 and 09-26 is the most that runs.
+#   inflight_max / inflight_*_max — T-1812: shown by `prdt dispatch caps`, never
+#                         deny a dispatch (the user: a count limit only for full
+#                         suites; dispatch waits only on Mac resources).
 #   vms_max          2    — two VM processes (16 GiB, 44% of RAM) still admit;
 #                         one leftover process must not stall every dispatch.
 #   inflight_sonnet_max   } = the EFFECTIVE `inflight_max` each (its default 5,
@@ -1495,6 +1604,75 @@ if [ -n "$WANT_PERSONA" ]; then
   case "$CFG2_REST" in *$'\n'1) [ -d "$DIR/docs/_shared" ] && [ ! -L "$DIR/docs/_shared" ] && MULTI=1 ;; esac
   case "$CODE_DIR" in ""|/*|*..*) ;; *) CODE_REL="${CODE_DIR%/}"; CODE_ABS="$PROJ_ROOT/$CODE_REL" ;; esac
 fi
+IFS= read -r -d '' META_DOC_JQ <<'JQ'
+# T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
+# names only meta documents occupies no code checkout (v1.11: a meta-only QA
+# made the gate refuse a Developer dispatch as "same checkout"). A path is a
+# meta document when, taken from the project root (an absolute one must lie
+# under it), it is not under the code checkout (`code.dir`) and falls under
+# an entry of the project's `meta.allowlist` — the list meta git tracks. A
+# relative path is ambiguous on its own (`packages/…` is code-relative, `docs/
+# tickets/…` project-relative), so anything the allowlist does not name —
+# and every path when the code checkout IS the project root, or when the
+# project persists no allowlist — counts as code: the rule only ever narrows
+# toward the pre-T-814 behaviour, never guesses a path away.
+def meta_doc($root; $code_rel; $allow):
+  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
+  | (if $p == "" then null
+     elif ($p | startswith("/")) then (if ($p | startswith($root + "/")) then $p[($root | length) + 1:] else null end)
+     else $p end
+     | if . == null then null else sub("^(\\./)+"; "") | sub("/+$"; "") end) as $r
+  | $code_rel != "" and $r != null and $r != ""
+    and (($r | split("/")) | index("..") | not)
+    and ($r != $code_rel and ($r | startswith($code_rel + "/") | not))
+    and any($allow[]; . as $a | ($a | sub("/+$"; "")) as $a | $a != "" and ($r == $a or ($r | startswith($a + "/"))));
+def designer_code:
+  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
+  | ($p | test("(^|/)packages/core/discipline/.") or test("(^|/)packages/viewer/lib/render\\.mjs$")
+     or test("(^|/)(tokens\\.css|skeleton\\.html)$"));
+JQ
+
+# ── T-1768 (wiki rule #81): a ticket whose output is code goes to the developer ──
+# docs/productune/artifacts/v1.18/wiki-rule-slots.md row 81: a `type: design` ticket can
+# still be code work; the designer then edits code it does not own. DENIED: a `prdt-designer`
+# dispatch whose ONE ticket (the T-1599 lookup above) is `type: design` and whose
+# `[ctx].change_meta.files` is non-empty with every path code — none a meta document by
+# `meta_doc` (the T-814 test the checkout rule uses). Mixed doc + code, an all-docs list, a
+# `type: impl` ticket, any other persona → no judgment. Designer-owned code is the designer's own output and
+# allows the dispatch when ANY path names it (`designer_code`): `packages/core/discipline/**`, a `tokens.css`,
+# `packages/viewer/lib/render.mjs`, a `skeleton.html`, in any path form (code-relative, project-relative,
+# absolute). The ticket's `type:` compares case-insensitively, a trailing `# comment` dropped. FAIL OPEN: no `code.dir` or no
+# `meta.allowlist` (every path would count as code), no files, no single ticket, a jq error.
+# Nothing from the payload is echoed: the id comes from the ticket's file name.
+# Cost: the ticket's `type:` (one awk) is read first; only a `type: design` ticket pays the one jq that reads the
+# config's `code.dir` · `meta.allowlist` and judges the paths (measured T-1768: two jq over the 190 KB config
+# cost a designer dispatch ~+130 ms under load).
+if [ "$T_PERS" = designer ] && [ -n "$WANT_FILES" ] && [ "$WANT_FILES" != "[]" ] && [ -f "$DIR/.prdt/config.json" ]; then
+  case "$T_HITS" in
+    ''|*$'\n'*) ;;
+    *)
+      D81_TYPE="$(awk 'NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
+        /^---[ \t\r]*$/ { exit }
+        /^type:/ { sub(/^type:[ \t]*/, ""); sub(/[ \t]+#.*$/, ""); sub(/[ \t\r]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print tolower($0); exit }' "$T_HITS" 2>/dev/null)"
+      if [ "$D81_TYPE" = design ] && [ "$(jq -r --arg f "$WANT_FILES" --arg root "$PROJ_ROOT" \
+          "$META_DOC_JQ"'((.code.dir // "") | if type == "string" and (test("[\u0000-\u001f\u007f]") | not) then . else "" end
+             | if . == "" or startswith("/") or contains("..") then "" else sub("/+$"; "") end) as $code_rel
+           | ((.meta.allowlist // []) | if type == "array" then map(strings) else [] end) as $allow
+           | ($f | fromjson) as $f
+           | if $code_rel != "" and ($allow | length) > 0 and ($f | type) == "array" and ($f | length) > 0
+               and all($f[]; meta_doc($root; $code_rel; $allow) | not)
+               and (any($f[]; designer_code) | not) then "code" else "" end' "$DIR/.prdt/config.json" 2>/dev/null)" = code ]; then
+        D81_ID="${T_HITS##*/}"; D81_ID="${D81_ID%.md}"
+        [[ "$D81_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || D81_ID="this ticket"
+        jq -nc --arg id "$D81_ID" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+          permissionDecisionReason: ("[prdt dispatch gate] DENIED before the worker spawned, nothing spent: " + $id
+            + " is `type: design`, but every `[ctx].change_meta.files` path is code (none under `meta.allowlist`); code output goes to `prdt-developer`, whatever the type."
+            + "\nNext: dispatch `prdt-developer` with the same `[ctx]`, or add the designer document path to `change_meta.files` and re-dispatch.")}}'
+        exit 0
+      fi ;;
+  esac
+fi
+
 # A ticket file → its product folder (`docs/<product>/tickets/…`), else "*".
 t_product() {
   case "$1" in
@@ -1706,27 +1884,6 @@ fi
 IFS= read -r -d '' RPROG <<'JQ'
 def r2: (. * 100 | round) / 100;
 def num: try (tonumber | select(. >= 0)) catch null;
-# T-814: a `prdt-qa` dispatch whose `[ctx].change_meta.files` is non-empty and
-# names only meta documents occupies no code checkout (v1.11: a meta-only QA
-# made the gate refuse a Developer dispatch as "same checkout"). A path is a
-# meta document when, taken from the project root (an absolute one must lie
-# under it), it is not under the code checkout (`code.dir`) and falls under
-# an entry of the project's `meta.allowlist` — the list meta git tracks. A
-# relative path is ambiguous on its own (`packages/…` is code-relative, `docs/
-# tickets/…` project-relative), so anything the allowlist does not name —
-# and every path when the code checkout IS the project root, or when the
-# project persists no allowlist — counts as code: the rule only ever narrows
-# toward the pre-T-814 behaviour, never guesses a path away.
-def meta_doc($root; $code_rel; $allow):
-  (if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $p
-  | (if $p == "" then null
-     elif ($p | startswith("/")) then (if ($p | startswith($root + "/")) then $p[($root | length) + 1:] else null end)
-     else $p end
-     | if . == null then null else sub("^(\\./)+"; "") | sub("/+$"; "") end) as $r
-  | $code_rel != "" and $r != null and $r != ""
-    and (($r | split("/")) | index("..") | not)
-    and ($r != $code_rel and ($r | startswith($code_rel + "/") | not))
-    and any($allow[]; . as $a | ($a | sub("/+$"; "")) as $a | $a != "" and ($r == $a or ($r | startswith($a + "/"))));
 def meta_only($root; $code_rel; $allow):
   type == "array" and length > 0 and all(.[]; meta_doc($root; $code_rel; $allow));
 # T-1248: fill `{name}` placeholders of an injected-text template.
@@ -1764,7 +1921,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | ([$code_key] + [$prepo[]] | unique) as $prod_keys
 | def co_of($co; $p): if $co == "code" then (if $multi == "1" then ($prepo[$p] // "*") else $code_key end) else key($co) end;
   def clash($a; $b): $a == $b or (($a == "*" or $b == "*") and all([$a, $b][] | select(. != "*"); . as $k | any($prod_keys[]; . == $k)));
-({load_ratio: 1.5, mem_free_pct_min: 15, inflight_max: 5, suites_max: 1, vms_max: 2} + $caps) as $cap0
+({load_ratio: 1.5, mem_free_pct_min: 15, inflight_max: 5, suites_max: 2, vms_max: 2} + $caps) as $cap0
 # A tier key absent from dispatch-caps.json defaults to the EFFECTIVE
 # inflight_max (QA grill of T-774): a literal 5 re-capped a machine that had
 # raised inflight_max, denying a dispatch the pre-T-774 hook admitted.
@@ -1843,41 +2000,43 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
   def tier_axis($tm):
     $cap["inflight_\($tm)_max"] as $tc
     | (if $live_cands == null or $mark_skip != "" then null else ($live_cands | map(select(.live and .tier_model == $tm)) | length) end) as $ti
-    | {k: "model_tier", name: "in-flight dispatches on tier \"\($tm)\"", ok: ($ti != null), over: ($ti != null and $ti > $tc),
+    | {k: "model_tier", at: "info", name: "in-flight dispatches on tier \"\($tm)\"", ok: ($ti != null), over: ($ti != null and $ti > $tc),
        short: "in-flight on tier \"\($tm)\" \($ti) / cap \($tc)",
        val: ($ti | tostring), cap: "cap \($tc)", key: "inflight_\($tm)_max", src: src("inflight_\($tm)_max"),
        how: "same run/dispatches liveness rule as the dispatches axis, grouped by the requested model tier; a marker not yet paired with its own Agent call is grouped by the model of the dispatch its own worker's first prompt names, never its own possibly-swapped `model` field, and dropped from every tier when that cannot be read yet",
        free: "wait for a worker on the same model tier to return, or dispatch on a different tier"};
   ([
-  {k: "load", suite: true, name: "CPU load ratio", ok: ($ratio != null), over: ($ratio != null and $ratio > $cap.load_ratio),
+  {k: "load", at: "dispatch", suite: true, name: "CPU load ratio", ok: ($ratio != null), over: ($ratio != null and $ratio > $cap.load_ratio),
    short: "CPU load ratio \(($ratio // 0) | r2) / cap \($cap.load_ratio)",
    val: (if $ratio != null then "\($ratio | r2) (1m \($load1 | r2) on \($ncpu) cores)" else "" end),
    cap: "cap \($cap.load_ratio)", key: "load_ratio", src: src("load_ratio"),
    how: "sysctl vm.loadavg / hw.ncpu",
    free: "wait for load to fall (a running suite or worker finishing)"},
-  {k: "memory", name: "free memory", ok: ($memfree != null), over: ($memfree != null and $memfree < $cap.mem_free_pct_min),
+  {k: "memory", at: "dispatch", name: "free memory", ok: ($memfree != null), over: ($memfree != null and $memfree < $cap.mem_free_pct_min),
    short: "free memory \($memfree)% / min \($cap.mem_free_pct_min)%",
    val: (if $memfree != null then "\($memfree)%\(if $gb != null then " of \($gb) GB" else "" end)" else "" end),
    cap: "min \($cap.mem_free_pct_min)%", key: "mem_free_pct_min", src: src("mem_free_pct_min"),
    how: "memory_pressure free percentage × hw.memsize",
    free: "free memory: stop a VM whose job is done (`prdt resource ls` names its owner) or wait for a suite to finish"},
-  {k: "dispatches", name: "in-flight dispatches", ok: ($inflight != null), over: ($inflight != null and $inflight > $cap.inflight_max),
+  {k: "dispatches", at: "info", name: "in-flight dispatches", ok: ($inflight != null), over: ($inflight != null and $inflight > $cap.inflight_max),
    short: "in-flight dispatches \($inflight) / cap \($cap.inflight_max)",
    val: ($inflight | tostring), cap: "cap \($cap.inflight_max)", key: "inflight_max", src: src("inflight_max"),
    how: "machine-wide, every project: run/dispatches markers with no stopped_at, since < \($stale_h) h, and a live worker transcript (not ended by the harness, written within \($idle_min) min); unmeasured when a marker is unreadable or a liveness probe failed — `prdt dispatch ls` names it",
    free: "wait for a worker to return (`prdt dispatch ls` lists every project's in-flight dispatches and each marker's state)"},
-  {k: "suites", suite: true, name: "running full test suites", ok: ($suites != null), over: ($suites != null and $suites > $cap.suites_max),
+  {k: "suites", at: "start", name: "running full test suites", ok: ($suites != null), over: ($suites != null and $suites >= $cap.suites_max),
    short: "full test suites \($suites) / cap \($cap.suites_max)",
    val: ($suites | tostring), cap: "cap \($cap.suites_max)", key: "suites_max", src: src("suites_max"),
    how: "vitest entry processes (node …/vitest/vitest.mjs) with no .test. file filter, from ps; pnpm wrappers and pool workers are not counted",
-   free: "wait for a full test suite to finish"},
-  {k: "vms", name: "resident VMs", ok: ($vms != null), over: ($vms != null and $vms > $cap.vms_max),
+   free: "wait for a full test suite to finish — `prdt dispatch wait --suite` exits when a slot frees"},
+  {k: "vms", at: "dispatch", name: "resident VMs", ok: ($vms != null), over: ($vms != null and $vms > $cap.vms_max),
    short: "resident VMs \($vms) / cap \($cap.vms_max)",
    val: ($vms | tostring), cap: "cap \($cap.vms_max)", key: "vms_max", src: src("vms_max"),
    how: "com.apple.Virtualization.VirtualMachine processes, from ps",
    free: "stop a VM whose job is done (`prdt resource ls` names its owner; a VM no marker owns is the user's)"}
   ] + ((if $report == "1" then ["sonnet", "opus", "haiku", "fable", "default"] else [$want_model] end) | map(tier_axis(.)))) as $axes
-| ($axes | map(select(.ok | not) | .k)) as $unm_axes
+# T-1812: only the axes that can hold THIS act are said unmeasured (dispatch: load · memory · VMs;
+# suite start: the suites count).
+| ($axes | map(select((.ok | not) and (if $suite_start == "1" then .at == "start" else .at == "dispatch" end)) | .k)) as $unm_axes
 | (if $caps_bad == "1" then $unm_axes + ["caps-file"] else $unm_axes end) as $unm
 | (if ($unm | length) == 0 then "" else
      "[prdt dispatch gate] resource check: unmeasured " + ($unm | join(", "))
@@ -1895,7 +2054,8 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 # Q (rank < mine) is a holder with a running suite (its cwd) or only a fresh
 # waiting record. occupied = running suites + holders that only wait.
 | ($prio_names | length) as $pn
-| (if $pn > 0 and $runs_suites and $live_cands != null then
+# T-1812: the yield holds a full suite START (suite-start / report mode), never a dispatch.
+| (if $pn > 0 and $runs_suites and $live_cands != null and $report == "1" then
      ($prio_names | index($prio_me)) as $mi
      | (if $mi == null then $pn else $mi end) as $mr
      | ($prio_names | to_entries | map(select(.key < $mr))) as $higher
@@ -1908,7 +2068,8 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
           listed: ($mi != null), myrank: (($mi // 0) + 1)}
        else null end
    else null end) as $yield
-| ($axes | map(select((.over and (($runs_suites or (.suite // false | not)))) or ($yield != null and .k == "suites")))) as $over
+# T-1812: a dispatch waits only on Mac resources (load for developer/qa · memory · VMs).
+| ($axes | map(select(.over and .at == "dispatch" and ($runs_suites or (.suite // false | not))))) as $over
 | ([$prio_wait[] as $w | ($prio_names | index($w)) as $i | select($i != null) | {k: $i, t: "\($w) (priority \($i + 1))"}] | sort_by(.k) | map(.t)) as $prio_next
 | ($want_persona == "qa" and (($want_files | try fromjson catch null) | meta_only($proj_root; $code_rel; $allow))) as $self_meta
 # T-1589: a checkout that has no key (`$keys_bad`, `$mine`, a live marker's) is bad input: null → deny.
@@ -1939,15 +2100,24 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
           + (if $note == "" then "" else "\n" + $note end)) | tojson end) as $deny
 | ($axes | map(
      "\(if .over or ($yield != null and .k == "suites") then "OVER " elif .ok then "ok   " else "?    " end) \(.name): \(if .ok then "\(.val) / \(.cap)" else "unmeasured" end)"
-     + "\n       applies to: \(if .suite // false then "developer, qa dispatches (test-running work)" else "every dispatch" end)"
+     + "\n       applies to: \(if .at == "start" then "full test suite start (a vitest run with no .test. file filter, by any worker or `prdt track merge`) — never a dispatch" elif .at == "info" then "shown only — never holds a dispatch" elif .suite // false then "developer, qa dispatches (test-running work)" else "every dispatch" end)"
      + "\n       cap key: \(.key) (\(.src)) · source: \(.how)"
      + "\n       to free: \(.free)"
      + (if .k == "suites" and ($prio_next | length) > 0 then "\n       " + ($txt_next | fill({order: ($prio_next | join(", then "))})) else "" end)) | join("\n")) as $axes_text
-| ("[prdt dispatch gate] caps — measured now, machine-wide; over a cap = the gate denies a dispatch it applies to until it clears (T-1004: CPU load and full test suites apply only to developer/qa dispatches; the rest are checked on memory, in-flight count and VMs).\n"
+| ("[prdt dispatch gate] caps — measured now, machine-wide; over a cap = what the axis applies to waits until it clears (T-1812: a dispatch waits only on Mac resources — CPU load for developer/qa, free memory, resident VMs; the full-suite count holds a full test suite when it starts; in-flight counts are shown only).\n"
    + $axes_text
    + "\nCap keys (numbers only; default in prdt-dispatch-gate.sh, override `$PRDT_HOME/dispatch-caps.json`): load_ratio · mem_free_pct_min · inflight_max · suites_max · vms_max · inflight_sonnet_max · inflight_opus_max · inflight_haiku_max · inflight_fable_max · inflight_default_max. Change with `prdt settings set dispatch.<key> <number>`, remove with `prdt settings unset dispatch.<key>`."
    + (if $caps_bad == "1" then "\n`dispatch-caps.json` is not a JSON object of numbers — defaults in force." else "" end)) as $report_text
-| if $report == "1" then $report_text else "\($unm | join(","))\n\(if $co_deny != "" then $co_deny else $deny end)\n\($note)\n\(if $co_deny == "" and ($over | any(.k == "suites" or .k == "load")) then "1" else "" end)\nend" end
+# T-1812: suite-start verdict — the suites axis over (running >= cap) or the T-1248 yield holds it.
+| ($axes | map(select(.k == "suites")) | first) as $sa
+| (if ($sa.over // false) or $yield != null then
+     deny("[prdt suite gate] WAITING — full test suite not started: " + $sa.short
+          + (if $yield != null then ", " + ((if $yield.run then $txt_held else $txt_claimed end) | fill({holder: $yield.holder, hrank: ($yield.hrank | tostring)})) else "" end)
+          + "."
+          + (if $yield == null then "" else " " + ((if $yield.listed then $txt_after else $txt_after_unlisted end) | fill({me: $prio_me_name, myrank: ($yield.myrank | tostring)})) end)
+          + " A run filtered to .test. files is never held. `prdt dispatch wait --suite` (Bash, `run_in_background`) exits when a slot frees — then run the same command again; detail: `prdt dispatch caps`.") | tojson
+   else "" end) as $suite_out
+| if $report == "1" then (if $suite_start == "1" then $suite_out else $report_text end) else "\($unm | join(","))\n\(if $co_deny != "" then $co_deny else $deny end)\n\($note)\n\nend" end
 JQ
 
 RES="$(jq -rn \
@@ -1955,7 +2125,7 @@ RES="$(jq -rn \
   --arg ps "$PSOUT" --argjson caps "$CAPS" --arg caps_bad "$CAPS_BAD" \
   --arg mark_bad "$MARK_BAD" --arg mark_skip "$MARK_SKIP" --arg cands "$MARK_CANDS" --arg mtimes "$MTIMES" --arg tails "$TAILS" --arg heads "$HEADS" \
   --argjson stale_h "$STALE_H" --argjson idle_min "$IDLE_MIN" --argjson grace "$GRACE_S" \
-  --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" \
+  --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" --arg suite_start "$SUITE_START" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
   --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --arg allow_j "$META_ALLOW" \
   --arg multi "$MULTI" --arg prod_t "$PROD_T" --arg prod_bad "$PROD_BAD" --arg keys_t "$KEYS_T" --arg mark_prod_j "$MARK_PROD" --arg want_prod "$WANT_PROD" \
@@ -1964,8 +2134,27 @@ RES="$(jq -rn \
   --arg prio_me "$PRIO_ME" --arg prio_me_name "${PRIO_ME:-$(prio_label "${PROJ_ROOT##*/}")}" \
   --arg txt_held "$PRIO_TXT_HELD" --arg txt_claimed "$PRIO_TXT_CLAIMED" --arg txt_after "$PRIO_TXT_AFTER" \
   --arg txt_after_unlisted "$PRIO_TXT_AFTER_UNLISTED" --arg txt_next "$PRIO_TXT_NEXT" \
-  "$TFIELDS_JQ$RPROG" 2>/dev/null)"
+  "$TFIELDS_JQ$META_DOC_JQ$RPROG" 2>/dev/null)"
 
+# T-1248: a listed project's held full-suite START (T-1812; before: a held developer/qa dispatch) leaves a
+# waiting record (mtime = last held); a start that passes clears it. No list or an unlisted project: no
+# file is touched.
+prio_listed() { [ -n "$PRIO_ACTIVE" ] && [ -n "$WANT_PERSONA" ] && [ -n "$PRIO_ME" ] \
+  && case "$PRIO_NAMES" in *"\"$PRIO_ME\""*) true ;; *) false ;; esac; }
+if [ -n "$SUITE_START" ]; then
+  if [ -n "$RES" ]; then
+    if prio_listed; then
+      # T-1294: never follow a symlink (same `[ -L ]` pattern as prdt-call-governor.sh).
+      if [ ! -L "${PRIO_WDIR%/*}" ] && [ ! -L "$PRIO_WDIR" ] && [ ! -L "$PRIO_WDIR/$PRIO_ME" ]; then
+        { mkdir -p "$PRIO_WDIR" && : > "$PRIO_WDIR/$PRIO_ME"; } 2>/dev/null
+      fi
+    fi
+    printf '%s\n' "$RES"
+  else
+    prio_listed && rm -f "$PRIO_WDIR/$PRIO_ME" 2>/dev/null
+  fi
+  exit 0
+fi
 if [ -n "$CAPS_REPORT" ]; then
   [ -n "$RES" ] || { echo "prdt dispatch caps: the resource program failed (jq missing or output unparsed)" >&2; exit 1; }
   printf '%s\n' "$RES"
@@ -2034,24 +2223,11 @@ fi
 UNM="${RES%%$'\n'*}"; REST="${RES#*$'\n'}"
 DENY="${REST%%$'\n'*}"; REST="${REST#*$'\n'}"
 NOTE="${REST%%$'\n'*}"; REST="${REST#*$'\n'}"
-PRIO_HELD="${REST%%$'\n'*}"
 
-# T-1248: a listed project's dispatch held on the suites/load axes leaves a
-# waiting record (mtime = last held); one that passes clears it. No list, an
-# unlisted project or a non-test-running dispatch: no file is touched.
-prio_listed() { [ -n "$PRIO_ACTIVE" ] && [ -n "$WANT_PERSONA" ] && [ -n "$PRIO_ME" ] \
-  && case "$PRIO_NAMES" in *"\"$PRIO_ME\""*) true ;; *) false ;; esac; }
 if [ -n "$DENY" ]; then
-  if [ -n "$PRIO_HELD" ] && prio_listed; then
-    # T-1294: never follow a symlink (same `[ -L ]` pattern as prdt-call-governor.sh).
-    if [ ! -L "${PRIO_WDIR%/*}" ] && [ ! -L "$PRIO_WDIR" ] && [ ! -L "$PRIO_WDIR/$PRIO_ME" ]; then
-      { mkdir -p "$PRIO_WDIR" && : > "$PRIO_WDIR/$PRIO_ME"; } 2>/dev/null
-    fi
-  fi
   printf '%s\n' "$DENY"
   exit 0
 fi
-prio_listed && rm -f "$PRIO_WDIR/$PRIO_ME" 2>/dev/null
 SCHED_WARN="$(schedule_record)"
 
 # Unmeasured: say it once per session. The session id is a file-name token

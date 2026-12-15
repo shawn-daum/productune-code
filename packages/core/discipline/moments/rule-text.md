@@ -1,13 +1,13 @@
 ---
 moment: rule-text
 persona: po
-event: PostToolUse · PreToolUse (backstop)
+event: UserPromptSubmit · PostToolUse · PreToolUse (backstop)
 hook: prdt-user-prompt.sh · prdt-dispatch-gate.sh
-fires_on: "the `dispatch` moment, ticket `feature: discipline` or its body naming `discipline/**` · `agents/*.md` · `scripts/hooks/*.sh` · `overrides/**`; backstop: designer dispatch of such a ticket lacking `### 확인` → deny"
+fires_on: "PO prompt, not a hand-back, user's own words (pasted · quoted · fenced · blockquoted text out) naming `오버라이드`|`override`, any case; agent-frame prompt: no fire, mark unspent; once/session; the `dispatch` moment, ticket `feature: discipline` or its body naming `discipline/**` · `agents/*.md` · `scripts/hooks/*.sh` · `overrides/**`; backstop: designer dispatch of such a ticket lacking `### 확인` → deny"
 hot_for: {shared: [designer, developer, qa]}
 ---
 ## Skill
-- Designer `inject-edit` drafts the wording; `harness-engineering` (project skill) maps where it arrives.
+- Designer `inject-edit` drafts the wording; you relay each override line with its `(<N> B)`; `harness-engineering` (project skill) maps where it arrives.
 
 ## Think
 - Change to hook-injected text or a prompt → dispatch with no wording confirm; `acceptance` names each case it must flip: its case-ledger id (`docs/<product>/cases/ledger.md`), else a new case — request sentence + grading rule fixed before any run.

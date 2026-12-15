@@ -62,6 +62,10 @@ export default defineConfig({
     // Each test file runs in its own isolated Node environment
     environment: 'node',
     globals: false,
+    // T-608: install.sh refuses a tree with uncommitted changes. Tests install the working tree
+    // they are editing ON PURPOSE (that is the thing under test) — install-origin.test.ts
+    // blanks this for the cases that exercise the refusal itself.
+    env: { PRDT_INSTALL_ALLOW_UNCOMMITTED: '1' },
     // T-536: the per-test timeout is a recorded DECISION, not vitest's
     // accidental 5s default. This suite's e2e files shell out to the real
     // install.sh / prdt CLI / git, and the full parallel run packs minutes of

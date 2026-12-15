@@ -12,7 +12,15 @@
 # custom one) is left untouched to avoid clobbering it; pass --statusline to force
 # re-registration, or --no-statusline to opt out on a fresh install.
 #
-# Usage: install.sh [--statusline|--no-statusline]
+# Usage: install.sh [--statusline|--no-statusline] [--allow-uncommitted]
+#
+# T-608: the installed copy says which commit it came from. §7 records
+# $PRDT_HOME/install-origin (commit · tag · ahead · dirty · changed files) and `prdt doctor`
+# reads it. An install from a tree with uncommitted changes is REFUSED before anything is
+# written — it would put unverified code on every project of this machine — unless
+# `--allow-uncommitted` (or PRDT_INSTALL_ALLOW_UNCOMMITTED=1) says it is meant; the
+# record then says `dirty=true` and doctor warns for as long as that copy stays installed.
+# A worker persona never runs this script (prdt-worktree-guard.sh denies it).
 #
 # This script INSTALLS. It has no dry-run, plan or measure mode, and it writes
 # three places OUTSIDE $PRDT_HOME: $CLAUDE_DIR/agents, $CLAUDE_DIR/settings.json and
@@ -30,15 +38,18 @@
 set -euo pipefail
 
 STATUSLINE_MODE="auto"
+ALLOW_UNCOMMITTED=false
+[ "${PRDT_INSTALL_ALLOW_UNCOMMITTED:-}" != 1 ] || ALLOW_UNCOMMITTED=true
 for arg in "$@"; do
   case "$arg" in
     --statusline) STATUSLINE_MODE="on" ;;
     --no-statusline) STATUSLINE_MODE="off" ;;
+    --allow-uncommitted) ALLOW_UNCOMMITTED=true ;;
     --plan|--plan=*)
       printf 'prdt-install: `--plan` is not an install.sh flag — install.sh only installs (hooks into settings.json, agents, PATH symlink). To measure injected bytes, read-only: PRDT_HOME=<scratch copy of discipline/ + doctrine.md> bash scripts/hooks/prdt-session-start.sh --plan <persona> </dev/null — nothing installed\n' >&2
       exit 1 ;;
     *)
-      printf 'prdt-install: unknown argument %s — usage: install.sh [--statusline|--no-statusline]; every run installs, so an argument it does not know is refused rather than ignored — nothing installed\n' "$arg" >&2
+      printf 'prdt-install: unknown argument %s — usage: install.sh [--statusline|--no-statusline] [--allow-uncommitted]; every run installs, so an argument it does not know is refused rather than ignored — nothing installed\n' "$arg" >&2
       exit 1 ;;
   esac
 done
@@ -307,6 +318,23 @@ SYMLINK_NOTE="symlink"
 [ "$RELOCATED" = false ] || SYMLINK_NOTE="left as is — PRDT_HOME is relocated, so this mirror does not take over the PATH command"
 say "0) Writes outside PRDT_HOME=$PRDT_HOME: $CLAUDE_DIR/settings.json (hook roster) · $CLAUDE_DIR/agents (prdt-*.md) · $LOCAL_BIN/prdt ($SYMLINK_NOTE)"
 
+# T-608: which commit is this tree? Judged BEFORE the first write. `git status` is scoped to
+# packages/core (what this script copies); a tree outside git (a synthetic root, an exported
+# payload) records origin=none — nothing to compare, and doctor says so.
+ORIGIN_COMMIT="" ORIGIN_TAG="" ORIGIN_AHEAD="" ORIGIN_DIRTY=false ORIGIN_CHANGED=0
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && ORIGIN_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
+  ORIGIN_TAG="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || true)"
+  # T-1731: how far HEAD is past that tag, so `prdt --version` never reads a later build as the tagged release
+  [ -z "$ORIGIN_TAG" ] || ORIGIN_AHEAD="$(git -C "$ROOT" rev-list --count "$ORIGIN_TAG..HEAD" 2>/dev/null || true)"
+  ORIGIN_CHANGED="$(git -C "$ROOT" status --porcelain --untracked-files=normal -- . 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$ORIGIN_CHANGED" = 0 ] || ORIGIN_DIRTY=true
+else
+  ORIGIN_COMMIT=""
+fi
+if [ "$ORIGIN_DIRTY" = true ] && [ "$ALLOW_UNCOMMITTED" != true ]; then
+  die "refused, nothing written — $ROOT has $ORIGIN_CHANGED uncommitted changed file(s) (base commit ${ORIGIN_COMMIT:0:8}); installing it would put code no commit holds on every project of this machine. Commit first, then re-run. To install the working tree on purpose: install.sh --allow-uncommitted (the installed copy then records dirty=true and prdt doctor warns)"
+fi
+
 # 1. mirror (1-way: repo → home). User content lives in the two NON-mirrored stores
 #    — overrides/ (per-turn rules) and wiki/ (machine facts, §8b) — which this step
 #    only ever creates: the rm -rf below is scoped to discipline/ alone, so a fresh
@@ -545,9 +573,13 @@ if [ -f "$ROOT/package.json" ] && [ -f "$SRC_ENTRY" ]; then
           # Test-only seam (T-734): lets a test pause here, between judging
           # this lock abandoned and actually stealing it, to force a
           # deterministic interleaving with a different install recreating
-          # the lock in between. No-op unless a test sets it.
-          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" || true
+          # the lock in between. No-op unless a test sets it. Called twice:
+          # `judged` before the steal, `attempted` once it has returned
+          # (T-1781: the test's event for "A's steal has run", in place of a
+          # fixed pause that load stretched past).
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" judged || true
           steal_abandoned_lock || true   # lost the steal race — fine, retry mkdir below: either it's gone (someone else won) or it's live/being-set-up now, handed back untouched (we'll wait normally next pass)
+          [ -z "${PRDT_TEST_STEAL_HOOK:-}" ] || "$PRDT_TEST_STEAL_HOOK" attempted || true
           continue  # retry mkdir now — no reason to sit out the ceiling too
         fi
         WAITED=$((WAITED + 1))
@@ -670,6 +702,30 @@ if [ -f "$VIEWER_PKG/package.json" ] && [ -f "$ROOT/../../pnpm-lock.yaml" ]; the
   fi
 fi
 
+# 1d. T-1736: package-default override lines → $PRDT_HOME/overrides/<persona>.md. Each line goes in
+#     once (appended after the user's lines, or a new file with its header); what was handled is
+#     recorded in $PRDT_HOME/override-defaults.json, so a line the user removed is never re-added.
+#     One implementation, shared with the GUI bootstrap: the installed `prdt _override-defaults`.
+if [ -d "$ROOT/override-defaults" ]; then
+  OVR_NOTES="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _override-defaults "$ROOT/override-defaults")" \
+    || die "package-default override lines failed — $PRDT_HOME/overrides left as it was; settings.json not touched"
+  if [ -n "$OVR_NOTES" ]; then
+    printf '%s\n' "$OVR_NOTES" | sed 's/^/1d) /'
+  else
+    say "1d) override defaults: nothing new"
+  fi
+fi
+
+# 1e. T-1774 A · T-1785 A: the hooks.conf signing key → the login-keychain item prdt-hooks-conf (private key as its
+#     secret under an access list that trusts no app), made once when absent; its public key → the root-owned pin
+#     /Library/Application Support/prdt/hooks-conf.pub (root:wheel 0644), written through ONE macOS admin dialog
+#     only when the pin is absent or holds another key (a key rotation = one more dialog). Hooks verify with the pin
+#     alone. T-1773 A's HMAC key file $PRDT_HOME/env/hooks-conf.key is removed. No key value is ever printed. No macOS
+#     keychain (or no login keychain under $HOME), or the dialog refused → every hooks.conf stays ignored there;
+#     `prdt _hooks-conf-key` retries and `prdt doctor` names it. Every line printed is the CLI's catalogued one.
+HCK_NOTE="$(PRDT_HOME="$PRDT_HOME" "$PRDT_HOME/bin/prdt" _hooks-conf-key 2>&1)" || true   # set -e: a refusal is reported, never fatal
+printf '%s\n' "${HCK_NOTE:-hooks.conf: prdt _hooks-conf-key printed nothing}" | sed 's/^/1e) /'
+
 # 2. prdt.env (잠정 확정 — 열린 항목 ①: 미니멀 계승)
 ENV_FILE="$PRDT_HOME/prdt.env"
 if [ ! -f "$ENV_FILE" ]; then
@@ -780,8 +836,11 @@ jq --arg h "$PRDT_HOME/hooks/" --slurpfile manifest "$MANIFEST" '
   ($regs | map(.event) | unique) as $events |
   reduce $events[] as $ev (.;
     .hooks[$ev] = (strip($ev) + ($regs | map(select(.event == $ev)) | map(
+      # T-1639: the optional `if` of a registration (handler permission-rule filter)
+      # goes onto every handler of the entry; none → the handler shape is unchanged.
       (if .matcher == null then {} else {matcher: .matcher} end)
-      + {hooks: (.hooks | map({type: "command", command: ("\"" + $h + . + "\"")}))}
+      + (.["if"] as $if | {hooks: (.hooks | map({type: "command", command: ("\"" + $h + . + "\"")}
+                                                 + (if $if == null then {} else {"if": $if} end)))})
     )))
   ) |
   # C3a: drop the legacy statusline (deleted statusline-productune.sh). The prdt
@@ -806,9 +865,9 @@ jq -e --arg h "$PRDT_HOME/hooks/" --slurpfile manifest "$MANIFEST" '
     | (if startswith("\"") then .[1:] else . end)
     | (if endswith("\"") then .[:-1] else . end)
     | split("/") | last;
-  ([$regs[] | .event as $ev | .hooks[] | {ev: $ev, cmd: ("\"" + $h + . + "\"")}]) as $want |
+  ([$regs[] | .event as $ev | .["if"] as $if | .hooks[] | {ev: $ev, cmd: ("\"" + $h + . + "\""), "if": $if}]) as $want |
   ([(.hooks // {}) | to_entries[] | .key as $ev | (.value // [])[]
-    | (.hooks // [])[] | {ev: $ev, cmd: (.command // "")}]) as $got |
+    | (.hooks // [])[] | {ev: $ev, cmd: (.command // ""), "if": .["if"]}]) as $got |
   all($want[]; . as $w | any($got[]; . == $w))
   and all($got[]; . as $g
     | (($ours | index(cmdBasename($g.cmd))) == null)
@@ -858,6 +917,34 @@ path = sys.argv[1]
 s = open(path).read().replace("PRDT_STATUSLINE_INSTALLED=false", "PRDT_STATUSLINE_INSTALLED=true")
 open(path, "w").write(s)
 PYEOF
+fi
+
+# 7. T-608: install-origin — which commit this installed copy came from. Written LAST (every die above
+#     leaves the previous record alone — a failed run never claims a commit it did not install); atomic (temp in the same dir + rename).
+ORIGIN_FILE="$PRDT_HOME/install-origin"
+ORIGIN_TMP="$(mktemp "$ORIGIN_FILE.XXXXXX")"
+{
+  if [ -n "$ORIGIN_COMMIT" ]; then
+    printf 'commit=%s\n' "$ORIGIN_COMMIT"
+    printf 'tag=%s\n' "$ORIGIN_TAG"
+    [ -z "$ORIGIN_AHEAD" ] || printf 'ahead=%s\n' "$ORIGIN_AHEAD"
+    printf 'dirty=%s\n' "$ORIGIN_DIRTY"
+    printf 'changed_files=%s\n' "$ORIGIN_CHANGED"
+  else
+    printf 'commit=none\n'
+  fi
+  printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$ORIGIN_TMP"
+chmod 644 "$ORIGIN_TMP"
+mv "$ORIGIN_TMP" "$ORIGIN_FILE"
+if [ "$ORIGIN_DIRTY" = true ]; then
+  say "7) install-origin: ${ORIGIN_COMMIT:0:8} + $ORIGIN_CHANGED uncommitted file(s) (--allow-uncommitted) — recorded dirty=true"
+elif [ -n "$ORIGIN_COMMIT" ]; then
+  ORIGIN_WHERE="${ORIGIN_TAG:+ ($ORIGIN_TAG)}"
+  case "$ORIGIN_AHEAD" in ''|0|*[!0-9]*) ;; *) ORIGIN_WHERE=" ($ORIGIN_AHEAD commit(s) after $ORIGIN_TAG)" ;; esac
+  say "7) install-origin: ${ORIGIN_COMMIT:0:8}$ORIGIN_WHERE — clean tree"
+else
+  say "7) install-origin: none — $ROOT is not a git checkout"
 fi
 
 say "prdt install done."

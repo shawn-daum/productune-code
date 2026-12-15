@@ -141,11 +141,16 @@ export function readPoState(repoRoot) {
 }
 
 // null when the file's real path leaves the repo (callers skip the entry).
-function readDoc(repoRoot, absPath) {
+// T-1811: `typeFromName` (wiki pages only) — no frontmatter `type` falls back to the file name's `<type>--` head, the rule readChunkPage uses.
+function readDoc(repoRoot, absPath, { typeFromName = false } = {}) {
   const real = containedFile(repoRoot, absPath)
   if (!real) return null
   const raw = fs.readFileSync(real, 'utf8')
   const { data, body } = parseFrontmatter(raw)
+  if (typeFromName && !data.type) {
+    const base = path.basename(absPath, '.md')
+    if (base.includes('--') && base.split('--')[0]) data.type = base.split('--')[0]
+  }
   return { rel: path.relative(repoRoot, absPath).split(path.sep).join('/'), frontmatter: data, body }
 }
 
@@ -235,22 +240,70 @@ export function collectTickets(repoRoot, currentVersion, { line = null, listing 
  * dir (`wiki` · `features`) — the product's first, then the shared ones a
  * product file of the same name does not shadow. Legacy = the one dir.
  */
-function collectLayered(repoRoot, layout, kind, skip = () => false) {
+function collectLayered(repoRoot, layout, kind, skip = () => false, chunkDirs = false) {
   const seen = new Set()
   const out = []
   for (const dir of layout.layerDirs(kind)) {
-    for (const f of listMarkdownFiles(repoRoot, dir)) {
-      if (skip(f) || seen.has(f)) continue
-      seen.add(f)
-      out.push(readDoc(repoRoot, path.join(dir, f)))
+    const entries = listMarkdownFiles(repoRoot, dir).map((f) => ({ name: f, page: f.replace(/\.md$/, ''), dir: false }))
+    if (chunkDirs) entries.push(...listChunkDirs(repoRoot, dir).map((d) => ({ name: d, page: d, dir: true })))
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const e of entries) {
+      // a product page shadows the shared page of that name in either shape
+      if ((!e.dir && skip(e.name)) || seen.has(e.page)) continue
+      const doc = e.dir ? readChunkPage(repoRoot, path.join(dir, e.name)) : readDoc(repoRoot, path.join(dir, e.name), { typeFromName: kind === 'wiki' })
+      if (!doc) continue
+      seen.add(e.page)
+      out.push(doc)
     }
   }
   // one dir keeps its own (sorted) order; two layers interleave by name
   return layout.layout === 'product' ? out.sort((a, b) => (a.rel.split('/').pop() < b.rel.split('/').pop() ? -1 : 1)) : out
 }
 
+// T-1723: a wiki page with several cases is a directory `<page>/` of chunk
+// files `<chunk>.md` (one level). Names of the in-repo, non-link, non-dot
+// directories of `dir` that hold at least one chunk file.
+function listChunkDirs(repoRoot, dir) {
+  if (!containedDir(repoRoot, dir)) return []
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !e.name.startsWith('.') && containedDir(repoRoot, path.join(dir, e.name)))
+    .map((e) => e.name)
+    .filter((d) => listMarkdownFiles(repoRoot, path.join(dir, d)).length > 0)
+    .sort()
+}
+
+// One viewer entry per chunk directory — the page as `prdt wiki reindex`
+// lists it: title = a chunk's `page_title:` (else the page name), type = the
+// name's `<type>--` head, superseded only when every chunk is, version when
+// every chunk shares it; body = the chunk spans by `order:` (else file-name order; each
+// span opens with its own heading).
+function readChunkPage(repoRoot, absDir) {
+  const chunks = listMarkdownFiles(repoRoot, absDir)
+    .map((f) => readDoc(repoRoot, path.join(absDir, f)))
+    .filter(Boolean)
+  if (chunks.length === 0) return null
+  const page = path.basename(absDir)
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '')
+  const title = chunks.map((c) => str(c.frontmatter.page_title)).find(Boolean) || page
+  const versions = new Set(chunks.map((c) => str(c.frontmatter.version)))
+  const frontmatter = {
+    title,
+    type: page.split('--')[0],
+    status: chunks.every((c) => c.frontmatter.status === 'superseded') ? 'superseded' : 'live',
+    chunks: chunks.length,
+  }
+  if (versions.size === 1 && [...versions][0]) frontmatter.version = [...versions][0]
+  // reading order = the split map's row order (`order:`); a chunk without it
+  // keeps its file-name place after the numbered ones
+  const ord = (c) => (/^\d+$/.test(String(c.frontmatter.order ?? '').trim()) ? Number(c.frontmatter.order) : Infinity)
+  const ordered = chunks.map((c, i) => [c, i]).sort((a, b) => ord(a[0]) - ord(b[0]) || a[1] - b[1])
+  const body = ordered.map(([c]) => c.body).join('\n')
+  return { rel: path.relative(repoRoot, absDir).split(path.sep).join('/'), frontmatter, body }
+}
+
 export function collectWiki(repoRoot, layout = createDocsLayout(repoRoot)) {
-  return collectLayered(repoRoot, layout, 'wiki', (f) => f === 'index.md')
+  return collectLayered(repoRoot, layout, 'wiki', (f) => f === 'index.md', true)
 }
 
 export function collectFeatures(repoRoot, layout = createDocsLayout(repoRoot)) {
@@ -732,7 +785,7 @@ export function laneFacts(l) {
   return { name: String(l.name), linked: l.linked === true, besteffort: l.besteffort === true, done: Number(l.done) || 0, total: Number(l.total) || 0, tickets: Array.isArray(l.tickets) ? l.tickets.map(String) : [], ...(typeof l.gate_ticket === 'string' && l.gate_ticket ? { gate_ticket: l.gate_ticket } : {}), ...laneRecordFields(l) }
 }
 
-/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저」 slice records, mapped here once
+/** T-1567: the schedule JSON → what the viewer stores: `scheduleFacts` plus the 「먼저 써 보기」 records, mapped here once
  *  (`earlySlices`); render.mjs draws `early` as stored and never maps it again (pure; exported for the test). */
 export function scheduleForView(s) {
   return { ...scheduleFacts(s), early: earlySlices(s) }

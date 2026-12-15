@@ -244,7 +244,7 @@ export function buildHomeGraph({ tickets, gatePath = '', riderKey = 'riders' }) 
       rider: key === riderKey && !spine.has(id),
       // a ticket the user must answer or do: an open decision, or `waitsOnUserNow` (assignee: user or an unanswered
       // options fork, T-1491, with every dep closed — T-1583; deps read among this graph's tickets)
-      waits: fm.status === 'open' && (fm.type === 'decision' || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
+      waits: fm.status === 'open' && ((fm.type === 'decision' && !decisionAnswered(byId.get(id).body)) || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
     }
   })
   return { connected, nodes, edges, spine, cp, cpIsSpine, empty: open.length === 0 }
@@ -302,7 +302,8 @@ export function ticketBodyWaitsOnOptions(body) {
 
 // JS twin of prdt_lanes.ticket_body_waits_on_readback (T-1653): a user-started design|impl ticket (a `*"…"*`
 // or curly user quote in `## problem` outside its `### 확인` slice — 「…」 alone is a PO label) with no user
-// quote (「…」 too) under that slice yet waits on the user's reply to the request read-back.
+// quote (「…」 too) under any `### 확인` slice of the body (T-1734: under `## options` too) yet waits on the
+// user's reply to the request read-back.
 const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
 const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
 
@@ -313,7 +314,7 @@ export function ticketBodyWaitsOnReadback(body) {
     if (inFence) continue
     if (/^##[ \t]/.test(ln)) { inProblem = PROBLEM_H2_RE.test(ln.trimEnd()); inConfirm = false; continue }
     if (/^###[ \t]/.test(ln)) { inConfirm = CONFIRM_H3_RE.test(ln); continue }
-    if (inProblem && inConfirm && lineHoldsUserQuote(ln)) answered = true
+    if (inConfirm && lineHoldsUserQuote(ln)) answered = true   // T-1734 (T-1460): a 확인 slice under any H2 answers
     else if (inProblem && !inConfirm && lineHoldsUserStartedQuote(ln)) asked = true
   }
   return asked && !answered
@@ -334,6 +335,17 @@ export function workTicketWaitsOnOptions(type, body) {
  * an unanswered options fork (`optionsWait()`, read only when needed, T-1491), and no id in `deps`
  * is still open (`depOpen(id)`). Parity: packages/core/test/scripts/req-waits-on-user-rule.test.ts.
  */
+/** JS twin of prdt_lanes.decision_answered (T-1803): `## outcome` holds the user's answer — a line that is
+ *  not blank and not a bare `### key` scaffold heading. No body → not answered. */
+export function decisionAnswered(body) {
+  let inOutcome = false
+  for (const ln of String(body || '').split(/\r?\n/)) {
+    if (/^##[ \t]/.test(ln)) inOutcome = /^##[ \t]+outcome[ \t]*$/i.test(ln.trimEnd())
+    else if (inOutcome && ln.trim() && !/^###[ \t]/.test(ln)) return true
+  }
+  return false
+}
+
 export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait = () => false }) {
   if (type === 'decision' || deps.some((d) => depOpen(d))) return false
   return assignee === 'user' || Boolean(optionsWait())
@@ -342,7 +354,7 @@ export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait
 // ---------- wait lists ----------
 /**
  * The decision and user-task wait lists, by the T-849 rule the statusline
- * `dec` / `req` uses: `dec` = every open `type: decision` ticket, `req` = every
+ * `dec` / `req` uses: `dec` = every open `type: decision` ticket whose `## outcome` is still empty (T-1803: an answered one stays open for the PO but is not waiting; `row.body` read for decisions), `req` = every
  * open `assignee: user` ticket that is not a decision and whose `deps` name no
  * open ticket (blocked ones are hidden) — across every version
  * directory, not only the current one (backlog is not a version directory).
@@ -355,11 +367,10 @@ export function waitsOnUserNow({ type, assignee, deps = [], depOpen, optionsWait
  */
 export function waitLists(rows, allRows = rows) {
   const open = rows.filter((r) => r.bucket !== 'backlog' && r.fm.status === 'open')
-  const pick = (pred) => open.filter((r) => pred(r.fm)).map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id))
   // req = what the user can do NOW: a ticket whose deps still name an open ticket is blocked and hidden.
   const openIds = new Set(allRows.filter((r) => r.bucket !== 'backlog' && r.fm.status === 'open').map((r) => r.fm.id))
   return {
-    dec: pick((fm) => fm.type === 'decision'),
+    dec: open.filter((r) => r.fm.type === 'decision' && !decisionAnswered(r.body)).map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
     req: open
       .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body) }))
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
@@ -367,24 +378,25 @@ export function waitLists(rows, allRows = rows) {
 }
 
 /**
- * T-1567 (deploy design I6, T-1511 = X1): the 「먼저」 slice records of the schedule JSON (`early`, computed once by
- * prdt_lanes.early_slices — never re-derived here) → what the home line draws: the patch version, the ops ticket, each
- * slice ticket with done or not, n/m, and the deploy day (`null` before deploy, '' shipped without a day). [] when absent.
- * Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
+ * T-1567 → T-1720 (T-1700 supersedes T-1511 X1): the 「먼저 써 보기」 records of the schedule JSON (`early`, computed
+ * once by prdt_lanes.early_slices — never re-derived here) → what the home line draws: the path (install · local ·
+ * staging), the ops ticket, each ticket to try with done or not, n/m, and the tried day (`null` while open, '' done
+ * without a day). [] when absent. Runs ONCE, in collect.mjs (`scheduleForView`); render.mjs reads its output as is.
  */
+const TRY_PATHS = new Set(['install', 'local', 'staging'])
 export function earlySlices(schedule) {
   const raw = schedule && Array.isArray(schedule.early) ? schedule.early : []
   return raw
-    .filter((e) => e && typeof e.ticket === 'string' && typeof e.version === 'string')
+    .filter((e) => e && typeof e.ticket === 'string' && TRY_PATHS.has(e.path))
     .map((e) => {
       const deps = Array.isArray(e.deps) ? e.deps.filter((d) => d && typeof d.id === 'string').map((d) => ({ id: d.id, done: d.status === 'done' })) : []
       return {
         ticket: e.ticket,
-        version: e.version,
+        path: e.path,
         deps,
         done: deps.filter((d) => d.done).length,
         total: deps.length,
-        deployed: typeof e.deployed === 'string' ? e.deployed : null,
+        tried: typeof e.tried === 'string' ? e.tried : null,
       }
     })
 }

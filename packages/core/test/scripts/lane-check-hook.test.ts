@@ -280,9 +280,9 @@ describe('prdt-lane-check.sh', () => {
     expect(runHook(p)).toBe('')
   })
 
-  test('PRDT_LANE_CHECK=off, a worker Stop, and a non-build stage all pass', () => {
+  test('PRDT_LANE_CHECK=off no longer passes (T-1785 A); a worker Stop and a non-build stage pass', () => {
     const p = makeProject(BASE)
-    expect(runHook(p, { env: { PRDT_LANE_CHECK: 'off' } })).toBe('')
+    expect(JSON.parse(runHook(p, { env: { PRDT_LANE_CHECK: 'off' } })).decision).toBe('block')
     expect(runHook(p, { agent: 'prdt-developer' })).toBe('')
     fs.writeFileSync(path.join(p.proj, '.prdt', 'po-state.json'), JSON.stringify({ stage: 'ship', version: 'v0.1' }))
     expect(runHook(p)).toBe('')

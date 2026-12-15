@@ -21,7 +21,7 @@ import { execFileSync } from 'child_process'
 import { test, expect, describe, beforeEach, afterEach, afterAll } from 'vitest'
 import { fileTemplate } from '../helpers/project-template'
 import { subprocessTimeout } from '../helpers/subprocess-timeout'
-import { prdtCall, doctorLines } from '../helpers/prdt-call'
+import { prdtCall, prdtDoctorSubset, doctorLines } from '../helpers/prdt-call'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
@@ -221,5 +221,42 @@ describe.skipIf(!PYTHON3)('prdt doctor — playbook-scoped machine store (T-586)
     expect(doctor()).not.toMatch(/override: .*playbooks\//)
     writePlaybookOverride('grill', Array.from({ length: 20 }, (_, i) => `- rule ${i + 1}.`))
     expect(doctor()).not.toMatch(/override: .*playbooks\//)
+  })
+})
+
+describe.skipIf(!PYTHON3)('prdt doctor — override line byte budget (T-719)', () => {
+  /** A `- ` rule line of exactly `bytes` UTF-8 bytes, `- ` prefix included. */
+  const lineOf = (bytes: number) => '- ' + 'x'.repeat(bytes - 2)
+
+  test("the budget is CAPS['override_line_bytes'] = 200", () => {
+    expect(prdtCall(projectDir, "[str(CAPS['override_line_bytes'])]")).toEqual(['200'])
+  })
+
+  test('names a machine line over budget by file:line and its byte count; 200 B is silent', () => {
+    writeOverride(machineLayer(), 'developer', ['# developer', lineOf(200), lineOf(201)])
+    const out = doctor()
+    expect(out).toMatch(/override: machine developer\.md:3 is 201 B \(budget 200 B, CAPS\['override_line_bytes'\]\)/)
+    expect(out).not.toMatch(/developer\.md:2 is/)
+  })
+
+  test('counts bytes, not characters — a Korean line of 70 chars is 212 B', () => {
+    writeOverride(projectLayer(), 'qa', ['- ' + '가'.repeat(70)]) // 2 + 70*3 = 212 B, 72 chars
+    expect(doctor()).toMatch(/override: project qa\.md:1 is 212 B/)
+  })
+
+  test('the playbook-scoped store is measured too', () => {
+    const d = path.join(machineLayer(), 'playbooks')
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, 'grill.md'), ['- short.', lineOf(406)].join('\n') + '\n')
+    expect(doctor()).toMatch(/override: machine playbooks\/grill\.md:2 is 406 B/)
+  })
+
+  test('every over-budget line is named, and each one fails the verdict', () => {
+    writeOverride(machineLayer(), 'developer', [lineOf(250), lineOf(10), lineOf(300)])
+    const out = prdtDoctorSubset(projectDir, [{ name: 'override caps', expr: 'override_warnings(root)' }],
+      { ...ENV, PRDT_HOME: machineHome }).join('\n')
+    expect(out).toMatch(/developer\.md:1 is 250 B/)
+    expect(out).toMatch(/developer\.md:3 is 300 B/)
+    expect(out).toMatch(/\[verdict=violations violations=2 /)
   })
 })

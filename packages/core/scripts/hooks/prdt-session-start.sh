@@ -165,6 +165,150 @@ find_proj() {
   return 0
 }
 
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
+# hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
+# sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# The PO's own checks (HS_PO_CHECKS) take no `off` from env (T-1785 A): that env value counts as unset.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
+# in $PRDT_HOME/run/hooks-conf.sha256: `<sha256>  <key>` lines, then one last line `sig <hex>`, an ECDSA P-256 /
+# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key pinned in
+# HS_PIN (T-1785 A: one base64 SPKI DER line, written by install through an admin dialog). The pin counts
+# only while it is a regular file (not a link) and it and every directory above it are owned by root and writable
+# by no group or other; the keychain item's comment is never read here. The private key is the secret of the
+# login-keychain item prdt-hooks-conf / signing-key, which macOS hands out only through an allow dialog.
+# No pin, or a pin that fails those checks → every file counts as absent; no record, a signature that fails, or
+# another sha256 → that file counts as absent. The pin and the record are read and verified once per process;
+# no hooks.conf present → no pin read and no openssl call at all.
+# Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
+# below that anchor (another project's overrides dir) → absent. A record that is a link → absent.
+# Only public data passes here (the public key, the signature): `bash -x` shows no secret.
+HS_PO_CHECKS=" hook.lane-check hook.question-check "   # T-1774 · T-1775: the PO cannot switch these off
+HS_PIN="/Library/Application Support/prdt/hooks-conf.pub"   # root:wheel 0644 (T-1785 A)
+HS_PIN_UID=0   # owner of the pin and of every directory above it (root)
+HS_STAT=/usr/bin/stat   # absolute: no PATH entry stands in for the pin check or the verifier
+HS_OPENSSL=/usr/bin/openssl
+HS_REC_DONE=""
+HS_REC=""
+hs_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif [ -x /sbin/sha256sum ]; then /sbin/sha256sum
+  else shasum -a 256 2>/dev/null
+  fi
+}
+# hook_conf_record: HS_REC = the record's `<sha256>  <key>` lines when its signature verifies under the pinned
+# public key, else empty. Runs once per process (HS_REC_DONE).
+hook_conf_record() {
+  local hs_rf hs_all hs_sig hs_body hs_out hs_pub="" hs_d hs_u hs_m hs_n=0 hs_esc="" hs_i hs_pem=() hs_ps=()
+  [ -n "$HS_REC_DONE" ] && return 0
+  HS_REC_DONE=1; HS_REC=""
+  hs_rf="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
+  [ -f "$hs_rf" ] && [ ! -L "$hs_rf" ] || return 0
+  hs_all="$(head -c 1048576 -- "$hs_rf" 2>/dev/null; printf x)"; hs_all="${hs_all%x}"
+  [ "${hs_all: -1}" = $'\n' ] || return 0
+  hs_all="${hs_all%$'\n'}"
+  hs_sig="${hs_all##*$'\n'}"
+  hs_body="${hs_all%"$hs_sig"}"
+  case "$hs_sig" in "sig "*) hs_sig="${hs_sig#sig }" ;; *) return 0 ;; esac
+  case "$hs_sig" in ''|*[!0-9a-f]*) return 0 ;; esac
+  [ $((${#hs_sig} % 2)) -eq 0 ] && [ "${#hs_sig}" -ge 16 ] && [ "${#hs_sig}" -le 320 ] || return 0
+  [ -f "$HS_PIN" ] && [ ! -L "$HS_PIN" ] && [ -x "$HS_STAT" ] && [ -x "$HS_OPENSSL" ] || return 0
+  hs_d="$(cd -P -- "${HS_PIN%/*}/" 2>/dev/null && pwd -P)" || return 0
+  hs_ps=("$HS_PIN")
+  while :; do hs_ps+=("${hs_d:-/}"); [ -n "$hs_d" ] && [ "$hs_d" != / ] || break; hs_d="${hs_d%/*}"; done
+  hs_out="$("$HS_STAT" -f '%u %Lp' -- "${hs_ps[@]}" 2>/dev/null)" || return 0
+  while IFS=' ' read -r hs_u hs_m; do
+    [ "$hs_u" = 0 ] || [ "$hs_u" = "$HS_PIN_UID" ] || return 0
+    case "$hs_m" in ''|*[!0-7]*) return 0 ;; esac
+    [ $((8#$hs_m & 18)) -eq 0 ] || return 0
+    hs_n=$((hs_n + 1))
+  done <<HS_EOF
+$hs_out
+HS_EOF
+  [ "$hs_n" -eq "${#hs_ps[@]}" ] || return 0
+  IFS= read -r -d '' hs_pub <"$HS_PIN" || :
+  hs_pub="${hs_pub%$'\n'}"
+  case "$hs_pub" in ''|*[!A-Za-z0-9+/=]*) return 0 ;; esac
+  [ "${#hs_pub}" -ge 40 ] && [ "${#hs_pub}" -le 400 ] || return 0
+  hs_pem=('-----BEGIN PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_pub}; hs_i += 64)); do hs_pem+=("${hs_pub:hs_i:64}"); done
+  hs_pem+=('-----END PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_sig}; hs_i += 2)); do hs_esc="$hs_esc\\x${hs_sig:hs_i:2}"; done
+  hs_out="$(printf '%s' "$hs_body" | "$HS_OPENSSL" dgst -sha256 -verify <(printf '%s\n' "${hs_pem[@]}") \
+    -signature <(printf "$hs_esc") 2>/dev/null)"
+  [ "$hs_out" = "Verified OK" ] && HS_REC="$hs_body"
+  return 0
+}
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
+# real path (<file> is built on the real anchor) whose sha256 is the one the verified record carries for it (the
+# last line for it counts); else returns 1, HS_BODY empty.
+hook_conf_body() {
+  local hs_key hs_r hs_want="" hs_got
+  HS_BODY=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  hs_key="$hs_key/${1##*/}"
+  [ "$hs_key" = "$1" ] || return 1
+  hook_conf_record
+  [ -n "$HS_REC" ] || return 1
+  while IFS= read -r hs_r; do
+    case "$hs_r" in *"  "*) ;; *) continue ;; esac
+    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+  done <<HS_EOF
+$HS_REC
+HS_EOF
+  [ -n "$hs_want" ] || return 1
+  HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
+  hs_got="$(printf '%s' "$HS_BODY" | hs_sha256)"
+  [ "${hs_got%% *}" = "$hs_want" ] && return 0
+  HS_BODY=""
+  return 1
+}
+hook_setting() {
+  local hs_lay hs_f hs_line hs_k hs_v
+  HOOK_VAL="$4"; HOOK_LAYER=default
+  if [ -n "${!2+x}" ] && ! { [ "${!2}" = "$3" ] && case "$HS_PO_CHECKS" in *" $1 "*) true ;; *) false ;; esac; }; then
+    HOOK_LAYER=env
+    if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
+    elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
+    else HOOK_VAL=on
+    fi
+    return 0
+  fi
+  for hs_lay in machine project; do
+    if [ "$hs_lay" = machine ]; then
+      hs_f="$(cd -P -- "${PRDT_HOME:-$HOME/.prdt}" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/overrides/hooks.conf"
+    else
+      [ -n "$5" ] || continue
+      hs_f="$(cd -P -- "$5" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/.prdt/overrides/hooks.conf"
+    fi
+    hook_conf_body "$hs_f" || continue
+    while IFS= read -r hs_line || [ -n "$hs_line" ]; do
+      hs_line="${hs_line%%#*}"
+      case "$hs_line" in *=*) ;; *) continue ;; esac
+      hs_k="${hs_line%%=*}"; hs_v="${hs_line#*=}"
+      hs_k="${hs_k#"${hs_k%%[![:space:]]*}"}"; hs_k="${hs_k%"${hs_k##*[![:space:]]}"}"
+      hs_v="${hs_v#"${hs_v%%[![:space:]]*}"}"; hs_v="${hs_v%"${hs_v##*[![:space:]]}"}"
+      [ "$hs_k" = "$1" ] || continue
+      if [ "$3" = - ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      else
+        case "$hs_v" in on|off) ;; *) continue ;; esac
+        [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
+      fi
+      HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
+    done <<HS_EOF
+$HS_BODY
+HS_EOF
+  done
+  return 0
+}
+# ---- end hook settings ----
+
 PERSONA=""
 case "$AGENT_TYPE" in
   prdt-po)        PERSONA="po" ;;
@@ -193,9 +337,10 @@ esac
 # hook's process group, and a push is seconds of network the harness may reap
 # with the hook; macOS ships no setsid(1), python3 is already this hook's dependency.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_META_BACKUP:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   BK_ROOT="$(find_proj "$EVENT_CWD")"
-  if [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
+  hook_setting hook.meta-backup PRDT_META_BACKUP 0 on "$BK_ROOT"   # T-1439: env > project (off only) > machine
+  if [ "$HOOK_VAL" = on ] && [ -n "$BK_ROOT" ] && [ -f "$BK_ROOT/.prdt/meta.git/HEAD" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
     BK_REPO="$(sed -n 's/^PRDT_REPO=//p' "$PRDT_HOME/prdt.env" 2>/dev/null | head -1 | tr -d '[:space:]')"
     BK_BRIDGE="$BK_REPO/dist/bin/meta-cli.cjs"
     if [ -n "$BK_REPO" ] && [ -f "$BK_BRIDGE" ] && command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -220,10 +365,12 @@ fi
 # the session start never waits on an install or a build, and a failure just
 # leaves the viewer missing, so the NEXT PO session start tries again.
 if [ "$PART" = "1" ] && [ "$PERSONA" = "po" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ] && [ "${PRDT_VIEWER_ENSURE:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ] && [ -z "$PLAN_PERSONA" ]; then
   # Reuse the backup tick's root (no second walk); skip the spawn when the page
   # and the deps are already in place — pure-bash checks, no subprocess.
   VE_ROOT="${BK_ROOT:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.viewer-ensure PRDT_VIEWER_ENSURE 0 on "$VE_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && VE_ROOT=""
   VE_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
   VE_READY=""
   if [ -n "$VE_ROOT" ] && [ -f "$VE_ROOT/.prdt/scratch/viewer/viewer.html" ] && [ -f "$PRDT_HOME/prdt.env" ]; then
@@ -333,6 +480,33 @@ fi
 # only, so the multi-byte break classes above cannot be folded there, and a NUL
 # silently truncates the record. install.sh already hard-requires python3.
 PRDT_QUOTE_PY='import sys
+# T-1783: a body whose every non-blank line is EXACTLY the heading an override file
+# opens with carries no rule: `# <Persona> overrides — this machine.`, and only when
+# the caller names them, `# <Persona> · <playbook> overrides — this machine.` (that
+# file’s own playbook) and `# <Persona> — project overrides (<project>)` (the
+# resolved project root’s dir name). Free text in either slot is a body.
+# `skip-empty <project> <playbook>` (args 3-5) prints nothing for such a body;
+# `--nonempty <dir> <name>…` prints the names whose <dir>/<name>.md is not one.
+# Any other line, an indent, a NUL or a non-UTF-8 byte is a body (rendered as before).
+def heading_only(text, proj, pb):
+    ok = set()
+    for who in ("PO", "Designer", "Developer", "QA"):
+        ok.add("# %s overrides \u2014 this machine." % who)
+        if pb:
+            ok.add("# %s \u00b7 %s overrides \u2014 this machine." % (who, pb))
+        if proj:
+            ok.add("# %s \u2014 project overrides (%s)" % (who, proj))
+    return all(not ln or ln in ok for ln in (s.rstrip() for s in text.lstrip("\ufeff").splitlines()))
+if sys.argv[1] == "--nonempty":
+    for n in sys.argv[3:]:
+        try:
+            raw = open("%s/%s.md" % (sys.argv[2], n), "rb").read()
+            empty = b"\x00" not in raw and heading_only(raw.decode("utf-8"), "", n)
+        except Exception:
+            empty = False
+        if not empty:
+            print(n)
+    raise SystemExit(0)
 p, noun = sys.argv[1], sys.argv[2]
 # T-517: the path is interpolated INLINE in the notice below, so it gets the same
 # break classes the body gets — but inline there is no line of its own to gutter,
@@ -355,9 +529,11 @@ try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
     withheld("it is not valid UTF-8 — re-save it as UTF-8")
+if sys.argv[3:4] == ["skip-empty"] and heading_only(text, *(sys.argv[4:6] + ["", ""])[:2]):
+    raise SystemExit(0)
 sys.stdout.write("".join("| %s\n" % ln for ln in (text.splitlines() or [""])))
 '
-quote_body() { # $1 file, $2 noun for the withheld notice
+quote_body() { # $1 file, $2 noun for the withheld notice; $3 `skip-empty` $4 project $5 playbook: heading-only body → no output (T-1783)
   # The defense must not fail OPEN. python3 missing, or the program itself
   # failing: say so INSIDE the block, still behind the gutter, rather than
   # splicing an unquoted body (T-469/T-483's bug) or going silent (T-358's).
@@ -365,7 +541,7 @@ quote_body() { # $1 file, $2 noun for the withheld notice
     printf '| %s\n' "($2 withheld: python3 is missing on this machine, so the quoting gutter cannot run — tell the user to install python3. The file is $(safe_path "$1") — nothing from it appears in this block.)"
     return 0
   fi
-  python3 -I -c "$PRDT_QUOTE_PY" "$1" "$2" && return 0
+  python3 -I -c "$PRDT_QUOTE_PY" "$@" && return 0
   printf '| %s\n' "($2 withheld: the quoting gutter failed to run, so the body is withheld rather than shown unquoted. The file is $(safe_path "$1").)"
 }
 
@@ -463,6 +639,37 @@ for label, path in docs:
     if not raw.strip():
         continue
     loaded.append((label, path, raw.decode("utf-8", "replace").rstrip("\n")))
+# T-1800 (T-1799 D): the words to use, up front. The PO (the one persona whose
+# user-chat the word list governs) gets the canon `wordlist/<lang>.json` as
+# `concept: say · say` lines, one document right after its habit, for the stored
+# chat language (PRDT_SS_SAY_LANG, from $PRDT_HOME/user-lang; none → no document).
+# A set document, so it arrives at SessionStart and again on the compact slot,
+# never per turn; this replaced the Stop rejection that matched surface text
+# (T-1743). Canon only: a project list arrives with a clone and is not hook data.
+# Any read or shape failure leaves the set as it was (say_list null in --plan).
+# Header wording: designer inject-edit (T-1800): the list binds the concept, never the letters.
+SAY_HEADER = ("[prdt say] In user-chat (%s), where the reply means a concept below, name it with a word after its colon. "
+              "The same letters as an ordinary word or a term of another project stay: \u300c\uc0ac\uac74 \uce35\u300d (a story layer) is not the \uce35 row.")
+say_list = None
+def one(s):
+    return "".join(" " if c in BREAKS else c for c in s).strip()
+try:
+    say_lang = os.environ.get("PRDT_SS_SAY_LANG") or ""
+    if persona == "po" and re.fullmatch(r"[a-z]{2,3}", say_lang):
+        say_path = disc + "/wordlist/" + say_lang + ".json"
+        rows = []
+        for e in json.load(open(say_path, encoding="utf-8")).get("entries") or []:
+            c, s = e.get("concept"), e.get("say")
+            s = [s] if isinstance(s, str) else s
+            if isinstance(c, str) and c.strip() and isinstance(s, list) and s and all(isinstance(x, str) for x in s):
+                rows.append("%s: %s" % (one(c), " · ".join(one(x) for x in s)))
+        if rows:
+            body = "\n".join(rows)
+            say_list = {"lang": say_lang, "path": shown(say_path), "entries": len(rows), "bytes": nbytes(body)}
+            at = next((i + 1 for i, (l, _, _) in enumerate(loaded) if l == "po habit"), len(loaded))
+            loaded[at:at] = [("word list " + say_lang, say_path, SAY_HEADER % say_lang + "\n" + body)]
+except Exception:
+    say_list = None
 # T-1552 moment registry: discipline/moments/<moment>.md, frontmatter keys
 # moment · persona · event · hook · fires_on · hot_for · menu_rows (M1 draft
 # schema). A moment file is NOT part of any session start by default — the hook
@@ -863,7 +1070,9 @@ if mode == "plan":
                         "hook": m["hook"], "fires_on": m["fires_on"], "hot_for": m["hot_for"], "menu_rows": m["menu_rows"],
                         "hot": m["hot"], "bytes": m["bytes"], "errors": m["errors"],
                         "sections": m["sections"]} for m in moments],
-           "moments_error": moments_error, "menus_at_moment": menus_at_moment}
+           "moments_error": moments_error, "menus_at_moment": menus_at_moment,
+           # T-1800: the concept → say document (null = not in this set)
+           "say_list": say_list}
     print(json.dumps(out, ensure_ascii=False))
     raise SystemExit(0)
 if 1 <= part <= min(len(parts), slots):
@@ -876,6 +1085,12 @@ if 1 <= part <= min(len(parts), slots):
 SS_PO_STATE=""
 [ -n "$(find_proj "${EVENT_CWD:-$PWD}")" ] && SS_PO_STATE=1
 export PRDT_SS_PO_STATE="$SS_PO_STATE"
+
+# T-1800: the stored chat language picks the PO's concept → say document (the
+# renderer reads only a 2-3 letter lowercase tag; anything else → no document).
+SS_SAY_LANG=""
+[ -f "$PRDT_HOME/user-lang" ] && [ ! -L "$PRDT_HOME/user-lang" ] && SS_SAY_LANG="$(head -c 16 "$PRDT_HOME/user-lang" 2>/dev/null | tr -d '[:space:]')"
+export PRDT_SS_SAY_LANG="$SS_SAY_LANG"
 
 if [ -n "$PLAN_PERSONA" ]; then
   python3 -I -c "$PRDT_PARTS_PY" plan "$PLAN_PERSONA" "prdt-$PLAN_PERSONA" 1 "$SLOTS" \
@@ -978,6 +1193,54 @@ $(quote_body "$FLAG" "migration record")
   fi
 fi
 
+# T-1802: the canon-update re-review notice, PO SessionStart part 1 only, same reserve as the
+# blocks around it (an EXTRA inside a constant, never an input to the split). `prdt canon-seen check
+# --session-start` compares the installed canon with the record of the canon the machine / this
+# project's override lines were last reviewed against ($PRDT_HOME/run/canon-seen/; a moved project falls
+# back to the copy `reviewed` left in <project>/.prdt/canon-seen.json) and prints the
+# override lines that share key terms with a changed clause — at most once per canon change, nothing when
+# none match. Cost gate in pure bash (no process): the project's stamp exists and is strictly newer
+# than the installed discipline/ dir → no spawn. Strictly newer, because bash 3.2 `-nt` compares whole
+# seconds: an install in the same second as the stamp write leaves them equal, and equal spawns. The stamp
+# name is canon_key() in prdt_cmd/canon_seen.py; an encoded root over 200 B has a `sha-` name that bash
+# cannot hash, so it is looked up in stamp-index (builtin read). A stamp dir nobody can write (read-only
+# run/) → no spawn either: the check could never latch, so it would run every session. A migration
+# session (onboarding block present) skips the check, so the notice never competes with that block for the
+# reserve; the next session runs it.
+CANON_BLOCK=""
+if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
+   && [ -z "$SELF_LOAD" ] && [ -z "$ONBOARD" ]; then
+  CS_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
+  CS_DIR="$PRDT_HOME/run/canon-seen"
+  CS_KEY="${CS_ROOT:--}"; CS_KEY="${CS_KEY//%/%25}"; CS_KEY="${CS_KEY//\//%2F}"; CS_KEY="${CS_KEY//$'\n'/%0A}"
+  CS_STAMP="$CS_DIR/stamps/$CS_KEY"
+  if [ ! -f "$CS_STAMP" ] && [ -f "$CS_DIR/stamp-index" ]; then
+    while IFS= read -r CS_L; do
+      [ "${CS_L#* }" = "$CS_KEY" ] || continue
+      case "${CS_L%% *}" in */*) ;; sha-*) CS_STAMP="$CS_DIR/stamps/${CS_L%% *}" ;; esac
+      break
+    done < "$CS_DIR/stamp-index"
+  fi
+  CS_W=""
+  for CS_D in "$CS_DIR/stamps" "$CS_DIR" "$PRDT_HOME/run" "$PRDT_HOME"; do
+    if [ -d "$CS_D" ]; then [ -w "$CS_D" ] && CS_W=1; break; fi
+  done
+  CS_CLI="${PRDT_BIN:-$PRDT_HOME/bin/prdt}"
+  if [ -d "$DISC" ] && [ -x "$CS_CLI" ] && [ -n "$CS_W" ] \
+     && { [ ! -f "$CS_STAMP" ] || ! [ "$CS_STAMP" -nt "$DISC" ]; }; then
+    CS_OUT="$(cd "${CS_ROOT:-$PRDT_HOME}" 2>/dev/null && "$CS_CLI" canon-seen check --session-start 2>/dev/null)"
+    if [ -n "$CS_OUT" ]; then
+      CANON_BLOCK="----- BEGIN CANON UPDATE (this session) -----
+$CS_OUT
+----- END CANON UPDATE -----
+
+"
+      [ "$(printf '%s' "$CANON_BLOCK" | wc -c | tr -d ' ')" -gt "$PRDT_ONBOARD_RESERVE_BYTES" ] && CANON_BLOCK=""
+    fi
+  fi
+fi
+ONBOARD="${ONBOARD}${CANON_BLOCK}"
+
 # T-1105: the docs-layout proposal, PO SessionStart part 1 only (never SubagentStart
 # — a sub-agent or an in-flight dispatch never sees it; design ④ ⑥). The block rides
 # the same reserve as the onboarding block above: it is an EXTRA inside a constant,
@@ -992,8 +1255,10 @@ fi
 # whole (the next session proposes again), never allowed to push part 1 over budget.
 LAYOUT_BLOCK=""
 if [ "$PERSONA" = "po" ] && [ "$PART" = "1" ] && [ "$EVENT_NAME" = "SessionStart" ] \
-   && [ -z "$SELF_LOAD" ] && [ "${PRDT_LAYOUT_PROPOSAL:-1}" != "0" ]; then
+   && [ -z "$SELF_LOAD" ]; then
   LP_ROOT="${PROJ_PO:-$(find_proj "$EVENT_CWD")}"
+  hook_setting hook.layout-proposal PRDT_LAYOUT_PROPOSAL 0 on "$LP_ROOT"   # T-1439
+  [ "$HOOK_VAL" = off ] && LP_ROOT=""
   LP_ASK=""
   if [ -n "$LP_ROOT" ] && [ -f "$LP_ROOT/.prdt/config.json" ] && [ -d "$LP_ROOT/docs" ]; then
     LP_ASK=1

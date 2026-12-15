@@ -141,7 +141,10 @@ describe('T-1613: a bad marker file is skipped alone, never the whole checkout r
     const g = gate(ctx())
     expect(g.deny).toBeNull()
     expect(g.err).toContain(bad)
-    expect(g.out).toContain('unmeasured dispatches, model_tier')
+    // T-1812: in-flight counts hold no dispatch, so nothing is said at dispatch — the caps report shows the axis unmeasured
+    expect(g.out).toBe('')
+    const rep = spawnSync('bash', [GATE], { input: '', encoding: 'utf8', env: { ...env(), PRDT_GATE_CAPS_REPORT: '1' }, timeout: subprocessTimeout('hook') })
+    expect(rep.stdout).toContain('in-flight dispatches: unmeasured')
   })
 
   test('non-string `checkout` beside a live developer marker: still denied by the good one; the bad one is named', () => {

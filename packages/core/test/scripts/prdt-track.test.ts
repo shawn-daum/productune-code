@@ -1673,7 +1673,10 @@ describe('T-814: a QA dispatch that writes only meta documents occupies no check
       const t = path.join(home, 'transcripts', 'subagents', `agent-qs${i}.jsonl`)
       fs.writeFileSync(t, '{"type":"summary"}\n' + REAL_LAST + '\n')
     }
-    expect(denied(gate(ctx()))).toContain('in-flight dispatches 6 / cap 5')
+    // T-1812: the in-flight count holds no dispatch — it is shown by the caps report
+    expect(denied(gate(ctx()))).toBeNull()
+    const rep = spawnSync('bash', [GATE], { input: '', encoding: 'utf8', env: { ...env(), PRDT_GATE_CAPS_REPORT: '1' }, timeout: subprocessTimeout('hook') })
+    expect(rep.stdout).toContain('in-flight dispatches: 6 / cap 5')
   })
 
   test('a project that persists no meta allowlist exempts nothing', () => {

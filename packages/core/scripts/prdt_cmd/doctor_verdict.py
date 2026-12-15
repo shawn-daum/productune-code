@@ -158,7 +158,13 @@ def doctor_verdict_lines(records):
 
     if violations:
         verdict = "violations"
-        head = f"{violations} mismatch(es) across {len(ran)} check(s) that ran"
+        # T-921: the count line names what it counted — the checks holding a mismatch,
+        # in roster order, each once (the `mismatch · <name>` lines below carry the subjects).
+        named = []
+        for r in ran:
+            if r.get("violations", len(r["warnings"])) and r["name"] not in named:
+                named.append(r["name"])
+        head = f"{violations} mismatch(es) across {len(ran)} check(s) that ran: {', '.join(named)}"
     elif skipped or unseen or unclassified:
         verdict = "not-established"
         head = (f"0 mismatches among the {len(ran)} check(s) that ran — not a clean bill: "

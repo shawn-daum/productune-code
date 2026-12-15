@@ -545,7 +545,7 @@ row_by_line = {r["line"]: r for r in rows}
 # in that line's current version dir, every type included (T-755).
 # Directory names reach the filesystem here only SHAPE-MATCHED (VERSION_RE,
 # LINE_NAME_RE), so no `../` and no `<withheld>` ever reaches os.listdir/join.
-# T-849 `dec` / `req`: open `type: decision` tickets, and open `assignee: user`
+# T-849 `dec` / `req`: open `type: decision` tickets with no answer in `## outcome` (T-1803), and open `assignee: user`
 # tickets that are not decisions, over EVERY version directory of EVERY line
 # (backlog excluded) — the same rule as the viewer Home (`waitLists`). T-1491: `req` also
 # holds a design|impl|qa ticket whose `## options` waits on the user; T-1583: whether a candidate
@@ -595,7 +595,9 @@ def scan(row):
         ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
         tassignee = ma.group(1) if ma else ""
         if ttype == "decision":
-            dec.append(tid)
+            # T-1803: an answered decision (outcome filled) stays open for the PO, no longer waits on the user
+            if not _pl.decision_path_answered(os.path.join(dpath, fn)):
+                dec.append(tid)
         elif tassignee == "user" or ttype in ("design", "impl", "qa"):
             req_cand.setdefault(tid, (ttype, tassignee, _pl.ticket_head_deps(head), os.path.join(dpath, fn)))
 

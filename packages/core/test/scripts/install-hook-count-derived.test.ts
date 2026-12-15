@@ -48,29 +48,31 @@ test('the count comes from the manifest roster', () => {
   expect(src).toContain('${HOOK_COUNT}종')
 })
 
-test('the roster is 32 hooks today — a canary on the number the user reads', () => {
-  // Not the assertion that matters (the two above are), but the one that makes a
-  // roster change visible in this file's diff as well as in the manifest's.
-  // T-577: 12 + the eleven discipline part slots prdt-session-start-p2..p12.sh.
-  // T-677: +1, prdt-secret-guard.sh (PreToolUse, matcher Read|Bash; T-1109 r4: + Write|Edit|MultiEdit|NotebookEdit).
-  // T-779: +1, prdt-worktree-guard.sh (PreToolUse, matcher Edit|Write|MultiEdit|NotebookEdit|Bash).
-  // T-479: +1, prdt-inbox-inject.sh (its own SessionStart startup|resume|clear entry).
-  // T-985: +1, prdt-question-check.sh (Stop, matcher-less, PO only).
-  // T-976: +1, prdt-identity-guard.sh (PreToolUse, matcher Bash|WebFetch|WebSearch|Write|Edit|MultiEdit|NotebookEdit).
-  // T-977: +1, prdt-wordlist-check.sh (PostToolUse, matcher Write|Edit|MultiEdit, its own entry).
-  // T-899: +1, prdt-link-check.sh; T-1156: -1, retired again (T-1143 links ids on screen).
-  // T-1143: +1, prdt-message-display-autolink.sh (MessageDisplay, matcher-less, its own entry).
-  // T-1272: +1, prdt-lane-check.sh (Stop, matcher-less, PO only).
-  // T-1471: +1, prdt-prior-tickets.sh (PostToolUse, matcher Write|Edit|MultiEdit, its own entry, PO only).
-  // T-1556: no new basename — prdt-prior-tickets.sh gets a SECOND registration (PostToolUse, matcher Bash).
-  expect(rosterSize()).toBe(32)
+test('the roster equals the hook scripts the registrations name — derived, no literal count', () => {
+  // T-1639: was a literal canary (32) bumped by hand per roster change; the
+  // count the user reads is now checked against the registrations themselves —
+  // every basename is registered at least once and nothing unlisted is registered.
+  const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+  const registered = new Set((m.registrations as any[]).flatMap((r) => r.hooks as string[]))
+  expect([...registered].sort()).toEqual([...(m.basenames as string[])].sort())
+  expect(rosterSize()).toBe(registered.size)
 })
 
 test('prdt-prior-tickets.sh is registered for Write|Edit|MultiEdit and, T-1556, for Bash — one basename', () => {
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
   const regs = (m.registrations as any[]).filter((r) => r.event === 'PostToolUse' && r.hooks.includes('prdt-prior-tickets.sh'))
   expect(regs.map((r) => r.matcher)).toEqual(['Write|Edit|MultiEdit', 'Bash'])
+  // T-1771: the changed-file marker before a Bash call, and the check after one that exits non-zero
+  const other = (m.registrations as any[]).filter((r) => r.event !== 'PostToolUse' && r.hooks.includes('prdt-prior-tickets.sh'))
+  expect(other.map((r) => `${r.event} ${r.matcher}`)).toEqual(['PreToolUse Bash', 'PostToolUseFailure Bash'])
   expect((m.basenames as string[]).filter((b) => b === 'prdt-prior-tickets.sh').length).toBe(1)
+})
+
+test('prdt-artifact-sync.sh is registered for PostToolUse Write|Edit|MultiEdit and Bash only — one basename (T-1779)', () => {
+  const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'))
+  const regs = (m.registrations as any[]).filter((r) => r.hooks.includes('prdt-artifact-sync.sh'))
+  expect(regs.map((r) => `${r.event} ${r.matcher}`)).toEqual(['PostToolUse Write|Edit|MultiEdit', 'PostToolUse Bash'])
+  expect((m.basenames as string[]).filter((b) => b === 'prdt-artifact-sync.sh').length).toBe(1)
 })
 
 test.skipIf(!hasJq())('a real install prints the manifest count', () => {

@@ -2,7 +2,7 @@
 
 ## Dispatch
 - One inline `[ctx]` JSON line opens every dispatch:
-  `[ctx] {"slug","goal","change_meta":{"files":[],"user_facing":bool,"risk_flags":[],"stage":""},"acceptance","wiki_refs":[],"user_lang":"<BCP-47>","prd_path":"docs/<product>/prd/PRD.md#v<N>.<m>"}` · `"dispatch_id"` = the PO's minted id, one per dispatch, never per session and never a harness agent id — it owns that dispatch's resource markers; the gate denies its absence on a `prdt-qa` or `prdt-developer` `subagent_type`. · optional `"direction_pin"` = the user's own answer to a direction fork — present → `contracts/dispatch.md` before relaying or writing it. · optional `"worktree"` (a `prdt track open` path — the worker edits and tests there only).
+  `[ctx] {"slug","goal","change_meta":{"files":[],"user_facing":bool,"risk_flags":[],"stage":""},"acceptance","wiki_refs":[],"user_lang":"<BCP-47>","prd_path":"docs/<product>/prd/PRD.md#v<N>.<m>"}` · `"dispatch_id"` = the PO's minted id, one per dispatch, never per session and never a harness agent id — it owns that dispatch's resource markers. · optional `"direction_pin"` = the user's own answer to a direction fork — present → `contracts/dispatch.md` before relaying or writing it. · optional `"worktree"` (a `prdt track open` path — the worker edits and tests there only).
 - `[ctx].prd_path` = `docs/<product>/prd/PRD.md#v<N>.<m>`; read unit = `docs/_shared/prd/PRD.md` if present + that file's standing head + any section still headed `## Phase N` + that ONE version section.
 - Worker picks its own playbook(s), even when the dispatch names a procedure.
 - Worker↔worker calls: none — the PO is the single hub. `AskUserQuestion`: no persona calls it; a worker returns `needs_info` + `next_question`.

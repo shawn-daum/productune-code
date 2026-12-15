@@ -142,10 +142,16 @@ describe.skipIf(!hasJq() || !hasNpm())('install.sh rebuilds the node bridge (T-7
   // src/ alone — a commit touching ONLY package.json (an esbuild flag) or
   // tsconfig.json rebinds the build's OWN inputs without ever touching a
   // file under src/, so the old check called that bridge fresh forever.
+  // T-1677: the input's path resolves INSIDE the test. A `path.join(CORE_ROOT, …)` in the
+  // test.each table ran at collection time, before beforeAll swapped CORE_ROOT to the scratch
+  // copy, so this test touched the REAL checkout's package.json / tsconfig.json and every
+  // concurrent doctor test saw the real bridge STALE.
   test.each([
-    ['package.json', path.join(CORE_ROOT, 'package.json')],
-    ['tsconfig.json', path.join(CORE_ROOT, 'tsconfig.json')],
-  ])('a %s change alone (no src/ edit) makes install rebuild the bridge', (_label, buildInput) => {
+    ['package.json'],
+    ['tsconfig.json'],
+  ])('a %s change alone (no src/ edit) makes install rebuild the bridge', (inputName) => {
+    const buildInput = path.join(CORE_ROOT, inputName)
+    expect(buildInput.startsWith(REAL_CORE_ROOT + path.sep), 'must touch the scratch copy, never the real checkout').toBe(false)
     const sb0 = makeSandbox('core-install-bridge-prime3-')
     runInstall(sb0)
     fs.rmSync(sb0.root, { recursive: true, force: true })

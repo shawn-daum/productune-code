@@ -3,7 +3,7 @@
  *
  * 1. The worker's first-prompt `[ctx]` line is read in three hooks, each its
  *    own process: prdt-post-dispatch.sh `ctx_from_prompt` (python),
- *    prdt-worktree-guard.sh `ctx_worktree` (python), prdt-dispatch-gate.sh
+ *    prdt-worktree-guard.sh `ctx_line` (python), prdt-dispatch-gate.sh
  *    (jq, three copies — the gate's no-fork budget keeps it in jq),
  *    and scripts/prdt `_ctx_from_prompt` (the schedule record). The same
  *    prompt corpus must select the same line and parse it the same way.
@@ -81,20 +81,18 @@ describe.skipIf(!OK)('[ctx] first-prompt parse — three hooks agree', () => {
       const gate = JSON.parse(jq)
       const [post, guard, cli] = runPy(`
 exec(lift(sys.argv[1], "ctx_from_prompt"))
-exec(lift(sys.argv[2], "ctx_worktree"))
+exec(lift(sys.argv[2], "ctx_line"))
 exec(lift(sys.argv[4], "_ctx_from_prompt"))
 p = sys.argv[3]
-print(json.dumps([ctx_from_prompt(p), list(ctx_worktree(p)), _ctx_from_prompt(p)]))
-`, [POST, GUARD, prompt, SCHEDULE_PART]) as [unknown, [boolean, string | null], unknown]
+print(json.dumps([ctx_from_prompt(p), list(ctx_line(p)), _ctx_from_prompt(p)]))
+`, [POST, GUARD, prompt, SCHEDULE_PART]) as [unknown, [boolean, Record<string, unknown> | null], unknown]
       expect(post, name).toEqual(gate)
       // scripts/prdt's own copy (the schedule record's [ctx] read).
       expect(cli, name).toEqual(gate)
-      // ctx_worktree: (found_ctx, worktree) — a malformed line is not found;
-      // no line at all is "found, no worktree" (nothing to guard).
-      const wt = gate && typeof (gate as { worktree?: unknown }).worktree === 'string'
-        ? ((gate as { worktree: string }).worktree.trim() || null) : null
+      // ctx_line: (found_ctx, ctx) — a malformed line is not found (null);
+      // no line at all is "found, empty ctx" (no worktree, no dispatch_id).
       const lineSeen = prompt.split('\n').some((l) => l.startsWith('[ctx] {'))
-      expect(guard, name).toEqual([gate !== null || !lineSeen, wt])
+      expect(guard, name).toEqual([gate !== null || !lineSeen, gate !== null ? gate : (lineSeen ? null : {})])
     }
   })
 })

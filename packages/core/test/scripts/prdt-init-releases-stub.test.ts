@@ -85,9 +85,12 @@ describe.skipIf(!PYTHON3)('prdt init — RELEASES.md stub (T-453)', () => {
     expect(body).toContain('first token after `## `')
     expect(body).toMatch(/verbatim/)
     expect(body).toMatch(/newest first/)
-    for (const g of ['### Added', '### Changed', '### Fixed', '### Removed']) {
-      expect(body, `format spec must name ${g}`).toContain(g)
-    }
+    // Current format (T-926): plain group labels + `- ` items, `## <version>` the only `#` line.
+    expect(body).toMatch(/plain label line/)
+    expect(body).toContain('`- ` items')
+    expect(body).toMatch(/only `#` line/)
+    expect(body, 'old Keep-a-Changelog format must be gone').not.toContain('### Added')
+    expect(body).not.toContain('Keep a Changelog')
     expect(body).toMatch(/same change that cuts the `v\*` tag/)
     expect(body).toMatch(/preamble/)
   })
@@ -137,10 +140,10 @@ describe.skipIf(!PYTHON3)('prdt init — RELEASES.md stub (T-453)', () => {
     const stub = path.join(codeRoot, RELEASES_REL)
 
     // A releaser following the stub's own instructions must land a parseable section.
-    fs.appendFileSync(stub, '\n## v0.1 — first ship (2026-08-14)\n\n### Added\n- the thing\n')
+    fs.appendFileSync(stub, '\n## v0.1 — first ship (2026-08-14)\n\nWhat changed\n\n- the thing\n')
     expect(py(`m.releases_local(${JSON.stringify(codeRoot)})`)).toEqual([
       'v0.1',
-      '## v0.1 — first ship (2026-08-14)\n\n### Added\n- the thing',
+      '## v0.1 — first ship (2026-08-14)\n\nWhat changed\n\n- the thing',
     ])
   })
 })

@@ -37,8 +37,9 @@ def wiki_ticket_edge_warnings(root, tickets):
     warns = []
     for pg in scan_wiki(root):
         raw = pg.get("ticket")
-        if isinstance(raw, str) and raw.strip():
-            tid = raw.strip()
+        # one id, or a list of ids (T-1723: a chunk several tickets established)
+        ids = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+        for tid in (x.strip() for x in ids if isinstance(x, str) and x.strip()):
             if not TICKET_ID_RE.match(tid):
                 warns.append(f"wiki: {pg['name']} ticket: '{tid}' is not a ticket id (T-NNN)")
             elif tid not in tickets:
@@ -124,7 +125,7 @@ def wiki_version_edge_warnings(root, st):
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
 _TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target",
-                                                        "vercel_deployment"}
+                                                        "vercel_deployment", "try"}
 
 
 def _relation_shaped(value):

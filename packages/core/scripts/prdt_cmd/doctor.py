@@ -179,6 +179,11 @@ def cmd_doctor(_args):
         ("discipline machine-page citation", FAMILY_DE, lambda: discipline_machine_citation_warnings(droot)),
         # override caps + cross-layer duplicates (§8b)
         ("override caps", FAMILY_DE, lambda: override_warnings(root)),
+        # T-1439: hooks.conf lines no hook obeys (a floor hook named, unknown key, bad value, project meta-backup on)
+        ("hook settings", FAMILY_DE, lambda: hook_conf_warnings(root)),
+        # T-609: beside the cap that counts lines, the check that reads them — a line that
+        # only says where a rule came from (label · ticket id · date · tally)
+        ("override history lines", FAMILY_DE, lambda: override_history_warnings(root)),
         # register object — file legality as the resolver sees it + body budget (T-586)
         ("register", FAMILY_DE, lambda: register_warnings(droot)),
         # hook roster parity + governor fire evidence (T-445 / T-491)
@@ -195,6 +200,8 @@ def cmd_doctor(_args):
         # FAMILY_PROJECT: a missing local dependency is this machine's setup, not a
         # discipline↔execution mismatch, so it never moves the verdict tail.
         ("viewer generator", FAMILY_PROJECT, lambda: viewer_doctor_warnings()),
+        # T-608: the installed copy's origin commit — dirty / non-git / unrecorded warn (screen v1.18 §4)
+        ("install origin", FAMILY_DE, lambda: install_origin_warnings()),
         # prdt script mirror↔repo drift (T-507 follow-up) — independent of whether a
         # discipline mirror exists at all.
         ("prdt script mirror drift", FAMILY_DE, lambda: prdt_script_drift_warnings()),
@@ -230,6 +237,8 @@ def cmd_doctor(_args):
         # exact hole T-577 named (growth folded inside a line passes the line
         # cap unseen) by checking bytes directly, per document and per persona.
         ("discipline byte caps", FAMILY_DE, lambda: discipline_byte_caps(droot)),
+        # T-609: history lines in the session-start discipline set, beside its caps
+        ("discipline history lines", FAMILY_DE, lambda: discipline_history_warnings(droot)),
         # what actually reaches a session: parts needed vs hook slots registered (T-577)
         ("discipline delivery", FAMILY_DE, lambda: discipline_delivery_warnings(droot)),
         ("discipline delivery headroom", FAMILY_DE, lambda: discipline_delivery_headroom(droot)),
@@ -248,9 +257,16 @@ def cmd_doctor(_args):
         print(summary)
     for line in moment_fire_notes(droot):   # T-1552: informational, not counted
         print(line)
+    inst_line = install_origin_line()   # T-608: clean / behind; the warning states print above as ⚠ lines
+    if inst_line:
+        print(inst_line)
+    for line in override_origin_lines():   # T-1736: which override lines came from the package default
+        print(msg(mt, "doctor.line", line=line))
     iph_line = iphone_machine_line(root)   # T-1620: informational, never counted in violations
     if iph_line:
         print(msg(mt, "doctor.line", line=iph_line))   # doctor has two line kinds: `⚠ ` findings and `doctor: ` lines
     for line in doctor_verdict_lines(records):
         print(line)
-    print(msg(mt, "doctor.verdict.clean") if not warns else msg(mt, "doctor.verdict.warnings", n=len(warns)))
+    # T-608: the tail counts violations only — an Advisory prints its ⚠ line but never ends the clean verdict
+    nviol = sum(r.get("violations", len(r["warnings"])) for r in records)
+    print(msg(mt, "doctor.verdict.clean") if not nviol else msg(mt, "doctor.verdict.warnings", n=nviol))

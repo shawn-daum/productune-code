@@ -5,6 +5,8 @@
  *
  * This is the TS equivalent of packages/core/scripts/install.sh:
  *   §1 mirror discipline/doctrine/hooks/bin → ~/.prdt  (+ `prdt menus` regen)
+ *   §1b package-default override lines (T-1736) → ~/.prdt/overrides/<persona>.md, through the
+ *       same installed `prdt _override-defaults` install.sh §1d calls
  *   §2 ~/.prdt/prdt.env             (created only when absent — NEVER rewritten:
  *       repointing a repo install's PRDT_REPO at the app bundle would break
  *       `prdt update` on that machine)
@@ -13,6 +15,10 @@
  *       onboarding.ts installPrdtHooks, whose registration is derived from the
  *       same hook-manifest.json SoT install.sh reduces over (T-414 parity test)
  *   §5 ~/.local/bin/prdt symlink    (best-effort)
+ *   §7 ~/.prdt/install-origin       (T-608: commit · tag · ahead · dirty · changed files, same file
+ *       format as install.sh; a bundled payload outside git → `commit=none`. Unlike install.sh
+ *       there is NO dirty-tree refusal: a packaged app has no working tree to be dirty, and a
+ *       dev run from a checkout records dirty=true so `prdt doctor` warns, as for --allow-uncommitted)
  *
  * Why TS instead of spawning the bundled install.sh: install.sh hard-requires
  * `jq` (and python3), and a fresh participant Mac ships neither jq nor working
@@ -45,6 +51,7 @@ import { execFileSync } from 'child_process'
 import { appPackageRoot } from './app-root'
 import { installPrdtHooks } from './ipc/onboarding'
 import hookManifestJson from '../../core/scripts/hook-manifest.json'
+import { stateWriteFileSync } from '../../core/src/fs/state-write'
 
 const HOOK_BASENAMES: readonly string[] = (hookManifestJson as { basenames: string[] }).basenames
 
@@ -57,6 +64,8 @@ export interface BootstrapPaths {
   appVersion: string
   /** Test-only injection — replaces the python3 preflight. */
   checkPython?: () => boolean
+  /** Test-only injection — replaces the git preflight (CLT / non-stub git) for install-origin. */
+  checkGit?: () => boolean
 }
 
 export type BootstrapDecision =
@@ -71,6 +80,8 @@ export interface BootstrapResult {
   /** Machine-readable failure class for the renderer/IPC error surface. */
   code?: 'missing-python3' | 'payload-missing' | 'step-failed'
   error?: string
+  /** Lines the provision printed for the user (today: `prdt _override-defaults` notes, T-1736). */
+  notes?: string[]
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -107,23 +118,26 @@ export function resolveDefaultPaths(app: {
  * CLT installed (`xcode-select -p` exit 0) counts, and any non-/usr/bin python3
  * (Homebrew, python.org, pyenv) counts. Non-darwin: plain PATH lookup.
  */
-function pythonUsable(): boolean {
+function pythonUsable(): boolean { return toolUsable('python3') }
+
+/** Same no-dialog check for any CLT-stubbed tool (python3, git). */
+function toolUsable(tool: string): boolean {
   if (process.platform === 'darwin') {
     try {
       execFileSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore' })
       return true
     } catch { /* no CLT — check for a real (non-stub) python3 below */ }
-    const fixed = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']
+    const fixed = [`/opt/homebrew/bin/${tool}`, `/usr/local/bin/${tool}`]
     const fromPath = (process.env.PATH ?? '')
       .split(':')
       .filter((d) => d && d !== '/usr/bin')
-      .map((d) => path.join(d, 'python3'))
+      .map((d) => path.join(d, tool))
     return [...fixed, ...fromPath].some((p) => {
       try { return fs.existsSync(p) } catch { return false }
     })
   }
   try {
-    execFileSync(process.platform === 'win32' ? 'where' : 'which', ['python3'], { stdio: 'ignore' })
+    execFileSync(process.platform === 'win32' ? 'where' : 'which', [tool], { stdio: 'ignore' })
     return true
   } catch {
     return false
@@ -189,6 +203,49 @@ export function decideBootstrap(paths: BootstrapPaths): BootstrapDecision {
   if (!mirrorComplete(paths.homeDir)) return { action: 'provision', reason: 'incomplete-mirror' }
   if (marker.app_version !== paths.appVersion) return { action: 'provision', reason: 'gui-stale' }
   return { action: 'skip', reason: 'current' }
+}
+
+// ── install-origin (install.sh §7 parity) ─────────────────────────────────────
+
+function gitOut(root: string, args: string[]): string | null {
+  try {
+    return execFileSync('git', ['-C', root, ...args], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 }).trim()
+  } catch { return null }
+}
+
+/** True when payloadRoot sits inside a git checkout (a `.git` dir or worktree file up the tree).
+ *  The app bundle's payload has none — then git is never spawned. */
+function insideGitCheckout(payloadRoot: string): boolean {
+  let d = path.resolve(payloadRoot)
+  for (;;) {
+    if (fs.existsSync(path.join(d, '.git'))) return true
+    const up = path.dirname(d)
+    if (up === d) return false
+    d = up
+  }
+}
+
+/** The install-origin record text, field-for-field what install.sh §7 writes.
+ *  git runs only for a checkout payload AND after the same CLT/non-stub check the python3
+ *  preflight uses (/usr/bin/git on a CLT-less Mac pops Apple's install dialog, T-1810). */
+export function installOriginText(payloadRoot: string, checkGit: () => boolean = () => toolUsable('git')): string {
+  const lines: string[] = []
+  const gitOk = insideGitCheckout(payloadRoot) && checkGit()
+  const commit = gitOk && gitOut(payloadRoot, ['rev-parse', '--git-dir']) !== null ? gitOut(payloadRoot, ['rev-parse', 'HEAD']) : null
+  if (commit) {
+    const tag = gitOut(payloadRoot, ['describe', '--tags', '--abbrev=0']) ?? ''
+    // T-1731: commits from that tag to HEAD (install.sh §7 `ahead=`), only when a tag exists
+    const ahead = tag ? (gitOut(payloadRoot, ['rev-list', '--count', `${tag}..HEAD`]) ?? '') : ''
+    const status = gitOut(payloadRoot, ['status', '--porcelain', '--untracked-files=normal', '--', '.']) ?? ''
+    const changed = status ? status.split('\n').length : 0
+    lines.push(`commit=${commit}`, `tag=${tag}`)
+    if (ahead) lines.push(`ahead=${ahead}`)
+    lines.push(`dirty=${changed > 0}`, `changed_files=${changed}`)
+  } else {
+    lines.push('commit=none')
+  }
+  lines.push(`installed_at=${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}`)
+  return lines.join('\n') + '\n'
 }
 
 // ── Provision ─────────────────────────────────────────────────────────────────
@@ -281,6 +338,24 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       timeout: 30_000,
     })
 
+    // §1b T-1736: package-default override lines (install.sh §1d parity — the SAME installed
+    // `prdt _override-defaults`, so both writers produce identical override files and record).
+    // Its stdout is the same notes install.sh prints (a skipped file included) → result.notes.
+    const notes: string[] = []
+    const overrideDefaults = path.join(payloadRoot, 'override-defaults')
+    if (fs.existsSync(overrideDefaults)) {
+      const out = execFileSync(binPrdt, ['_override-defaults', overrideDefaults], {
+        env: { ...process.env, PRDT_HOME: prdtHome },
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf-8',
+        timeout: 30_000,
+        // piped stdout has no size cap, like the 'ignore' it replaced (the default 1 MiB cap would
+        // turn a large output into ENOBUFS → step-failed)
+        maxBuffer: Infinity,
+      })
+      notes.push(...out.split('\n').filter((l) => l.trim() !== ''))
+    }
+
     // §2 prdt.env — created only when absent; an existing env is NEVER rewritten
     // (deliberate divergence from install.sh, which repoints PRDT_REPO: here an
     // existing env means a repo install being repaired — its PRDT_REPO must keep
@@ -335,6 +410,10 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       fs.symlinkSync(binPrdt, link)
     } catch { /* non-fatal, mirrors install.sh's `|| true` posture */ }
 
+    // §7 install-origin — written last among the mirror steps, atomically (temp in the same dir + rename)
+    // T-908: through the sanctioned link-refusing writer (tmp + rename by default), rooted at $PRDT_HOME
+    stateWriteFileSync(prdtHome, 'install-origin', installOriginText(payloadRoot, paths.checkGit), { mode: 0o644 })
+
     // marker — records this ~/.prdt as app-managed so app updates refresh it
     fs.writeFileSync(guiMarkerPath(homeDir), JSON.stringify({
       app_version: appVersion,
@@ -342,7 +421,7 @@ export function runBootstrap(paths: BootstrapPaths): BootstrapResult {
       bootstrapped_at: new Date().toISOString(),
     }, null, 2) + '\n')
 
-    return { ok: true, performed: true, reason: 'provisioned' }
+    return { ok: true, performed: true, reason: 'provisioned', ...(notes.length ? { notes } : {}) }
   } catch (e: any) {
     return {
       ok: false, performed: true, reason: 'step-failed', code: 'step-failed',

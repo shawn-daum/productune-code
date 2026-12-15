@@ -172,17 +172,21 @@ def _prior_seen_save(seen_p, seen):
         pass
 
 
-def _prior_one(ev, f, root, with_notes):
+def _prior_one(ev, f, root, with_notes, written=True):
     """One written ticket file → (lines, tid, closing): the effect notices (Write/Edit only) then the
     `[prdt fix history]` line, exactly what the hook printed before the Bash path existed. `closing` =
-    this write sets `status: done`. Any failure → whatever lines were built so far."""
+    this write sets `status: done` (a Bash call: its content was written and now reads `done`; `written`
+    False = renamed only). Any failure → whatever lines were built so far."""
     notes = []
     tid, closing = None, False
     try:
         text = f.read_text(encoding="utf-8", errors="replace")
         fm, _ = parse_frontmatter_text(text)
         tid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else f.stem
-        closing = bool(fm.get("status") == "done" and _EFFECT_DONE_RE.search(_effect_written_text(ev)))
+        if ev.get("tool_name") == "Bash":   # T-1771: judged on the file the call changed, not its command
+            closing = bool(written and fm.get("status") == "done")
+        else:
+            closing = bool(fm.get("status") == "done" and _EFFECT_DONE_RE.search(_effect_written_text(ev)))
         if with_notes:
             notes = _effect_notice_lines(root, ev, tid, text, fm)   # T-1440: before the type filter (any type)
         if fm.get("type") not in _PRIOR_TYPES:
@@ -215,55 +219,66 @@ def _prior_one(ev, f, root, with_notes):
     return [text] + notes, tid, closing
 
 
-# A real call sits at a command position (line start, after `;` `&` `|` `(` `$(`), optionally behind env
-# assignments and a path to the binary. Heredoc bodies and quoted strings are blanked first, so a command that
-# only MENTIONS the text (echo, commit message, heredoc, a `--title '… --check …'` value) never matches.
-_PRIOR_BASH_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*/)?prdt\s+tickets\s+(new|fmt)(?=\s|$)([^;&|\n]*)")
-_PRIOR_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2(?=\s|$)|$)", re.S)
-_PRIOR_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
-_PRIOR_TID_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+$")   # T-1588: + T-<PREFIX>-<n> (T-1298)
+# ── T-1771: a Bash call that changed ticket files ─────────────────────────────
+# QA grill of f3aaa315 (2026-12-09): reading the command's shape misfired both ways (a quoted `>` read as a
+# redirect; variables, xargs, find -exec, bash -c, git mv missed). prdt-prior-tickets.sh now hands over the
+# files themselves: every docs/**/tickets/**/*.md whose ctime passed the PreToolUse marker of this call
+# (PRDT_PRIOR_CHANGED, newline-separated; PRDT_PRIOR_MARKER). A file whose mtime also passed it had its
+# CONTENT written; one whose ctime alone moved was renamed or copied with `-p` (`git mv`, `prdt tickets
+# carry`) — it carries the body and history rows, never a close.
 _PRIOR_BASH_MAX_IDS = 3
+_PRIOR_TICKET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+\.md$")
+_PRIOR_MARKER_STALE_S = 86400
 
 
-def _prior_bash_files(ev, root):
-    """A completed Bash `prdt tickets new|fmt` call → the ticket files it wrote or normalized: `new` names
-    its id in the `[T-N](file://…)` link it prints, `fmt` takes ids as arguments. A dry run or `--check`
-    writes nothing → no file."""
-    tin = ev.get("tool_input") or {}
-    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
-    cmd = _PRIOR_QUOTED_RE.sub("''", _PRIOR_HEREDOC_RE.sub("", cmd))
-    m = _PRIOR_BASH_RE.search(cmd)
-    if not m:
-        return []
-    rest = m.group(2)
-    # exact spellings only: the tickets parser sets allow_abbrev=False, so `--dry` / `--chec` are rejected by the CLI
-    if re.search(r"(?:^|\s)--(?:dry-run|check)(?=\s|$)", rest):
-        return []
-    resp = ev.get("tool_response")
-    out = resp.get("stdout") if isinstance(resp, dict) else resp
-    out = out if isinstance(out, str) else ""
-    if m.group(1) == "new":
-        ids = re.findall(r"\[([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+)\]\(", out)[:1]
-    else:
-        ids = [t for t in rest.split() if _PRIOR_TID_RE.match(t)][:_PRIOR_BASH_MAX_IDS]
-    files = []
-    for tid in ids:
-        for c in sorted(root.glob(f"docs/**/{tid}.md")):
-            if c.is_file() and "tickets" in c.resolve().relative_to(root).parts:
-                files.append(c)
-                break
-    return files
+def _prior_bash_changed(root):
+    """PRDT_PRIOR_CHANGED → [(ticket file, content_written)] under `root`, path order, ≤ _PRIOR_BASH_MAX_IDS."""
+    try:
+        mark = os.stat(os.environ.get("PRDT_PRIOR_MARKER") or "").st_mtime_ns
+    except (OSError, ValueError):
+        mark = None
+    out, seen = [], set()
+    for line in sorted((os.environ.get("PRDT_PRIOR_CHANGED") or "").split("\n")):
+        if not line or not _PRIOR_TICKET_NAME_RE.match(os.path.basename(line)):
+            continue
+        f = Path(line)
+        try:
+            rel = f.resolve().relative_to(root)
+            st = f.stat()
+        except (OSError, ValueError):
+            continue
+        if not f.is_file() or "tickets" not in rel.parts[:-1] or rel in seen:
+            continue
+        seen.add(rel)
+        out.append((f, mark is None or st.st_mtime_ns > mark))
+    return out[:_PRIOR_BASH_MAX_IDS]
+
+
+def _prior_sweep_markers():
+    """Markers a call left behind (interrupted, never answered) older than a day go. Best effort."""
+    try:
+        d = Path(os.environ.get("PRDT_PRIOR_MARKER") or "").parent
+        if d.name != "bash" or d.parent.name != "prior-tickets":
+            return
+        cut = datetime.now(timezone.utc).timestamp() - _PRIOR_MARKER_STALE_S
+        for m in d.iterdir():
+            st = os.stat(m, follow_symlinks=False)
+            if st.st_mtime < cut and not m.is_dir():
+                m.unlink()
+    except OSError:
+        pass
 
 
 _PRIOR_MOMENT = "ticket"
 _PRIOR_MOMENT_HOOK = "prdt-prior-tickets.sh"
 
 
-def _prior_moment_text(ev, tid, closing):
+def _prior_moment_text(ev, written):
     """T-1556 (T-1207 M6): the `ticket` moment frame, when `discipline/moments/ticket.md` is installed.
     Its body (every section the PO's session start does not already carry) rides the session's FIRST
     ticket write, once — claimed with `moment_mark` (O_EXCL, atomic) after the frame is built; its
-    `## Done` section rides a close write, once per ticket per session. Frontmatter comes from the
+    `## Done` section rides a close write, once per ticket per session — `written` = [(tid, closing)], every
+    ticket the call wrote (T-1771: a close of the second file of a call counts too). Frontmatter comes from the
     session-start hook's `--plan` JSON, never parsed here. Any failure → [] (today's output)."""
     try:
         droot = discipline_root()
@@ -277,16 +292,17 @@ def _prior_moment_text(ev, tid, closing):
             first = False
         except FileNotFoundError:
             first = True
-        done_key = f"moment-done:{tid}"
+        closed = [t for t, c in written if c and t]
         seen_p = _prior_seen_path(sid)
         seen = {}
-        if closing and seen_p is not None:
+        if closed and seen_p is not None:
             try:
                 seen = json.loads(seen_p.read_text(encoding="utf-8"))
                 seen = seen if isinstance(seen, dict) else {}
             except (OSError, ValueError):
                 seen = {}
-        want_done = bool(closing and tid and not seen.get(done_key))
+        done_keys = [k for k in dict.fromkeys(f"moment-done:{t}" for t in closed) if not seen.get(k)]
+        want_done = bool(done_keys)
         if not first and not want_done:
             return []
         start = os.environ.get("PRDT_PRIOR_HOOK_DIR") or str(prdt_home() / "hooks")
@@ -330,7 +346,8 @@ def _prior_moment_text(ev, tid, closing):
         if parts and not moment_mark(_PRIOR_MOMENT, sid, claim=True):
             parts = []   # a parallel call claimed the first arrival
         if done and seen_p is not None:
-            seen[done_key] = 1
+            for k in done_keys:
+                seen[k] = 1
             _prior_seen_save(seen_p, seen)
         parts += done
         return [f"[prdt moment {_PRIOR_MOMENT}]\n" + "\n\n".join(parts)] if parts else []
@@ -341,10 +358,10 @@ def _prior_moment_text(ev, tid, closing):
 def _prior_hook():
     """PostToolUse payload on stdin → additionalContext listing the prior
     tickets of the ticket just written, or nothing. PO only. Fails open.
-    Write|Edit|MultiEdit of a ticket file, or a completed Bash `prdt tickets new|fmt`
-    (T-1556: the CLI is 503 of 551 ticket writes); with moments/ticket.md installed the
+    Write|Edit|MultiEdit of a ticket file, or a Bash call that changed ticket files (T-1771: the
+    hook's marker + `find -cnewer`, PRDT_PRIOR_CHANGED); with moments/ticket.md installed the
     ticket moment frame follows the history line."""
-    lines, written = [], []   # written: [(tid, closing)]
+    lines, written, ev = [], [], {}   # written: [(tid, closing)]
     try:
         ev = json.loads(sys.stdin.read() or "{}")
         if ev.get("agent_type") != "prdt-po":
@@ -362,31 +379,34 @@ def _prior_hook():
                 return
             files, with_notes = [f], True
         elif tool == "Bash":
-            root = _wordlist_project_root(Path(ev.get("cwd") or os.getcwd()))
+            root = _wordlist_project_root(Path(os.environ.get("PRDT_PRIOR_ROOT") or ev.get("cwd") or os.getcwd()))
             if not root:
                 return
-            files, with_notes = _prior_bash_files(ev, root), False
+            _prior_sweep_markers()
+            files, with_notes = _prior_bash_changed(root), False   # T-1771: the files this call changed
         else:
             return
         for f in files:
-            got, tid, closing = _prior_one(ev, f, root, with_notes)
+            f, wrote = f if isinstance(f, tuple) else (f, True)
+            got, tid, closing = _prior_one(ev, f, root, with_notes, wrote)
             lines += got
             written.append((tid, closing))
     except Exception:
         pass
     if written:
         try:
-            for tid, closing in written[:1]:
-                lines += _prior_moment_text(ev, tid, closing)
+            lines += _prior_moment_text(ev, written)
         except Exception:
             pass
-    _prior_emit(lines)
+    _prior_emit(lines, ev.get("hook_event_name") if isinstance(ev, dict) else None)
 
 
-def _prior_emit(lines):
-    """One PostToolUse additionalContext of `lines` joined by line breaks; nothing when empty."""
+def _prior_emit(lines, event=None):
+    """One PostToolUse (or PostToolUseFailure) additionalContext of `lines` joined by line breaks; nothing
+    when empty."""
+    event = event if event == "PostToolUseFailure" else "PostToolUse"
     if lines:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
                                                  "additionalContext": "\n".join(lines)}}, ensure_ascii=False))
 
 

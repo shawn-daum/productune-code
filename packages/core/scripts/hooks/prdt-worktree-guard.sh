@@ -201,6 +201,19 @@
 #   ticket cannot be read: a wrong refusal would block the PO from closing ordinary work. No CLI at all →
 #   silent. T-1634: the gate also refuses a close whose `outcome` is empty (the `fmt --check` rule, judged
 #   by the same CLI call). A Bash write is judged by the CLOSE WATCH below, not here.
+#   T-1527: a machine override (~/.prdt/overrides/**, no git) is in scope through a record instead of a commit:
+#   a main-session Write/Edit/MultiEdit of a file there, or a Bash call whose command names `overrides`, calls
+#   `prdt tickets effect-check --override-pre` (Write/Edit: one row with the bytes before; Bash: a capture under
+#   run/override-watch/), and the close watch calls `--override-post` for that Bash call before judging tickets
+#   (a row per file the call changed). Rows (run/override-changes.json) name the open tickets the current turn
+#   names; the gate reads them as class `machine override`. Accepted gaps: the installer's `_override-defaults`
+#   lines, a Bash write whose command never names `overrides`, a session with no project root.
+#   Cost: a pending capture costs a bash glob + `-nt` tests per Bash call; python runs only when an override file is
+#   newer than the capture (captures are not deleted by the prefilter, so a parallel call still running is not cut
+#   short). Accepted fail-open / race gaps: a landed Edit whose file another writer changes before any later record
+#   write or gate sees it is never confirmed (missed refusal); a read-only Bash call is charged when another writer
+#   changes the very file it names during the call; a parallel call's PostToolUse may consume a capture of a call
+#   still running. Kept: an add-then-remove Edit is charged (the PO can write `effect not shown`).
 #   Helpers sit ABOVE `if tool != "Bash":` — that branch exits before later definitions run.
 #
 # CLOSE WATCH (T-1634): EVERY session, PostToolUse · matcher `Bash` (its own manifest entry). A Bash call can
@@ -235,6 +248,21 @@
 #   and every write to an open folder pass. Accepted gaps: `cp`, a redirect, `prdt tickets new`, an
 #   interpreter writing the file.
 #
+# CLAUDE SETTINGS (T-1439, user 「1775A」): EVERY session, the PO included. A write, move, removal, link or copy-in
+#   (the shapes above, plus `ln` naming one as its SOURCE and a file or tree copied INTO a directory) whose real path
+#   is a Claude Code settings file is denied: any `.claude/settings.json` · `settings.local.json`,
+#   `$CLAUDE_CONFIG_DIR/settings*.json`, the managed dirs `/Library/Application Support/ClaudeCode/` ·
+#   `/etc/claude-code/` and the MDM plist `com.anthropic.claudecode`. An interpreter's inline program naming one
+#   with a write verb is denied too. A tmp-dir file no session root (event cwd, CLAUDE_PROJECT_DIR) reaches stays
+#   writable (QA scratch). install.sh writes ~/.claude/settings.json itself and is never a target here.
+#   QA grill on 72d7c3be: matched without case (pre-route too); a hard link (`link`, `ln`, `cp -l|-al|--link`,
+#   `rsync --link-dest`) from a settings file or a dir holding one; a write to a file sharing a known settings
+#   file's inode; a target filled in at run time (`{}` from xargs / find -exec, `$1`, a `for` / `read` variable,
+#   `$( … )`) while the command names a settings path literally; osascript `do shell script`; `curl -o` bundles,
+#   wget; an editor (vim/ex/ed …) opening one; `git checkout|restore` naming one; `patch` / `git apply` whose
+#   diff names one; `tar -x` / `unzip` / downloads into a `.claude` dir. Accepted gaps: contracts/runtime-writes.md
+#   §Hook switch — known limits.
+#
 # Fails OPEN everywhere: python3 missing, unparsable JSON, no project, an
 # unreadable config — exit 0, no output.
 
@@ -262,7 +290,25 @@ case "$EV" in
     done
     [ -n "$cw_root" ] && [ -d "$cw_root/docs" ] || exit 0
     CW_SNAP="${PRDT_HOME:-$HOME/.prdt}/run/close-watch/${cw_root//\//%}.json"
-    if [ -f "$CW_SNAP" ]; then
+    # T-1527: a Bash call whose COMMAND names `overrides` (tool_input, never tool_response: a log that prints the
+    # word starts no python), or a session holding a pending capture (a call that exited non-zero gets no
+    # PostToolUse) → python consumes the capture before the close watch
+    cw_hit=""
+    case "$EV" in *'"tool_input"'*overrides*'"tool_response"'*) cw_hit=1 ;; esac
+    if [ -z "$cw_hit" ]; then
+      cw_sid=${EV#*'"session_id":'}; cw_sid=${cw_sid#' '}; cw_sid=${cw_sid#'"'}; cw_sid=${cw_sid%%'"'*}
+      cw_sid=${cw_sid//[^A-Za-z0-9_.-]/_}
+      cw_h="${PRDT_HOME:-$HOME/.prdt}"
+      for cw_f in "$cw_h/run/override-watch/${cw_sid:0:120}"-*.json; do
+        [ -f "$cw_f" ] || continue
+        # captures stay on disk until python consumes them; python runs only when an override file is newer
+        for cw_o in "$cw_h"/overrides/*.md "$cw_h"/overrides/playbooks/*.md; do
+          [ -f "$cw_o" ] && [ "$cw_o" -nt "$cw_f" ] && { cw_hit=1; break; }
+        done
+        [ -n "$cw_hit" ] && break
+      done
+    fi
+    if [ -z "$cw_hit" ] && [ -f "$CW_SNAP" ]; then
       cw_hit=$(find -L "$cw_root/docs" -path '*/tickets/*' -name '*.md' -cnewer "$CW_SNAP" -print -quit 2>/dev/null)
       [ -n "$cw_hit" ] || exit 0
     fi
@@ -300,6 +346,53 @@ if [ "$route" = 0 ]; then
       esac ;;
   esac
 fi
+# T-1768 #71: a `git add|commit` reaches python only when it can name a meta file — the nearest `.prdt/config.json`
+# (cwd upward) sits beside `.prdt/meta.git`, and the command text holds one of its `meta.allowlist` entries, or the
+# cwd is inside one, or a `cd`/`pushd` moves it. Read without a fork (line reads to the list's end); a plain `git commit -m …` and
+# `git add src/…` stay off python. Accepted gaps: `git -C <dir>` / an absolute path into ANOTHER project's root,
+# a relative operand that reaches an entry without spelling it (`-C docs/p add tickets/x`).
+if [ "$route" = 0 ]; then
+  case "$EV" in
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      case "$EV" in *git*\ add*|*git*\ commit*|*git*\ stage*)
+        mc_c=${EV#*'"command":'}; mc_c=${mc_c%%'","'*}; mc_c=${mc_c%%'", "'*}; mc_c=${mc_c%%'"},"'*}; mc_c=${mc_c%%'"}, "'*}
+        mc_cwd=${EV#*'"cwd":'}; mc_cwd=${mc_cwd:0:2048}; mc_cwd=${mc_cwd#' '}; mc_cwd=${mc_cwd#\"}; mc_cwd=${mc_cwd%%\"*}
+        mc_c=${mc_c:0:4096}; mc_c=${mc_c//\/.\//\/}; mc_c=${mc_c//\/\//\/}   # `docs/./p` · `docs//p` as one path
+        mc_d=$mc_cwd; mc_root=""
+        while [ -n "$mc_d" ] && [ "$mc_d" != / ]; do
+          [ -f "$mc_d/.prdt/config.json" ] && { mc_root=$mc_d; break; }
+          mc_d=${mc_d%/*}
+        done
+        if [ -n "$mc_root" ] && [ -d "$mc_root/.prdt/meta.git" ]; then
+          # Line reads up to the allowlist's `]` (it sits near the top of the tooling-written config): no fork, and
+          # not the whole 190 KB file — `read -d ''` over it cost ~+60 ms, a `$(sed …)` fork ~+7 ms (measured T-1768).
+          # Not within the first 200 lines → the sed fork.
+          mc_cfg=""; mc_in=""; mc_n=0
+          while IFS= read -r mc_l || [ -n "$mc_l" ]; do
+            if [ -z "$mc_in" ]; then
+              case "$mc_l" in *'"allowlist"'*) mc_in=1 ;; *) mc_n=$((mc_n + 1)); [ "$mc_n" -ge 200 ] && break; continue ;; esac
+            fi
+            mc_cfg=$mc_cfg$mc_l
+            case "$mc_l" in *']'*) break ;; esac
+          done < "$mc_root/.prdt/config.json"
+          [ -z "$mc_in" ] && [ "$mc_n" -ge 200 ] && mc_cfg=$(sed -n '/"allowlist"/,/]/{p;/]/q;}' "$mc_root/.prdt/config.json" 2>/dev/null)
+          mc_al=${mc_cfg#*'"allowlist"'}
+          if [ "$mc_al" != "$mc_cfg" ]; then
+            mc_al=${mc_al#*[}; mc_al=${mc_al%%]*}
+            case "$mc_c" in *'cd '*|*pushd*) route=1 ;; esac
+            set -f; IFS='"'; shopt -s nocasematch   # APFS: `Docs/P` names the same entry
+            for mc_e in $mc_al; do
+              mc_e=${mc_e%/}
+              case "$mc_e" in ""|*[!A-Za-z0-9._/-]*) continue ;; esac
+              case "$mc_c" in *"$mc_e"*) route=1; break ;; esac
+              case "$mc_cwd/" in "$mc_root/$mc_e/"*) route=1; break ;; esac
+            done
+            IFS=$' \t\n'; set +f; shopt -u nocasematch
+          fi
+        fi ;;
+      esac ;;
+  esac
+fi
 # T-1440: a write whose target is a ticket file (`…/tickets/…/<ID>.md`) may be a close (the effect check):
 # routed on the PATH, never on the payload text — a close spelled `status: "done"` · `status:done` · an Edit
 # carrying only the word change holds no fixed text to match. Python re-checks the path and decides from the
@@ -307,6 +400,7 @@ fi
 if [ "$route" = 0 ]; then
   case "$EV" in
     *'"file_path":'*'/tickets/'*'.md"'*) route=1 ;;
+    *'"file_path":'*'render.mjs"'*) route=1 ;;   # T-1768 #18: python reads the basename and the post-edit text
   esac
 fi
 # T-1566: a move that may land a ticket in a shipped version folder (`git mv` · `mv` naming a tickets path or
@@ -316,6 +410,103 @@ if [ "$route" = 0 ]; then
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
       case "$EV" in *mv*) case "$EV" in *tickets*|*v[0-9]*) route=1 ;; esac ;; esac ;;
   esac
+fi
+# T-1439: a Claude Code settings file (`.claude/settings*.json`, $CLAUDE_CONFIG_DIR, the managed dirs). Matched
+# without case (APFS: `.Claude/Settings.Local.json` is the same file). A Write/Edit routes on its file_path alone
+# (never the content): a settings name, a symlink (or a symlinked dir) — the link's own name need not say
+# `settings` — or a hard link (`-ef`: same inode as a known settings file). A Bash input routes on a settings
+# word, a hard-link copy (`cp -l`, `--link-dest`), a `>` target sharing a known settings file's inode, or
+# `.claude` unless it is one plain read (`cat .claude/commands/x.md`: no operator, a reader first). Python
+# decides; the rest starts no python (measured: docs in the T-1439 commit).
+if [ "$route" = 0 ]; then
+  # a path is short: cut to 2 KB before any `%%` (bash 3.2 suffix removal over a 20 KB Write body costs ~ms)
+  sg_cwd=${EV#*'"cwd":'}; sg_cwd=${sg_cwd:0:2048}; sg_cwd=${sg_cwd#' '}; sg_cwd=${sg_cwd#\"}; sg_cwd=${sg_cwd%%\"*}
+  sg_known=()
+  for sg_d in "$sg_cwd/.claude" "$CLAUDE_PROJECT_DIR/.claude" "$HOME/.claude" "$CLAUDE_CONFIG_DIR"; do
+    case "$sg_d" in /*) sg_known+=("$sg_d/settings.json" "$sg_d/settings.local.json") ;; esac
+  done
+  sg_same() {   # $1 names the same file as a known settings file (hard link, symlink, case variant)
+    local k
+    for k in "${sg_known[@]}"; do [ "$1" -ef "$k" ] && return 0; done
+    return 1
+  }
+  shopt -s nocasematch
+  case "$EV" in
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*)
+      # the command's JSON text only — never transcript_path (`~/.claude/projects/…`, in every event) or cwd. An
+      # unescaped `","` · `", "` · `"},"` · `"}, "` cannot fall inside a JSON string (its second quote would be
+      # escaped), so the cut never shortens the command; the last two end tool_input when `command` is its last
+      # key (the real order then has `"tool_use_id"` next — QA 9588acfb: left on, it glued onto the last word).
+      sg_c=${EV#*'"command":'}; sg_c=${sg_c%%'","'*}; sg_c=${sg_c%%'", "'*}; sg_c=${sg_c%%'"},"'*}
+      sg_c=${sg_c%%'"}, "'*}; sg_c=${sg_c%$'\n'}; sg_c=${sg_c%'"}}'}
+      case "$sg_c" in
+        *settings*|*claudecode*|*claude-code*|*--link*) route=1 ;;
+        *$'\xc5\xbf'*|*'\u017'[fF]*) route=1 ;;   # U+017F ſ: APFS folds it to s (`ſettings.json`)
+        *cp\ *-[A-Za-z]*l*) route=1 ;;
+        *patch*|*git\ apply*|*git\ am\ *) route=1 ;;   # the diff (a file) names the settings path
+        *.claude*)
+          sg_p=${sg_c#' '}; sg_p=${sg_p#\"}
+          case "$sg_p" in
+            *[\\\>\<\$\`\*\?\[\{\;\&\|\(]*) route=1 ;;
+            cat\ *|ls|ls\ *|head\ *|tail\ *|grep\ *|wc\ *|jq\ *|stat\ *|diff\ *|du\ *|mkdir\ *|echo\ *|test\ *|realpath\ *|readlink\ *) ;;
+            *) route=1 ;;
+          esac ;;
+      esac
+      if [ "$route" = 0 ] && [ -n "$CLAUDE_CONFIG_DIR" ]; then
+        case "$sg_c" in *"$CLAUDE_CONFIG_DIR"*) route=1 ;; esac
+      fi
+      # every word naming an existing file with a known settings file's inode (a hard link or symlink made
+      # earlier: `> h.json`, `tee h.json`, `cp x h.json`, `dd of=h.json`, `f=h.json`) — one stat each, no fork.
+      # A relative word is tried against the cwd and the last `cd` dir; `h\ l.json` joins its two words.
+      if [ "$route" = 0 ]; then
+        set -f; sg_n=0; sg_base=$sg_cwd; sg_cd=""; sg_acc=""
+        sg_try() {   # $1 a word (after an operator, or before one: `f=d/h.json;`): a hard link → 0; a `cd` dir → base
+          local w=${1#*=}
+          case "$w" in "~/"*) w=$HOME/${w#\~/} ;; /*) ;; ""|-*) return 1 ;; *) w=$sg_base/$w ;; esac
+          if [ -n "$sg_cd" ]; then sg_cd=""; [ -d "$w" ] && sg_base=$w; return 1; fi
+          [ -f "$w" ] && sg_same "$w" && return 0
+          [ "$sg_base" != "$sg_cwd" ] || return 1
+          case "$w" in "$sg_base"/*) w=$sg_cwd/${w#"$sg_base"/}; [ -f "$w" ] && sg_same "$w" && return 0 ;; esac
+          return 1
+        }
+        for sg_w in $sg_c; do   # per word, never `${sg_c//…}` over the whole input (quadratic, see above)
+          sg_n=$((sg_n + 1)); [ "$sg_n" -gt 64 ] && break
+          [ -n "$sg_acc" ] && { sg_w="$sg_acc $sg_w"; sg_acc=""; }
+          case "$sg_w" in *'\\') sg_acc=${sg_w%'\\'}; continue ;; esac   # JSON `\\` + space: an escaped space
+          sg_w=${sg_w//\\\"/}; sg_w=${sg_w//[\'\"\}\)]/}
+          sg_h=${sg_w%%[\;\&\|]*}; sg_w=${sg_w##*[\;\&\|\<\>\(]}
+          case "$sg_w" in cd|pushd) sg_cd=1; continue ;; esac
+          sg_try "$sg_w" && { route=1; break; }
+          [ "$sg_h" != "$sg_w" ] && sg_try "$sg_h" && { route=1; break; }
+        done
+        # a quoted name holding a space (`> "d/h l.json"`): the pieces between quotes, those with a space only
+        case "$route$sg_c" in 0*[\'\"]*\ *)
+          IFS=\'\"; sg_n=0
+          for sg_w in $sg_c; do
+            sg_n=$((sg_n + 1)); [ "$sg_n" -gt 64 ] && break
+            sg_w=${sg_w%\\}   # JSON `\"` leaves its backslash on the piece before
+            case "$sg_w" in *\ *) ;; *) continue ;; esac
+            case "$sg_w" in "~/"*) sg_w=$HOME/${sg_w#\~/} ;; /*) ;; *) sg_w=$sg_base/$sg_w ;; esac
+            [ -f "$sg_w" ] && sg_same "$sg_w" && { route=1; break; }
+          done
+          IFS=$' \t\n' ;;
+        esac
+        set +f
+      fi ;;
+    *'"file_path":'*|*'"notebook_path":'*)
+      case "$EV" in *'"file_path":'*) sg_fp=${EV#*'"file_path":'} ;; *) sg_fp=${EV#*'"notebook_path":'} ;; esac
+      sg_fp=${sg_fp:0:2048}; sg_fp=${sg_fp#' '}; sg_fp=${sg_fp#\"}; sg_fp=${sg_fp%%\"*}
+      case "$sg_fp" in
+        *settings*.json|*managed-settings*|*claudecode*|*claude-code*|*\\*|*$'\xc5\xbf'*) route=1 ;;   # ſ: see Bash
+        "~/"*) sg_fp=$HOME/${sg_fp#\~/} ;;
+        /*) ;;
+        *) sg_fp=$sg_cwd/$sg_fp ;;
+      esac
+      if [ "$route" = 0 ]; then
+        case "$sg_fp" in /*) { [ -L "$sg_fp" ] || [ -L "${sg_fp%/*}" ] || sg_same "$sg_fp"; } && route=1 ;; esac
+      fi ;;
+  esac
+  shopt -u nocasematch
 fi
 if [ "$route" = 0 ]; then
   [ -n "$PRDT_HOME" ] || exit 0
@@ -328,8 +519,10 @@ if [ -n "$CW_SNAP" ]; then
   exec 3<<<"$EV"
   EVJ=""
 fi
-PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
-import fnmatch, hashlib, json, os, re, shlex, shutil, subprocess, sys
+WG_HOOK_DIR=${BASH_SOURCE[0]%/*}
+[ "$WG_HOOK_DIR" = "${BASH_SOURCE[0]}" ] && WG_HOOK_DIR=.
+PRDT_WG_HOOKS="$WG_HOOK_DIR" PRDT_CW_ROOT="$cw_root" PRDT_CW_SNAP="$CW_SNAP" PRDT_EVENT_JSON="$EVJ" python3 -I - <<'PYEOF'
+import fnmatch, glob, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
 def out_open():
     sys.exit(0)
@@ -379,8 +572,8 @@ prdt_home_abs = os.path.realpath(prdt_home)
 guard_co = is_worker and atype in ("prdt-developer", "prdt-qa") and not CW_SNAP   # the close watch needs no worktree
 
 
-def ctx_worktree(prompt):
-    """(found_ctx, worktree-or-None) from a dispatch prompt's `[ctx]` line."""
+def ctx_line(prompt):
+    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line."""
     if not isinstance(prompt, str):
         return False, None
     for line in prompt.split("\n"):
@@ -389,11 +582,8 @@ def ctx_worktree(prompt):
                 obj = json.loads(line[len("[ctx] "):])
             except Exception:
                 return False, None
-            if not isinstance(obj, dict):
-                return False, None
-            wt = obj.get("worktree")
-            return True, (wt.strip() if isinstance(wt, str) and wt.strip() else None)
-    return True, None  # a prompt with no [ctx]: known, and no worktree
+            return (True, obj) if isinstance(obj, dict) else (False, None)
+    return True, {}  # a prompt with no [ctx]: known, and no worktree
 
 
 def first_prompt(path):
@@ -424,8 +614,15 @@ def find_root(start):
     return root
 
 
-def resolve_checkout():
-    """(wt_abs, code_abs, root, legacy) for the T-779 rule, or None."""
+_OWN = []
+
+
+def own_dispatch():
+    """(marker-or-None, known, ctx-dict-or-None) for this worker — its `[ctx]` read from, in order, its own
+    transcript first record (keyed by agent_id) and the run/dispatches marker's transcript. A marker is returned
+    only when it names this agent_id; the caller trusts its fields only when `pairing` = "confirmed"."""
+    if _OWN:
+        return _OWN[0]
     marker = None
     try:
         mp = os.path.join(prdt_home, "run", "dispatches", hashlib.sha256(aid.encode("utf-8")).hexdigest() + ".json")
@@ -435,7 +632,6 @@ def resolve_checkout():
             marker = m
     except Exception:
         pass
-    # 1. the worker's own transcript
     cands = []
     tp, sid = ev.get("transcript_path"), ev.get("session_id")
     if isinstance(tp, str) and tp:
@@ -445,13 +641,36 @@ def resolve_checkout():
             cands.append(os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl"))
     if marker and isinstance(marker.get("transcript"), str):
         cands.append(marker["transcript"])
-    known, wt = False, None
+    known, obj = False, None
     for c in cands:
         p = first_prompt(c)
         if p is not None:
-            known, wt = ctx_worktree(p)
+            known, obj = ctx_line(p)
             if known:
                 break
+    _OWN.append((marker, known, obj))
+    return _OWN[0]
+
+
+def own_dispatch_id():
+    """T-1768 #47: this worker's `[ctx].dispatch_id`, or None when unknown."""
+    marker, known, obj = own_dispatch()
+    if known:
+        d = obj.get("dispatch_id")
+    elif marker and marker.get("pairing") == "confirmed":
+        d = marker.get("dispatch_id")
+    else:
+        return None
+    return d.strip() if isinstance(d, str) and d.strip() and "/" not in d else None
+
+
+def resolve_checkout():
+    """(wt_abs, code_abs, root, legacy) for the T-779 rule, or None."""
+    marker, known, obj = own_dispatch()
+    wt = None
+    if known:
+        w = obj.get("worktree")
+        wt = w.strip() if isinstance(w, str) and w.strip() else None
     # 2. a CONFIRMED marker only
     if not known and marker and marker.get("pairing") == "confirmed" and isinstance(marker.get("checkout"), str):
         known, wt = True, (None if marker["checkout"].strip() in ("", "code") else marker["checkout"].strip())
@@ -504,7 +723,14 @@ IS_DARWIN = sys.platform == "darwin"
 
 
 def fold(p):
-    return p.lower() if IS_DARWIN else p
+    # T-1439: APFS lookup is also normalization-insensitive and folds by full Unicode case folding (measured
+    # 2026-12-10: `ſettings.json` opens `settings.json`, `straße` opens `strasse`) — casefold over NFD, not lower()
+    if not IS_DARWIN:
+        return p
+    if p.isascii():
+        return p.lower()
+    import unicodedata
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", p).casefold())
 
 
 def under_ci(p, d):
@@ -789,6 +1015,18 @@ def deny_tracks(rp, how):
     sys.exit(0)
 
 
+def deny_install(how):
+    msg = (f"prdt install guard (T-608): install.sh rewrites the runtime mirror {prdt_home_abs} (hooks, discipline, "
+           f"bin/prdt, settings.json) for EVERY project on this machine, and the runtime root is read-only for a worker "
+           f"(contracts §Return) — denied {how}. T-504 (2026-09-11): a worker's install put a half-verified hook roster "
+           f"on every project. Installing is the PO's act. To test the installer, run it against a scratch home "
+           f"(`HOME=<scratch> PRDT_HOME=<scratch>/.prdt CLAUDE_DIR=<scratch>/.claude bash install.sh`) — that is not denied.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
 # ── T-1173 rule 5: the runtime root ($PRDT_HOME, ~/.prdt) is read-only ───────
 # contracts §Return envelope + contracts/runtime-writes.md: every persona, the
 # PO included. The PO's direct-write carve-outs are overrides/ and wiki/ (its
@@ -844,6 +1082,263 @@ def home_target(path, base, env, purge=False):
         if purge and is_main and under_ci(FEEDBACK_ABS, rp):
             return rp  # `rm -rf ~/.prdt/wiki` removes feedback.md too
     return None
+
+
+# T-1439: hooks.conf (machine `$PRDT_HOME/overrides/hooks.conf`, project `<root>/.prdt/overrides/hooks.conf`)
+# turns hooks off — the PO's own checks included. No actor writes it directly, the PO's overrides/ carve-out
+# included: the one path is `prdt settings set hook.<key>` on the user's instruction (a `prdt …` command
+# names no target here, so it passes).
+HOOKS_CONF = "hooks.conf"
+HOOKS_CONF_ABS = os.path.join(prdt_home_abs, "overrides", HOOKS_CONF)
+
+
+def is_hooks_conf(rp):
+    parts = fold(rp).split("/")
+    return fold(rp) == fold(HOOKS_CONF_ABS) or parts[-3:] == [".prdt", "overrides", HOOKS_CONF]
+
+
+def hooks_conf_target(path, base, env, purge=False):
+    """realpath (or pattern) of a write target that is, or may name, a hooks.conf; else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    import fnmatch
+    for alt in brace_expand(path):
+        r = _resolve_target(alt, base, env)
+        if r is None:
+            continue
+        if r[0] == "glob":
+            _k, _lit, pat = r
+            comps = fold(pat).split("/")
+            if glob_reaches_dir(pat, HOOKS_CONF_ABS) or (
+                    len(comps) >= 3 and all(fnmatch.fnmatchcase(t, c) for t, c in
+                                            zip((".prdt", "overrides", HOOKS_CONF), comps[-3:]))):
+                return pat
+            continue
+        rp = r[1]
+        if is_hooks_conf(rp):
+            return rp
+        if purge and (under_ci(HOOKS_CONF_ABS, rp) or os.path.isfile(os.path.join(rp, ".prdt", "overrides", HOOKS_CONF))
+                      or os.path.isfile(os.path.join(rp, "overrides", HOOKS_CONF))):
+            return rp
+    return None
+
+
+def deny_hooks_conf(rp, how):
+    msg = (f"[prdt write guard] denied {how}: {rp} — hooks.conf turns hooks on and off, so no persona writes it "
+           "directly (T-1439). The user's own instruction → `prdt settings set hook.<key> <value>` "
+           "(`--project` for this project's file); `prdt settings` shows each value and the file that set it.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+# T-1439 (user 「1775A」): a Claude Code settings file switches prdt hooks off in one write — an `env` block
+# `PRDT_*: off` reaches every hook, and `disableAllHooks: true` in a LOCAL file stops hooks a higher layer
+# defines (QA, real `claude -p`, 2026-12-10). No agent writes one, the PO included; the user edits it in
+# their own terminal. Files (code.claude.com/docs/en/settings · /managed-settings, read 2026-12-10):
+# `<any dir>/.claude/settings.json` · `settings.local.json` (project files sit in the launch dir or the git
+# root, a worktree's main checkout root, so ANY `.claude/` dir counts), `$CLAUDE_CONFIG_DIR/settings*.json`,
+# and the managed system dirs (`managed-settings.json`, `managed-settings.d/`, `managed-mcp.json`) plus the
+# MDM plist domain com.anthropic.claudecode. A tmp-dir file no session root reaches (QA's scratch
+# reproductions) stays writable.
+CLAUDE_SETTINGS = ("settings.json", "settings.local.json")
+_ccd = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+CLAUDE_CFG_DIRS = [os.path.realpath(os.path.join(real_home, ".claude"))] + (
+    [os.path.realpath(os.path.expanduser(_ccd))] if _ccd.startswith(("/", "~")) else [])
+MANAGED_DIRS = [os.path.realpath(d) for d in ("/Library/Application Support/ClaudeCode", "/etc/claude-code")]
+MANAGED_PREFS = os.path.realpath("/Library/Managed Preferences")
+MANAGED_PLIST = "com.anthropic.claudecode.plist"
+TMP_ROOTS = sorted({os.path.realpath(d) for d in ("/tmp", "/private/var/folders", os.environ.get("TMPDIR") or "/tmp")})
+SESSION_ROOTS = [os.path.realpath(d) for d in (cwd, os.environ.get("CLAUDE_PROJECT_DIR")) if d and d.startswith("/")]
+SETTINGS_KNOWN = [os.path.join(d, n) for d in CLAUDE_CFG_DIRS for n in CLAUDE_SETTINGS] + [
+    os.path.join(r, ".claude", n) for r in SESSION_ROOTS for n in CLAUDE_SETTINGS]
+
+
+def is_claude_settings(rp):
+    f = fold(rp)
+    parts = f.split("/")
+    if parts[-1] in (fold(n) for n in CLAUDE_SETTINGS) and (
+            parts[-2:-1] == [".claude"] or any(fold(os.path.dirname(rp)) == fold(d) for d in CLAUDE_CFG_DIRS)):
+        return True
+    if any(under_ci(rp, d) for d in MANAGED_DIRS):
+        return True
+    return parts[-1] == fold(MANAGED_PLIST) and under_ci(rp, MANAGED_PREFS)
+
+
+def holds_claude_settings(rp):
+    """Does a removal / copy destination at `rp` take a settings file with it?"""
+    if any(under_ci(d, rp) for d in CLAUDE_CFG_DIRS + MANAGED_DIRS) or any(under_ci(k, rp) for k in SETTINGS_KNOWN):
+        return True
+    for sub in ("", ".claude"):
+        if not sub and fold(os.path.basename(rp)) != ".claude":
+            continue
+        if any(os.path.isfile(os.path.join(rp, sub, n)) for n in CLAUDE_SETTINGS):
+            return True
+    return False
+
+
+def settings_exempt(rp, owner):
+    """A tmp-dir path no session root reaches, outside every config dir (QA's scratch project or HOME)."""
+    if not any(under_ci(rp, t) for t in TMP_ROOTS):
+        return False
+    if any(under_ci(rp, d) or under_ci(d, rp) for d in CLAUDE_CFG_DIRS):
+        return False
+    return not any(under_ci(rp, r) or under_ci(r, owner) for r in SESSION_ROOTS)
+
+
+def _glob_names(pat, target, ancestor=False):
+    pc = [c for c in fold(pat).split("/") if c]
+    tc = [c for c in fold(target).split("/") if c]
+    if ancestor:
+        return len(pc) <= len(tc) and all(fnmatch.fnmatchcase(tc[i], pc[i]) for i in range(len(pc)))
+    return len(pc) == len(tc) and all(fnmatch.fnmatchcase(t, p) for t, p in zip(tc, pc))
+
+
+_SETTINGS_INODES = None
+
+
+def settings_inodes():
+    """(st_dev, st_ino) → path for each guarded settings file that exists (the known ones, the managed files)."""
+    global _SETTINGS_INODES
+    if _SETTINGS_INODES is None:
+        _SETTINGS_INODES = {}
+        cands = list(SETTINGS_KNOWN)
+        for d in MANAGED_DIRS:
+            cands += glob.glob(os.path.join(d, "*.json")) + glob.glob(os.path.join(d, "managed-settings.d", "*"))
+        for k in cands:
+            try:
+                st = os.stat(k)
+            except OSError:
+                continue
+            _SETTINGS_INODES.setdefault((st.st_dev, st.st_ino), k)
+    return _SETTINGS_INODES
+
+
+def hardlink_of_settings(rp):
+    """A regular file with more than one name that shares its inode with a guarded settings file → that file."""
+    try:
+        st = os.stat(rp)
+    except OSError:
+        return None
+    if st.st_nlink < 2 or not os.path.isfile(rp):
+        return None
+    return settings_inodes().get((st.st_dev, st.st_ino))
+
+
+def settings_target(path, base, env, purge=False):
+    """realpath (or pattern) of a write target that is, or may name, a Claude Code settings file; else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    for alt in brace_expand(path):
+        r = _resolve_target(alt, base, env)
+        if r is None:
+            continue
+        if r[0] == "glob":
+            _k, lit, pat = r
+            comps = fold(pat).split("/")
+            if settings_exempt(lit, lit):
+                continue
+            if (len(comps) >= 2 and fnmatch.fnmatchcase(".claude", comps[-2])
+                    and any(fnmatch.fnmatchcase(fold(n), comps[-1]) for n in CLAUDE_SETTINGS)) \
+                    or any(_glob_names(pat, k, purge) for k in SETTINGS_KNOWN) \
+                    or any(_glob_names(pat, d, True) or under_ci(lit, d) for d in MANAGED_DIRS):
+                return pat
+            continue
+        rp = r[1]
+        if is_claude_settings(rp) and not settings_exempt(rp, os.path.dirname(os.path.dirname(rp))):
+            return rp
+        hl = hardlink_of_settings(rp)   # a second name made earlier (`link` · `cp -l` · an interpreter)
+        if hl:
+            return f"{rp} (hard link to {hl})"
+        if purge and holds_claude_settings(rp) and not settings_exempt(rp, rp):
+            return rp
+    return None
+
+
+def claude_dir_dest(path, base, env):
+    """realpath of an extract / download destination DIRECTORY that is, or sits inside, a `.claude` dir or a
+    config / managed dir (an archive member lands as `settings.json` there); else None."""
+    if not isinstance(path, str) or not path:
+        return None
+    r = _resolve_target(path, base, env)
+    if r is None or r[0] != "path":
+        return None
+    rp = r[1]
+    if settings_exempt(rp, rp):
+        return None
+    if ".claude" in fold(rp).split("/") or any(under_ci(rp, d) for d in CLAUDE_CFG_DIRS + MANAGED_DIRS):
+        return rp
+    return None
+
+
+SETTINGS_NAMES_F = tuple(fold(n) for n in CLAUDE_SETTINGS)
+_TOK_SPLIT = re.compile(r"[\s'\"`;|&<>()=,+\\]+")
+_LIT_RE = re.compile(r"'([^'\n]*)'|\"([^\"\n]*)\"")
+
+
+def settings_mention(text, base, env):
+    """The settings file a command text names literally (a word resolving to one, or a `.claude` dir word plus a
+    bare `settings.json` word: `find .claude -name settings.json`), as a string to name it by; else None."""
+    if not isinstance(text, str) or not re.search(r"settings|claudecode", fold(text), re.I):
+        return None
+    words = [m.group(1) if m.group(1) is not None else m.group(2) for m in _LIT_RE.finditer(text)]
+    words += [w for w in _TOK_SPLIT.split(text) if w]
+    dirs, names = [], False
+    for w in words:
+        lw = fold(w)
+        if "settings" in lw or "claudecode" in lw:
+            rp = settings_target(w, base, env)
+            if rp:
+                return rp
+        if lw in SETTINGS_NAMES_F:
+            names = True
+        if lw.rstrip("/").endswith(".claude") and (lw.rstrip("/") == ".claude" or "/.claude" in lw):
+            dirs.append(w.rstrip("/"))
+    if names:
+        for d in dirs:
+            for n in CLAUDE_SETTINGS:
+                rp = settings_target(d + "/" + n, base, env)
+                if rp:
+                    return rp
+    return None
+
+
+WRITE_WORD_RE = re.compile(r"write|dump|rename|replace|unlink|remove|rmtree|link|truncate|copy|move|append|"
+                           r"""open\s*\([^)]*['"][wax]|['"]\s*>|>\s*['"]""", re.I)
+MANAGED_WORD_RE = re.compile(r"managed-settings|/ClaudeCode/|com\.anthropic\.claudecode", re.I)
+
+
+def names_settings_write(text, base, env):
+    """An interpreter's inline program that names a settings file and a write verb → the file it names (resolved
+    when a string in it resolves to one); else None. A program writing another file whose TEXT mentions
+    `settings.json` names no settings path and passes."""
+    if not WRITE_WORD_RE.search(text):
+        return None
+    raw = [m.group(1) if m.group(1) is not None else m.group(2) for m in _LIT_RE.finditer(text)]
+    for l in raw:   # a whole string literal that resolves to one — never a word inside a text literal
+        lw = fold(l)
+        if "settings" in lw or "claudecode" in lw:
+            rp = settings_target(l, base, env)
+            if rp:
+                return rp
+    lits = [fold(l) for l in raw]
+    if any(l in SETTINGS_NAMES_F for l in lits) and any(l.rstrip("/").endswith(".claude") for l in lits):
+        return "the settings file it joins from '.claude' and its name"
+    if MANAGED_WORD_RE.search(text):
+        return "the managed settings file it names"
+    return None
+
+
+def deny_settings(rp, how):
+    msg = (f"[prdt write guard] denied {how}: {rp} — a Claude Code settings file can switch prdt hooks off "
+           "(`env` PRDT_*, `disableAllHooks`); no agent writes one, the PO included, by any route "
+           "(script file, link, copy). The user changes it in their own terminal: name them the file, key and "
+           "value, a worker through `needs_info`.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
 
 
 def deny_home(rp, how):
@@ -1051,6 +1546,150 @@ def _apply_edits(text, edits):
             return None
         text = text.replace(o, n) if e.get("replace_all") else text.replace(o, n, 1)
     return text
+
+
+# T-1768 #18: `TEMPLATE_CSS` / `interactionScript` (packages/viewer/lib/render.mjs) are JS template literals holding
+# CSS / browser JS. A backtick written inside a comment of that content closes the literal early. Judged on the
+# post-edit text of any file named render.mjs; content comments and strings are tracked on the cooked text
+# (`\x` → x, `\n` → newline), each `${ … }` read as outer JS and skipped whole.
+# A JS regex literal (a `/` after an operator or opening punctuation) is skipped. Known limits, not chased: a
+# symlink renamed from render.mjs, a Bash write (`sed -i`, heredoc) of render.mjs; #47/#71 likewise miss `eval`,
+# `bash -c` / `sh -c` strings, a `$(…)` command word, `xargs`, a forged `--git-dir=…/meta.git`, and
+# `git add --pathspec-from-file`.
+RENDER_LIT_RE = re.compile(r"\b(?:const|let|var)\s+(TEMPLATE_CSS|INTERACTION_SCRIPT|interactionScript)\s*=\s*(?:\(\s*\)\s*=>\s*)?`")
+
+
+def _skip_template(s, i):
+    """`i` just past a template literal's opening backtick → index just past its closing one (or len)."""
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+        elif s[i] == "`":
+            return i + 1
+        elif s.startswith("${", i):
+            i = _skip_js_expr(s, i + 2)
+        else:
+            i += 1
+    return n
+
+
+def _skip_js_expr(s, i):
+    """`i` just past `${` → index just past its matching `}` (strings, nested templates, comments skipped)."""
+    n, depth = len(s), 1
+    while i < n:
+        c = s[i]
+        if c in "'\"":
+            i += 1
+            while i < n and s[i] not in (c, "\n"):
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "`":
+            i = _skip_template(s, i + 1)
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _lit_close_comment(s, i, js):
+    """`i` just past the literal's opening backtick → (comment kind or None, index of its closing backtick)."""
+    n, st, esc, prev, sig, cls = len(s), None, False, "", "", False
+    while i < n:
+        c = s[i]
+        if c == "`":
+            return (st if st in ("//", "/*") else None), i
+        if c == "\\" and i + 1 < n:
+            ch = {"n": "\n", "r": "\n"}.get(s[i + 1], s[i + 1])
+            i += 2
+        elif s.startswith("${", i):
+            ch = "0"
+            i = _skip_js_expr(s, i + 2)
+        else:
+            ch = c
+            i += 1
+        if st == "re":   # JS regex literal: `\x`, a `[…]` class, ends on `/` outside a class or at a newline
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "[":
+                cls = True
+            elif ch == "]":
+                cls = False
+            elif (ch == "/" and not cls) or ch == "\n":
+                st, ch = None, ""
+        elif st == "/*":
+            if prev == "*" and ch == "/":
+                st, ch = None, ""
+        elif st == "//":
+            if ch == "\n":
+                st = None
+        elif st is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == st or (ch == "\n" and st != "`"):
+                st = None
+        elif prev == "/" and ch == "*":
+            st, ch = "/*", ""
+        elif js and prev == "/" and ch == "/":
+            st = "//"
+        elif js and ch == "/" and sig in "(,=:[!&|?{};+-*%<>~^" and i < n and s[i] not in "/*":
+            st, cls, ch = "re", False, ""
+        elif ch in "'\"" or (js and ch == "`"):
+            st = ch
+        if st is None and ch and not ch.isspace():
+            sig = ch
+        prev = ch
+    return None, n
+
+
+def render_gate(target):
+    """T-1768 #18: deny an Edit/Write/MultiEdit of a file named render.mjs whose post-edit text has a
+    TEMPLATE_CSS / interactionScript literal closing on a backtick inside a content comment."""
+    if not isinstance(target, str) or os.path.basename(target) != "render.mjs":
+        return
+    tp = os.path.expanduser(target)
+    ap = tp if tp.startswith("/") else os.path.join(cwd or "", tp)
+    if tool == "Write":
+        text = tin.get("content")
+    else:
+        try:
+            with open(ap, encoding="utf-8") as f:
+                cur = f.read()
+        except Exception:
+            return
+        text = _apply_edits(cur, tin.get("edits") if tool == "MultiEdit" else [tin])
+    if not isinstance(text, str):
+        return
+    for m in RENDER_LIT_RE.finditer(text):
+        js = m.group(1) != "TEMPLATE_CSS"
+        kind, at = _lit_close_comment(text, m.end(), js)
+        if kind:
+            line = text.count("\n", 0, at) + 1
+            msg = (f"[prdt render guard] denied {tool} {ap}: {m.group(1)}'s template literal would close "
+                   f"at line {line} on a backtick in a {'JS' if js else 'CSS'} `{kind}` comment. "
+                   "Next: drop that backtick (use plain quotes) or escape it as \\`.")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                     "permissionDecision": "deny",
+                                                     "permissionDecisionReason": msg}}))
+            sys.exit(0)
 
 
 def _stage_rows(st):
@@ -1624,8 +2263,53 @@ def close_watch():
     sys.exit(0)
 
 
+def override_record(post, file=None):
+    """T-1527: a PO write of $PRDT_HOME/overrides/** leaves a ticket-stamped row the close check reads
+    (`prdt tickets effect-check --override-pre|--override-post`; header: EFFECT CHECK). Main session only
+    (no worker writes there); any failure records nothing."""
+    if not is_main:
+        return
+    cli = prdt_cli_bin()
+    if not cli:
+        return
+    root = os.environ.get("PRDT_CW_ROOT", "") if post is True else find_root(os.environ.get("CLAUDE_PROJECT_DIR") or cwd or "")
+    if not root:
+        return
+    req = {"root": root, "session": ev.get("session_id"), "call": None if post == "close" else ev.get("tool_use_id"),
+           "tool": tool, "file": file, "input": tin, "transcript": ev.get("transcript_path"),
+           "current": json.dumps(tin, ensure_ascii=False)}
+    try:
+        env = dict(os.environ)
+        env["PRDT_META_BACKUP"] = "0"
+        subprocess.run([cli, "tickets", "effect-check", "--override-post" if post else "--override-pre"], cwd=root,
+                       capture_output=True, text=True, timeout=15, env=env, input=json.dumps(req))
+    except Exception:
+        pass
+
+
+def override_pending():
+    """T-1527: this session holds a pending override capture AND an override *.md (playbooks/ included) is newer
+    than the oldest capture; an unreadable path counts as pending."""
+    try:
+        sid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(ev.get("session_id") or ""))[:120]
+        caps = glob.glob(os.path.join(glob.escape(os.path.join(prdt_home_abs, "run", "override-watch")),
+                                      glob.escape(sid) + "-*.json"))
+        if not caps:
+            return False
+        oldest = min(os.stat(c).st_mtime for c in caps)
+        ov = os.path.join(prdt_home_abs, "overrides")
+        for f in glob.glob(os.path.join(glob.escape(ov), "*.md")) + glob.glob(os.path.join(glob.escape(ov), "playbooks", "*.md")):
+            if oldest < os.stat(f).st_mtime:
+                return True
+        return False
+    except OSError:
+        return True
+
+
 if CW_SNAP:
     if tool == "Bash":
+        if "overrides" in (tin.get("command") if isinstance(tin.get("command"), str) else "") or override_pending():
+            override_record(True)   # T-1527: before the close watch, so one call writing both is judged
         close_watch()
     out_open()
 
@@ -1634,9 +2318,19 @@ if tool != "Bash":
     rp = tracks_target(target, cwd, ENV0) if is_worker else None
     if rp:
         deny_tracks(rp, tool)
+    rp = hooks_conf_target(target, cwd, ENV0)
+    if rp:
+        deny_hooks_conf(rp, tool)
+    rp = settings_target(target, cwd, ENV0)
+    if rp:
+        deny_settings(rp, tool)
     rp = home_target(target, cwd, ENV0)
     if rp:
         deny_home(rp, tool)
+    if tool in ("Write", "Edit", "MultiEdit") and isinstance(target, str) and target:
+        _ot = os.path.realpath(os.path.expanduser(target) if target.startswith(("/", "~")) else os.path.join(cwd or "", target))
+        if under_ci(_ot, os.path.join(prdt_home_abs, "overrides")):
+            override_record(False, _ot)   # T-1527
     rp = wiki_target(target, cwd)
     if rp:
         deny_wiki(rp, tool)
@@ -1645,15 +2339,21 @@ if tool != "Bash":
         deny(rp, tool)
     if tool == "Write":
         shipped_new_ticket_gate(target)  # T-1566
+    if tool in ("Write", "Edit", "MultiEdit") and is_main and isinstance(target, str) and "/tickets/" in target \
+            and override_pending():
+        override_record("close")   # T-1527: a pending capture of a call that exited non-zero, before the close
     if tool in ("Write", "Edit", "MultiEdit"):
         build_entry_gate(target)  # T-1497
         effect_close_gate(target)  # T-1440
+        render_gate(target)  # T-1768 #18
     out_open()
 
 # ── Bash ─────────────────────────────────────────────────────────────────────
 cmd = tin.get("command")
 if not isinstance(cmd, str) or not cmd.strip():
     out_open()
+if "overrides" in cmd:
+    override_record(False)   # T-1527: the overrides before this call, compared at its PostToolUse
 _sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
 STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
 
@@ -2545,6 +3245,258 @@ def deploy_shape(name, args, ecwd, heads, cfg_env=()):
     return None
 
 
+# T-1439: the settings file the whole Bash input names literally (`settings_mention`), and the variables a loop or
+# `read` fills from input — a write target filled in at run time (`{}` from xargs / find -exec, `$1` in `sh -c`,
+# `$f` from `for` / `read`, `$( … )`) is judged as that file. A command naming none passes such a target.
+MENTION = None
+LOOPVARS = set()
+_DIFF_PATH_RE = re.compile(r"^(?:\+\+\+|---|diff --git|rename to|copy to|\*\*\*)\s+(.*)$", re.M)
+
+
+def patch_touches(args, stdin_texts, stdin_files, base, env, lv, how, git=False):
+    """T-1439: `patch` / `git apply` whose ORIGINAL file operand, or whose diff (heredoc, here-string, `< F`,
+    `-i F`, a `git apply F` operand) names a Claude Code settings file → denied."""
+    texts, files, j = list(stdin_texts), list(stdin_files), 0
+    while j < len(args):
+        a = args[j]
+        if a in ("-i", "--input") and j + 1 < len(args):
+            files.append(args[j + 1])
+            j += 2
+            continue
+        if a.startswith("--input="):
+            files.append(a.split("=", 1)[1])
+        elif not a.startswith("-"):
+            if git:
+                files.append(a)
+            else:
+                rp = settings_target(sub_var(a, lv), base, env) or indirect_settings(sub_var(a, lv), base, env)
+                if rp:
+                    deny_settings(rp, how)
+                files.append(a)   # `patch ORIG PATCHFILE`: the second operand is the diff
+        j += 1
+    for f in files:
+        r = _resolve_target(sub_var(f, lv), base, env)
+        if r and r[0] == "path" and os.path.isfile(r[1]):
+            try:
+                with open(r[1], encoding="utf-8", errors="replace") as fh:
+                    texts.append(fh.read(1 << 20))
+            except OSError:
+                pass
+    for t in texts:
+        for m in _DIFF_PATH_RE.finditer(t):
+            for w in m.group(1).split():
+                w = w.split("\t")[0]
+                for cand in (w, w[2:] if w[:2] in ("a/", "b/") else w):
+                    lw = fold(cand)
+                    if "settings" not in lw and "claudecode" not in lw:
+                        continue
+                    rp = settings_target(cand, base, env)
+                    if rp:
+                        deny_settings(rp, f"{how} via its diff")
+
+
+def indirect_settings(path, base, env):
+    if not isinstance(path, str) or not path:
+        return None
+    if path.startswith("$(") or path.startswith("`"):
+        hit = settings_mention(path[2:] if path.startswith("$(") else path[1:], base, env)
+        if hit:
+            return hit
+    if not MENTION:
+        return None
+    if path in ("$", "`") or "{}" in path or re.search(r"\$\{?[0-9@*]", path):
+        return MENTION
+    m = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", path)
+    if m and m.group(1) in LOOPVARS:
+        return MENTION
+    return None
+
+
+# T-1768 #47: a worker runs a script only from its own `<scratchpad>/<dispatch_id>/` — the scratchpad root is shared
+# across sessions, and a common name there (`run.sh` · `probe.py`) may be another dispatch's.
+SCRIPT_INTERP_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|tsx|ts-node|bun|deno|perl|ruby)$")
+INTERP_INLINE = {"-c", "-m", "-e", "-p", "--eval", "--print"}   # program text or a module, never a file
+INTERP_VALUE = {"-W", "-X", "-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+                "--conditions", "--env-file", "--config", "--tsconfig"}
+
+
+def script_operand(words, name, args):
+    """The script file a simple command runs, or None."""
+    if name in SHELLS:
+        has_c, _s, rest = shell_script(args)
+        return None if has_c or not rest else rest[0]
+    if name in ("source", "."):
+        return args[0] if args else None
+    if SCRIPT_INTERP_RE.match(name):
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if a in INTERP_INLINE or a.split("=", 1)[0] in ("--eval", "--print"):
+                return None
+            if a == "--":
+                return args[j + 1] if j + 1 < len(args) else None
+            if a.startswith("-"):
+                j += 2 if a in INTERP_VALUE else 1
+                continue
+            if name in ("deno", "bun") and a == "run":
+                j += 1
+                continue
+            return a
+        return None
+    return words[0] if "/" in words[0] else None
+
+
+def scratch_run_gate(words, name, args, base, lv, stdin_files=()):
+    if not is_worker or not words:
+        return
+    op = script_operand(words, name, args)
+    if not op and name in SHELLS and stdin_files and not shell_script(args)[0]:
+        op = stdin_files[0]   # `bash < x.sh` runs x.sh
+    if not op:
+        return
+    op = sub_var(op, lv)
+    if has_unresolved_ref(op):
+        return
+    p = os.path.expanduser(expand_pwd(op, base))
+    if not p.startswith("/"):
+        if not base:
+            return
+        p = os.path.join(base, p)
+    parts = os.path.realpath(p).split("/")
+    hits = [k for k, c in enumerate(parts) if fold(c) == "scratchpad"]
+    if not hits:
+        return
+    did = own_dispatch_id()
+    if not did:
+        return
+    if any(k + 1 < len(parts) and fold(parts[k + 1]) == fold(did) for k in hits):
+        return
+    rp = os.path.realpath(p)
+    msg = (f"[prdt scratch guard] denied Bash run of {rp}: outside your dispatch's folder, it may be "
+           f"another dispatch's script. Next: write it under <scratchpad>/{did}/ and run it there.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+# T-1808 F3: `prdt settings set|unset hook.*` switches a prdt hook on or off. runtime-writes.md allows it only on
+# the user's explicit instruction, and the one gate the CLI meets (the keychain allow dialog) does not say who
+# asked. So an event that carries an agent_type (any persona, the PO included, any other subagent) is denied, and
+# the user runs it in their own terminal (no hook event there). An event with no agent_type is left as it was.
+def settings_hook_gate(name, args):
+    if CW_SNAP or not (isinstance(atype, str) and atype):
+        return
+    if any("$" in a or "`" in a for a in [name] + args):
+        name, args = _EXPANSION_RE.sub("", name), [_EXPANSION_RE.sub("", a) for a in args]
+    ops = [a for a in args if not a.startswith("-")]
+    # `prdt_cli.py` has a __main__ and runs the same settings command; an interpreter flag may take a value
+    # (`python3 -X utf8 prdt_cli.py`), so the script is the first operand whose basename matches
+    if name in ("prdt", "prdt_cli.py"):
+        pa = ops
+    elif INTERP_RE.match(name):
+        k = next((i for i, o in enumerate(ops) if os.path.basename(o) in ("prdt", "prdt_cli.py")), None)
+        if k is None:
+            return
+        pa = ops[k + 1:]
+    else:
+        return
+    if len(pa) < 3 or pa[0] != "settings" or pa[1] not in ("set", "unset") or not pa[2].lower().startswith("hook."):
+        return
+    msg = None
+    hd = os.environ.get("PRDT_WG_HOOKS") or "."
+    for cand in (os.path.join(hd, "..", "bin", "prdt-messages.json"), os.path.join(hd, "..", "prdt-messages.json")):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                t = (json.load(f).get("en") or {}).get("hooks.worktree-guard.settings-hook")
+            if isinstance(t, str) and t:
+                msg = t
+                break
+        except Exception:
+            continue
+    msg = msg or ("[prdt write guard] Denied: `prdt settings set|unset hook.*` switches prdt hooks, and an agent "
+                  "session (the PO included) never runs it (T-1808). If the user wants this change, they run the "
+                  "same command in their own terminal. Tell the user that.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": msg}}))
+    sys.exit(0)
+
+
+# T-1768 #71: a meta file (`.prdt/config.json` `meta.allowlist`, under a root holding `.prdt/meta.git` and a
+# `code.dir`) belongs to the meta repository; `git add|commit` naming one without a meta git-dir writes it into the
+# code repository.
+COMMIT_VALUE = {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message",
+                "--template", "--author", "--date", "--trailer", "--fixup", "--squash", "--cleanup",
+                "--pathspec-from-file"}
+COMMIT_VALUE_SHORT = "mFCct"
+_META_ROOTS = {}
+
+
+def meta_root_of(ap):
+    """(root, allowlist) for the nearest ancestor of `ap` holding `.prdt/meta.git` + a `code.dir`, or None."""
+    d = ap
+    while d and d != "/":
+        if d in _META_ROOTS:
+            return _META_ROOTS[d]
+        hit = None
+        if os.path.isdir(os.path.join(d, ".prdt", "meta.git")):
+            try:
+                with open(os.path.join(d, ".prdt", "config.json"), encoding="utf-8") as f:
+                    cfg = json.load(f) or {}
+                cd_ = (cfg.get("code") or {}).get("dir")
+                al = (cfg.get("meta") or {}).get("allowlist")
+                if isinstance(cd_, str) and cd_.strip() and isinstance(al, list):
+                    hit = (d, [x.strip().strip("/") for x in al if isinstance(x, str) and x.strip().strip("/")])
+            except Exception:
+                pass
+        if hit:
+            _META_ROOTS[d] = hit
+            return hit
+        d = os.path.dirname(d)
+    return None
+
+
+def meta_commit_gate(sub, rest, gcwd, lv):
+    """`rest` = git's argv after the subcommand."""
+    ops, k, dd = [], 0, False
+    while k < len(rest):
+        a = rest[k]
+        if dd or not a.startswith("-") or a == "-":
+            ops.append(a)
+        elif a == "--":
+            dd = True
+        elif sub == "commit" and not a.startswith("--") and a[-1] in COMMIT_VALUE_SHORT and \
+                all(c.isalpha() for c in a[1:]):
+            k += 1   # `-m msg` · `-am msg` · `-F f`: the last letter takes the next word
+        elif a in (COMMIT_VALUE if sub == "commit" else {"--pathspec-from-file"}):
+            k += 1
+        k += 1
+    for a in ops:
+        a = sub_var(a, lv)
+        if a.startswith(":") or has_unresolved_ref(a) or not gcwd:
+            continue
+        p = os.path.expanduser(expand_pwd(a, gcwd))
+        ap = os.path.realpath(p if p.startswith("/") else os.path.join(gcwd, p))
+        mr = meta_root_of(ap)
+        if not mr:
+            continue
+        mroot, allow = mr
+        rel = os.path.relpath(ap, mroot)
+        ent = next((e for e in allow if rel == e or rel.startswith(e + "/")), None)
+        if ent is None and IS_DARWIN:
+            ent = next((e for e in allow if fold(rel) == fold(e) or fold(rel).startswith(fold(e) + "/")), None)
+        if ent is None:
+            continue
+        msg = (f"[prdt meta-commit guard] denied Bash git {sub} {rel}: a meta file (meta.allowlist `{ent}`) "
+               f"would land in the code repository. "
+               f"Next: `git --git-dir={mroot}/.prdt/meta.git --work-tree={mroot} {sub} …`.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "permissionDecision": "deny",
+                                                 "permissionDecisionReason": msg}}))
+        sys.exit(0)
+
+
 def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     """`sh` = PRDT_HOME / HOME as this shell expands `$VAR` / `~`; `ch` = as a
     child process sees them (exported). Both are mutated in place by a real
@@ -2612,9 +3564,18 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
     def check(path, how, base=None, removal=False, purge=False):
         b = base if base is not None else ecwd
         path = sub_var(path, lv)
+        hit = indirect_settings(path, b, sh)
+        if hit:
+            deny_settings(hit, f"{how} (run-time target; the command names it)")
         rp = tracks_target(path, b, sh, removal) if is_worker else None
         if rp:
             deny_tracks(rp, how)
+        rp = hooks_conf_target(path, b, sh, purge)
+        if rp:
+            deny_hooks_conf(rp, how)
+        rp = settings_target(path, b, sh, purge)
+        if rp:
+            deny_settings(rp, how)
         rp = home_target(path, b, sh, purge)
         if rp:
             deny_home(rp, how)
@@ -2648,7 +3609,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # `[[ … ]]`: `>` / `<` inside are string comparisons, not
             # redirects (T-783: `[[ "a" > "b" ]]` is not a write to "b")
             continue
-        words, i, stdin_texts = [], 0, []
+        words, i, stdin_texts, stdin_files = [], 0, [], []
         while i < len(seg):
             t = seg[i]
             # redirect operators (punctuation_chars splits `2>` into "2" + ">")
@@ -2675,6 +3636,8 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 i += 2
                 continue
             if t == "<":
+                if i + 1 < len(seg):
+                    stdin_files.append(seg[i + 1])
                 i += 2
                 continue
             words.append(t)
@@ -2714,8 +3677,26 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             words = strip_prefixes(words, assigns)
         if not words:
             continue
+        if xrep is not None and MENTION:
+            # T-1439: xargs fills its input in as `{}` (or appends it): read the command with that slot as a
+            # target filled from the settings path the command names
+            run_command(shlex.join([w.replace(xrep, "{}") for w in words] if xrep else words + ["{}"]),
+                        ecwd, depth + 1, dict(sh), dict(ch), dict(lv))
+        if words[0] in ("for", "select") and len(words) >= 2:
+            # T-1439: `for f in .claude/settings.json; do … > $f` — the loop variable takes the settings item
+            items = words[3:] if words[2:3] == ["in"] else []
+            hit = next((x for x in items if settings_target(sub_var(x, lv), ecwd, sh)), None)
+            if hit is not None:
+                lv[words[1]] = sub_var(hit, lv)
+            else:
+                LOOPVARS.add(words[1])
+            continue
         name, args = os.path.basename(words[0]), words[1:]
         prev, last = last, (args, stdin_texts)
+        scratch_run_gate(words, name, args, ecwd, lv, stdin_files)   # T-1768 #47
+        settings_hook_gate(name, args)   # T-1808 F3
+        if name in ("read", "mapfile", "readarray"):
+            LOOPVARS.update(a for a in args if not a.startswith("-") and a.isidentifier())
         ops = [a for a in args if not a.startswith("-")]
         # a prefix assignment reaches this command's child only — never its
         # own arguments' expansion, never a later command
@@ -2744,6 +3725,10 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             # same as real bash — leaving ecwd unchanged let a later relative
             # write resolve against the OLD cwd and false-deny inside it.
             nd = os.path.expanduser(sub_var(ops[0], lv)) if ops else os.path.expanduser("~")
+            if nd.startswith(("$PRDT_HOME", "${PRDT_HOME}", "$HOME", "${HOME}")):
+                # T-1439: `cd $PRDT_HOME/run && ln hooks-conf.sha256 …` — the home prefix as bash expands it
+                r = _resolve_target(nd, ecwd, sh)
+                nd = r[1] if r and r[0] == "path" else nd
             ecwd = nd if nd.startswith("/") else (os.path.join(ecwd, nd) if ecwd else None)
             continue
         if name == "pushd":
@@ -2790,6 +3775,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             for pt in printed_text(*prev):   # T-1564: `echo '…' | source /dev/stdin`
                 run_command(pt, ecwd, depth + 1, sh, ch, lv)
             continue
+        if INTERP_RE.match(name):
+            # T-1439: an inline program (-c/-e, heredoc, here-string) naming a Claude Code settings file + a write verb
+            ptext = " ".join(args + stdin_texts)
+            if name == "osascript":
+                for m in re.finditer(r'do\s+shell\s+script\s+"((?:[^"\\]|\\.)*)"', ptext, re.I):
+                    run_command(re.sub(r'\\(.)', r'\1', m.group(1)), ecwd, depth + 1, dict(env), dict(env), dict(lv))
+            hit = names_settings_write(ptext, ecwd, sh)
+            if hit:
+                deny_settings(hit, f"Bash {name} inline program writing")
         if is_worker and INTERP_RE.match(name) and same_home(env):
             # T-834: the inline program (-c/-e argument, heredoc, here-string)
             if names_tracks(" ".join(args + stdin_texts)):
@@ -2801,6 +3795,15 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             pa = [a for a in (args if name == "prdt" else args[args.index(ops[0]) + 1:]) if not a.startswith("-")]
             if len(pa) >= 2 and pa[0] == "track" and pa[1] in ("open", "merge", "land", "drop") and same_home(env):
                 deny_tracks(tracks_abs, f"Bash prdt track {pa[1]} (a PO command)")
+        if is_worker and not CW_SNAP and same_home(env):
+            # T-608: a worker never installs into the real runtime mirror — `install.sh` /
+            # `prdt-install.sh` run directly, through a shell or interpreter, or via `prdt update`
+            # (which re-runs install.sh). A scratch PRDT_HOME / HOME (installer tests) is silent.
+            _ib = lambda w: os.path.basename(w) in ("install.sh", "prdt-install.sh")
+            if _ib(words[0]) or ((name in SHELLS or INTERP_RE.match(name)) and any(_ib(o) for o in ops[:1])):
+                deny_install(f"Bash {name} {' '.join(ops[:1])}".strip())
+            if name == "prdt" and [a for a in args if not a.startswith("-")][:1] == ["update"]:
+                deny_install("Bash prdt update (re-runs install.sh)")
         if name in _RUNNERS:
             # T-1222: `npm exec -c '…'` · `npx -c '…'` run a shell string, read like `bash -c`
             for scr in unwrap_runner(name, args)[1]:
@@ -2883,7 +3886,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 if not a.startswith("-"):
                     check(a, "Bash install -d")
                 j += 1
-        elif name in ("cp", "mv", "install", "ln", "rsync", "ditto"):
+        elif name in ("cp", "mv", "install", "ln", "link", "rsync", "ditto"):
             dest, uses_target_flag = None, False
             for j, a in enumerate(args):
                 if a in ("-t", "--target-directory") and j + 1 < len(args):
@@ -2896,6 +3899,62 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 # T-834 grill [D]: a destination DIRECTORY holding run/tracks
                 # (run/, $PRDT_HOME) receives a copied-in tracks/ tree
                 check(dest, f"Bash {name}", removal=name != "ln")
+            # T-1439: a link to a settings file is a second name to write it through; a file or tree copied
+            # INTO a directory lands under its own basename (`cp x/settings.json ~/.claude/`)
+            srcs0 = ops if uses_target_flag else ops[:-1]
+            # T-1439: a hard link is a second name for the same bytes — `cp -l` · `cp -al` · `rsync --link-dest`
+            # with a settings file, or a dir holding one, as its source
+            lsrc = []
+            if name == "cp" and any(a == "--link" or (a.startswith("-") and not a.startswith("--") and "l" in a[1:])
+                                    for a in args):
+                lsrc = srcs0
+            if name == "rsync":
+                for j, a in enumerate(args):
+                    if a.startswith("--link-dest="):
+                        lsrc = lsrc + [a.split("=", 1)[1]]
+                    elif a == "--link-dest" and j + 1 < len(args):
+                        lsrc = lsrc + [args[j + 1]]
+                if lsrc:
+                    lsrc = lsrc + srcs0
+            for s0 in lsrc:
+                rp = settings_target(sub_var(s0, lv), ecwd, sh, True)
+                if rp:
+                    deny_settings(rp, f"Bash {name} hard-linking")
+            if name in ("ln", "link"):
+                for s0 in srcs0:
+                    rp = settings_target(sub_var(s0, lv), ecwd, sh)
+                    if rp:
+                        deny_settings(rp, f"Bash {name} (link to a settings file)")
+            elif dest is not None:
+                dv = sub_var(dest, lv)
+                dr = _resolve_target(dv, ecwd, sh) if not has_unresolved_ref(dv) else None
+                into = uses_target_flag or dv.endswith("/") or (dr is not None and dr[0] == "path" and os.path.isdir(dr[1]))
+                if into:
+                    for s0 in srcs0:
+                        sv = sub_var(s0, lv)
+                        tail = os.path.basename(sv.rstrip("/"))
+                        if tail and not any(ch in tail for ch in GLOB_CH):
+                            rp = settings_target(os.path.join(dv, tail), ecwd, sh, True)
+                            if rp:
+                                deny_settings(rp, f"Bash {name}")
+                        sr = _resolve_target(sv, ecwd, sh) if not has_unresolved_ref(sv) else None
+                        if (sv.endswith("/") or name in ("ditto", "rsync")) and sr and sr[0] == "path":
+                            for n in CLAUDE_SETTINGS:   # rsync `src/` · ditto copy the CONTENTS
+                                if os.path.isfile(os.path.join(sr[1], n)):
+                                    rp = settings_target(os.path.join(dv, n), ecwd, sh)
+                                    if rp:
+                                        deny_settings(rp, f"Bash {name}")
+                else:
+                    # a tree copied or moved to a NEW name (`cp -R x proj/.claude`) brings its settings files along
+                    for s0 in srcs0:
+                        sv = sub_var(s0, lv)
+                        sr = _resolve_target(sv, ecwd, sh) if not has_unresolved_ref(sv) else None
+                        if sr and sr[0] == "path" and os.path.isdir(sr[1]):
+                            for n in CLAUDE_SETTINGS:
+                                if os.path.isfile(os.path.join(sr[1], n)):
+                                    rp = settings_target(os.path.join(dv, n), ecwd, sh)
+                                    if rp:
+                                        deny_settings(rp, f"Bash {name}")
             if name == "mv":
                 # T-783: mv also WRITES its source (removes it) — a worker
                 # moving a file OUT of the shared checkout is still a write
@@ -2968,6 +4027,54 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 if a.startswith("--output="):
                     check(a.split("=", 1)[1], "Bash curl -o")
+                elif a.startswith("-") and not a.startswith("--") and "o" in a[1:]:
+                    # T-1439: a short bundle (`-sSLo F`) or an attached value (`-oF`)
+                    k = a.index("o", 1)
+                    val = a[k + 1:] or (args[j + 1] if j + 1 < len(args) else "")
+                    if val:
+                        check(val, "Bash curl -o")
+                    if not a[k + 1:]:
+                        j += 1
+                elif a == "--output-dir" and j + 1 < len(args):
+                    rp = claude_dir_dest(sub_var(args[j + 1], lv), ecwd, sh)
+                    if rp:
+                        deny_settings(rp, "Bash curl --output-dir (a download into a .claude dir)")
+                j += 1
+        elif name == "wget":
+            # T-1439: `-O F` · `-OF` · `--output-document=F` write F; `-P DIR` downloads into DIR
+            j = 0
+            while j < len(args):
+                a = args[j]
+                f, eq, v = a.partition("=")
+                val, isdir = None, False
+                if f in ("--output-document", "--directory-prefix") and (eq or j + 1 < len(args)):
+                    val, isdir = (v if eq else args[j + 1]), f == "--directory-prefix"
+                    j += 0 if eq else 1
+                elif a[:2] in ("-O", "-P") and not a.startswith("--"):
+                    val, isdir = (a[2:] or (args[j + 1] if j + 1 < len(args) else None)), a[:2] == "-P"
+                    j += 0 if a[2:] else 1
+                if val and val != "-":
+                    if isdir:
+                        rp = claude_dir_dest(sub_var(val, lv), ecwd, sh)
+                        if rp:
+                            deny_settings(rp, "Bash wget -P (a download into a .claude dir)")
+                    else:
+                        check(val, "Bash wget -O")
+                j += 1
+        elif name in ("vim", "vi", "nvim", "ex", "ed", "red", "nano", "pico", "emacs", "mg", "joe"):
+            # T-1439: an editor run from Bash (`vim -es -c w F`, `ex -s +wq F`) writes the file it opens
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a in ("-c", "-S", "-u", "-U", "-i", "-T", "-s", "-w", "--cmd", "--eval", "-l", "--load", "-r"):
+                    j += 2
+                    continue
+                if a.startswith(("-", "+")):
+                    j += 1
+                    continue
+                rp = settings_target(sub_var(a, lv), ecwd, sh) or indirect_settings(sub_var(a, lv), ecwd, sh)
+                if rp:
+                    deny_settings(rp, f"Bash {name} editing")
                 j += 1
         elif name == "tar":
             # T-786 (F5): -C/--directory is a write target only in an
@@ -3026,7 +4133,12 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
             if write:
                 for d in dests:
                     check(d, "Bash tar -C", removal=True)
+                for d in dests or ([ecwd] if ecwd else []):
+                    rp = claude_dir_dest(sub_var(d, lv), ecwd, sh)   # T-1439: an archive extracted into a .claude dir
+                    if rp:
+                        deny_settings(rp, "Bash tar -x into a settings dir")
         elif name == "patch":
+            patch_touches(args, stdin_texts, stdin_files, ecwd, sh, lv, "Bash patch")
             j = 0
             while j < len(args):
                 a = args[j]
@@ -3038,7 +4150,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     check(a.split("=", 1)[1], "Bash patch -d")
                 j += 1
         elif name == "unzip":
-            j = 0
+            j, udest = 0, None
             while j < len(args):
                 a = args[j]
                 # T-834 fix2: `-d DIR`, `-dDIR` and a bundle ending in d
@@ -3050,7 +4162,12 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                         j += 1
                     if val:
                         check(val, "Bash unzip -d", removal=True)
+                        udest = val
                 j += 1
+            udest = udest or ecwd
+            rp = claude_dir_dest(sub_var(udest, lv), ecwd, sh) if udest else None
+            if rp:
+                deny_settings(rp, "Bash unzip into a settings dir")
         elif name == "npm":
             j = 0
             while j < len(args):
@@ -3064,13 +4181,19 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                 j += 1
         elif name == "git":
             repo, j = ecwd, 0
+            gcwd, gdirs = ecwd, [v for k, v in assigns if k == "GIT_DIR"] + ([lv["GIT_DIR"]] if "GIT_DIR" in lv else [])
             while j < len(args) and args[j].startswith("-"):
                 a = args[j]
                 if a == "-C" and j + 1 < len(args):
                     d = os.path.expanduser(args[j + 1])
                     repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
+                    gcwd = d if d.startswith("/") else (os.path.join(gcwd, d) if gcwd else None)
                     j += 2
                     continue
+                if a == "--git-dir" and j + 1 < len(args):
+                    gdirs.append(args[j + 1])
+                elif a.startswith("--git-dir="):
+                    gdirs.append(a.split("=", 1)[1])
                 if a == "--work-tree" and j + 1 < len(args):
                     d = os.path.expanduser(args[j + 1])
                     repo = d if d.startswith("/") else (os.path.join(repo, d) if repo else None)
@@ -3083,8 +4206,21 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     continue
                 j += 2 if a in ("-c", "--git-dir") else 1
             sub = args[j] if j < len(args) else ""
+            if sub in ("add", "stage", "commit") and not any(sub_var(g, lv).rstrip("/").endswith("meta.git") for g in gdirs):
+                meta_commit_gate(sub, args[j + 1:], gcwd, lv)   # T-1768 #71
             if sub == "stash" and j + 1 < len(args) and args[j + 1] in ("list", "show"):
                 sub = ""
+            if sub in ("checkout", "restore", "apply", "am") and repo:
+                # T-1439: `git checkout|restore [--] F` rewrites F from the index or a commit; `git apply|am` writes
+                # what the patch names
+                gops = [a for a in args[j + 1:] if not a.startswith("-")]
+                if sub in ("apply", "am"):
+                    patch_touches(args[j + 1:], stdin_texts, stdin_files, repo, sh, lv, f"Bash git {sub}", True)
+                else:
+                    for a in gops:
+                        rp = settings_target(sub_var(a, lv), repo, sh) or indirect_settings(sub_var(a, lv), repo, sh)
+                        if rp:
+                            deny_settings(rp, f"Bash git {sub}")
             if sub == "mv" and repo:
                 # T-1566: `git mv … <shipped version folder>` (options before `--` skipped, the last operand = destination)
                 mops, k, dd = [], j + 1, False
@@ -3103,6 +4239,7 @@ def run_command(raw_cmd, base_cwd, depth, sh, ch, lv=None):
                     deny(rp, f"Bash git {sub} in the shared checkout")
 
 
+MENTION = settings_mention(cmd, cwd, {})
 run_command(cmd, cwd, 0, {}, {})
 out_open()
 PYEOF

@@ -558,6 +558,12 @@ def _wordlist_hook(root_hint):
     if frame:
         text = frame if text is None else text + "\n\n" + frame
     try:
+        hist = history_line_notice(ev)   # T-609
+    except Exception:
+        hist = None   # fail open: today's output
+    if hist:
+        text = hist if text is None else text + "\n\n" + hist
+    try:
         block = rule_draft_block(ev, root_hint)   # T-1493
     except Exception:
         block = None   # fail open: today's output
@@ -1107,6 +1113,311 @@ def rule_draft_block(ev, root_hint):
     return None
 
 
+# ── T-617: fork shape in a chat reply ─────────────────────────────────────────
+# A fork put to the user (2+ paths to pick from) is owed a shape: every option with its
+# cost, plus a recommendation (PO moments/reply.md §Answer · register structure=planner-tables);
+# a later mention is the question + its ticket id. The register's kind judgment ran once
+# per MESSAGE, so a fork at the tail of a long report took the report's shape (T-617
+# §PO 자기 원인 규명). This judges per PART: every decision ask in the text finds its own
+# option set — the table or list beside it, or, when the ask names labels (`A · B 중`) or a
+# choice (`어느 쪽`), the nearest earlier set carrying them, never past an earlier ask.
+# Runs on `prdt wordlist check -` (a chat reply: the PO's draft check, and the T-1743 Stop
+# check of the final reply in prdt-user-prompt.sh, which since T-1800 returns only these lines), never on a file path: one engine, both
+# moments, the same turn, no new hook.
+# WHAT IS A FORK. A decision ask (`…할까요` · `골라/정해 주세요` · `어느 쪽` · `…할지, 아니면`)
+#   that names 2+ labels with a choice word, carries a choice in itself (`A 와 B 중 어느` ·
+#   `…할까요, 아니면 …` · `…할까요, …할까요`), or sits right beside a labeled option set
+#   (`A.` · `**A**` · `ⓐ` · `1안` items, or a table whose first column is 선택지 · 안 · option).
+# NOT A FORK (false-positive bar): a yes/no or proceed-confirm (`지금 설치할까요?` ·
+#   `이대로 merge 할까요?`), even after a bullet or lettered summary; a read-back (`맞나요`); a clarifying question (`1 · 2 중 어느 뜻인가요?`);
+#   a fact question (`…없나요, 아니면 비어 있나요?` · `알려 주세요`); anything in a fence,
+#   blockquote, inline code or a 「」/"" quote.
+# SHAPE. Table: a cost column (비용 · 단점 · 잃는 것 · cost …). List: a cost word in every
+#   option item. Both: a recommendation word in the set or between it and the ask (+2 lines).
+#   No option set (choice only inside the sentence): passes when it is a LATER MENTION, else a
+#   hit naming `options or ticket id`. Later mention = a ticket id on the ask's line AND no
+#   choice spelled out in the ask (no `…할까요, 아니면` · `…할까요, …할까요` · `or` · 2+ glossed
+#   labels `A(…) · B(…)`): `T-1770: 어느 쪽으로 갈까요?` passes, `T-1740 은 v1.18 에 넣을까요,
+#   다음 버전으로 미룰까요?` is judged. A later mention never takes an unlabeled list beside it
+#   (a status report) as its options.
+# MEASURED (2026-12-10, 731 PO final replies in this machine's productune transcripts,
+#   2026-11-10 ~): 77 forks judged — 56 pass, 21 hit. Read by hand: 20 hits are forks with no
+#   cost per option, no recommendation, or no table and no ticket; 1 is a lexicon miss (a cost
+#   said as 「일이 커지고」). Stated miss: an UNLABELED prose list followed by a yes/no
+#   `…할까요?` is not judged — 47 such asks in the same corpus are proceed-confirms after a
+#   summary, so catching that form would put ~47 false hits on 731 replies.
+# RE-MEASURED (2026-12-10, QA round 1 → fix, 999 PO replies, same extraction): before 113
+#   judged / 30 hit — 8 false (later mention after status bullets ×6, numbered options, `✓`);
+#   after 110 judged / 25 hit — false: a cost said in prose with no cost word (1), a
+#   proceed-or-edit ask (`그대로 넣을까요, 아니면 빼고 싶은 번호가 있을까요?`, borderline 1);
+#   misses now caught: first-time forks naming their ticket (T-1740 · T-1493 · T-1702).
+# Wording: T-617 inject-edit. The hit names the missing parts this check reads (cost ·
+# recommendation · options or ticket id); the whole shape (what it does · example result ·
+# gain · cost · recommendation + why · ticket id) stays in moments/reply.md §Answer, hot in
+# the PO's set — the hit points there, never restates it. Same line at the draft check and at
+# Stop (WORDLIST_STOP_NOTICE's "reshaped as its → says" = this pointer).
+FORK_SHAPE_LABEL = "fork lacks %s"
+FORK_SHAPE_REPL = "reshape it per moments/reply.md §Answer"
+_FS_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_FS_MASK_RE = re.compile(r"`[^`\n]*`|「[^」\n]*」|\"[^\"\n]*\"|“[^”\n]*”|\]\([^)\n]*\)")
+_FS_TABLE_RE = re.compile(r"^\s*\|.*\|\s*$")
+_FS_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
+_FS_ITEM_RE = re.compile(r"^(?P<ind>\s*)(?:[-*+·•]|(?P<num>\d{1,2})[.)])\s+(?P<body>.*)$")
+# an option label opening an item body or a table's first cell: `A.` `A)` `**A**` `A:` `ⓐ` `(a)` `A안` `1안` `옵션 A`
+#   `1.` · `1)` (a numbered item or a first cell `1. …`) — a NUMBER label counts only when the ask names it
+#   (`1 · 2 · 3 중`): a numbered status list beside a plain ask stays a list, not an option set
+_FS_LEAD_LABEL_RE = re.compile(
+    r"^(?:\*\*)?(?:옵션\s*|option\s*)?(?P<lab>[A-H]|[ⓐ-ⓗ]|[①-⑧]|\([a-hA-H1-8]\)|[A-H1-8]안|[1-8](?=[.)]))"
+    r"(?:\*\*)?(?=[.):：\s*]|$)", re.I)
+# a label named inside an ask sentence: `A 와 B 중` · `A · B · C` · `B 로` · `A(그대로 둠)` · `ⓐ` · `1안`
+_FS_ASK_LABEL_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-H]|[ⓐ-ⓗ]|[①-⑧]|[A-H1-8]안)(?![A-Za-z0-9_/-])")
+_FS_ASK_NUM_RE = re.compile(r"(?<![\d.~-])([1-9])(?:\s*안)?\s*(?=[·,/]|과|와|중|및)")
+_FS_SENT_RE = re.compile(r"(?<=[?？])\s+|(?<=[.!。])\s+(?=\S)")
+# a DECISION ask: the user picks what happens next (`…할까요` · `골라 주세요` · `어느 쪽`)
+_FS_DECIDE_RE = re.compile(
+    r"[가-힣]까요|골라|고르|고를|정해\s*주|정할지|선택해|어느\s*(?:쪽|안|것|길|방향|방식|자리)|"
+    r"[갈걸글길껄낼놀늘달될둘들릴를말몰볼불쓸울을일잘줄질칠탈털펼할]지\s*[,，]?\s*아니면|"
+    r"중\s*(?:어느|무엇|뭘|어떻게|어떤)|\bshould\s+(?:we|i)\b|\bwhich\s+(?:option|one|way|path)\b|\b(?:pick|choose)\b", re.I)
+# a choice built into the sentence itself: `…할까요, 아니면 …` · `A or B`
+# a choice SPELLED OUT in the sentence (alternatives in words, or 2+ labels each with its own gloss
+# `A(그대로 둠) · B(…)`), as against one that only points at a set (`어느 쪽` · `A · B 중`)
+_FS_INLINE_ALT_RE = re.compile(r"까요\s*[,，]?\s*아니면|까요\s*[,，]\s*\S.*까요|지\s*[,，]?\s*아니면|\bor\b", re.I)
+_FS_GLOSSED_LABEL_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-H]|[ⓐ-ⓗ]|[①-⑧]|[A-H1-8]안)\s*\(")
+_FS_ALT_RE = re.compile(r"까요\s*[,，]?\s*아니면|까요\s*[,，]\s*\S.*까요|지\s*[,，]?\s*아니면|\bor\b.*\?|중\s*(?:어느|무엇|뭘|어떻게|어떤)|어느\s*(?:쪽|안|것|길|방향|방식|자리)", re.I)
+# a read-back or a fact question is not a fork (T-617 false-positive bar)
+_FS_CLARIFY_RE = re.compile(r"맞나요|맞을까요|맞습니까|맞죠|맞는지|말씀이|뜻인가요|뜻이에요|"
+                            r"\bdid you mean\b|\bdo you mean\b|\bis that right\b", re.I)
+_FS_COST_RE = re.compile(r"단점|비용|잃는|드는\s*것|치르는|대가|약점|손해|감수|대신|다만|"
+                         r"일이\s*(?:커[지져집]|늘)|시간이\s*(?:더\s*)?(?:들|걸[리려립])|더\s*걸[리려립]|늦어[지져집]|늦게|밀려|느려[지져집]|"
+                         r"다시\s*\S+야\s*해|"
+                         r"\bcosts?\b|\bcons\b|downside|trade-?off|drawback", re.I)
+_FS_RECO_RE = re.compile(r"추천|권장|권해|권함|권고|권하|[✓✔☑]|\brecommend", re.I)
+_FS_RECO_LINE_RE = re.compile(r"^\s*(?:[-*+·•]\s*)?(?:\*\*)?(?:추천|권장|recommend)", re.I)
+_FS_OPT_HEAD_RE = re.compile(r"^(?:\*\*)?(?:선택지|선택|안|대안|옵션|결정|후보|options?|choices?|alternatives?)?(?:\*\*)?$", re.I)
+# the sentence asks: it ends in a question mark, `…까요` or a request (`…주세요`), a trailing `(T-123)` allowed
+_FS_ASK_END_RE = re.compile(r"(?:[?？]|까요|주세요|주십시오|please)[\s.!*)\]]*(?:\([^)]*\))?[\s.*]*$", re.I)
+_FS_TICKET_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{1,3}-\d{1,5}(?!\d)")
+# a proceed-confirm on what was just shown (`이대로 merge 할까요?`) — never a fork, even after a lettered summary
+_FS_PROCEED_RE = re.compile(r"이대로|이렇게|이\s*상태로|위\s*(?:내용|대로)|\bas[- ]is\b|\bproceed\b", re.I)
+
+
+def _fs_mask(lines):
+    out, fence = [], False
+    for ln in lines:
+        if _FS_FENCE_RE.match(ln):
+            fence = not fence
+            out.append("")
+        elif fence or ln.lstrip().startswith(">"):
+            out.append("")
+        else:
+            out.append(_FS_MASK_RE.sub(" ", ln))
+    return out
+
+
+def _fs_blocks(lines):
+    """[(kind, start, end)], kind table | list | para, end exclusive."""
+    blocks, i, n = [], 0, len(lines)
+    while i < n:
+        if not lines[i].strip():
+            i += 1
+            continue
+        j = i + 1
+        if _FS_TABLE_RE.match(lines[i]):
+            while j < n and _FS_TABLE_RE.match(lines[j]):
+                j += 1
+            blocks.append(("table", i, j))
+        elif _FS_ITEM_RE.match(lines[i]):
+            while j < n and (_FS_ITEM_RE.match(lines[j]) or (lines[j].strip() and lines[j][:1].isspace())):
+                j += 1
+            blocks.append(("list", i, j))
+        else:
+            while j < n and lines[j].strip() and not _FS_TABLE_RE.match(lines[j]) and not _FS_ITEM_RE.match(lines[j]):
+                j += 1
+            blocks.append(("para", i, j))
+        i = j
+    return blocks
+
+
+def _fs_label(text):
+    m = _FS_LEAD_LABEL_RE.match(text.strip())
+    return m.group("lab").strip("()").replace("안", "").upper() if m else None
+
+
+def _fs_item_label(m):
+    return m.group("num") if m.group("num") and int(m.group("num")) <= 8 else _fs_label(m.group("body"))
+
+
+def _fs_cells(ln):
+    return [c.strip() for c in ln.strip().strip("|").split("|")]
+
+
+def _fs_asks(ln):
+    """Decision-ask sentences of one masked line."""
+    out = []
+    for s in _FS_SENT_RE.split(ln.strip()):
+        if s and _FS_DECIDE_RE.search(s) and _FS_ASK_END_RE.search(s) and not _FS_CLARIFY_RE.search(s):
+            out.append(s)
+    return out
+
+
+def _fs_ask_labels(ask):
+    labs = {m.replace("안", "").upper() for m in _FS_ASK_LABEL_RE.findall(ask)}
+    if re.search(r"중|각각", ask):
+        nums = set(_FS_ASK_NUM_RE.findall(ask))
+        m = re.search(r"([1-9])\s*(?:안)?\s*(?:중|각각)", ask)
+        if m:
+            nums.add(m.group(1))
+        if len(nums) >= 2:
+            labs |= nums
+    return labs
+
+
+def _fs_option_set(lines, blk):
+    """{kind, spans, labels, head} for a table or list of 2+ rows, else None."""
+    kind, s, e = blk
+    if kind == "table":
+        rows = [i for i in range(s, e) if not _FS_SEP_RE.match(lines[i])]
+        if len(rows) < 3:
+            return None
+        body = rows[1:]
+        head = _fs_cells(lines[rows[0]])
+        return {"kind": kind, "spans": [(i, i + 1) for i in body], "head": lines[rows[0]],
+                "labels": [_fs_label(_fs_cells(lines[i])[0]) for i in body],
+                "opt_head": bool(head) and bool(_FS_OPT_HEAD_RE.match(head[0]))}
+    if kind == "list":
+        spans, base = [], None
+        for i in range(s, e):
+            m = _FS_ITEM_RE.match(lines[i])
+            if m and (base is None or len(m.group("ind")) <= base):
+                base = len(m.group("ind")) if base is None else base
+                spans.append([i, i + 1])
+            elif spans:
+                spans[-1][1] = i + 1
+        spans = [tuple(x) for x in spans if not _FS_RECO_LINE_RE.match(lines[x[0]])]
+        if len(spans) < 2:
+            return None
+        return {"kind": kind, "spans": spans, "head": "", "opt_head": False,
+                "labels": [_fs_item_label(_FS_ITEM_RE.match(lines[a])) for a, _ in spans]}
+    return None
+
+
+def _fs_labeled(opt):
+    """2+ LETTER labels (`A.` · `ⓐ` · `1안`): a bare number labels an option only when the ask names it."""
+    return sum(1 for x in opt["labels"] if x and not x.isdigit()) >= 2
+
+
+def _fs_shape_missing(lines, opt, li):
+    missing = []
+    if opt["kind"] == "table":
+        if not _FS_COST_RE.search(opt["head"]):
+            missing.append("cost")
+    elif not all(_FS_COST_RE.search(" ".join(lines[a:b])) for a, b in opt["spans"]):
+        missing.append("cost")
+    first = min(a for a, _ in opt["spans"])
+    if opt["kind"] == "list" and first > 0 and lines[first - 1].strip():
+        first -= 1  # the lead-in line over a list (`**추천:** 7번만 …`) is the set's own head
+    lo, hi = min(first, li), max(opt["spans"][-1][1], li + 3)
+    if not _FS_RECO_RE.search(" ".join(lines[lo:hi])):
+        missing.append("recommendation")
+    return missing
+
+
+_FS_PICK_RE = re.compile(r"중|골라|고르|고를|정해|정할|선택|각각|\bor\b|\bwhich\b|\bpick\b|\bchoose\b", re.I)
+
+
+def fork_shape_verdicts(text):
+    """T-617: [(line, col, missing)] for every fork ask in `text`; missing [] = shaped.
+    Judged per part: each decision ask finds its own option set, so a fork at the tail
+    of a long report is judged as a fork whatever the rest of the message is."""
+    raw = text.split("\n")
+    lines = _fs_mask(raw)
+    blocks = _fs_blocks(lines)
+    out = []
+    for bi, (kind, s, e) in enumerate(blocks):
+        if kind == "table":
+            continue  # a table cell is an option's text, never the ask
+        for li, ask in ((li, a) for li in range(s, e) for a in _fs_asks(lines[li])):
+            labels = _fs_ask_labels(ask)
+            alt = bool(_FS_ALT_RE.search(ask))
+            if not labels and not alt and _FS_PROCEED_RE.search(ask):
+                continue  # proceed-confirm on what was shown (`이대로 merge 할까요?`)
+            # the line minus its other asks: `(T-123)` after the ask, or the ticket the line opens with
+            rest = lines[li]
+            for other in _fs_asks(lines[li]):
+                if other != ask:
+                    rest = rest.replace(other, " ")
+            # LATER MENTION, measurable: a ticket id on the ask's line (outside its other asks) and
+            # no choice spelled out in the ask (`…할까요, 아니면 …` · `…할까요, …할까요` · `or` ·
+            # 2+ glossed labels `A(…) · B(…)`) — the bare question pointing back at a fork already put
+            # (`T-1770: 어느 쪽으로 갈까요?` · `T-1469는 A · B 중 어느 쪽으로 할까요?`). A first-time
+            # fork naming its ticket spells its choice out, so it is judged.
+            later = bool(_FS_TICKET_RE.search(rest)) and not _FS_INLINE_ALT_RE.search(ask) \
+                and len(_FS_GLOSSED_LABEL_RE.findall(ask)) < 2
+            # an ask on an earlier line of its own paragraph is a stopper: each ask line is judged on
+            # its own, so a fork right under a shaped one does not borrow that one's table
+            prior = max((k for k in range(s, li) if _fs_asks(lines[k])), default=None)
+            near = ([blocks[bi - 1]] if bi > 0 and prior is None else []) + \
+                   ([blocks[bi + 1]] if li == e - 1 and bi + 1 < len(blocks) else [])
+            scan = near[:]
+            if (labels or alt) and prior is None:
+                # an ask naming labels or a choice looks further back, never past an earlier ask
+                # the ask paragraph right before is a stopper too: an inline fork after a shaped one
+                # does not borrow that one's table
+                for bj in range(bi - 1, -1, -1):
+                    b = blocks[bj]
+                    if b[0] == "para" and any(_fs_asks(lines[k]) for k in range(b[1], b[2])):
+                        break
+                    if b not in scan:
+                        scan.append(b)
+            opts = []
+            for b in scan:
+                o = _fs_option_set(lines, b)
+                if not o:
+                    continue
+                have = {x for x in o["labels"] if x}
+                if labels and len(labels & have) >= min(2, len(labels)):
+                    ok = True
+                elif labels:
+                    ok = "각각" in ask and _fs_labeled(o)
+                elif alt:
+                    # a later mention's unlabeled list beside it is a status list, not its options
+                    ok = _fs_labeled(o) or o["opt_head"] or (b in near and o["kind"] == "list" and not later)
+                else:  # a plain `…할까요?`: a fork only when a labeled set sits right beside it
+                    ok = b in near and (_fs_labeled(o) or (o["kind"] == "table" and o["opt_head"]))
+                if ok:
+                    opts.append(o)
+                    if "각각" not in ask:
+                        break
+            if not opts:
+                inline = alt or (len(labels) >= 2 and _FS_PICK_RE.search(ask))
+                if not inline or later:
+                    continue  # yes/no · proceed-confirm · later mention (bare question + ticket id)
+                # its own paragraph and the two blocks before it (its lead-in: `**추천:** …` · reasons),
+                # never past an earlier ask
+                lo = s if prior is None else prior + 1
+                for bj in (range(bi - 1, max(bi - 3, -1), -1) if prior is None else ()):
+                    b = blocks[bj]
+                    if b[0] == "para" and any(_fs_asks(lines[k]) for k in range(b[1], b[2])):
+                        break
+                    lo = b[1]
+                own = " ".join(lines[lo:e])
+                missing = ["options or ticket id"] + [m for m, rx in (("cost", _FS_COST_RE), ("recommendation", _FS_RECO_RE))
+                                              if not rx.search(own)]
+            else:
+                missing = []
+                for o in opts:
+                    missing += [m for m in _fs_shape_missing(lines, o, li) if m not in missing]
+            col = raw[li].find(ask[:12]) + 1 if ask[:12] in raw[li] else 1
+            out.append((li + 1, max(col, 1), missing))
+    return out
+
+
+def fork_shape_hits(text):
+    """The verdicts that miss a part, as the hit lines `prdt wordlist check -` prints."""
+    return [f"<stdin>:{ln}:{col}: {FORK_SHAPE_LABEL % ' · '.join(miss)} → {FORK_SHAPE_REPL}"
+            for ln, col, miss in fork_shape_verdicts(text) if miss]
+
+
 def cmd_wordlist(args):
     """`prdt wordlist check|export|hook` (T-977) — read-only."""
     root = _wordlist_project_root(os.getcwd())
@@ -1147,20 +1458,31 @@ def cmd_wordlist(args):
                     print(msg(mt, "wordlist.error.cannot_read", name=name, err=e), file=sys.stderr)
                     sys.exit(3)
             warns = []
-            lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
+            # T-1800: a chat draft (stdin) gets the fork-shape check only; the word scan
+            # (a send-back to rewrite domain terms) runs on files, or on stdin with --words.
+            if name == "-" and not args.words:
+                lang, hits = args.lang or wordlist_detect_lang(text, root), []
+                if not wordlist_lang_ok(lang):
+                    raise WordlistError(f"prdt wordlist: {one_line(repr(lang))} is not a BCP-47 language tag (e.g. ko, en, zh-Hant)")
+            else:
+                lang, hits = wordlist_check_text(text, shown, args.lang, root, warns, args.surface)
             for w in warns:
                 print(one_line(w), file=sys.stderr)
-            report.append({"path": shown, "lang": lang, "hits": hits})
+            # T-617: a chat reply (stdin) also gets the fork-shape check
+            forks = fork_shape_hits(text) if name == "-" else []
+            report.append({"path": shown, "lang": lang, "hits": hits, "forks": forks})
     except WordlistError as e:
         print(str(e), file=sys.stderr)
         sys.exit(3)
-    total = sum(len(r["hits"]) for r in report)
+    total = sum(len(r["hits"]) + len(r["forks"]) for r in report)
     if args.json:
         print(json.dumps({"total": total, "files": report}, ensure_ascii=False, indent=2))
     else:
         for r in report:
             for h in r["hits"]:
                 print(f"{one_line(r['path'])}:{h['line']}:{h['col']}: {_wordlist_label(h)} → {_wordlist_repl(h['replace'])}")
+            for f in r["forks"]:
+                print(f)
         langs = ", ".join(sorted({r["lang"] for r in report}))
         # T-1080 C3: hits and files checked are two counts — a clean run of one
         # file reads '0 hits · 1 file checked', never '0 hits in 0 files'.

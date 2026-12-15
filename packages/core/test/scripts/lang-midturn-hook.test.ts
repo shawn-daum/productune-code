@@ -73,7 +73,7 @@ function write(sb: Sb, recs: Rec[]) {
   fs.writeFileSync(sb.transcript, recs.map(r => JSON.stringify(r)).join('\n') + '\n')
 }
 
-const HOT_KO = '[prdt reply] Final user-chat reply only, over one line → `prdt wordlist check --lang ko -` on the draft first, each hit (`—` · 합치기 · 모름) → a listed replacement.'
+const HOT_KO = '[prdt reply] Final user-chat reply only, over one line → `prdt wordlist check --lang ko -` on the draft first.'
 const HOT_EN = HOT_KO.replace('--lang ko', '--lang en')
 const NOTICE = (lang: string) =>
   `[prdt lang check] your text before this tool call is not in lang=${lang}. Write this turn's remaining user-chat text in that language; code, paths, ids, quoted text unchanged.`
@@ -107,7 +107,7 @@ describe('mid-turn prose in another language is caught at the next tool call', (
     const sb = sandbox('ko')
     write(sb, [userPrompt('진행해줘'), aText(ENGLISH_AFTER_WORKER), aTool('a'), aTool('b')])
     expect(post(sb, 'a')).toBe(HOT_KO + '\n' + NOTICE('ko'))
-    expect(post(sb, 'b')).toBe(HOT_KO)
+    expect(post(sb, 'b')).toBeNull() // T-1726: the 2nd call of the session is not due
   })
 
   test('text before an earlier tool call is not judged again at a later one', () => {
@@ -143,17 +143,17 @@ describe('mid-turn prose in another language is caught at the next tool call', (
     const sb = sandbox('ko')
     run(sb, { hook_event_name: 'UserPromptSubmit', prompt: 'please reply in English from now on', session_id: 's1' })
     write(sb, [userPrompt('please reply in English from now on'), aText('Verify and commit.'), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_EN)
+    expect(post(sb, 't1')).toBeNull() // T-1726: the prompt printed the lines; the 1st call is not due
   })
 
   test('sidechain text, unknown tool id, missing transcript → hot line only', () => {
     const sb = sandbox('ko')
     write(sb, [userPrompt('진행해줘'), aText(ENGLISH_AFTER_WORKER, true), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_KO)
+    expect(post(sb, 't1', { session_id: 'sa' })).toBe(HOT_KO)
     write(sb, [userPrompt('진행해줘'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 'zzz')).toBe(HOT_KO)
+    expect(post(sb, 'zzz', { session_id: 'sb' })).toBe(HOT_KO)
     fs.rmSync(sb.transcript)
-    expect(post(sb, 't1')).toBe(HOT_KO)
+    expect(post(sb, 't1', { session_id: 'sc' })).toBe(HOT_KO)
   })
 
   test('no stored language and no chat request → never judged', () => {
@@ -182,10 +182,10 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     const sb = sandbox('ko')
     prompt(sb, '이번 세션은 영어로 답해줘')
     write(sb, [userPrompt('이번 세션은 영어로 답해줘'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_EN)
+    expect(post(sb, 't1')).toBeNull()
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toBeNull()
     write(sb, [userPrompt('ok'), aText(KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.'), aTool('t2')])
-    expect(post(sb, 't2')).toBe(HOT_EN + '\n' + NOTICE('en'))
+    expect(post(sb, 't2')).toBe(NOTICE('en'))
   })
 
   test('T-1644: explicit ask → that reply passes the Stop check; no ask → bounced as before', () => {
@@ -206,7 +206,7 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
     expect(stop(sb, ENGLISH_AFTER_WORKER)).toContain('[prdt lang check] reply above is not in lang=ko.')
     write(sb, [userPrompt('좋아, 다음 거 진행해'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(post(sb, 't1')).toBe(NOTICE('ko'))
     expect(fs.readFileSync(path.join(sb.home, 'user-lang'), 'utf8')).toBe('ko\n')
   })
 
@@ -323,9 +323,9 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     const sb = sandbox('ko')
     prompt(sb, 'please reply in English from now on')
     write(sb, [userPrompt('x'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_EN)
+    expect(post(sb, 't1')).toBeNull()
     prompt(sb, '다시 한국어로 말해줘')
-    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(post(sb, 't1')).toBe(NOTICE('ko'))
   })
 
   test('the request holds for its own session only', () => {
@@ -339,7 +339,7 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     const sb = sandbox('ko')
     prompt(sb, 'README 를 영어로 번역해서 translate it into English 해줘')
     write(sb, [userPrompt('x'), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(post(sb, 't1')).toBe(NOTICE('ko'))
   })
 
   test('no stored language: a chat request alone turns the check on', () => {
@@ -373,7 +373,7 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     const sb = sandbox('ko')
     prompt(sb, text)
     write(sb, [userPrompt(text), aText(ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(post(sb, 't1')).toBe(NOTICE('ko'))
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1'))).toBe(false)
     expect(fs.existsSync(path.join(sb.home, 'run', 'session-lang', 's1.reply'))).toBe(false)
   })
@@ -424,7 +424,7 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(fs.readFileSync(path.join(dir, lasting ? 's1' : 's1.reply'), 'utf8').trim()).toBe(lang)
     expect(fs.existsSync(path.join(dir, lasting ? 's1.reply' : 's1'))).toBe(false)
     write(sb, [userPrompt(text), aText(lang === 'en' ? KOREAN + ' 그리고 다음 단계도 이어서 바로 진행할게요.' : ENGLISH_AFTER_WORKER), aTool('t1')])
-    expect(post(sb, 't1')).toBe(HOT_KO.replace('--lang ko', `--lang ${lang}`) + '\n' + NOTICE(lang))
+    expect(post(sb, 't1')).toBe(NOTICE(lang))
   })
 
   // T-1648 qa2: own text is found on the whole prompt first, the length cap applies after —
@@ -481,6 +481,190 @@ describe('T-1317 · T-1644 · T-1656: a language asked for in chat outranks stor
     expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
     fs.rmSync(path.join(dir, 's1'))
     execFileSync('mkfifo', [path.join(dir, 's1')])
-    expect(post(sb, 't1')).toBe(HOT_KO + '\n' + NOTICE('ko'))
+    expect(post(sb, 't1')).toBe(NOTICE('ko'))
+  })
+})
+
+// T-1726: the two hot lines ride a PO PostToolUse on a schedule, not on every call.
+describe('T-1726: hot-line schedule', () => {
+  const FORM = '[prdt form=outline]'
+  const countFile = (sb: Sb, sid = 's1') => path.join(sb.home, 'run', 'hot-lines', sid)
+  const prompt = (sb: Sb, sid = 's1') =>
+    run(sb, { hook_event_name: 'UserPromptSubmit', prompt: '진행해줘', session_id: sid })
+  const bash = (sb: Sb, command: string, sid = 's1') =>
+    post(sb, 't', { session_id: sid, tool_input: { command } })
+
+  test('the prompt prints the reply line and resets the count to 0', () => {
+    const sb = sandbox('ko')
+    expect(prompt(sb)).toContain('[prdt reply]')
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+  })
+
+  test('after a prompt: calls 1 and 2 print nothing, call 3 prints the reply line and resets', () => {
+    const sb = sandbox('ko')
+    prompt(sb)
+    expect(bash(sb, 'ls')).toBeNull()
+    expect(bash(sb, 'ls')).toBeNull()
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+    expect(bash(sb, 'ls')).toBeNull()
+  })
+
+  test('a missing count file counts as due, and the file is then written', () => {
+    const sb = sandbox('ko')
+    expect(fs.existsSync(countFile(sb))).toBe(false)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.existsSync(countFile(sb))).toBe(true)
+    expect(bash(sb, 'ls')).toBeNull()
+  })
+
+  // a stub resolver: `--binding` prints a form=outline binding and logs each call
+  function bindForm(sb: Sb) {
+    const log = path.join(sb.root, 'resolver.log')
+    fs.writeFileSync(path.join(path.dirname(sb.hook), 'prdt-audience-inject.sh'),
+      `#!/usr/bin/env bash\necho "$1" >> '${log}'\n`
+      + `[ "$1" = "--binding" ] && echo '[prdt register] form=outline \u2014 governs user-chat. x'\nexit 0\n`)
+    return log
+  }
+
+  test('a `prdt wordlist check` call prints both lines when not due and resets the count (T-1742)', () => {
+    const sb = sandbox('ko')
+    bindForm(sb)
+    prompt(sb)
+    expect(bash(sb, 'ls')).toBeNull()
+    const out = bash(sb, 'prdt wordlist check --lang ko --words -') as string
+    expect(out.startsWith(HOT_KO + '\n' + FORM)).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+    expect(bash(sb, 'ls')).toBeNull()
+    expect(bash(sb, 'ls')).toBeNull()
+  })
+
+  test('another call that is not due prints nothing and never starts the form resolver', () => {
+    const sb = sandbox('ko')
+    const log = bindForm(sb)
+    prompt(sb)
+    fs.rmSync(log, { force: true })
+    expect(bash(sb, 'ls')).toBeNull()
+    expect(fs.existsSync(log)).toBe(false)
+  })
+
+  test('a due call prints both lines while form=outline is bound', () => {
+    const sb = sandbox('ko')
+    bindForm(sb)
+    const out = bash(sb, 'ls') as string
+    expect(out.startsWith(HOT_KO + '\n' + FORM)).toBe(true)
+  })
+
+  test('two sessions keep separate counts', () => {
+    const sb = sandbox('ko')
+    prompt(sb, 'sa')
+    prompt(sb, 'sb')
+    expect(bash(sb, 'ls', 'sa')).toBeNull()
+    expect(bash(sb, 'ls', 'sa')).toBeNull()
+    expect(bash(sb, 'ls', 'sb')).toBeNull()
+    expect(bash(sb, 'ls', 'sa')).toBe(HOT_KO)
+    expect(bash(sb, 'ls', 'sb')).toBeNull()
+    expect(fs.readFileSync(countFile(sb, 'sb'), 'utf8')).toBe('2')
+  })
+
+  test('a FIFO, directory or symlink at the count path is due and never blocks the hook', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    execFileSync('mkfifo', [countFile(sb)])
+    const t0 = Date.now()
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(fs.lstatSync(countFile(sb)).isFile()).toBe(true)
+    fs.rmSync(countFile(sb))
+    fs.mkdirSync(countFile(sb))
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    fs.rmSync(countFile(sb), { recursive: true })
+    const target = path.join(sb.root, 'outside-count')
+    fs.writeFileSync(target, '1')
+    fs.symlinkSync(target, countFile(sb))
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+  })
+
+  test('a symlinked count file is replaced, never written through', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    const victim = path.join(sb.root, 'victim')
+    fs.writeFileSync(victim, 'VICTIM\n')
+    fs.symlinkSync(victim, countFile(sb))
+    prompt(sb)
+    bash(sb, 'ls')
+    expect(fs.readFileSync(victim, 'utf8')).toBe('VICTIM\n')
+    expect(fs.lstatSync(countFile(sb)).isFile()).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('1')
+  })
+
+  test('a symlinked run/hot-lines dir is never written through; the lines print on every call', () => {
+    const sb = sandbox('ko')
+    const outside = path.join(sb.root, 'outside-dir')
+    fs.mkdirSync(outside)
+    fs.mkdirSync(path.join(sb.home, 'run'))
+    fs.symlinkSync(outside, path.join(sb.home, 'run', 'hot-lines'))
+    prompt(sb)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.readdirSync(outside)).toEqual([])
+  })
+
+  test('a read-only count file still comes due within 3 calls', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(countFile(sb), '1')
+    fs.chmodSync(countFile(sb), 0o444)
+    const outs = [bash(sb, 'ls'), bash(sb, 'ls'), bash(sb, 'ls')]
+    expect(outs).toContain(HOT_KO)
+  })
+
+  test('a read-only hot-lines dir prints on every call', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(countFile(sb), '1')
+    fs.chmodSync(dir, 0o555)
+    try {
+      expect(bash(sb, 'ls')).toBe(HOT_KO)
+      expect(bash(sb, 'ls')).toBe(HOT_KO)
+    } finally {
+      fs.chmodSync(dir, 0o755)
+    }
+  })
+
+  test.each(['-5', '-9999999', '99', 'abc', ''])('a stored value %j outside 0..2 is due at once', (v) => {
+    const sb = sandbox('ko')
+    fs.mkdirSync(path.join(sb.home, 'run', 'hot-lines'), { recursive: true })
+    fs.writeFileSync(countFile(sb), v)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+  })
+
+  test('a prompt sweeps count files older than the session-lang keep age', () => {
+    const sb = sandbox('ko')
+    const dir = path.join(sb.home, 'run', 'hot-lines')
+    fs.mkdirSync(dir, { recursive: true })
+    const old = path.join(dir, 'old-sid')
+    const fresh = path.join(dir, 'fresh-sid')
+    fs.writeFileSync(old, '1')
+    fs.writeFileSync(fresh, '1')
+    const t = Date.now() / 1000 - 31 * 86400
+    fs.utimesSync(old, t, t)
+    prompt(sb)
+    expect(fs.existsSync(old)).toBe(false)
+    expect(fs.existsSync(fresh)).toBe(true)
+    expect(fs.readFileSync(countFile(sb), 'utf8')).toBe('0')
+  })
+
+  test('an unwritable run/ dir degrades to printing on every call — no silence, no hook error', () => {
+    const sb = sandbox('ko')
+    fs.writeFileSync(path.join(sb.home, 'run'), 'a file where the run/ dir should be')
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
+    expect(bash(sb, 'ls')).toBe(HOT_KO)
   })
 })

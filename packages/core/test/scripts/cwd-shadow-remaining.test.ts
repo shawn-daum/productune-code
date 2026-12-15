@@ -84,3 +84,17 @@ describe('every embedded python in the listed scripts is isolated (-I)', () => {
     for (const l of lines) expect(l, f).toMatch(/python3 -I /)
   })
 })
+
+// T-1807: a new hook cannot reintroduce the cwd-shadow class — every inline / stdin / heredoc / module
+// `python3` start in a hook script is isolated. A script-file start (`python3 "$cli" …`) puts the script's
+// own directory on the path, never the cwd, so it is the equivalent isolated start.
+describe('every python3 in every hook script starts isolated (T-1807)', () => {
+  const hooks = fs.readdirSync(HOOKS).filter((f) => f.endsWith('.sh')).sort()
+  test.each(hooks)('%s', (f) => {
+    const bad = fs.readFileSync(path.join(HOOKS, f), 'utf8').split('\n')
+      .filter((l) => !l.trim().startsWith('#') && !/command -v/.test(l) && !l.includes('`'))
+      .filter((l) => /(^|[\s$(|;&])python3\s+(-\S+\s+)*(-c|-m|-)(\s|$)|(^|[\s$(|;&])python3\s*<</.test(l))
+      .filter((l) => !/python3\s+(-\S+\s+)*-I\b|python3\s+-[A-HJ-Za-z]*I/.test(l))
+    expect(bad, f).toEqual([])
+  })
+})

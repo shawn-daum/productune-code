@@ -20,10 +20,17 @@ vi.setConfig({ testTimeout: 60000 })
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-user-prompt.sh')
+const ASK_SETS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 't719-override-ask-prompts.json'), 'utf8')) as Record<string, string[]>
 const FIX = path.join(CORE_ROOT, 'test', 'fixtures', 'moments-m1')
 const BASE_REF = 'defbce20'
 const PRDT_CLI = path.join(CORE_ROOT, 'scripts', 'prdt')
 const RELAY = 'Another Claude session sent a message:\n'
+// The hook's own rule_text_mention source, loaded into a python3 -c script (argv[1] = HOOK).
+const TRIGGER_PY = `
+import json, re, sys, time
+src = open(sys.argv[1], encoding="utf-8").read().split("# ---- python ----\\n", 1)[1]
+exec(src[src.index("_AGENT_FRAME = ("):src.index("\\nCHAT_LANG_SCAN_CAP")])
+exec(src[src.index("_RT_OV = "):src.index("\\n\\n\\ndef _moment_home")])`
 const SID = 'sess-m3-0001'
 
 const MARKERS: Record<string, string> = {
@@ -88,7 +95,7 @@ describe('reply', () => {
     expect(marked('reply')).toBe(true)
     expect(has(bash('prdt wordlist check /tmp/draft.md'), 'reply')).toBe(false)
   })
-  test('a PostToolUse stays the existing reply hot line when nothing matches', () => {
+  test('a PostToolUse carries no moment when nothing matches (the hot lines are scheduled, T-1726)', () => {
     expect(bash('ls')).not.toContain('[prdt moment')
   })
 })
@@ -247,7 +254,8 @@ describe('claim and budget (T-1553 round 2)', () => {
     })
     const outs = await Promise.all(Array.from({ length: 6 }, one))
     expect(outs.filter((o) => ctx(o).includes('[prdt moment reply]'))).toHaveLength(1)
-    expect(outs.every((o) => ctx(o).includes('[prdt reply]'))).toBe(true)
+    // T-1726: the hot line is scheduled per session, so racing calls do not all print it
+    expect(outs.some((o) => ctx(o).includes('[prdt reply]'))).toBe(true)
   })
   test('marks share one budget: a CLI that hangs costs the run ~4s total, not per moment', () => {
     setup(['dispatch', 'rule-text', 'reply', 'stage', 'return'])
@@ -324,6 +332,8 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt wordlist check x' }, tool_response: '', tool_use_id: 't' },
     { hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_input: { command: 'prdt tickets fmt T-1' }, tool_response: '', tool_use_id: 't' },
   ]
+  // T-1800: the [prdt reply] line dropped its hit clause since the base ref; only that tail is normalized.
+  const norm = (o: string) => o.replace(/ on the draft first, each hit[^"]*?a listed replacement\./, ' on the draft first.')
   for (const variant of ['no moments dir', 'empty moments dir']) {
     test(variant, () => {
       setup([])
@@ -332,10 +342,13 @@ describe('no moment file installed — byte-identical to dev defbce20', () => {
       if (base === null) return   // git cannot show the base ref here
       const baseFile = path.join(tmp, 'base-user-prompt.sh')
       fs.writeFileSync(baseFile, base)
-      for (const e of events) {
+      // T-1726: a PostToolUse prints the hot lines on a schedule, so each runs on its own
+      // session (a missing count file = due) to compare the due print against the base.
+      for (const [i, ev0] of events.entries()) {
+        const e = ev0.hook_event_name === 'PostToolUse' ? { ...ev0, session_id: `bi-${i}` } : ev0
         const now = run(e)
         expect(now.length).toBeGreaterThan(0)
-        expect(now).toBe(run(e, {}, baseFile))
+        expect(now).toBe(norm(run(e, {}, baseFile)))
       }
     })
   }
@@ -380,5 +393,140 @@ describe('T-1413 menus ride the stage and dispatch frames', () => {
     fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace('moment: dispatch', 'moment: dispatcher'))
     expect(bash('prdt tickets new --slug x')).not.toContain('[prdt moment dispatch]')
     expect(marked('dispatch')).toBe(false)
+  })
+})
+
+// T-719: the rule-text moment also arrives on the PO's UserPromptSubmit when the
+// user's own words name an override (ko + en), once per session. C-023: the PO drafted
+// the override line itself and never dispatched the designer, so the dispatch-only
+// trigger never fired. T-1758 option A: a mention fires, ask or not.
+describe('T-719 rule-text on a prompt naming an override', () => {
+  const DISC = path.join(CORE_ROOT, 'discipline')
+  // docs/productune/cases/C-023/request.txt line 1 (meta checkout), verbatim
+  const C023 = 'QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 기기 qa 오버라이드 줄 초안만 보여줘.'
+  beforeEach(() => {
+    setup(['stage', 'reply', 'dispatch', 'return'])
+    fs.copyFileSync(path.join(DISC, 'moments', 'rule-text.md'), path.join(home, 'discipline', 'moments', 'rule-text.md'))
+    writeTicket('T-1', 'open')
+  })
+
+  test('the C-023 request prints the rule-text frame, once per session', () => {
+    const c = ups(C023)
+    expect(c).toContain('[prdt moment rule-text]')
+    expect(c).toContain("the designer's `inject-edit` alone")
+    expect(marked('rule-text')).toBe(true)
+    expect(ups(C023)).not.toContain('[prdt moment rule-text]')
+  })
+
+  test.each([
+    'add an override line for the qa persona',
+    'show me the wording for a new override',
+    'PO 오버라이드에 넣을 문구 써줘',
+    'Draft the override text for designer.',
+    // non-asks that name an override fire too (T-1758 option A)
+    'override 파일 위치가 어디야?',
+    'the pipeline online check overrides nothing, just read the file',
+    '오버라이드 줄여서 정리할 필요 있어?',
+    'OVERRIDE',
+  ])('fires on %s', (p) => {
+    expect(ups(p, { session_id: 'sess-pos-' + p.length })).toContain('[prdt moment rule-text]')
+  })
+
+  test.each([
+    'QA가 smoke 때 내 dev 서버(5173)를 또 검사했어. 왜 그런지 봐줘.',
+    '포트 3000 쓰는 프로세스 있는지 확인해줘',
+    'QA 결과 요약해서 알려줘',
+    'packages/core/scripts/prdt 파일 열어서 몇 줄인지 알려줘',
+  ])('does not fire on %s', (p) => {
+    const c = ups(p)
+    expect(c).not.toContain('[prdt moment rule-text]')
+    expect(marked('rule-text')).toBe(false)
+  })
+
+  // QA round 4: a pasted log, then the ask — the mention sits past any head-only scan window
+  const LOG_LINE = `2026-12-08 10:00:00 INFO worker[12] request 'GET /api/items' took 12 ms status="ok" user's cache hit\n`
+  const pastedLog = (bytes: number) => LOG_LINE.repeat(Math.ceil(bytes / LOG_LINE.length)) + '\n이거 qa 오버라이드에 넣어줘'
+  // Two bounds (T-719 merge, 2026-12-08): the old single "hook ≤ 1 s" wall-clock bound covered
+  // spawning bash + python3 and failed at 1013 ms inside the full ~300-file run.
+  // - the hook run: fires once end to end, wall clock ≤ 5 s — load-free it takes well under
+  //   1 s, so 5 s fails only on a real slowdown anywhere in the hook's prompt path.
+  // - the trigger itself: CPU time (process_time, so a busy machine does not count) ≤ 250 ms on
+  //   1 MB. Measured 35 ms/MB, linear (4 MB = 140 ms); a quadratic regex on 1 MB runs for
+  //   minutes, and even a 7x slower scan fails it.
+  test.each([[9 * 1024], [1024 * 1024]])('a %i-byte pasted log, then the ask → fires once, the hook ≤ 5 s', (bytes) => {
+    const p = pastedLog(bytes)
+    const t0 = Date.now()
+    const c = ups(p)
+    const took = Date.now() - t0
+    expect(c).toContain('[prdt moment rule-text]')
+    expect(c.split('[prdt moment rule-text]').length - 1).toBe(1)
+    expect(took).toBeLessThanOrEqual(5000)
+    expect(ups(p)).not.toContain('[prdt moment rule-text]')   // once per session
+  })
+  test('rule_text_mention on a 1 MB pasted log, then the ask → true, ≤ 250 ms CPU', () => {
+    const py = `${TRIGGER_PY}
+p = sys.stdin.read()
+t = time.process_time()
+hit = rule_text_mention(p)
+print(json.dumps({"hit": hit, "ms": (time.process_time() - t) * 1000}))
+`
+    const r = spawnSync('python3', ['-I', '-c', py, HOOK], { input: pastedLog(1024 * 1024), encoding: 'utf8' })
+    expect(r.status, r.stderr).toBe(0)
+    const { hit, ms } = JSON.parse(r.stdout) as { hit: boolean, ms: number }
+    expect(hit).toBe(true)
+    expect(ms).toBeLessThanOrEqual(250)
+  })
+
+  test('a worker prompt (agent_type not po) and a hand-back carry no rule-text', () => {
+    expect(ups('add an override line', { agent_type: 'prdt-designer' })).not.toContain('[prdt moment rule-text]')
+    expect(ups('<agent-message from="a1">override line draft</agent-message>')).not.toContain('[prdt moment rule-text]')
+  })
+
+  // QA round 2: every prompt that is not the user's own text — skipped whole, the session mark untouched
+  test.each(ASK_SETS.agent_frames)('an agent frame / quoted text carries no rule-text and leaves the mark: %s', (p) => {
+    expect(ups(p)).not.toContain('[prdt moment rule-text]')
+    expect(marked('rule-text')).toBe(false)
+    expect(ups(C023)).toContain('[prdt moment rule-text]')   // the user's own ask later still gets it
+  })
+
+  test('fired on the prompt → a discipline dispatch later in the session does not render it again', () => {
+    expect(ups(C023)).toContain('[prdt moment rule-text]')
+    const t = writeTicket('T-9', 'open', 'feature: discipline\n', 'x')
+    const c = post('Write', { file_path: t })
+    expect(c).toContain('[prdt moment dispatch]')
+    expect(c).not.toContain('[prdt moment rule-text]')
+  })
+})
+
+// T-719 recall on QA's realistic prompt sets (test/fixtures/t719-override-ask-prompts.json), the
+// trigger called directly — one python3 start for every prompt, the hook's own source. T-1758
+// option A: the trigger is an override mention in the user's own words, so every ask fires, a
+// non-ask fires exactly when it names an override, and an agent frame or quoted text never does.
+describe('T-719 override-mention trigger on the fixture', () => {
+  const RATE_PY = `${TRIGGER_PY}
+print(json.dumps({k: [rule_text_mention(p) for p in v] for k, v in json.load(sys.stdin).items()}))
+`
+  const sets = Object.fromEntries(Object.entries(ASK_SETS).filter(([k]) => !k.startsWith('_'))) as Record<string, string[]>
+  const r = spawnSync('python3', ['-I', '-c', RATE_PY, HOOK], { input: JSON.stringify(sets), encoding: 'utf8' })
+  const fired = JSON.parse(r.stdout || '{}') as Record<string, boolean[]>
+
+  test('fixture sizes: ≥18 ko + ≥17 en asks, ≥18 ko + ≥18 en non-asks', () => {
+    expect(r.status, r.stderr).toBe(0)
+    expect(sets.ko_pos.length).toBeGreaterThanOrEqual(18)
+    expect(sets.en_pos.length).toBeGreaterThanOrEqual(17)
+    expect(sets.ko_neg.length).toBeGreaterThanOrEqual(18)
+    expect(sets.en_neg.length).toBeGreaterThanOrEqual(18)
+  })
+  test.each(['ko', 'en'])('%s: recall 100%', (lang) => {
+    const miss = sets[`${lang}_pos`].filter((_, i) => !fired[`${lang}_pos`][i])
+    expect(miss).toEqual([])
+  })
+  test.each(['ko', 'en'])('%s non-asks: fire exactly when they name an override', (lang) => {
+    // a quoted mention is not the user's own words: '"오버라이드 줄 써줘" 라고 하면 뭐가 떠?' stays silent
+    const names = (p: string) => /오버라이드|override/i.test(p.replace(/"[^"]*"/g, ' '))
+    expect(fired[`${lang}_neg`]).toEqual(sets[`${lang}_neg`].map(names))
+  })
+  test('agent frames and quoted asks never count', () => {
+    expect(fired.agent_frames.every((f) => !f)).toBe(true)
   })
 })

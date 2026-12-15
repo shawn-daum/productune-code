@@ -166,8 +166,7 @@ FORM_OUTLINE_HOT_LINE = (
 # po/habit.md lines 51/54 point here.
 REPLY_HOT_LINE = (
     "[prdt reply] Final user-chat reply only, over one line \u2192 "
-    "`prdt wordlist check --lang <user_lang> -` on the draft first, "
-    "each hit (`\u2014` \u00b7 합치기 \u00b7 모름) \u2192 a listed replacement."
+    "`prdt wordlist check --lang <user_lang> -` on the draft first."
 )
 # T-869: the second form=outline notice — top-level point blocks run together with
 # no blank line between them (form-outline.md: "One blank line after each point's
@@ -873,6 +872,53 @@ def form_outline_bound():
         return False
 
 
+# T-1743: the final-reply check (Stop, PO only). The PO ran `prdt wordlist check -` on a
+# draft, often a partial one, and the final reply was never checked (C-016). Here the same
+# engine runs on the reply itself; hits → sent back once, same channel and
+# `stop_hook_active` cap as the lang check.
+# T-1800 (T-1799 D): only the fork-shape lines (T-617) are sent back now. Word-list hits
+# matched surface text, not the concept (「사건 층」 + 「표」, 「10층 표지판」 were sent
+# back), so the PO gets the concept → say list at session start instead
+# (prdt-session-start.sh, `word list <lang>`) and the Stop no longer returns a word-list hit.
+# `prdt wordlist check` stays a CLI for drafts and files.
+# The reason = this line + the command's own fork lines (`<stdin>:L:C: fork lacks … → …`).
+# Wording: T-1743 inject-edit; tag [prdt fork shape] since T-1800 (fork lines only). %s = WORDLIST_STOP_KEEP, or "" when the lang check line rides
+# the same output (its "Send it again now in that language" would contradict "rest unchanged").
+WORDLIST_STOP_NOTICE = (
+    "[prdt fork shape] reply above: forks below lack parts. Send it again now, each fork reshaped as its \u2192 says%s."
+)
+WORDLIST_STOP_KEEP = "; rest unchanged"
+WORDLIST_STOP_TIMEOUT_S = 5
+
+
+def final_reply_fork_hits(reply, lang):
+    """T-1743 · T-1800: the fork-shape lines `prdt wordlist check --json [--lang <lang>] -`
+    reports for `reply` (its `forks`), or []; word-list hits are never returned.
+    A reply of one non-blank line is not checked (the `[prdt reply]` line's 'over one line').
+    The CLI is the mirror's (hooks/../bin/prdt), the checkout's (hooks/../prdt) or
+    $PRDT_HOME/bin/prdt; none, a timeout or any failure → [] (fails open)."""
+    try:
+        if sum(1 for ln in reply.split("\n") if ln.strip()) < 2:
+            return []
+        hd = os.environ.get("PRDT_HOOK_DIR") or ""
+        home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+        cands = ([os.path.join(hd, "..", "bin", "prdt"), os.path.join(hd, "..", "prdt")] if hd else []) \
+            + [os.path.join(home, "bin", "prdt")]
+        cli = next((c for c in cands if os.path.isfile(c)), None)
+        if not cli:
+            return []
+        cmd = [sys.executable, cli, "wordlist", "check", "--json"] + (["--lang", lang] if lang else []) + ["-"]
+        cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and os.path.isdir(ev.get("cwd")) else None
+        r = subprocess.run(cmd, input=reply, capture_output=True, text=True, cwd=cwd,
+                           timeout=WORDLIST_STOP_TIMEOUT_S)
+        if r.returncode != 1:  # 0 = no hits, 3 = error
+            return []
+        files = json.loads(r.stdout).get("files") or []
+        return [f for x in files for f in (x.get("forks") or []) if isinstance(f, str) and f.startswith("<stdin>:")]
+    except Exception:
+        return []
+
+
 def stop_main():
     """T-1116: a PO reply whose prose is not in the user's chat language is returned
     once — Stop additionalContext (the T-1097 channel: no user-visible error line);
@@ -887,14 +933,21 @@ def stop_main():
     if not (isinstance(reply, str) and reply.strip()):
         return
     if ev.get("stop_hook_active") is not True:
+        notices = []
+        lang = None
         try:
             lang = session_lang()  # T-1281: never a device guess · T-1317: chat ask first
             if lang and lang_drift(reply, lang):
-                sys.stdout.write(json.dumps({"hookSpecificOutput": {
-                    "hookEventName": "Stop", "additionalContext": LANG_CHECK_NOTICE % lang}}))
-                sys.stdout.flush()
+                notices.append(LANG_CHECK_NOTICE % lang)
         except Exception:
             pass
+        hits = final_reply_fork_hits(reply, lang)  # T-1743 · T-1800: fork lines only
+        if hits:
+            notices.append("\n".join([WORDLIST_STOP_NOTICE % ("" if notices else WORDLIST_STOP_KEEP)] + hits))
+        if notices:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "Stop", "additionalContext": "\n\n".join(notices)}}))
+            sys.stdout.flush()
     if not form_outline_bound():
         return
     home = os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
@@ -994,30 +1047,163 @@ def prose_before_tool(transcript_path, tool_use_id):
     return None
 
 
+# T-1726: the two hot lines ride a PO tool call only when due — UserPromptSubmit
+# prints both and resets the count; then every HOT_LINES_EVERY-th PostToolUse
+# prints both again. A missing or unreadable count file is due. A resumed or
+# compacted session keeps its session id, so its count file stays: the lines come
+# back within HOT_LINES_EVERY calls or at the next prompt, whichever is first. A
+# `prdt wordlist check` call is the reply-draft moment: it prints both lines and
+# resets the count (T-1742). Measured (T-1726, one PO session): 774 calls ×
+# ~590 B → the gate prints the reply line on 174 and the form line on 307.
+HOT_LINES_EVERY = 3
+HOT_LINES_DRAFT_RE = re.compile(r"\bwordlist\s+check\b")
+
+
+def _hot_lines_sid():
+    sid = ev.get("session_id")
+    if not (isinstance(sid, str) and MOMENT_SID_RE.match(sid)):
+        return None
+    return sid
+
+
+def _hot_lines_dir():
+    """fd of $PRDT_HOME/run/hot-lines, created as needed; `run` and `hot-lines`
+    are opened with O_NOFOLLOW, so a symlink at either never leads outside."""
+    fd = os.open(_moment_home(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("run", "hot-lines"):
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _hot_lines_read(dfd, sid):
+    """The stored count, or None: absent, not a regular file (a symlink, FIFO or
+    directory is never opened for reading), unreadable, or outside 0..EVERY-1."""
+    try:
+        if not stat.S_ISREG(os.stat(sid, dir_fd=dfd, follow_symlinks=False).st_mode):
+            return None
+        fd = os.open(sid, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        with os.fdopen(fd, "rb") as f:
+            n = int(f.read(8).decode("ascii", "replace").strip() or "x")
+    except (OSError, ValueError):
+        return None
+    return n if 0 <= n < HOT_LINES_EVERY else None
+
+
+def _hot_lines_write(dfd, sid, n):
+    """Replace the count file: O_EXCL|O_NOFOLLOW temp in the same dir, then rename
+    (as note_chat_lang, T-1693) — whatever sits at the name is replaced, never
+    written through."""
+    tmp = "%s.tmp%d" % (sid, os.getpid())
+    try:
+        os.unlink(tmp, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "w") as f:
+        f.write(str(n))
+    try:
+        os.replace(tmp, sid, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+
+
+def _hot_lines_sweep(dfd):
+    """Remove entries older than SESSION_LANG_KEEP_S (a directory stays)."""
+    now = time.time()
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return
+    for n in names:
+        try:
+            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) and SESSION_LANG_KEEP_S < now - st.st_mtime:
+                os.unlink(n, dir_fd=dfd)
+        except OSError:
+            pass
+
+
+def hot_lines_count(reset=False):
+    """True when this PostToolUse is due for the two hot lines. reset=True (a print
+    of both lines elsewhere) writes 0, sweeps old entries and returns False. Any
+    failure to read or to store the next count → due, so the lines are never
+    silent for more than HOT_LINES_EVERY calls."""
+    sid = _hot_lines_sid()
+    if not sid:
+        return True
+    try:
+        dfd = _hot_lines_dir()
+    except OSError:
+        return not reset
+    try:
+        if reset:
+            _hot_lines_sweep(dfd)
+            due = False
+        else:
+            n = _hot_lines_read(dfd, sid)
+            n = None if n is None else n + 1
+            due = n is None or n >= HOT_LINES_EVERY
+        try:
+            _hot_lines_write(dfd, sid, 0 if (reset or due) else n)
+        except OSError:
+            return not reset
+        return due
+    finally:
+        os.close(dfd)
+
+
 def post_tool_main():
-    """T-1025 / T-1072: after every PO tool call, the reply hot line — joined by the
+    """T-1025 / T-1072: after a PO tool call, the reply hot line — joined by the
     form=outline hot line in the same additionalContext while form=outline is bound.
+    T-1726: only when hot_lines_count() says due, and always after a
+    `prdt wordlist check` call (the reply-draft moment, T-1742), which resets the
+    count. Nothing to say → no output.
     T-1307: plus LANG_MIDTURN_NOTICE when the prose right before this tool call is not
     in the session language (nothing drifted → the same bytes as before)."""
     if ev.get("agent_type") != "prdt-po":
         return
-    ctx = reply_hot_line()
-    if form_outline_bound():
-        ctx += "\n" + FORM_OUTLINE_HOT_LINE
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    cmd = ti.get("command") if isinstance(ti.get("command"), str) else ""
+    draft = ev.get("tool_name") == "Bash" and bool(HOT_LINES_DRAFT_RE.search(cmd))
+    if draft:
+        hot_lines_count(reset=True)
+        due = True
+    else:
+        due = hot_lines_count()
+    parts = [reply_hot_line()] if due else []
+    if due and form_outline_bound():
+        parts.append(FORM_OUTLINE_HOT_LINE)
     try:
         lang = session_lang()
         if lang in LANG_SCRIPT and lang_drift(
                 prose_before_tool(ev.get("transcript_path"), ev.get("tool_use_id")), lang,
                 LANG_MIDTURN_MIN_WORDS):
-            ctx += "\n" + LANG_MIDTURN_NOTICE % lang
+            parts.append(LANG_MIDTURN_NOTICE % lang)
     except Exception:
         pass
     mctx = moment_ctx("PostToolUse")
     if mctx:
-        ctx += "\n" + mctx
+        parts.append(mctx)
     sa = stage_act_line()
     if sa:
-        ctx += "\n" + sa
+        parts.append(sa)
+    ctx = "\n".join(parts)
+    if not ctx:
+        return
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": ctx}}, ensure_ascii=False))
@@ -1214,6 +1400,23 @@ MOMENT_DISPATCH_CMD = re.compile(
 MOMENT_TICKET_PATH = re.compile(r"(?:\A|/)docs/(?:[^/]+/)?tickets/.+\.md\Z")
 MOMENT_RULE_BODY = re.compile(r"discipline/\S|agents/[\w.-]+\.md|scripts/hooks/[\w.-]+\.sh|overrides/\S")
 MOMENT_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
+# T-719: a user prompt naming an override carries rule-text too. C-023: the PO drafted the
+# override line itself, never dispatched, so the dispatch-only trigger never fired. T-1758
+# option A: no ask test; the ask classifier fitted its fixture (blind recall ko 68% · en 73%),
+# and the once-per-session mark caps a false fire. Only the user's own words count: an agent
+# frame (AGENT_PROMPT_RE, behind a BOM or system-reminder too) is skipped whole and spends no
+# mark; pasted, quoted, fenced and blockquoted text is removed first (user_own_text).
+# The whole prompt is scanned, no length cap: a pasted log puts the ask at the END (QA round 4:
+# 9 KB · 50 KB · 1 MB missed under an 8 KB head cap; uncapped, a 1 MB hook run stays ≤ 1 s).
+_RT_OV = re.compile(r"오버라이드|override", re.I)
+
+
+def rule_text_mention(prompt):
+    """True when the user's own words name an override (오버라이드 · override, any case)."""
+    if not isinstance(prompt, str):
+        return False
+    rest = prompt[_PROMPT_LEAD_RE.match(prompt).end():]
+    return bool(rest) and not AGENT_PROMPT_RE.match(rest) and bool(_RT_OV.search(user_own_text(rest)))
 
 
 def _moment_home():
@@ -1481,7 +1684,10 @@ def _moment_candidates(evname):
     out = []
     if evname == "UserPromptSubmit":
         out.append("stage")
-        out.append("return" if _moment_is_handback(ev.get("prompt")) else "return?")
+        hb = _moment_is_handback(ev.get("prompt"))
+        out.append("return" if hb else "return?")
+        if not hb and rule_text_mention(ev.get("prompt")):
+            out.append("rule-text")
         return out
     tool = ev.get("tool_name")
     if tool == "Agent":
@@ -1569,7 +1775,7 @@ def moment_ctx(evname):
                     continue
                 if queued and not _moment_return_queued(sid, deadline):
                     continue
-                if name == "rule-text":
+                if name == "rule-text" and evname != "UserPromptSubmit":
                     tt = _moment_ticket_text(ev, cmd, path if MOMENT_TICKET_PATH.search(path) else "")
                     if not (re.search(r"^feature:\s*discipline\s*$", tt[:1500], re.M)
                             or MOMENT_RULE_BODY.search(tt)):
@@ -1968,7 +2174,7 @@ else:
     task = "none"
 
 # ── T-849: `dec` / `req` — what is waiting on the user, same sets as the statusline ──
-# dec = open `type: decision` tickets; req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
+# dec = open `type: decision` tickets with no answer in `## outcome` (T-1803, `prdt_lanes.decision_path_answered`); req = `prdt_lanes.waits_on_user_now` (T-1583: open ·
 # assignee user or a T-1491 options fork · not a decision · every dep closed — the lane blocker's,
 # the statusline's and the viewer 요청사항 list's one rule; the module missing → req `?`);
 # every version directory, `backlog` and any non-version-shaped
@@ -2017,7 +2223,9 @@ def waiting_lists(root):
             mt = re.search(r"^(?:type|stage):\s*(\S+)", head, re.M)
             ma = re.search(r"^assignee:\s*(\S+)", head, re.M)
             if mt and mt.group(1) == "decision":
-                dec.add(tid)
+                # T-1803: an answered decision (outcome filled) stays open for the PO, no longer waits on the user
+                if _pl is None or not _pl.decision_path_answered(os.path.join(dpath, fn)):
+                    dec.add(tid)
             elif _pl is not None and tid not in cand:
                 mw = re.search(r"^type:\s*(\S+)", head, re.M)
                 cand[tid] = (mw.group(1) if mw else "", ma.group(1) if ma else "",
@@ -2152,7 +2360,7 @@ def _product_counts(root, names, st):
             counts[n] = (sum(1 for r in rows if r["state"] == "ready" and r["assignee"] in pl.SCHEDULE_DISPATCHABLE),
                          sum(1 for r in rows if r["state"] == "waiting-user"))
         else:
-            counts[n] = (sum(1 for r in rows if r["type"] == "decision"),
+            counts[n] = (sum(1 for r in rows if r["type"] == "decision" and r["state"] == "waiting-user"),   # T-1803: answered ones are state po
                          sum(1 for r in rows if r["state"] == "in-flight"))
     try:
         sfs = _moment_safe_fs()
@@ -2265,6 +2473,10 @@ if hook_dir and os.path.isfile(resolver):
 # resolver's outcome — a turn with no tool call (~18%, T-1024) still gets it.
 lines.append(reply_hot_line())
 if ev.get("agent_type") in (None, "", "prdt-po"):
+    try:
+        hot_lines_count(reset=True)  # T-1726: this prompt printed both lines
+    except Exception:
+        pass
     try:
         _md_n = many_decisions_count(ev.get("prompt"))
     except Exception:

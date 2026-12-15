@@ -10,7 +10,9 @@
         "test/fs/state-write-ratchet.test.ts",
         "test/schema-v-guard.test.ts",
         "test/scripts/audience-inject-hook.test.ts",
+        "test/scripts/cwd-shadow-remaining.test.ts",
         "test/scripts/directory-scanner-list.test.ts",
+        "test/scripts/hook-settings-conf.test.ts",
         "test/scripts/install-register-tmp-symlink.test.ts",
         "test/scripts/lockstep-copies-parity.test.ts",
         "test/scripts/no-unsafe-tmp-write.test.ts",
@@ -19,7 +21,8 @@
         "test/scripts/question-check-hook.test.ts",
         "test/scripts/session-start-moments.test.ts",
         "test/scripts/session-start-parts.test.ts",
-        "test/scripts/session-start-self-load.test.ts"
+        "test/scripts/session-start-self-load.test.ts",
+        "test/scripts/wordlist-say-inject.test.ts"
       ],
       "exempt": {
         "test/scripts/install-atomic-write.test.ts": "lists the files of a sandbox PRDT_HOME and of payload copies it built in a temp dir, not a repo directory",

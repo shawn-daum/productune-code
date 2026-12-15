@@ -112,7 +112,7 @@ export const CASES: readonly Case[] = [
       const home = makeHome(true)
       const h = (b: string) => ({ type: 'command', command: `"${path.join(home, '.prdt', 'hooks', b)}"` })
       fs.mkdirSync(path.dirname(settingsPath(home)), { recursive: true })
-      fs.writeFileSync(settingsPath(home), JSON.stringify({
+      const seeded = {
         hooks: {
           SessionStart: [
             // T-577: the discipline part slots (prdt-session-start-p<k>.sh) ride
@@ -137,6 +137,9 @@ export const CASES: readonly Case[] = [
             { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-prior-tickets.sh')] },
             // T-1556: the same script's second entry — a completed `prdt tickets new|fmt` Bash call.
             { matcher: 'Bash', hooks: [h('prdt-prior-tickets.sh')] },
+            // T-1779: prdt-artifact-sync.sh — Write|Edit|MultiEdit and Bash entries.
+            { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-artifact-sync.sh')] },
+            { matcher: 'Bash', hooks: [h('prdt-artifact-sync.sh')] },
           ],
           UserPromptSubmit: [{ hooks: [h('prdt-user-prompt.sh')] }],
           PostToolBatch: [{ hooks: [h('prdt-call-governor.sh')] }],
@@ -149,6 +152,8 @@ export const CASES: readonly Case[] = [
           PreToolUse: [
             { hooks: [h('prdt-call-governor.sh')] },
             { matcher: 'Agent', hooks: [h('prdt-dispatch-gate.sh')] },
+            // T-1812: prdt-suite-gate.sh, the full-suite count at suite start (a Bash call that starts a full vitest run).
+            { matcher: 'Bash', hooks: [h('prdt-suite-gate.sh')] },
             { matcher: 'Read|Bash', hooks: [h('prdt-secret-guard.sh')] },
             // T-779: prdt-worktree-guard.sh, a FOURTH PreToolUse entry (the write-shaped tools).
             { matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash', hooks: [h('prdt-worktree-guard.sh')] },
@@ -161,7 +166,16 @@ export const CASES: readonly Case[] = [
           // T-1143: prdt-message-display-autolink.sh, the only MessageDisplay entry (matcher-less).
           MessageDisplay: [{ hooks: [h('prdt-message-display-autolink.sh')] }],
         },
-      }))
+      }
+      // T-1639: prdt-tool-notes.sh's three entries · T-1797: prdt-playbook-notice.sh's PreToolUse
+      // entry · T-1801: prdt-moment-overrides-gate.sh's PreToolUse entry — derived from the manifest
+      // (with their `if`, when set), not hand-listed.
+      const derived = ['prdt-tool-notes.sh', 'prdt-playbook-notice.sh', 'prdt-moment-overrides-gate.sh']
+      for (const r of (hookManifest.registrations as any[]).filter((x) => derived.some((b) => x.hooks.includes(b)))) {
+        const ev = (seeded.hooks as any)[r.event] ?? ((seeded.hooks as any)[r.event] = [])
+        ev.push({ matcher: r.matcher, hooks: r.hooks.map((b: string) => ({ ...h(b), if: r.if })) })
+      }
+      fs.writeFileSync(settingsPath(home), JSON.stringify(seeded))
       const status = checkPrdtHooksStatus(home)
       if (status.installed !== true) return fail(`installed=${status.installed}`)
       return ok

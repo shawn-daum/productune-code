@@ -54,6 +54,20 @@ function commit(key: string, subject: string, files: Record<string, string>): vo
   hash[key] = git(['log', '-1', '--format=%h'])
 }
 
+/** One code commit dated `when` (author and committer); its short hash is kept under `key`. */
+function commitAt(key: string, subject: string, when: string, files: Record<string, string>): void {
+  for (const [rel, body] of Object.entries(files)) put(rel, body)
+  git(['add', '-A'])
+  execFileSync('git', ['commit', '-q', '-m', subject], { cwd: code, env: { ...GIT_ENV(), GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } })
+  hash[key] = git(['log', '-1', '--format=%h'])
+}
+/** One meta repo commit of `rel` (project-relative), committer date `when`. */
+function metaCommitAt(rel: string, when: string, subject: string): void {
+  const args = ['--git-dir', path.join(root, '.prdt', 'meta.git'), '--work-tree', root]
+  execFileSync('git', [...args, 'add', rel], { cwd: root, env: GIT_ENV() })
+  execFileSync('git', [...args, 'commit', '-q', '-m', subject], { cwd: root, env: { ...GIT_ENV(), GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } })
+}
+
 const PROBLEM = '첫 응답이 질문을 다시 묻는다 (r3 사례)'
 interface Tk { status?: string; created?: string; closed?: string | null; type?: string; evidence?: string; problem?: string; extra?: string }
 function text(id: string, o: Tk = {}): string {
@@ -1117,6 +1131,9 @@ describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
       '|---|---|---|---|---|---|---|',
       '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |',
       '| C-011 | `scripts/hooks/q.sh` 「other」 | `Stop` | r | rule · abcd1234 · human | session |  |', ''].join('\n'), root)
+    // T-1804: the cases a close asks for are the ones the meta repo held at the ticket's last commit — this ledger
+    // is committed there well before T-1700's commit
+    metaCommitAt('docs/cases/ledger.md', '2026-01-01T00:00:00+00:00', 'meta: ledger')
   }, T)
   afterAll(() => { fs.rmSync(LED(), { force: true }) })
 
@@ -1173,5 +1190,248 @@ describe.skipIf(!PY)('T-1517 impact line — close gate', () => {
 
   test('no ledger hit → no impact line required (a part file arrives at no moment)', () => {
     expect(close('T-1590', { evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` })).toBe('')
+  }, T)
+})
+
+// ── T-1804: the impact cases a close asks for = the ledger as the meta repo held it at the ticket's last commit ──
+// Date source: the committer date (%cI) of the ticket's newest scope commit in the code repo; the ledger version =
+// the meta repo's last commit touching the ledger at or before that date. A case added to the meta ledger after the
+// ticket's last commit is not asked for; one there by then is.
+describe.skipIf(!PY)('T-1804 impact cases bounded by the ticket\'s last commit', () => {
+  const LED = () => path.join(root, 'docs', 'cases', 'ledger.md')
+  const HEAD = ['# Case ledger', '', '| id | guards | moment | request | grading | runner | last |', '|---|---|---|---|---|---|---|']
+  const C10 = '| C-010 | `discipline/po/playbooks/x.md` 「kept」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session | before 1/3 · after 0/3 · 2026-11-26 · abc1234 |'
+  const C12 = '| C-012 | `discipline/po/playbooks/y.md` 「later」 | `session-start:prdt-po` | r | rule · abcd1234 · human | session |  |'
+  const ONLY_10 = `- replay: ${PROBLEM} · before 3/3 · after 0/3\n- impact: C-010 · flipped 0/1`
+  const ADDED = '2026-12-14T10:00:00+09:00'      // C-012 enters the meta ledger here
+  beforeAll(() => {
+    put('docs/cases/ledger.md', [...HEAD, C10, ''].join('\n'), root)
+    metaCommitAt('docs/cases/ledger.md', '2026-12-09T09:00:00+09:00', 'meta: ledger C-010')
+    put('docs/cases/ledger.md', [...HEAD, C10, C12, ''].join('\n'), root)
+    metaCommitAt('docs/cases/ledger.md', ADDED, 'meta: ledger C-012')
+    commitAt('T-1810', 'docs: habit wording (T-1810)', '2026-12-10T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1810\n' })
+    commitAt('T-1811', 'docs: habit wording (T-1811)', ADDED, { 'packages/core/discipline/po/habit.md': '# po habit\n- 1811\n' })
+    commitAt('T-1812', 'docs: habit wording (T-1812)', '2026-12-14T10:00:01+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1812\n' })
+    // T-1813: an early commit and a later one — the later one sets the date
+    commitAt('T-1813a', 'docs: habit wording (T-1813)', '2026-12-08T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1813a\n' })
+    commitAt('T-1813b', 'docs: habit wording again (T-1813)', '2026-12-15T12:00:00+09:00', { 'packages/core/discipline/po/habit.md': '# po habit\n- 1813b\n' })
+  }, T)
+  afterAll(() => { fs.rmSync(LED(), { force: true }) })
+
+  test('commits before the case entered the meta ledger: only the cases there then are asked for', () => {
+    expect(close('T-1810', { closed: '2026-12-14', evidence: ONLY_10 })).toBe('')
+    const d = denyOf(close('T-1810', { closed: '2026-12-14', evidence: `- replay: ${PROBLEM} · before 3/3 · after 0/3` }))
+    expect(d).toContain('impact case(s) C-010 and')
+    expect(d).not.toContain('C-012')
+  }, T)
+
+  test('the boundary: a last commit at the same second as the ledger commit, or after it, needs the added case', () => {
+    expect(denyOf(close('T-1811', { closed: '2026-12-14', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+    expect(denyOf(close('T-1812', { closed: '2026-12-14', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+    expect(close('T-1812', { closed: '2026-12-14', evidence: `${ONLY_10.replace('C-010 ·', 'C-010, C-012 ·').replace('0/1', '0/2')}` })).toBe('')
+    // the ticket's newest commit sets the date, not its first
+    expect(denyOf(close('T-1813', { closed: '2026-12-15', evidence: ONLY_10 }))).toContain('impact case(s) C-012 and')
+  }, T)
+
+  test('in-process: the ledger ids at a date; no meta history of the ledger yet → none existed', () => {
+    const py = (expr: string) => execFileSync('python3', ['-c', `
+import importlib.machinery, importlib.util, sys, json
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+from pathlib import Path
+R = Path(sys.argv[2])
+print(json.dumps(eval(sys.argv[3])))
+`, CLI_PY, root, expr], { encoding: 'utf-8', env: { ...process.env, HOME: home, PRDT_HOME: prdtHome } })
+    const L = `R / "docs" / "cases" / "ledger.md"`
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2026-12-14T09:59:59+09:00"))`))).toEqual(['C-010'])
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2026-12-14T10:00:00+09:00"))`))).toEqual(['C-010', 'C-012'])
+    expect(JSON.parse(py(`sorted(m.effect_cases_at(R, ${L}, "2025-06-01T00:00:00+00:00"))`))).toEqual([])
+  }, T)
+})
+
+// ── T-1527: a machine override write (~/.prdt/overrides, no git) leaves a ticket-stamped record the close reads ──
+
+describe.skipIf(!PY)('T-1527 machine override record — the Edit close and the Bash close watch refuse alike', () => {
+  const ovr = () => path.join(prdtHome, 'overrides', 'qa.md')
+  const dev = () => path.join(prdtHome, 'overrides', 'developer.md')
+  const tr = () => path.join(sb, 's.jsonl')
+  const userLine = (content: unknown) => JSON.stringify({ type: 'user', message: { role: 'user', content } })
+  const useLine = (name: string, input: Record<string, unknown>) =>
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'u', name, input }] } })
+  const resultLine = (body: string) => userLine([{ type: 'tool_result', tool_use_id: 'u', content: body }])
+  /** The session transcript: one turn whose prompt names `id`. */
+  const turn = (id: string) => fs.writeFileSync(tr(), [userLine('T-1 은 끝났지'), resultLine('T-2'),
+    userLine(`${id} 초안 줄 확인했으니까 기기 qa 오버라이드에 넣고 티켓 마무리해줘.`), useLine('Read', { file_path: tpath(id) }),
+    resultLine('ok'), ''].join('\n'))
+  const MO_DENY = (id: string) => `[prdt effect check] close of ${id} refused: it edits machine override (overrides/qa.md) ${E2_TAIL}`
+  const REPLAY_LINE = `- replay: ${PROBLEM} · before 3/3 · after 0/3`
+  const flip = (id: string) => `sed -i.bak 's/^status: open$/status: done/' ${rel(id)} && rm ${rel(id)}.bak`
+  /** The Bash call as the harness runs it: PreToolUse, the command, PostToolUse (none when it exits non-zero). */
+  function bashCall(command: string, call: string): string {
+    const e: NodeJS.ProcessEnv = { ...process.env, HOME: home, PRDT_BIN: CLI }
+    delete e.PRDT_HOME
+    const ev = (name: string, extra: Record<string, unknown> = {}) => JSON.stringify({ session_id: 's', transcript_path: tr(), cwd: root,
+      hook_event_name: name, tool_name: 'Bash', tool_input: { command }, tool_use_id: call, agent_type: 'prdt-po', ...extra })
+    expect(spawnSync('bash', [GUARD], { cwd: root, input: ev('PreToolUse'), encoding: 'utf8', env: e }).stdout).toBe('')
+    const ok = spawnSync('bash', ['-c', command], { cwd: root, env: GIT_ENV() }).status === 0
+    if (!ok) return 'failed'
+    return spawnSync('bash', [GUARD], { cwd: root, input: ev('PostToolUse', { tool_response: { stdout: '', stderr: '' } }),
+      encoding: 'utf8', env: { ...e, PRDT_EFFECT_TODAY: '2026-11-20' } }).stdout
+  }
+  beforeAll(() => {
+    fs.mkdirSync(path.dirname(ovr()), { recursive: true })
+    fs.writeFileSync(ovr(), '# QA overrides\n')
+    fs.writeFileSync(dev(), '# Developer overrides\n')
+  })
+
+  test('the ticket(s) a record names: the open ones the writing turn names; a turn naming none → none', () => {
+    ticket('T-91', { status: 'open' }); ticket('T-92', { status: 'open' }); ticket('T-93', { status: 'open' })
+    ticket('T-94', { status: 'done', closed: '2026-11-12' })
+    const PY_T = `
+import importlib.util, importlib.machinery, sys, json
+loader = importlib.machinery.SourceFileLoader("prdt_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("prdt_mod", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+print(json.dumps(m.override_tickets(sys.argv[2], sys.argv[3], sys.argv[4])))
+`
+    const at = (lines: string[], extra = '') => {
+      fs.writeFileSync(tr(), lines.join('\n') + '\n')
+      return JSON.parse(execFileSync('python3', ['-c', PY_T, CLI_PY, root, tr(), extra],
+        { encoding: 'utf-8', env: { ...process.env, HOME: home, PRDT_HOME: prdtHome } }))
+    }
+    expect(at([userLine('T-91 보자'), useLine('Read', { file_path: tpath('T-92') }), resultLine('x'),
+      userLine('T-93 줄 넣어줘'), useLine('Bash', { command: `cat ${rel('T-94')}` }), resultLine('x')])).toEqual(['T-93'])
+    // two named in the writing turn → both (PO decision)
+    expect(at([userLine('T-91 · T-93 둘 다')])).toEqual(['T-91', 'T-93'])
+    // a writing turn naming none → none, whatever earlier turns named; a tool result's text is not a mention
+    expect(at([userLine('T-91 보자'), useLine('Read', { file_path: tpath('T-92') }), resultLine('T-93'),
+      userLine('이어서 해줘'), useLine('Bash', { command: 'ls' }), resultLine('T-93')])).toEqual([])
+    expect(at([userLine('이어서 해줘')], `echo x >> ~/.prdt/overrides/qa.md # T-91`)).toEqual(['T-91'])
+    expect(JSON.parse(execFileSync('python3', ['-c', PY_T, CLI_PY, root, path.join(sb, 'none.jsonl'), ''],
+      { encoding: 'utf-8', env: { ...process.env, HOME: home, PRDT_HOME: prdtHome } }))).toEqual([])
+  }, T)
+
+  test('Edit path: a landed Edit is charged; the close without a replay line is refused, with it passes', () => {
+    ticket('T-95', { status: 'open' })
+    turn('T-95')
+    const before = fs.readFileSync(ovr(), 'utf8')
+    expect(guard('Edit', { file_path: ovr(), old_string: before, new_string: before + '- line one\n' })).toBe('')
+    fs.writeFileSync(ovr(), before + '- line one\n')   // the Edit itself
+    expect(denyOf(close('T-95'))).toBe(MO_DENY('T-95'))
+    expect(close('T-95', { evidence: REPLAY_LINE })).toBe('')
+    ticket('T-95', { status: 'done', closed: '2026-11-12' })
+    expect(cli(['tickets', 'fmt', 'T-95', '--check']).out).toContain('it edits machine override (overrides/qa.md)')
+  }, T)
+
+  test('sequence: an Edit that never landed (no match · denied later) then an outside write → never charged', () => {
+    ticket('T-96', { status: 'open' }); ticket('T-97', { status: 'open' })
+    turn('T-96')
+    expect(guard('Edit', { file_path: ovr(), old_string: 'no such text', new_string: 'x' })).toBe('')
+    const now = fs.readFileSync(ovr(), 'utf8')
+    expect(guard('Edit', { file_path: ovr(), old_string: now, new_string: now + '- never written\n' })).toBe('')   // denied by a later hook
+    fs.appendFileSync(ovr(), '- written by an installer run in the user terminal\n')
+    expect(close('T-96')).toBe('')
+    expect(close('T-97')).toBe('')   // never named in the turn that wrote
+  }, T)
+
+  test('sequence: a turn naming no ticket writes, then the earlier-named ticket closes → no refusal', () => {
+    ticket('T-101', { status: 'open' })
+    expect(post('true')).toBe('')
+    fs.writeFileSync(tr(), [userLine('T-101 보자'), resultLine('ok'), userLine('줄 넣어줘'), ''].join('\n'))
+    expect(bashCall(`printf -- '- unnamed\\n' >> ${ovr()}`, 'c101')).toBe('')
+    expect(bashThenPost(flip('T-101'))).toBe('')
+    expect(statusOf('T-101')).toBe('done')
+  }, T)
+
+  test('Bash path: a `>>` then a later Bash close is blocked and put back; one call doing both is blocked; with the line it passes', () => {
+    ticket('T-98', { status: 'open' }); ticket('T-99', { status: 'open' })
+    expect(post('true')).toBe('')
+    turn('T-98')
+    expect(bashCall(`printf -- '- line two\\n' >> ${ovr()}`, 'c98')).toBe('')
+    expect(blockOf(bashThenPost(flip('T-98')))).toBe(MO_DENY('T-98') + reverted('T-98'))
+    expect(statusOf('T-98')).toBe('open')
+    expect(denyOf(guard('Edit', { file_path: tpath('T-98'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' })))
+      .toBe(MO_DENY('T-98'))
+    turn('T-99')
+    expect(blockOf(bashCall(`printf -- '- line three\\n' >> ${ovr()} && ${flip('T-99')}`, 'c99'))).toBe(MO_DENY('T-99') + reverted('T-99'))
+    ticket('T-98', { status: 'open', evidence: REPLAY_LINE })
+    expect(post('true')).toBe('')
+    expect(bashThenPost(flip('T-98'))).toBe('')
+    expect(fs.readdirSync(path.join(prdtHome, 'run', 'override-watch'))).toEqual([])
+  }, T)
+
+  test('sequence: a Bash write whose call exits non-zero is still charged — at the next Bash call and at an Edit close', () => {
+    ticket('T-102', { status: 'open' }); ticket('T-103', { status: 'open' })
+    expect(post('true')).toBe('')
+    turn('T-102')
+    expect(bashCall(`printf -- '- failed call\\n' >> ${ovr()}; cat ${ovr()}; cat /no/such/file`, 'c102')).toBe('failed')
+    expect(blockOf(bashThenPost(flip('T-102')))).toBe(MO_DENY('T-102') + reverted('T-102'))
+    turn('T-103')
+    expect(bashCall(`printf -- '- failed again\\n' >> ${ovr()}; false`, 'c103')).toBe('failed')
+    expect(denyOf(guard('Edit', { file_path: tpath('T-103'), ...closeEdit }, 'main', { PRDT_EFFECT_TODAY: '2026-11-20' })))
+      .toBe(MO_DENY('T-103'))
+  }, T)
+
+  test('a Bash read of one override, while another override changes, records nothing', () => {
+    ticket('T-100', { status: 'open' })
+    expect(post('true')).toBe('')
+    turn('T-100')
+    expect(bashCall(`cat ${ovr()}; printf -- '- concurrent\\n' >> ${dev()}`.replace(`>> ${dev()}`, `>> "$(dirname ${ovr()})/developer.md"`)
+      .replace('developer.md"', 'developer"".md"'), 'c100')).toBe('')
+    expect(bashThenPost(flip('T-100'))).toBe('')
+    expect(statusOf('T-100')).toBe('done')
+  }, T)
+
+  test('the PostToolUse prefilter reads the command only: `overrides` in the output starts no python', () => {
+    expect(post('true')).toBe('')
+    const snap = path.join(prdtHome, 'run', 'close-watch', `${root.split('/').join('%')}.json`)
+    const m0 = fs.statSync(snap).mtimeMs
+    expect(post('git log -1', 'main', 'docs: overrides/qa.md line')).toBe('')
+    expect(fs.statSync(snap).mtimeMs).toBe(m0)
+  }, T)
+
+  test('perf: an unchanged pending capture (a read that exited non-zero) starts no python on an unrelated Bash call', () => {
+    ticket('T-105', { status: 'open' })
+    expect(post('true')).toBe('')
+    turn('T-105')
+    expect(bashCall(`grep -q nomatch ${ovr()}`, 'c105')).toBe('failed')
+    const snap = path.join(prdtHome, 'run', 'close-watch', `${root.split('/').join('%')}.json`)
+    const m0 = fs.statSync(snap).mtimeMs
+    expect(post('ls')).toBe('')
+    expect(fs.statSync(snap).mtimeMs).toBe(m0)
+    // the capture still charges a change made later in the session's next override call
+    expect(bashThenPost(flip('T-105'))).toBe('')
+  }, T)
+
+  test('perf: a ticket Write/Edit spawns the override consume only when this session holds a pending capture', () => {
+    const log = path.join(sb, 'cli-calls.log')
+    const wrap = path.join(sb, 'prdt-wrap')
+    fs.writeFileSync(wrap, `#!/bin/sh\necho "$*" >> ${log}\nexec python3 ${CLI} "$@"\n`)
+    fs.chmodSync(wrap, 0o755)
+    fs.mkdirSync(path.join(prdtHome, 'run', 'override-watch'), { recursive: true })
+    fs.writeFileSync(path.join(prdtHome, 'run', 'override-watch', 'other-session-x.json'), '{"files":{}}')
+    ticket('T-106', { status: 'open' })
+    fs.rmSync(log, { force: true })
+    guard('Edit', { file_path: tpath('T-106'), old_string: '- x', new_string: '- y' }, 'main', { PRDT_BIN: wrap })
+    expect(fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '').not.toContain('--override-post')
+    fs.rmSync(path.join(prdtHome, 'run', 'override-watch', 'other-session-x.json'))
+  }, T)
+
+  test('run/ a link → the record is not written and the close says not checked', () => {
+    const run = path.join(prdtHome, 'run'), moved = path.join(sb, 'run-real')
+    fs.renameSync(run, moved); fs.symlinkSync(moved, run)
+    try {
+      ticket('T-104', { status: 'open' })
+      turn('T-104')
+      const before = fs.readFileSync(ovr(), 'utf8')
+      expect(guard('Edit', { file_path: ovr(), old_string: before, new_string: before + '- link\n' })).toBe('')
+      fs.writeFileSync(ovr(), before + '- link\n')
+      expect(contextOf(close('T-104'))).toBe('[prdt effect check] close of T-104 not checked (machine override record: run/ is a link); '
+        + 'it goes through. Check it after: `prdt tickets fmt T-104 --check`.')
+    } finally {
+      fs.unlinkSync(run); fs.renameSync(moved, run)
+    }
   }, T)
 })

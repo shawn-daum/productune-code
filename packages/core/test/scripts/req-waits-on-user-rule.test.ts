@@ -13,7 +13,7 @@ import fs from 'fs'
 import os from 'os'
 import { execFileSync } from 'child_process'
 import { test, expect, describe, afterEach } from 'vitest'
-import { waitsOnUserNow, buildHomeGraph } from '../../../viewer/lib/home-graph.mjs'
+import { waitsOnUserNow, buildHomeGraph, ticketBodyWaitsOnReadback } from '../../../viewer/lib/home-graph.mjs'
 import { tmpDir } from '../helpers/tmp-dir'
 
 const CORE_ROOT = path.resolve(__dirname, '..', '..')
@@ -146,5 +146,32 @@ describe.skipIf(!PYTHON3)('one waiting-on-the-user rule on every surface (T-1583
     const js = cases.map(([type, assignee, deps, open, opt]) => waitsOnUserNow({ type, assignee, deps, depOpen: (d: string) => open.includes(d), optionsWait: () => opt }))
     expect(py).toEqual(js)
     expect(js.filter(Boolean).length).toBeGreaterThan(0)
+  })
+
+  // T-1734 (T-1460, observed 2026-12-03): the read-back answer moved under `## options` (its `- T-n` line
+  // names a closed decision) still answers; with no 확인 slice anywhere the read-back still waits.
+  const t1460 = (confirm: boolean) => '---\nid: T-7\nslug: s-t-7\ntype: impl\nstatus: open\nassignee: developer\n' +
+    'deps: [T-6]\ncreated: 2026-01-01\n---\n\n## problem\n\n- 션님 *"a"* (2026-11-06, T-1457 판정 컨펌).\n\n' +
+    '## options\n\n- T-6\n\n### 목적\n\n- 션님: *"정본에 들어갈만한거 또 넣고"*\n\n' +
+    (confirm ? '### 확인\n\n- *"a"* (션님, 2026-11-06)\n\n' : '') + '## acceptance\n\n- x\n'
+  test('T-1460 shape: 확인 under ## options answers the read-back on every surface; no 확인 anywhere still waits', () => {
+    const r = makeProject()
+    put(r, `docs/pa/tickets/${VERSION}/T-6.md`, ticket('T-6', { type: 'decision', status: 'done', assignee: 'user' }))
+    put(r, `docs/pa/tickets/${VERSION}/T-7.md`, t1460(true))
+    expect(surfaces(r)).toEqual(every([]))
+    put(r, `docs/pa/tickets/${VERSION}/T-7.md`, t1460(false))
+    expect(surfaces(r)).toEqual(every(['T-7']))
+  })
+
+  test('python ticket_body_waits_on_readback and JS ticketBodyWaitsOnReadback agree (T-1460 shapes)', () => {
+    const bodies = [t1460(true), t1460(false),
+      '## problem\n\n*"x"*\n\n### 확인\n\n*"ok"*\n', '## problem\n\n*"x"*\n', '## problem\n\nno quote\n',
+      '## problem\n\n*"x"*\n\n## log\n\n### 확인\n\n「ok」\n']
+    const code = 'import sys,json\nsys.path.insert(0,sys.argv[1])\nimport prdt_lanes as m\n' +
+      'print(json.dumps([m.ticket_body_waits_on_readback(b) for b in json.loads(sys.argv[2])]))'
+    const py = JSON.parse(execFileSync('python3', ['-I', '-c', code, SCRIPTS, JSON.stringify(bodies)], { encoding: 'utf8' }))
+    const js = bodies.map((b) => ticketBodyWaitsOnReadback(b.replace(/^---\n[\s\S]*?\n---\n/, '')))
+    expect(py).toEqual(js)
+    expect(js).toEqual([false, true, false, true, false, false])
   })
 })

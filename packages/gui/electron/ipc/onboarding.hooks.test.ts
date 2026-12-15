@@ -47,6 +47,7 @@ const PRDT_HOOKS: readonly string[] = hookManifest.basenames
 interface HookRegistration {
   event: string
   matcher?: string
+  if?: string
   hooks: readonly string[]
 }
 const REGISTRATIONS = hookManifest.registrations as unknown as readonly HookRegistration[]
@@ -109,6 +110,10 @@ function allCommands(settings: any): string[] {
  *  prdt-post-compact.sh, a thin exec wrapper around prdt-session-start.sh. */
 function cliHooksBlock(home: string): any {
   const h = (b: string) => ({ type: 'command', command: `"${path.join(home, '.prdt', 'hooks', b)}"` })
+  const fromManifest = (r: HookRegistration) => ({
+    ...(r.matcher !== undefined ? { matcher: r.matcher } : {}),
+    hooks: r.hooks.map(b => ({ ...h(b), ...(r.if !== undefined ? { if: r.if } : {}) })),
+  })
   const injectors = [
     h('prdt-audience-inject.sh'),
     h('prdt-plan-tier-inject.sh'),
@@ -158,12 +163,17 @@ function cliHooksBlock(home: string): any {
       { matcher: 'Bash', hooks: [h('prdt-prior-tickets.sh')] },
       // T-1634: prdt-worktree-guard.sh's second entry — the close watch after every Bash call.
       { matcher: 'Bash', hooks: [h('prdt-worktree-guard.sh')] },
+      // T-1779: prdt-artifact-sync.sh — Write|Edit|MultiEdit and Bash entries (the manifest sync after an artifacts write).
+      { matcher: 'Write|Edit|MultiEdit', hooks: [h('prdt-artifact-sync.sh')] },
+      { matcher: 'Bash', hooks: [h('prdt-artifact-sync.sh')] },
       // T-1025: prdt-user-prompt.sh's matcher-less PostToolUse entry (form=outline hot line).
       { hooks: [h('prdt-user-prompt.sh')] },
       // T-1389: the question check (Bash: the reply draft of `prdt wordlist check -`) and
       // the lane check report on PostToolUse first; their Stop entries are the last resort.
       { matcher: 'Bash', hooks: [h('prdt-question-check.sh')] },
       { hooks: [h('prdt-lane-check.sh')] },
+      // T-1639: prdt-tool-notes.sh (Bash, `if: Bash(npx *)`), derived from the manifest.
+      ...REGISTRATIONS.filter(r => r.event === 'PostToolUse' && r.hooks.includes('prdt-tool-notes.sh')).map(fromManifest),
     ],
     UserPromptSubmit: [{ hooks: [h('prdt-user-prompt.sh')] }],
     // T-491 call governor: matcher-less on both halves, and LAST in event order
@@ -181,13 +191,15 @@ function cliHooksBlock(home: string): any {
     // (T-677), same manifest registration order as every other entry above.
     PreToolUse: REGISTRATIONS
       .filter(r => r.event === 'PreToolUse')
-      .map(r => ({ ...(r.matcher !== undefined ? { matcher: r.matcher } : {}), hooks: r.hooks.map(h) })),
+      .map(fromManifest),
     // T-985: the PO's unticketed-question check — matcher-less, Stop takes none.
     // T-1022: prdt-user-prompt.sh's own second Stop entry (the PO form=outline reply check).
     // T-1272: the PO's idle gate lane check — its own matcher-less entry after question-check.
     Stop: [{ hooks: [h('prdt-question-check.sh')] }, { hooks: [h('prdt-lane-check.sh')] }, { hooks: [h('prdt-user-prompt.sh')] }],
     // T-1143: prdt-message-display-autolink.sh, the only MessageDisplay entry — matcher-less (the event takes none).
     MessageDisplay: [{ hooks: [h('prdt-message-display-autolink.sh')] }],
+    // T-1639: prdt-tool-notes.sh's PostToolUseFailure entry, derived with its `if`.
+    PostToolUseFailure: REGISTRATIONS.filter(r => r.event === 'PostToolUseFailure').map(fromManifest),
   }
 }
 

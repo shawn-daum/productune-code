@@ -124,8 +124,12 @@ function scanRepo(): Record<string, number> {
 
 /** Today's remaining raw sites (T-908). Shrink only. */
 const ALLOW: Record<string, number> = {
+  // T-1736: appends package-default lines to $PRDT_HOME/overrides/<persona>.md (machine home, not .prdt/) — append-only so user bytes are never rewritten; all or none (cut back on a failed write)
+  'core/scripts/prdt::_append_whole': 1,
   // docs / release text the CLI scaffolds or derives (not under .prdt/)
   'core/scripts/prdt::scaffold_releases': 1,
+  'core/scripts/prdt::hook_conf_sign': 1, // T-1439 (T-1774 A): os.write of the private key into an os.pipe() fd read by openssl — a pipe, never a file
+  'core/scripts/prdt::hook_conf_verify': 1, // T-1439 (T-1774 A): os.write of the public key / signature into os.pipe() fds read by openssl — pipes, never a file
   'core/scripts/prdt::write_menu': 1, // T-1650: menus _index.md swapped via atomic_write_text (temp + os.replace); target is the discipline menu under the install/repo tree, never project .prdt/
   'core/scripts/prdt::wiki_promote': 1,
   'core/scripts/prdt::cmd_tickets_new': 1,
@@ -140,8 +144,10 @@ const ALLOW: Record<string, number> = {
   'core/scripts/prdt::cases_vm_turn_script': 2, // turn script / ask helper in the replay work dir
   'core/scripts/prdt::cases_grading_input': 1, // grading-input.md in the run's arm output dir
   'core/scripts/prdt::cases_replay': 6, // per-turn script, jsonl, err, reply, usage in the work/output dirs + the VM sample's claude shim (work dir, no secret; T-1679)
+  'core/scripts/prdt::cases_script_replay': 4, // T-1804: run.log in the replay work dir + usage.json and the samples moved into the run's arm output dir (scratch/work + cases runs dir, never .prdt/)
   'core/scripts/prdt::cases_record': 1, // grade.json in the run's arm output dir
   'core/scripts/prdt::_cases_write_last': 1, // the cases ledger doc (docs text), not .prdt state
+  'core/scripts/prdt::cases_pin': 1, // T-1790: re-pins the `grading` cell in the cases ledger doc (docs text, not .prdt state); the `last` writer above is locked to cases_record, so a pin is its own site
   // home-directory state (~/.prdt, ~/.claude.json) and the git pre-push hook — outside any project's .prdt/
   'core/scripts/prdt::set_trust_accepted': 2,
   'core/scripts/prdt::ensure_prepush_hook': 1,
@@ -177,19 +183,22 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-audience-inject.sh': 2,
   'core/scripts/hooks/prdt-auto-open.sh': 1,
   'core/scripts/hooks/prdt-call-governor.sh': 6,
-  'core/scripts/hooks/prdt-dispatch-gate.sh': 7, // T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
+  'core/scripts/hooks/prdt-dispatch-gate.sh': 6, // T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
   'core/scripts/hooks/prdt-identity-guard.sh': 2,
   'core/scripts/hooks/prdt-inbox-inject.sh': 2, // T-1300: +1 = the per-session seen record under $PRDT_HOME/run/inbox-seen/ (home, never .prdt/), tmp + os.replace
-  'core/scripts/hooks/prdt-lane-check.sh': 2, // T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace
+  'core/scripts/hooks/prdt-lane-check.sh': 3, // T-1439: +1 = os.write into an os.pipe() fd for the hooks.conf signature check (a pipe, never a file); T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace
   'core/scripts/hooks/prdt-message-display-autolink.sh': 2, // T-1143: embedded Python — the per-message fence stamp under $PRDT_HOME/run/message-display/ (home, never .prdt/): one `open(..., "w")` + the `os.unlink`-guarded save
   'core/scripts/hooks/prdt-overrides-inject.sh': 4, // T-1559: +3 = the mark program's two `open(..., "w")` + one redirect — all into a `mktemp -d` scratch dir (never .prdt/), removed on exit
+  'core/scripts/hooks/prdt-prior-tickets.sh': 2, // T-1771: the per-call Bash marker under $PRDT_HOME/run/prior-tickets/bash/ (home run/, never .prdt/): its create `: >` under `set -C` (O_EXCL, refuses a planted link) and mark_done's one-byte `>>` append — builtins, because every PO Bash call pays this hook; a python primitive would add a python start per call
   'core/scripts/hooks/prdt-project-overrides-inject.sh': 3, // T-1559: same three, into a `mktemp -d` scratch dir (never .prdt/), removed on exit
+  'core/scripts/hooks/prdt-playbook-notice.sh': 1, // T-1797: the once-per-session marker, one `os.open(O_CREAT|O_EXCL)` of an empty file under $PRDT_HOME/run/playbook-notice/ (tooling-owned home run/, never .prdt/); O_EXCL refuses a planted link and is the atomic first-arrival claim (same shape as moment_mark); a primitive would add nothing the exclusive create lacks
+  'core/scripts/hooks/prdt-moment-overrides-gate.sh': 1, // T-1801: the once-per-moment-per-session marker, one `os.open(O_CREAT|O_EXCL|O_NOFOLLOW)` of an empty file under $PRDT_HOME/run/moment-overrides/ (tooling-owned home run/, never .prdt/) — same shape as prdt-playbook-notice.sh's
   'core/scripts/hooks/prdt-post-dispatch.sh': 6, // T-1283: -2 = `<…>` in python docstring prose
-  'core/scripts/hooks/prdt-question-check.sh': 2, // T-1389: +1 = the once-per-turn report record under $PRDT_HOME/run/question-check/turns/<sid>.json (home, never .prdt/), tmp + os.replace; T-1379: the judge log's one `open(..., "w")` under $PRDT_HOME/run/ (home, never .prdt/); the 4 other hits were Python `>` comparisons, rewritten as `<`
+  'core/scripts/hooks/prdt-question-check.sh': 3, // T-1439: +1 = os.write into an os.pipe() fd for the hooks.conf signature check (a pipe, never a file); T-1389: +1 = the once-per-turn report record under $PRDT_HOME/run/question-check/turns/<sid>.json (home, never .prdt/), tmp + os.replace; T-1379: the judge log's one `open(..., "w")` under $PRDT_HOME/run/ (home, never .prdt/); the 4 other hits were Python `>` comparisons, rewritten as `<`
   'core/scripts/hooks/prdt-return-check.sh': 6, // T-1283: -2 = `<…>` in docstring prose;  T-1173: +1 = append_inbox's leaf-O_NOFOLLOW os.open fallback (docs/_shared/wiki/inbox.md, never .prdt/), taken only when prdt_safe_fs.py is not installed — same shape as the existing fallback above it
   'core/scripts/hooks/prdt-secret-guard.sh': 3, // T-1109: +1 = embedded Perl `length($n) > length($b)` in is_store_path — a comparison the SH_REDIR scan reads as a redirect, no write
   'core/scripts/hooks/prdt-session-start.sh': 4,
-  'core/scripts/hooks/prdt-user-prompt.sh': 6, // T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
+  'core/scripts/hooks/prdt-user-prompt.sh': 7, // T-1726: +1 = hot_lines_count's write of $PRDT_HOME/run/hot-lines/<sid> (home, never .prdt/); T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
   'core/scripts/hooks/prdt-worktree-guard.sh': 4, // T-1634: +3 = the close watch's lock file and snapshot (tmp + os.replace) under $PRDT_HOME/run/close-watch/ (home, never .prdt/), and its revert of a ticket's `status:` line (docs/**/tickets/**, never .prdt/; a symlinked ticket is skipped)
   'core/scripts/statusline-prdt.sh': 2, // T-1283: -2 = `<…>` in python docstring prose (the T-1252 comment never counted once tails are skipped)
   'core/src/git-workflow/meta-backup.ts': 2,
