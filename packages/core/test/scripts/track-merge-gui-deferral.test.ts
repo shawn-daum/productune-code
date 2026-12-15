@@ -17,7 +17,7 @@ spec = importlib.util.spec_from_loader("prdt_mod", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
 root = Path(sys.argv[2]); changed = json.loads(sys.argv[3])
 skip = m._track_gui_skip(root, changed)
-plan = m._track_relevant_set(root, "HEAD", [], None, skip_gui=skip)[0]
+plan = m._track_relevant_set(root, "HEAD", changed, None, skip_gui=skip)[0]
 print(json.dumps({"skip": skip,
   "pkgs": sorted(Path(p).name for p, _v, _f, _e in plan),
   "turbo": m._track_gui_filtered("turbo run test", skip),
@@ -41,6 +41,10 @@ beforeEach(() => {
   put('packages/core/vitest.config.ts', 'export default {}')
   put('packages/gui/package.json', '{"name":"@productune/gui"}')
   put('packages/gui/vitest.config.ts', 'export default {}')
+  for (const pkg of ['core', 'gui']) {
+    put(`packages/${pkg}/node_modules/.bin/vitest`, '#!/bin/sh\necho "[]"\n')
+    fs.chmodSync(path.join(root, `packages/${pkg}/node_modules/.bin/vitest`), 0o755)
+  }
 })
 afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
 
@@ -65,6 +69,7 @@ describe('GUI deferral in the merge test scope', () => {
   })
   it('relevant set drops the gui package only when skipping', () => {
     expect(run('v1.18', ['packages/core/x.py']).pkgs).toEqual(['core'])
-    expect(run('v2.0', ['packages/core/x.py']).pkgs).toEqual(['core', 'gui'])
+    expect(run('v2.0', ['packages/core/x.py']).pkgs).toEqual(['core'])
+    expect(run('v1.18', ['packages/gui/src/a.ts']).pkgs).toContain('gui')
   })
 })
