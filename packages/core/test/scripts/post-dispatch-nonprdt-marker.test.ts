@@ -103,16 +103,15 @@ describe('T-1196: non-prdt start marker and stop stamp', () => {
     expect(rows[1]).toMatchObject({ kind: 'stop', tool_use_id: 'toolu_y', persona: 'Explore', outcome: 'no-envelope' })
   })
 
-  test('the gate counts it while running: inflight_max 1 + one live Explore marker denies the next dispatch, none once stopped', () => {
+  test('the gate counts it while running: one live Explore marker is counted in-flight (T-1812: shown only, never a deny), none once stopped', () => {
     fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 0 }))
     const tr = path.join(home, 'agent-ex4.jsonl')
     fs.writeFileSync(tr, '{"type":"assistant","message":{"model":"claude-sonnet-5","content":[]}}\n')
     start('ex4', 'Explore')
     const m = marker('ex4'); m.transcript = tr; fs.writeFileSync(markerFile('ex4'), JSON.stringify(m))
-    const ev = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Agent', cwd: root, tool_input: { subagent_type: 'Explore', prompt: 'x', model: 'haiku' } })
-    const gate = () => spawnSync('bash', [GATE], { input: ev, encoding: 'utf8', cwd: root, env: { ...process.env, PRDT_HOME: home } }).stdout
-    expect(gate()).toContain('in-flight')
+    const gate = () => spawnSync('bash', [GATE], { input: '', encoding: 'utf8', cwd: root, env: { ...process.env, PRDT_HOME: home, PRDT_GATE_CAPS_REPORT: '1' } }).stdout
+    expect(gate()).toContain('in-flight dispatches: 1 / cap 0')
     stop('ex4', 'Explore')
-    expect(gate()).toBe('')
+    expect(gate()).toContain('in-flight dispatches: 0 / cap 0')
   })
 })

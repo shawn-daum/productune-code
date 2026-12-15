@@ -244,6 +244,24 @@ function decision(o: EventOpts, r: RunEnv = {}): { deny?: string; warn?: string 
 const skipped = (home: string) =>
   `[prdt dispatch gate] dispatch marker skipped (not a JSON object): ${path.join(home, 'run', 'dispatches', 'half-written.json')}\n`
 
+/** T-1812: prdt-suite-gate.sh on a Bash PreToolUse event — the full-suite count is checked when a suite STARTS. */
+const SUITE_HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-suite-gate.sh')
+function suiteStart(command: string, cwd: string, r: RunEnv = {}, agentType?: string): string {
+  const ev = JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd, tool_input: { command },
+    ...(agentType ? { agent_type: agentType } : {}) })
+  const res = spawnSync('bash', [SUITE_HOOK], { input: ev, encoding: 'utf8', env: envFor(r).env })
+  expect(res.stderr).toBe('')
+  expect(res.status).toBe(0)
+  return res.stdout
+}
+function suiteDeny(command: string, cwd: string, r: RunEnv = {}, agentType?: string): string {
+  const out = suiteStart(command, cwd, r, agentType)
+  expect(out, 'expected the suite start to be held').not.toBe('')
+  const h = JSON.parse(out).hookSpecificOutput
+  expect(h.permissionDecision).toBe('deny')
+  return h.permissionDecisionReason as string
+}
+
 function denyReason(o: EventOpts, r: RunEnv = {}): string {
   const d = decision(o, r)
   expect(d.warn, 'expected a deny, got a warning').toBeUndefined()
@@ -1067,7 +1085,7 @@ describe('T-695: the machine resource cap', () => {
     expect(r).toContain('to free: free memory: stop a VM whose job is done (`prdt resource ls` names its owner)')
     expect(r).toContain('ok    in-flight dispatches: 0 / cap 5')
     expect(r).toContain('written within 30 min')
-    expect(r).toContain('ok    running full test suites: 0 / cap 1')
+    expect(r).toContain('ok    running full test suites: 0 / cap 2')
     expect(r).toContain('to free: wait for a full test suite to finish')
     expect(r).toContain('ok    resident VMs: 0 / cap 2')
     expect(r).toContain('to free: stop a VM whose job is done')
@@ -1100,7 +1118,8 @@ describe('T-695: the machine resource cap', () => {
     const d = denyReason({ cwd: proj, sessionId: 'sess-T893' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr: skipped(home) })
     const [first, second, ...more] = d.split('\n')
     expect(first).toBe('[prdt dispatch gate] WAITING — not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5. Re-dispatch the same prompt once freed — `prdt dispatch wait` (Bash, `run_in_background`) exits when it is; detail: `prdt dispatch caps`.')
-    expect(second).toContain('[prdt dispatch gate] resource check: unmeasured dispatches')
+    // T-1812: the in-flight count holds no dispatch, so its failed measurement is not said here
+    expect(second).toBeUndefined()
     expect(more).toEqual([])
   })
 
@@ -1123,12 +1142,12 @@ describe('T-695: the machine resource cap', () => {
 
     const over = tmp('prdt-t695-home-')
     for (let i = 0; i < 6; i++) marker(over, `fresh${i}`, 60 * i)
-    const d = denyReason({ cwd: proj }, { home: over })
+    expect(run({ cwd: proj }, { home: over })).toBe('')   // T-1812: the count is shown, never denies
     expect(report({ home: over })).toContain('OVER  in-flight dispatches: 6 / cap 5')
     // T-774: every marker here has no `model` (pre-T-774 fixture shape), so
     // they all fall into the "default" tier bucket, same as this request
     // (no `model` override either) — the new model_tier axis is over too.
-    expect(d).toContain('not spawned (developer dispatch): in-flight dispatches 6 / cap 5, in-flight on tier "default" 6 / cap 5.')
+    expect(report({ home: over })).toContain('OVER  in-flight dispatches on tier "default": 6 / cap 5')
   })
 
   describe('T-774: model tier axis — in-flight dispatches per model tier', () => {
@@ -1146,9 +1165,10 @@ describe('T-695: the machine resource cap', () => {
       // inflight_max — see the regression test below).
       fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 10, inflight_opus_max: 5 }))
       for (let i = 0; i < 6; i++) marker(home, `o${i}`, 60 * i, false, 'live', 45, false, 'opus')
-      const d = denyReason({ cwd: proj, model: 'opus' }, { home })
-      expect(d).toContain('not spawned (developer dispatch): in-flight on tier "opus" 6 / cap 5.')
-      expect(d).not.toContain('in-flight dispatches 6')
+      expect(run({ cwd: proj, model: 'opus' }, { home })).toBe('')   // T-1812: shown only
+      const r = report({ home })
+      expect(r).toContain('OVER  in-flight dispatches on tier "opus": 6 / cap 5')
+      expect(r).toContain('ok    in-flight dispatches: 6 / cap 10')
     })
 
     test('T-780: an unconfirmed marker counts toward dispatches but never toward a model_tier deny', () => {
@@ -1163,8 +1183,7 @@ describe('T-695: the machine resource cap', () => {
       expect(run({ cwd: proj, model: 'opus' }, { home })).toBe('')
       // the machine-wide count still sees all six (persona + liveness do not rest on the pairing)
       fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 5, inflight_opus_max: 5 }))
-      const d = denyReason({ cwd: proj, model: 'opus' }, { home })
-      expect(d).toContain('not spawned (developer dispatch): in-flight dispatches 6 / cap 5.')
+      expect(report({ home })).toContain('OVER  in-flight dispatches: 6 / cap 5')
       expect(report({ home })).toContain('in-flight dispatches on tier "opus": 0 / cap 5')
     })
 
@@ -1180,8 +1199,7 @@ describe('T-695: the machine resource cap', () => {
     test('no `model` override: this dispatch and legacy (no-`model`) markers both fall into the "default" bucket', () => {
       const home = tmp('prdt-t774-home-')
       for (let i = 0; i < 6; i++) marker(home, `d${i}`, 60 * i) // no model field: legacy shape
-      const d = denyReason({ cwd: proj }, { home })
-      expect(d).toContain('not spawned (developer dispatch): in-flight dispatches 6 / cap 5, in-flight on tier "default" 6 / cap 5.')
+      expect(report({ home })).toContain('OVER  in-flight dispatches on tier "default": 6 / cap 5')
     })
 
     test('a per-tier override in dispatch-caps.json (inflight_opus_max) is honored independently of inflight_max', () => {
@@ -1192,11 +1210,10 @@ describe('T-695: the machine resource cap', () => {
       // default machine-wide inflight_max (5), isolating the assertion to model_tier.
       marker(home, 'one', 10, false, 'live', 45, false, 'opus')
       marker(home, 'two', 20, false, 'live', 45, false, 'opus')
-      const d = denyReason({ cwd: proj, model: 'opus' }, { home })
-      expect(d).toContain('not spawned (developer dispatch): in-flight on tier "opus" 2 / cap 1.')
-      expect(d).not.toContain('in-flight dispatches 2')
-      // a sonnet dispatch on the same machine is untouched by the opus override
-      expect(run({ cwd: proj, model: 'sonnet' }, { home })).toBe('')
+      const r = report({ home })
+      expect(r).toContain('OVER  in-flight dispatches on tier "opus": 2 / cap 1')
+      expect(r).toContain('ok    in-flight dispatches: 2 / cap 5')
+      expect(run({ cwd: proj, model: 'opus' }, { home })).toBe('')
     })
 
     test('T-780 round 2: a swapped foreground pair is counted at each worker\'s OWN dispatch tier, never its (possibly-swapped) recorded `model`', () => {
@@ -1229,21 +1246,18 @@ describe('T-695: the machine resource cap', () => {
       writeHead('agent-x', A.dispatch_id)
       writeHead('agent-y', B.dispatch_id)
 
-      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_opus_max: 0 }))
-      const dOpus = denyReason({ cwd: proj, model: 'opus' }, { home })
-      expect(dOpus).toContain('not spawned (developer dispatch): in-flight on tier "opus" 1 / cap 0.')
-
-      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_sonnet_max: 0 }))
-      const dSonnet = denyReason({ cwd: proj, model: 'sonnet' }, { home })
-      expect(dSonnet).toContain('not spawned (developer dispatch): in-flight on tier "sonnet" 1 / cap 0.')
+      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_opus_max: 0, inflight_sonnet_max: 0 }))
+      const r = report({ home })
+      expect(r).toContain('OVER  in-flight dispatches on tier "opus": 1 / cap 0')
+      expect(r).toContain('OVER  in-flight dispatches on tier "sonnet": 1 / cap 0')
     })
 
     test('an unknown/malformed `tool_input.model` value falls back to the "default" bucket, never denies on a bad key', () => {
       const home = tmp('prdt-t774-home-')
       marker(home, 'one', 10, false, 'live', 45, false, 'default')
       fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_default_max: 0 }))
-      const d = denyReason({ cwd: proj, model: 'claude-opus-5-not-a-tier' }, { home })
-      expect(d).toContain('not spawned (developer dispatch): in-flight on tier "default" 1 / cap 0.')
+      expect(run({ cwd: proj, model: 'claude-opus-5-not-a-tier' }, { home })).toBe('')
+      expect(report({ home })).toContain('OVER  in-flight dispatches on tier "default": 1 / cap 0')
     })
   })
 
@@ -1256,10 +1270,10 @@ describe('T-695: the machine resource cap', () => {
     marker(home, 'crashed', 3500, false, 'idle', 45)
     marker(home, 'starting', 30, false, 'none')                // < 5 min grace, no transcript yet: counts
     marker(home, 'parked', 3600, false, 'idle', 9)             // 9 min idle is a long Bash call, still live
-    fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: -1 }))  // always deny → the count is printed
-    const d = denyReason({ cwd: proj }, { home })
-    expect(d).toContain('in-flight dispatches 8 / cap -1')   // 6 live + starting + parked
-    expect(d).not.toContain('unmeasured')
+    fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: -1 }))
+    const r = report({ home })
+    expect(r).toContain('in-flight dispatches: 8 / cap -1')   // 6 live + starting + parked
+    expect(r).not.toContain(': unmeasured')
   })
 
   test('a legacy marker (no `transcript`) is looked up under $CLAUDE_CONFIG_DIR/projects/*/*/subagents/', () => {
@@ -1272,9 +1286,9 @@ describe('T-695: the machine resource cap', () => {
     fs.mkdirSync(sub, { recursive: true })
     for (const n of ['oldlive', 'oldkilled']) fs.renameSync(path.join(home, 'transcripts', 'sess', 'subagents', `agent-${n}.jsonl`), path.join(sub, `agent-${n}.jsonl`))
     fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: -1 }))
-    const res = spawnSync('bash', [HOOK], { input: eventJson({ cwd: proj }), encoding: 'utf8', env: { ...envFor({ home }).env, CLAUDE_CONFIG_DIR: cfg } })
+    const res = spawnSync('bash', [HOOK], { input: '', encoding: 'utf8', env: { ...envFor({ home }).env, CLAUDE_CONFIG_DIR: cfg, PRDT_GATE_CAPS_REPORT: '1' } })
     expect(res.stderr).toBe('')
-    expect(JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason).toContain('in-flight dispatches 1 / cap -1')
+    expect(res.stdout).toContain('in-flight dispatches: 1 / cap -1')
   })
 
   test('one corrupt marker file: the dispatches axis alone is unmeasured (said once) — the other axes still judge', () => {
@@ -1284,12 +1298,9 @@ describe('T-695: the machine resource cap', () => {
     const stderr = skipped(home)
     const d = denyReason({ cwd: proj, sessionId: 'sess-C' }, { machine: { loadavg: '{ 31.20 28.00 20.00 }' }, home, stderr })
     expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.23 / cap 1.5.')
-    expect(d).toContain('unmeasured dispatches')
+    // T-1812: in-flight counts hold no dispatch — unmeasured there is shown by `prdt dispatch caps`, not said at dispatch
+    expect(d).not.toContain('unmeasured')
     expect(report({ home, stderr })).toContain('in-flight dispatches: unmeasured')
-    // under cap: the note once, then silence for that session (the skipped file stays named on stderr)
-    const w = decision({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })
-    expect(w.deny).toBeUndefined()
-    expect(w.warn).toContain('unmeasured dispatches')
     expect(run({ cwd: proj, sessionId: 'sess-D' }, { home, stderr })).toBe('')
   })
 
@@ -1416,8 +1427,9 @@ describe('T-695: the machine resource cap', () => {
     const one = [PS_QUIET, VITEST_ROOT, VITEST_WORKER, VITEST_WORKER, VITEST_WORKER, VITEST_ONE_FILE].join('\n')
     expect(run({ cwd: proj }, { machine: { ps: one } })).toBe('')
     const two = [one, VITEST_ROOT + ' --reporter=dot'].join('\n')
-    const d = denyReason({ cwd: proj }, { machine: { ps: two } })
-    expect(d).toContain('not spawned (developer dispatch): full test suites 2 / cap 1.')
+    expect(run({ cwd: proj }, { machine: { ps: two } })).toBe('')   // T-1812: a dispatch is never held by the count
+    expect(suiteStart('pnpm test', proj, { machine: { ps: one } })).toBe('')
+    expect(suiteDeny('pnpm test', proj, { machine: { ps: two } })).toContain('full test suites 2 / cap 2.')
   })
 
   test('resident VMs: Virtualization.VirtualMachine processes count, two admit, three deny', () => {
@@ -1431,7 +1443,7 @@ describe('T-695: the machine resource cap', () => {
     const machine = { loadavg: '{ 51.80 40.00 30.00 }', ps: [PS_QUIET, VITEST_ROOT, VITEST_ROOT].join('\n') }
     expect(run({ cwd: proj, subagentType: 'prdt-designer' }, { machine })).toBe('')
     const d = denyReason({ cwd: proj }, { machine })
-    expect(d).toContain('WAITING — not spawned (developer dispatch): CPU load ratio 3.7 / cap 1.5, full test suites 2 / cap 1.')
+    expect(d).toContain('WAITING — not spawned (developer dispatch): CPU load ratio 3.7 / cap 1.5.')
   })
 
   test('T-1004: a no-suite dispatch is still held by free memory, and the line names its kind', () => {
@@ -1447,8 +1459,8 @@ describe('T-695: the machine resource cap', () => {
   })
 
   test('several axes over at once: all of them named, in axis order', () => {
-    const d = denyReason({ cwd: proj }, { machine: { loadavg: '{ 40.00 30.00 20.00 }', ps: [PS_QUIET, VITEST_ROOT, VITEST_ROOT].join('\n') } })
-    expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.86 / cap 1.5, full test suites 2 / cap 1.')
+    const d = denyReason({ cwd: proj }, { machine: { loadavg: '{ 40.00 30.00 20.00 }', ps: [PS_QUIET, VITEST_ROOT, VITEST_ROOT, VM_PROC, VM_PROC, VM_PROC].join('\n') } })
+    expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.86 / cap 1.5, resident VMs 3 / cap 2.')
   })
 
   test('a Hangul warning under cap is still exactly the one warning line', () => {
@@ -1472,7 +1484,7 @@ describe('T-695: the machine resource cap', () => {
       // another session says it again; a new failing axis in the same session says it again
       expect(decision({ cwd: proj, sessionId: 'sess-B' }, { machine: m, home }).warn).toContain('unmeasured memory')
       expect(decision({ cwd: proj, sessionId: 'sess-A' }, { machine: { noMemp: true, noPs: true }, home }).warn)
-        .toContain('unmeasured memory, suites, vms')
+        .toContain('unmeasured memory, vms')
     })
 
     test('unparseable output counts as unmeasured, and the unmeasured axis cannot deny', () => {
@@ -1484,7 +1496,7 @@ describe('T-695: the machine resource cap', () => {
     test('an unmeasured axis rides along inside a deny on another axis', () => {
       const d = denyReason({ cwd: proj }, { machine: { noPs: true, loadavg: '{ 30.00 1.00 1.00 }' } })
       expect(d).toContain('not spawned (developer dispatch): CPU load ratio 2.14 / cap 1.5.')
-      expect(d).toContain('unmeasured suites, vms')
+      expect(d).toContain('unmeasured vms')
     })
 
     test('a session id is a file-name token only: anything else collapses to `nosession`', () => {
@@ -1498,10 +1510,9 @@ describe('T-695: the machine resource cap', () => {
   describe('caps: defaults, then $PRDT_HOME/dispatch-caps.json (numbers only)', () => {
     test('an override lowers a cap', () => {
       const home = tmp('prdt-t695-home-')
-      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: 0, vms_max: 'nine' }))
-      marker(home, 'one', 10)
+      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ mem_free_pct_min: 60, vms_max: 'nine' }))
       const d = denyReason({ cwd: proj }, { home })
-      expect(d).toContain('in-flight dispatches 1 / cap 0')
+      expect(d).toContain('free memory 55% / min 60%')
       expect(report({ home })).toContain('ok    resident VMs: 0 / cap 2')      // a non-number key is ignored
       expect(d).not.toContain('unmeasured')
     })
@@ -1631,10 +1642,9 @@ describe('T-1171: non-prdt subagent types and the PO fork pass the resource cap 
     const since = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
     fs.writeFileSync(path.join(dir, 's1.json'), JSON.stringify({ agent_id: 's1', persona: 'developer', since, pairing: 'confirmed', model: 'sonnet', transcript: t }))
     const proj = makeProject()
-    const h = out({ cwd: proj, subagentType: 'Explore', prompt: 'x' }, { home })
-    expect(h.permissionDecision).toBe('deny')
-    expect(h.permissionDecisionReason).toContain('in-flight on tier "sonnet" 1 / cap 0')
-    expect(run({ cwd: proj, subagentType: 'Explore', prompt: 'x', model: 'haiku' }, { home })).toBe('')
+    // T-1812: the tier count is shown only — the dispatch passes, and caps shows the tier it counted
+    expect(out({ cwd: proj, subagentType: 'Explore', prompt: 'x' }, { home })?.permissionDecision).not.toBe('deny')
+    expect(report({ home })).toContain('OVER  in-flight dispatches on tier "sonnet": 1 / cap 0')
   })
 
   test('each passed one leaves one schedule row: persona = its type, model = the tier it runs at, no ticket', () => {
@@ -2216,11 +2226,16 @@ describe('T-1248: priority slot order', () => {
   }
   const hi = proj('naro-proto')
   const lo = proj('productune')
-  const homeWith = (list: string | null) => {
+  // T-1812: the slot order holds a full suite START (prdt-suite-gate.sh), never a dispatch. These cases keep
+  // their T-1248 scenarios at suites_max 1 (one suite at a time) and judge `pnpm test` in each project.
+  const homeWith = (list: string | null, suitesMax = 1) => {
     const h = tmp('prdt-t1248-home-')
     if (list !== null) fs.writeFileSync(path.join(h, 'priority-projects'), list)
+    fs.writeFileSync(path.join(h, 'dispatch-caps.json'), JSON.stringify({ suites_max: suitesMax }))
     return h
   }
+  const run = (o: EventOpts, r: RunEnv = {}) => suiteStart('pnpm test', o.cwd!, r)
+  const denyReason = (o: EventOpts, r: RunEnv = {}) => suiteDeny('pnpm test', o.cwd!, r)
   const wdir = (h: string) => path.join(h, 'run', 'dispatch-gate', 'waiting')
   // one full suite running in `root`
   const suiteIn = (root: string, n = 1): Machine => ({
@@ -2228,13 +2243,16 @@ describe('T-1248: priority slot order', () => {
     psPid: Array.from({ length: n }, (_, i) => ` ${4200 + i} ${VITEST_ROOT}`).join('\n'),
     lsof: Array.from({ length: n }, (_, i) => `p${4200 + i}\nfcwd\nn${root}/code`).join('\n'),
   })
-  const WAIT_LEGACY = 'WAITING — not spawned (developer dispatch): full test suites 2 / cap 1. Re-dispatch the same prompt once freed — `prdt dispatch wait` (Bash, `run_in_background`) exits when it is; detail: `prdt dispatch caps`.'
+  const WAIT_LEGACY = '[prdt suite gate] WAITING — full test suite not started: full test suites 1 / cap 1. A run filtered to .test. files is never held. `prdt dispatch wait --suite` (Bash, `run_in_background`) exits when a slot frees — then run the same command again; detail: `prdt dispatch caps`.'
 
-  test('rank 2 behind a rank-1 running suite waits naming holder and rank; rank 1 passes', () => {
+  test('rank 2 behind a rank-1 running suite waits naming holder and rank; rank 1 is held by the count alone', () => {
     const home = homeWith('naro-proto,productune')
     const d = denyReason({ cwd: lo }, { machine: suiteIn(hi), home })
-    expect(d).toContain('WAITING — not spawned (developer dispatch): full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it. Re-dispatch the same prompt once freed — `prdt dispatch wait` (Bash, `run_in_background`) exits when it is; detail: `prdt dispatch caps`.')
-    expect(run({ cwd: hi }, { machine: suiteIn(hi), home })).toBe('')
+    expect(d).toContain('WAITING — full test suite not started: full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it. A run filtered to .test. files is never held. `prdt dispatch wait --suite` (Bash, `run_in_background`) exits when a slot frees')
+    const h1 = denyReason({ cwd: hi }, { machine: suiteIn(hi), home })
+    expect(h1).toContain('full test suites 1 / cap 1.')
+    expect(h1).not.toContain('held by')
+    expect(run({ cwd: hi }, { machine: suiteIn(hi), home: homeWith('naro-proto,productune', 2) })).toBe('')
   })
 
   test('a fresh waiting record of the rank-1 project holds rank 2 ("claimed by … waiting"); a stale one does not', () => {
@@ -2310,12 +2328,10 @@ describe('T-1248: priority slot order', () => {
     }
   })
 
-  test('the yield clause sits right after the suites short, before other over-cap axes (VMs and suites both over)', () => {
+  test('T-1812: a developer dispatch is never held by the slot order or the suite count, and writes no waiting record', () => {
     const home = homeWith('naro-proto,productune')
-    const m = suiteIn(hi)
-    m.ps += '\n' + [VM_PROC, VM_PROC, VM_PROC].join('\n')
-    const d = denyReason({ cwd: lo }, { machine: m, home })
-    expect(d).toContain('full test suites 1 / cap 1, held by naro-proto (priority 1), resident VMs 3 / cap 2. productune is priority 2 and goes after it.')
+    expect(decision({ cwd: lo }, { machine: suiteIn(hi, 3), home })).toEqual({})
+    expect(fs.existsSync(wdir(home))).toBe(false)
   })
 
   test('an unlisted project yields to a listed holder', () => {
@@ -2327,8 +2343,8 @@ describe('T-1248: priority slot order', () => {
   test('no list (absent, empty): output byte-identical to the pre-T-1248 gate and no file is written', () => {
     for (const list of [null, '', ' \n']) {
       const home = homeWith(list)
-      expect(run({ cwd: lo }, { machine: suiteIn(hi), home })).toBe('')
-      const d = denyReason({ cwd: lo }, { machine: suiteIn(hi, 2), home })
+      expect(run({ cwd: lo }, { machine: { ps: PS_QUIET }, home })).toBe('')
+      const d = denyReason({ cwd: lo }, { machine: suiteIn(hi), home })
       expect(d).toContain(WAIT_LEGACY)
       expect(d).not.toMatch(/priority|held by|claimed by/)
       expect(fs.existsSync(path.join(home, 'run'))).toBe(false)
@@ -2345,8 +2361,11 @@ describe('T-1248: priority slot order', () => {
   })
 
   test('T-1290: report mode with persona + project root shows the yield as OVER on the suites axis; without them it does not', () => {
-    const home = homeWith('naro-proto,productune')
-    const m = suiteIn(hi)
+    // T-1812: suites_max 2 — one suite of an unlisted project runs and naro-proto's fresh waiting record claims the last slot
+    const home = homeWith('naro-proto,productune', 2)
+    fs.mkdirSync(wdir(home), { recursive: true })
+    fs.writeFileSync(path.join(wdir(home), 'naro-proto'), '')
+    const m = suiteIn(proj('ntf-pm'))
     const suitesLine = (t: string) => t.split('\n').find((l) => /running full test suites/.test(l))!
     expect(suitesLine(report({ machine: m, home }))).toMatch(/^ok /)
     const asLo = { PRDT_GATE_PERSONA: 'developer', PRDT_GATE_PROJECT_ROOT: lo }
@@ -2355,11 +2374,6 @@ describe('T-1248: priority slot order', () => {
     expect(suitesLine(report({ machine: m, home }, { ...asLo, PRDT_GATE_PERSONA: 'designer' }))).toMatch(/^ok /)
     // report mode never writes a waiting record
     expect(fs.existsSync(path.join(wdir(home), 'productune'))).toBe(false)
-  })
-
-  test('a designer dispatch is not held by the slot order', () => {
-    const home = homeWith('naro-proto,productune')
-    expect(run({ cwd: lo, subagentType: 'prdt-designer' }, { machine: suiteIn(hi), home })).toBe('')
   })
 })
 
@@ -2402,15 +2416,74 @@ describe('T-1666: a project root with a newline is still matched', () => {
       fs.writeFileSync(path.join(lo, '.prdt', 'config.json'), JSON.stringify({ slug: 'productune' }))
       const home = tmp('prdt-t1666-home-')
       fs.writeFileSync(path.join(home, 'priority-projects'), 'naro-proto,productune')
+      fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ suites_max: 1 }))
       const machine: Machine = {
         ps: [PS_QUIET, VITEST_ROOT].join('\n'),
         psPid: ` 4200 ${VITEST_ROOT}`,
         // real `lsof -Fn` prints a newline inside a name as the two characters `\n`
         lsof: `p4200\nfcwd\nn${root.replace(/\n/g, '\\n')}/code`,
       }
-      expect(denyReason({ cwd: lo }, { machine, home })).toContain('full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it.')
+      expect(suiteDeny('pnpm test', lo, { machine, home })).toContain('full test suites 1 / cap 1, held by naro-proto (priority 1). productune is priority 2 and goes after it.')
     } finally {
       fs.rmSync(parent, { recursive: true, force: true })
     }
+  })
+})
+
+describe('T-1812: the full-suite count holds a suite START, never a dispatch', () => {
+  const proj = makeProject()
+  const R = VITEST_ROOT
+  const running = (n: number): Machine => ({ ps: [PS_QUIET, ...Array(n).fill(R)].join('\n') })
+
+  test('(a) 3 full suites running + low load + free memory → a developer dispatch is admitted', () => {
+    expect(run({ cwd: proj }, { machine: running(3) })).toBe('')
+    expect(run({ cwd: proj, subagentType: 'prdt-qa' }, { machine: running(3) })).toBe('')
+  })
+
+  test('(a) in-flight count caps never deny a dispatch (inflight_max / per-tier caps over)', () => {
+    const home = tmp('prdt-t1812-home-')
+    fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ inflight_max: -1, inflight_default_max: -1, inflight_sonnet_max: -1 }))
+    expect(run({ cwd: proj }, { home })).toBe('')
+  })
+
+  test('(b) a 3rd full suite start is held while 2 run, with the wait instruction; 1 running lets it start', () => {
+    const d = suiteDeny('pnpm test', proj, { machine: running(2) })
+    expect(d).toBe('[prdt suite gate] WAITING — full test suite not started: full test suites 2 / cap 2. A run filtered to .test. files is never held. `prdt dispatch wait --suite` (Bash, `run_in_background`) exits when a slot frees — then run the same command again; detail: `prdt dispatch caps`.')
+    for (const c of ['cd packages/core && npx vitest run', 'pnpm -C packages/core test', 'timeout 900 pnpm exec vitest run > /tmp/x 2>&1',
+      'node_modules/.bin/vitest run', 'npm run test', 'turbo run test --filter core']) {
+      expect(suiteStart(c, proj, { machine: running(2) }), c).not.toBe('')
+    }
+    expect(suiteStart('pnpm test', proj, { machine: running(1) })).toBe('')
+  })
+
+  test('(c) a file-filtered vitest run, or a command that only names vitest, passes with 2 running', () => {
+    for (const c of ['npx vitest run test/scripts/dispatch-gate-hook.test.ts', 'pnpm exec vitest run a.test.ts b.test.ts',
+      'grep -rn vitest src', 'cat vitest.config.ts', 'echo pnpm test', 'pnpm test:unit', 'git status']) {
+      expect(suiteStart(c, proj, { machine: running(2) }), c).toBe('')
+    }
+  })
+
+  test('(d) high load or low memory still denies a developer dispatch', () => {
+    expect(denyReason({ cwd: proj }, { machine: { loadavg: '{ 51.80 40.00 30.00 }' } }))
+      .toContain('WAITING — not spawned (developer dispatch): CPU load ratio 3.7 / cap 1.5.')
+    expect(denyReason({ cwd: proj }, { machine: { memp: MEMP_OK(9) } }))
+      .toContain('WAITING — not spawned (developer dispatch): free memory 9% / min 15%.')
+  })
+
+  test('scope: outside a prdt project only a prdt-* agent is judged; suites_max is read from dispatch-caps.json', () => {
+    const outside = tmp('prdt-t1812-out-')
+    expect(suiteStart('pnpm test', outside, { machine: running(2) })).toBe('')
+    expect(suiteStart('pnpm test', outside, { machine: running(2) }, 'prdt-developer')).toContain('full test suites 2 / cap 2')
+    const home = tmp('prdt-t1812-home-')
+    fs.writeFileSync(path.join(home, 'dispatch-caps.json'), JSON.stringify({ suites_max: 3 }))
+    expect(suiteStart('pnpm test', proj, { machine: running(2), home })).toBe('')
+    expect(suiteDeny('pnpm test', proj, { machine: running(3), home })).toContain('full test suites 3 / cap 3.')
+  })
+
+  test('`prdt dispatch caps` shows the split: resources at dispatch, the suite count at suite start, in-flight shown only', () => {
+    const r = report({ machine: running(2) })
+    expect(r).toContain('a dispatch waits only on Mac resources')
+    expect(r).toMatch(/OVER  running full test suites: 2 \/ cap 2\n\s+applies to: full test suite start [^\n]*never a dispatch/)
+    expect(r).toMatch(/in-flight dispatches: [^\n]*\n\s+applies to: shown only — never holds a dispatch/)
   })
 })

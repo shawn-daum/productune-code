@@ -67,3 +67,12 @@ test('chunk bodies join by `order:` (map row order), not file name; a chunk with
   const heads = docs[0].body.split('\n').filter((l: string) => l.startsWith('## '))
   expect(heads).toEqual(['## First', '## Second', '## Third', '## Legacy'])
 })
+
+test('T-1811: a flat page without `type:` takes its type from the name head; frontmatter type wins', async () => {
+  write('docs/wiki/fact--x.md', fm(['title: X', 'status: live'], 'x'))
+  write('docs/wiki/term--y.md', fm(['title: Y', 'status: live'], 'y'))
+  write('docs/wiki/fact--z.md', fm(['title: Z', 'type: term', 'status: live'], 'z'))
+  const docs = await wiki(['docs/wiki'])
+  const t = Object.fromEntries(docs.map((d: any) => [d.rel.split('/').pop(), d.frontmatter.type]))
+  expect(t).toEqual({ 'fact--x.md': 'fact', 'term--y.md': 'term', 'fact--z.md': 'term' })
+})

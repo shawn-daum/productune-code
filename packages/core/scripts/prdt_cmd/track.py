@@ -92,6 +92,27 @@ def _track_test_cmd(root, wt, override):
     return None
 
 
+TRACK_GUI_PKG = "@productune/gui"
+TRACK_GUI_DEFERRED_BEFORE_MAJOR = 2     # T-1813 (fact--gui-deferral): the one place; v2.0 turns the gui tests back on
+
+
+def _track_gui_skip(root, changed):
+    """T-1813: True while the open version (`.prdt/po-state.json` `version`, `vMAJOR.minor`) is below the major
+    that revives the GUI and the merged diff touches nothing under packages/gui/. Unreadable version → False."""
+    st = read_json(Path(root) / ".prdt" / "po-state.json")
+    m = re.match(r"v?(\d+)\.", str((st or {}).get("version") or "")) if isinstance(st, dict) else None
+    if not m or int(m.group(1)) >= TRACK_GUI_DEFERRED_BEFORE_MAJOR:
+        return False
+    return not any(c.startswith("packages/gui/") for c in changed)
+
+
+def _track_gui_filtered(test, skip):
+    """The default turbo-based whole-suite command with the gui package filtered out; anything else unchanged."""
+    if skip and isinstance(test, str) and test.strip() in ("turbo run test", "pnpm test", "yarn test"):
+        return f"{test.strip()} --filter='!{TRACK_GUI_PKG}'"
+    return test
+
+
 def _track_run(cmd, cwd, label, env=None):
     """Runs under pipefail (T-813): `--test '<cmd> | tail'` must not take tail's
     exit code, or a failing test lands as a pass."""
@@ -1627,7 +1648,7 @@ def _track_merge_changed(wt, base_sha):
     return [x for x in r.stdout.splitlines() if x]
 
 
-def _track_relevant_set(wt, base_sha, changed, tmap=None):
+def _track_relevant_set(wt, base_sha, changed, tmap=None, skip_gui=False):
     """([(pkg, vbin, [files], extras_due)], covered, counts, has_pkgs, fallback) — the union per vitest package.
     A package the diff touches always carries its declared directory-scanner tests (TRACK_SCANNER_LIST) in
     `files`, and `extras_due` = a file under the package changed, so its extra test steps run even when
@@ -1635,6 +1656,8 @@ def _track_relevant_set(wt, base_sha, changed, tmap=None):
     those packages run their whole test command. `tmap` (T-1286) = the test-read map: a test whose
     recorded reads the diff touches joins `files` too."""
     pkgs = _track_vitest_pkgs(wt)
+    if skip_gui:    # T-1813: the deferred GUI package is not part of this merge's tests
+        pkgs = [p for p in pkgs if (read_json(Path(p) / "package.json") or {}).get("name") != TRACK_GUI_PKG]
     scanners = _track_scanner_list(wt)
     tmap = tmap or {}
     wt_res = Path(wt).resolve()
@@ -1777,6 +1800,15 @@ def _track_closes_lane(root, tid):
 
 
 
+def _track_suite_slot(root):
+    """T-1812: a whole-suite merge is a full test suite START — the subprocess it runs is no Bash call
+    prdt-suite-gate.sh sees, so the merge asks the same gate (its suites count, `suites_max`, T-1248
+    yield) before it locks or merges anything; held → refused with the wait instruction."""
+    held, _why = suite_slot_over(root)
+    if held:
+        _track_die(msg(load_messages(), "track.error.suite_slot"))
+
+
 def cmd_track_merge(args):
     root, code, tid, wt, branch = _track_ctx(args)
     _track_require_open(code, wt, branch, tid)
@@ -1824,6 +1856,8 @@ def cmd_track_merge(args):
             cmd = failed_setup or _track_setup_cmd(root, wt) or msg(load_messages(), "track.setup_cmd_fallback")
             _track_die(msg(load_messages(), "track.error.setup_earlier", tid=tid)
                        + _track_setup_recovery(tid, branch, wt, cmd, args.base))
+    if whole:
+        _track_suite_slot(root)
     lock = _track_lock(code)
     trace_dir = None
     try:
@@ -1853,12 +1887,14 @@ def cmd_track_merge(args):
             r_, t_ = _track_run_tee(c, cwd, label, env, timeout=timeout)
             slow_texts.append(t_)
             return r_, t_
+        gui_skip = _track_gui_skip(root, _track_merge_changed(wt, old))
         ran_rel = []    # test files the relevant run ran (a whole run's set is whatever the trace shows)
         if whole:
             why_whole = ("--test" if isinstance(args.test, str) and args.test.strip() else
                          "track.test" if explicit else "--full" if full else lane_note)
             # T-1601: the whole suite is retried too (timeout deaths alone → those files alone), on the turbo output
-            rc = _track_run_retrying(test, wt, msg(load_messages(), "track.label.whole", why=why_whole), env=tenv,
+            run_cmd = _track_gui_filtered(test, gui_skip and not explicit and _track_script_test(wt) == "turbo run test")
+            rc = _track_run_retrying(run_cmd, wt, msg(load_messages(), "track.label.whole", why=why_whole), env=tenv,
                                      vitests=[(p, v) for p, v in ((p, _track_vitest_bin(p, wt)) for p in _track_vitest_pkgs(wt)) if v],
                                      whole=_track_whole_rerun_ok(test, wt, explicit), log=merge_log, runner=teed)
             ran = msg(load_messages(), "track.ran.tests", test=test)
@@ -1869,7 +1905,7 @@ def cmd_track_merge(args):
             chg = _track_merge_changed(wt, old)
             tmap, tnote = _track_test_map_read(code)
             print(msg(load_messages(), "track.map.note", note=tnote))
-            plan, covered, tot, _, fallback = _track_relevant_set(wt, old, chg, tmap)
+            plan, covered, tot, _, fallback = _track_relevant_set(wt, old, chg, tmap, skip_gui=gui_skip)
             n = sum(len(f) for _p, _v, f, _e in plan)
             if not plan:
                 print(msg(load_messages(), "track.relevant.none", n=len(chg), base=base))

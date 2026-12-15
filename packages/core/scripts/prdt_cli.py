@@ -992,6 +992,13 @@ def _read_text_nofollow(p):
         return fh.read()
 
 
+def is_wiki_chunk_dir_name(name):
+    """T-1809: only `<type>--<slug>` (type in WIKI_TYPES) names a chunk directory;
+    any other subdirectory of a wiki store (e.g. `ref/`) is not a page."""
+    head, sep, slug = name.partition("--")
+    return bool(sep and slug) and head in WIKI_TYPES
+
+
 def _wiki_store_files(wdir, no_links):
     """(name, path, type-from-name or None) for every page file of ONE store, in
     name order. T-1703: a page with one case is `<page>.md`; a page with several
@@ -1002,7 +1009,7 @@ def _wiki_store_files(wdir, no_links):
     file that is one (T-1079)."""
     out = [(p.stem, p, None) for p in wdir.glob("*.md")]
     for d in wdir.iterdir():
-        if d.name.startswith(".") or d.name.endswith(".md"):
+        if d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name):
             continue
         try:
             st = os.lstat(d)
@@ -1861,7 +1868,8 @@ def wiki_store_shape_warnings(wdir, label, pages):
     except OSError:
         entries = []
     for d in entries:
-        if d.name.startswith(".") or d.name.endswith(".md") or d.is_symlink() or not d.is_dir():
+        if (d.name.startswith(".") or d.name.endswith(".md") or not is_wiki_chunk_dir_name(d.name)
+                or d.is_symlink() or not d.is_dir()):
             continue
         if (wdir / f"{d.name}.md").exists():
             out.append(f"wiki: error: {label}{d.name}.md and {label}{d.name}/ both exist — "
@@ -3147,8 +3155,8 @@ def main():
     p = sub.add_parser("dispatch", help="in-flight dispatch markers, every project (T-695): "
                                         "ls [--json] [--all] — each marker with the state the dispatch gate "
                                         "gives it (live · phantom · stale · stopped); caps — every gate axis "
-                                        "with value · cap · source · remedy (T-893); wait — block until "
-                                        "every cap over now clears, exit 0 naming them (T-1272); ctx <T-NNN> — the "
+                                        "with value · cap · source · remedy (T-893); wait [--suite] — block until "
+                                        "every cap over now clears (--suite: a full-suite slot, T-1812), exit 0 naming them (T-1272); ctx <T-NNN> — the "
                                         "filled `[ctx]` line for that ticket (T-1599); read-only")
     p.add_argument("action", choices=("ls", "caps", "wait", "ctx"))
     p.add_argument("ticket", nargs="?", help="ctx (T-1599): the ticket id whose filled `[ctx]` line to print")
@@ -3159,6 +3167,8 @@ def main():
     p.add_argument("--interval", type=float, default=30.0, help="wait: seconds between measurements (default 30)")
     p.add_argument("--persona", choices=("po", "designer", "developer", "qa"), default=None,
                    help="wait: only the axes that apply to this persona's dispatch (default: all)")
+    p.add_argument("--suite", action="store_true",
+                   help="wait (T-1812): wait for a full-test-suite slot instead of the dispatch axes")
     p.set_defaults(fn=cmd_dispatch)
     p = sub.add_parser("lanes", help="the user's stop as a recorded state (T-1272): pause [<lane>…] · resume "
                                      "[<lane>…] — no lane named = every lane; prdt-lane-check.sh reads it, "

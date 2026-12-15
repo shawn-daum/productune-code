@@ -152,6 +152,8 @@ export const CASES: readonly Case[] = [
           PreToolUse: [
             { hooks: [h('prdt-call-governor.sh')] },
             { matcher: 'Agent', hooks: [h('prdt-dispatch-gate.sh')] },
+            // T-1812: prdt-suite-gate.sh, the full-suite count at suite start (a Bash call that starts a full vitest run).
+            { matcher: 'Bash', hooks: [h('prdt-suite-gate.sh')] },
             { matcher: 'Read|Bash', hooks: [h('prdt-secret-guard.sh')] },
             // T-779: prdt-worktree-guard.sh, a FOURTH PreToolUse entry (the write-shaped tools).
             { matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash', hooks: [h('prdt-worktree-guard.sh')] },

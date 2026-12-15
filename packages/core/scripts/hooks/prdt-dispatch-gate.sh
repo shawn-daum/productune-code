@@ -1259,11 +1259,18 @@ else   # T-893 report mode: no dispatch to judge
   GATE=""; WANT_MODEL="default"; WANT_PERSONA=""; WANT_CO=""; WANT_FILES=""; DIR=""; SID=""
   # T-1290: `prdt dispatch wait --persona developer|qa` hands its persona and project root, so the
   # T-1248 priority yield is computed for THAT dispatch kind (a bare report has neither and shows
-  # only the machine axes). Report mode judges and writes nothing either way.
+  # only the machine axes). Report mode judges and writes nothing either way — except suite-start
+  # mode below.
   case "${PRDT_GATE_PERSONA:-}" in developer|qa)
     case "${PRDT_GATE_PROJECT_ROOT:-}" in /*) WANT_PERSONA="$PRDT_GATE_PERSONA"; DIR="$PRDT_GATE_PROJECT_ROOT" ;; esac ;;
   esac
 fi
+# T-1812: suite-start mode — prdt-suite-gate.sh (PreToolUse Bash, a full vitest run about to start)
+# execs this script in report mode with PRDT_GATE_SUITE_START=1. It prints a deny object when the
+# full-suite count (or the T-1248 priority yield) holds the start, nothing otherwise, and keeps the
+# T-1248 waiting record of a listed project (written when held, cleared when it starts).
+SUITE_START=""
+[ -n "$CAPS_REPORT" ] && [ "${PRDT_GATE_SUITE_START:-}" = "1" ] && SUITE_START=1
 
 # ── T-695: machine resource cap ───────────────────────────────────────────────
 # WHY: 2026-09-26 one session ran 5–7 workers + 2 full suites + the cua VM at
@@ -1342,8 +1349,12 @@ fi
 #                         22 pp, and a dispatch right after one still passes.
 #   inflight_max     5    — 5 in flight admits a 6th, 6 in flight denies the
 #                         7th: the 5–7 band is where 2026-09-26 broke.
-#   suites_max       1    — two full suites already running denies: the pair
-#                         that broke both 09-23 and 09-26.
+#   suites_max       2    — T-1812: checked when a full suite STARTS (never at
+#                         dispatch): two running hold a third — the pair that
+#                         broke both 09-23 and 09-26 is the most that runs.
+#   inflight_max / inflight_*_max — T-1812: shown by `prdt dispatch caps`, never
+#                         deny a dispatch (the user: a count limit only for full
+#                         suites; dispatch waits only on Mac resources).
 #   vms_max          2    — two VM processes (16 GiB, 44% of RAM) still admit;
 #                         one leftover process must not stall every dispatch.
 #   inflight_sonnet_max   } = the EFFECTIVE `inflight_max` each (its default 5,
@@ -1910,7 +1921,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 | ([$code_key] + [$prepo[]] | unique) as $prod_keys
 | def co_of($co; $p): if $co == "code" then (if $multi == "1" then ($prepo[$p] // "*") else $code_key end) else key($co) end;
   def clash($a; $b): $a == $b or (($a == "*" or $b == "*") and all([$a, $b][] | select(. != "*"); . as $k | any($prod_keys[]; . == $k)));
-({load_ratio: 1.5, mem_free_pct_min: 15, inflight_max: 5, suites_max: 1, vms_max: 2} + $caps) as $cap0
+({load_ratio: 1.5, mem_free_pct_min: 15, inflight_max: 5, suites_max: 2, vms_max: 2} + $caps) as $cap0
 # A tier key absent from dispatch-caps.json defaults to the EFFECTIVE
 # inflight_max (QA grill of T-774): a literal 5 re-capped a machine that had
 # raised inflight_max, denying a dispatch the pre-T-774 hook admitted.
@@ -1989,41 +2000,43 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
   def tier_axis($tm):
     $cap["inflight_\($tm)_max"] as $tc
     | (if $live_cands == null or $mark_skip != "" then null else ($live_cands | map(select(.live and .tier_model == $tm)) | length) end) as $ti
-    | {k: "model_tier", name: "in-flight dispatches on tier \"\($tm)\"", ok: ($ti != null), over: ($ti != null and $ti > $tc),
+    | {k: "model_tier", at: "info", name: "in-flight dispatches on tier \"\($tm)\"", ok: ($ti != null), over: ($ti != null and $ti > $tc),
        short: "in-flight on tier \"\($tm)\" \($ti) / cap \($tc)",
        val: ($ti | tostring), cap: "cap \($tc)", key: "inflight_\($tm)_max", src: src("inflight_\($tm)_max"),
        how: "same run/dispatches liveness rule as the dispatches axis, grouped by the requested model tier; a marker not yet paired with its own Agent call is grouped by the model of the dispatch its own worker's first prompt names, never its own possibly-swapped `model` field, and dropped from every tier when that cannot be read yet",
        free: "wait for a worker on the same model tier to return, or dispatch on a different tier"};
   ([
-  {k: "load", suite: true, name: "CPU load ratio", ok: ($ratio != null), over: ($ratio != null and $ratio > $cap.load_ratio),
+  {k: "load", at: "dispatch", suite: true, name: "CPU load ratio", ok: ($ratio != null), over: ($ratio != null and $ratio > $cap.load_ratio),
    short: "CPU load ratio \(($ratio // 0) | r2) / cap \($cap.load_ratio)",
    val: (if $ratio != null then "\($ratio | r2) (1m \($load1 | r2) on \($ncpu) cores)" else "" end),
    cap: "cap \($cap.load_ratio)", key: "load_ratio", src: src("load_ratio"),
    how: "sysctl vm.loadavg / hw.ncpu",
    free: "wait for load to fall (a running suite or worker finishing)"},
-  {k: "memory", name: "free memory", ok: ($memfree != null), over: ($memfree != null and $memfree < $cap.mem_free_pct_min),
+  {k: "memory", at: "dispatch", name: "free memory", ok: ($memfree != null), over: ($memfree != null and $memfree < $cap.mem_free_pct_min),
    short: "free memory \($memfree)% / min \($cap.mem_free_pct_min)%",
    val: (if $memfree != null then "\($memfree)%\(if $gb != null then " of \($gb) GB" else "" end)" else "" end),
    cap: "min \($cap.mem_free_pct_min)%", key: "mem_free_pct_min", src: src("mem_free_pct_min"),
    how: "memory_pressure free percentage × hw.memsize",
    free: "free memory: stop a VM whose job is done (`prdt resource ls` names its owner) or wait for a suite to finish"},
-  {k: "dispatches", name: "in-flight dispatches", ok: ($inflight != null), over: ($inflight != null and $inflight > $cap.inflight_max),
+  {k: "dispatches", at: "info", name: "in-flight dispatches", ok: ($inflight != null), over: ($inflight != null and $inflight > $cap.inflight_max),
    short: "in-flight dispatches \($inflight) / cap \($cap.inflight_max)",
    val: ($inflight | tostring), cap: "cap \($cap.inflight_max)", key: "inflight_max", src: src("inflight_max"),
    how: "machine-wide, every project: run/dispatches markers with no stopped_at, since < \($stale_h) h, and a live worker transcript (not ended by the harness, written within \($idle_min) min); unmeasured when a marker is unreadable or a liveness probe failed — `prdt dispatch ls` names it",
    free: "wait for a worker to return (`prdt dispatch ls` lists every project's in-flight dispatches and each marker's state)"},
-  {k: "suites", suite: true, name: "running full test suites", ok: ($suites != null), over: ($suites != null and $suites > $cap.suites_max),
+  {k: "suites", at: "start", name: "running full test suites", ok: ($suites != null), over: ($suites != null and $suites >= $cap.suites_max),
    short: "full test suites \($suites) / cap \($cap.suites_max)",
    val: ($suites | tostring), cap: "cap \($cap.suites_max)", key: "suites_max", src: src("suites_max"),
    how: "vitest entry processes (node …/vitest/vitest.mjs) with no .test. file filter, from ps; pnpm wrappers and pool workers are not counted",
-   free: "wait for a full test suite to finish"},
-  {k: "vms", name: "resident VMs", ok: ($vms != null), over: ($vms != null and $vms > $cap.vms_max),
+   free: "wait for a full test suite to finish — `prdt dispatch wait --suite` exits when a slot frees"},
+  {k: "vms", at: "dispatch", name: "resident VMs", ok: ($vms != null), over: ($vms != null and $vms > $cap.vms_max),
    short: "resident VMs \($vms) / cap \($cap.vms_max)",
    val: ($vms | tostring), cap: "cap \($cap.vms_max)", key: "vms_max", src: src("vms_max"),
    how: "com.apple.Virtualization.VirtualMachine processes, from ps",
    free: "stop a VM whose job is done (`prdt resource ls` names its owner; a VM no marker owns is the user's)"}
   ] + ((if $report == "1" then ["sonnet", "opus", "haiku", "fable", "default"] else [$want_model] end) | map(tier_axis(.)))) as $axes
-| ($axes | map(select(.ok | not) | .k)) as $unm_axes
+# T-1812: only the axes that can hold THIS act are said unmeasured (dispatch: load · memory · VMs;
+# suite start: the suites count).
+| ($axes | map(select((.ok | not) and (if $suite_start == "1" then .at == "start" else .at == "dispatch" end)) | .k)) as $unm_axes
 | (if $caps_bad == "1" then $unm_axes + ["caps-file"] else $unm_axes end) as $unm
 | (if ($unm | length) == 0 then "" else
      "[prdt dispatch gate] resource check: unmeasured " + ($unm | join(", "))
@@ -2041,7 +2054,8 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 # Q (rank < mine) is a holder with a running suite (its cwd) or only a fresh
 # waiting record. occupied = running suites + holders that only wait.
 | ($prio_names | length) as $pn
-| (if $pn > 0 and $runs_suites and $live_cands != null then
+# T-1812: the yield holds a full suite START (suite-start / report mode), never a dispatch.
+| (if $pn > 0 and $runs_suites and $live_cands != null and $report == "1" then
      ($prio_names | index($prio_me)) as $mi
      | (if $mi == null then $pn else $mi end) as $mr
      | ($prio_names | to_entries | map(select(.key < $mr))) as $higher
@@ -2054,7 +2068,8 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
           listed: ($mi != null), myrank: (($mi // 0) + 1)}
        else null end
    else null end) as $yield
-| ($axes | map(select((.over and (($runs_suites or (.suite // false | not)))) or ($yield != null and .k == "suites")))) as $over
+# T-1812: a dispatch waits only on Mac resources (load for developer/qa · memory · VMs).
+| ($axes | map(select(.over and .at == "dispatch" and ($runs_suites or (.suite // false | not))))) as $over
 | ([$prio_wait[] as $w | ($prio_names | index($w)) as $i | select($i != null) | {k: $i, t: "\($w) (priority \($i + 1))"}] | sort_by(.k) | map(.t)) as $prio_next
 | ($want_persona == "qa" and (($want_files | try fromjson catch null) | meta_only($proj_root; $code_rel; $allow))) as $self_meta
 # T-1589: a checkout that has no key (`$keys_bad`, `$mine`, a live marker's) is bad input: null → deny.
@@ -2085,15 +2100,24 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
           + (if $note == "" then "" else "\n" + $note end)) | tojson end) as $deny
 | ($axes | map(
      "\(if .over or ($yield != null and .k == "suites") then "OVER " elif .ok then "ok   " else "?    " end) \(.name): \(if .ok then "\(.val) / \(.cap)" else "unmeasured" end)"
-     + "\n       applies to: \(if .suite // false then "developer, qa dispatches (test-running work)" else "every dispatch" end)"
+     + "\n       applies to: \(if .at == "start" then "full test suite start (a vitest run with no .test. file filter, by any worker or `prdt track merge`) — never a dispatch" elif .at == "info" then "shown only — never holds a dispatch" elif .suite // false then "developer, qa dispatches (test-running work)" else "every dispatch" end)"
      + "\n       cap key: \(.key) (\(.src)) · source: \(.how)"
      + "\n       to free: \(.free)"
      + (if .k == "suites" and ($prio_next | length) > 0 then "\n       " + ($txt_next | fill({order: ($prio_next | join(", then "))})) else "" end)) | join("\n")) as $axes_text
-| ("[prdt dispatch gate] caps — measured now, machine-wide; over a cap = the gate denies a dispatch it applies to until it clears (T-1004: CPU load and full test suites apply only to developer/qa dispatches; the rest are checked on memory, in-flight count and VMs).\n"
+| ("[prdt dispatch gate] caps — measured now, machine-wide; over a cap = what the axis applies to waits until it clears (T-1812: a dispatch waits only on Mac resources — CPU load for developer/qa, free memory, resident VMs; the full-suite count holds a full test suite when it starts; in-flight counts are shown only).\n"
    + $axes_text
    + "\nCap keys (numbers only; default in prdt-dispatch-gate.sh, override `$PRDT_HOME/dispatch-caps.json`): load_ratio · mem_free_pct_min · inflight_max · suites_max · vms_max · inflight_sonnet_max · inflight_opus_max · inflight_haiku_max · inflight_fable_max · inflight_default_max. Change with `prdt settings set dispatch.<key> <number>`, remove with `prdt settings unset dispatch.<key>`."
    + (if $caps_bad == "1" then "\n`dispatch-caps.json` is not a JSON object of numbers — defaults in force." else "" end)) as $report_text
-| if $report == "1" then $report_text else "\($unm | join(","))\n\(if $co_deny != "" then $co_deny else $deny end)\n\($note)\n\(if $co_deny == "" and ($over | any(.k == "suites" or .k == "load")) then "1" else "" end)\nend" end
+# T-1812: suite-start verdict — the suites axis over (running >= cap) or the T-1248 yield holds it.
+| ($axes | map(select(.k == "suites")) | first) as $sa
+| (if ($sa.over // false) or $yield != null then
+     deny("[prdt suite gate] WAITING — full test suite not started: " + $sa.short
+          + (if $yield != null then ", " + ((if $yield.run then $txt_held else $txt_claimed end) | fill({holder: $yield.holder, hrank: ($yield.hrank | tostring)})) else "" end)
+          + "."
+          + (if $yield == null then "" else " " + ((if $yield.listed then $txt_after else $txt_after_unlisted end) | fill({me: $prio_me_name, myrank: ($yield.myrank | tostring)})) end)
+          + " A run filtered to .test. files is never held. `prdt dispatch wait --suite` (Bash, `run_in_background`) exits when a slot frees — then run the same command again; detail: `prdt dispatch caps`.") | tojson
+   else "" end) as $suite_out
+| if $report == "1" then (if $suite_start == "1" then $suite_out else $report_text end) else "\($unm | join(","))\n\(if $co_deny != "" then $co_deny else $deny end)\n\($note)\n\nend" end
 JQ
 
 RES="$(jq -rn \
@@ -2101,7 +2125,7 @@ RES="$(jq -rn \
   --arg ps "$PSOUT" --argjson caps "$CAPS" --arg caps_bad "$CAPS_BAD" \
   --arg mark_bad "$MARK_BAD" --arg mark_skip "$MARK_SKIP" --arg cands "$MARK_CANDS" --arg mtimes "$MTIMES" --arg tails "$TAILS" --arg heads "$HEADS" \
   --argjson stale_h "$STALE_H" --argjson idle_min "$IDLE_MIN" --argjson grace "$GRACE_S" \
-  --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" \
+  --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" --arg suite_start "$SUITE_START" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
   --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --arg allow_j "$META_ALLOW" \
   --arg multi "$MULTI" --arg prod_t "$PROD_T" --arg prod_bad "$PROD_BAD" --arg keys_t "$KEYS_T" --arg mark_prod_j "$MARK_PROD" --arg want_prod "$WANT_PROD" \
@@ -2112,6 +2136,25 @@ RES="$(jq -rn \
   --arg txt_after_unlisted "$PRIO_TXT_AFTER_UNLISTED" --arg txt_next "$PRIO_TXT_NEXT" \
   "$TFIELDS_JQ$META_DOC_JQ$RPROG" 2>/dev/null)"
 
+# T-1248: a listed project's held full-suite START (T-1812; before: a held developer/qa dispatch) leaves a
+# waiting record (mtime = last held); a start that passes clears it. No list or an unlisted project: no
+# file is touched.
+prio_listed() { [ -n "$PRIO_ACTIVE" ] && [ -n "$WANT_PERSONA" ] && [ -n "$PRIO_ME" ] \
+  && case "$PRIO_NAMES" in *"\"$PRIO_ME\""*) true ;; *) false ;; esac; }
+if [ -n "$SUITE_START" ]; then
+  if [ -n "$RES" ]; then
+    if prio_listed; then
+      # T-1294: never follow a symlink (same `[ -L ]` pattern as prdt-call-governor.sh).
+      if [ ! -L "${PRIO_WDIR%/*}" ] && [ ! -L "$PRIO_WDIR" ] && [ ! -L "$PRIO_WDIR/$PRIO_ME" ]; then
+        { mkdir -p "$PRIO_WDIR" && : > "$PRIO_WDIR/$PRIO_ME"; } 2>/dev/null
+      fi
+    fi
+    printf '%s\n' "$RES"
+  else
+    prio_listed && rm -f "$PRIO_WDIR/$PRIO_ME" 2>/dev/null
+  fi
+  exit 0
+fi
 if [ -n "$CAPS_REPORT" ]; then
   [ -n "$RES" ] || { echo "prdt dispatch caps: the resource program failed (jq missing or output unparsed)" >&2; exit 1; }
   printf '%s\n' "$RES"
@@ -2180,24 +2223,11 @@ fi
 UNM="${RES%%$'\n'*}"; REST="${RES#*$'\n'}"
 DENY="${REST%%$'\n'*}"; REST="${REST#*$'\n'}"
 NOTE="${REST%%$'\n'*}"; REST="${REST#*$'\n'}"
-PRIO_HELD="${REST%%$'\n'*}"
 
-# T-1248: a listed project's dispatch held on the suites/load axes leaves a
-# waiting record (mtime = last held); one that passes clears it. No list, an
-# unlisted project or a non-test-running dispatch: no file is touched.
-prio_listed() { [ -n "$PRIO_ACTIVE" ] && [ -n "$WANT_PERSONA" ] && [ -n "$PRIO_ME" ] \
-  && case "$PRIO_NAMES" in *"\"$PRIO_ME\""*) true ;; *) false ;; esac; }
 if [ -n "$DENY" ]; then
-  if [ -n "$PRIO_HELD" ] && prio_listed; then
-    # T-1294: never follow a symlink (same `[ -L ]` pattern as prdt-call-governor.sh).
-    if [ ! -L "${PRIO_WDIR%/*}" ] && [ ! -L "$PRIO_WDIR" ] && [ ! -L "$PRIO_WDIR/$PRIO_ME" ]; then
-      { mkdir -p "$PRIO_WDIR" && : > "$PRIO_WDIR/$PRIO_ME"; } 2>/dev/null
-    fi
-  fi
   printf '%s\n' "$DENY"
   exit 0
 fi
-prio_listed && rm -f "$PRIO_WDIR/$PRIO_ME" 2>/dev/null
 SCHED_WARN="$(schedule_record)"
 
 # Unmeasured: say it once per session. The session id is a file-name token

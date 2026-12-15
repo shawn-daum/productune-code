@@ -1332,6 +1332,22 @@ m.main()
     }
   }, T * 2)
 
+  test('T-1808 F1: a symlink pre-placed at <work>/.vm-askpass is replaced, never written through (its target keeps bytes and mode)', () => {
+    const { guest } = fakeGuest('askpass-link')
+    const w = work + '-askpass-link'
+    fs.mkdirSync(w, { recursive: true })
+    const target = path.join(sb, 'askpass-link-target.sh')        // stands in for a guard hook script
+    put(target, '#!/bin/sh\necho guard\n')
+    fs.chmodSync(target, 0o644)
+    fs.symlinkSync(target, path.join(w, '.vm-askpass'))
+    const r = runVm(['run', '--case', 'C-001', '--arm', 'as-is', '--vm', 'cua', '--work', w], guest, path.join(sb, 'ssh-askpass-link.log'))
+    expect(r.code, r.err).toBe(0)                                  // the link was replaced by a fresh askpass, the run went on
+    expect(fs.readFileSync(target, 'utf-8')).toBe('#!/bin/sh\necho guard\n')
+    expect(fs.statSync(target).mode & 0o777).toBe(0o644)
+    expect(fs.existsSync(path.join(w, '.vm-askpass'))).toBe(false) // removed at close, as before
+    expect(fs.existsSync(target)).toBe(true)
+  }, T)
+
   test('interrupted runner (SIGTERM · Ctrl-C) mid-turn: the guest claude it started is killed by its pidfile, guest work dir and host copies removed, exit 130', async () => {
     for (const sig of ['SIGTERM', 'SIGINT'] as const) {
       const { guest } = fakeGuest('int-' + sig)
