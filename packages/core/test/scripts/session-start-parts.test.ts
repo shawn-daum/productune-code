@@ -73,8 +73,11 @@ function runPart(home: string, persona: Persona, part: number, cwd = SCRATCH_CWD
 }
 
 function plan(home: string, persona: Persona): any {
+  // The plan reads its cwd: inside a project with a po-state the PO set drops the playbook menus
+  // (they ride the moment), so a plan taken from vitest's own cwd (this checkout, itself inside a
+  // project) disagrees with the parts rendered from SCRATCH_CWD. Same cwd for both.
   const out = execFileSync('bash', [SESSION_HOOK, '--plan', persona], {
-    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home },
+    encoding: 'utf8', env: { ...process.env, PRDT_HOME: home }, cwd: SCRATCH_CWD,
   })
   return JSON.parse(out)
 }
