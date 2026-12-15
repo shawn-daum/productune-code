@@ -2727,25 +2727,6 @@ def _env_split(s, words):
 CASE_ENDS = (";;", ";&", ";;&")
 
 
-def case_arm_len(words):
-    """T-1807: the word count of a leading `case` arm pattern (`pat)` · `a | b)`), or 0. A command's own first word
-    never ends in `)`, so the pattern is stripped and the arm's command checked like any other."""
-    k = 0
-    while k < len(words):
-        if k and words[k] == ")":
-            return k + 1
-        if words[k].endswith(")") and words[k].count(")") > words[k].count("(") and (len(words[k]) > 1 or k):
-            return k + 1
-        if words[k + 1:k + 2] == ["|"] and k + 2 < len(words):
-            k += 2
-            continue
-        if words[k + 1:k + 2] == [")"]:
-            k += 1
-            continue
-        return 0
-    return 0
-
-
 def strip_prefixes(words, assigns=None):
     """Pop leading keywords / assignments / wrapper-and-its-flags, in any
     combination (T-783: `then sudo rm …`), until the command word is first.
@@ -2759,11 +2740,6 @@ def strip_prefixes(words, assigns=None):
             kw = words.pop(0)
             if kw == "case" and words:
                 words.pop(0)   # T-1807: the case subject is a word to match, never a command or script operand
-            changed = True
-            continue
-        arm = case_arm_len(words)
-        if arm:
-            del words[:arm]    # T-1807: `pat | pat)` — the arm's pattern is not a command either
             changed = True
             continue
         if "=" in words[0] and not words[0].startswith("=") and words[0].split("=", 1)[0].isidentifier():

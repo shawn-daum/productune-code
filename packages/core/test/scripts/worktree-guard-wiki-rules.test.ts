@@ -232,11 +232,14 @@ describe.skipIf(!PY)('#47 scratch run — a worker runs scripts only from its ow
       `(case x in a) true ;; esac; rm -rf ${prdtHome}/hooks)`,
       `case x in a) true ;; esac; (true; bash ${other}/x.sh)`,
       `case x in a|b) true ;; *) bash ${prdtHome}/install.sh ;; esac`,
+      // a leading quoted word ending in `)` is the command bash runs, never a case pattern dropped before the guards
+      `'${other}/x)' --go`,
     ]
     for (const c of deny) expect(isDeny(g(c)), c).toBe(true)
     expect(isDeny(g(`(cd /tmp && rm -rf ${prdtHome}/hooks)`, { aid: null, atype: null })), 'main session').toBe(true)
     denied(g(`(true; bash ${other}/x.sh)`), '[prdt scratch guard]')
     denied(g(`case x in *) bash ${other}/x.sh ;; esac`), '[prdt scratch guard]')
+    denied(g(`'${other}/x)' --go`), '[prdt scratch guard]')
     for (const c of [
       `S=${scratch}/other; case "$S/tn" in "$S"/*) rm -rf "$S/tn" ;; esac`,
       `S=${scratch}/other; case "$S/tn" in\n "$S"/a) true ;;\n "$S"/*) rm -rf "$S/tn" ;;\n esac`,
