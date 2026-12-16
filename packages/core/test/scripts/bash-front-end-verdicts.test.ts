@@ -7,15 +7,26 @@
  *
  * The full table (test/fixtures/bash-front-end/verdicts.json) replays with
  *   python3 test/fixtures/bash-front-end/replay.py check <repo> <table> <scratch-ctx-dir>
- * (~33k hook spawns, minutes; two baseline runs matched cell for cell). This file checks its coverage.
+ * (~33k hook spawns, minutes; two baseline runs matched cell for cell). This file checks its coverage, then
+ * replays rows against it: every 16th row plus the cells a caller's paths or the host's processes once moved (a
+ * vitest run flipped 3 dev cells, T-1835 — replay.py now pins the context's path shape and `ps`);
+ * PRDT_VERDICT_TABLE_FULL=1 replays all of them.
  */
 import path from 'path'
 import fs from 'fs'
+import { spawnSync } from 'child_process'
 import { test, expect, describe } from 'vitest'
+import { tmpDir } from '../helpers/tmp-dir'
+import { subprocessTimeout } from '../helpers/subprocess-timeout'
 
 const CORE = path.resolve(__dirname, '..', '..')
 const DIR = path.join(CORE, 'test', 'fixtures', 'bash-front-end')
 const TABLE = path.join(DIR, 'verdicts.json')
+const TREE = path.resolve(CORE, '..', '..')
+const FULL = process.env.PRDT_VERDICT_TABLE_FULL === '1'
+/** Rows whose cells hang on the context's path (a `scratchpad` segment) or on `ps`: 1012 suite running, 1074 a
+ * pgrep pattern, 2274 a pid file under the scratchpad, 2380 · 2492 the scratch-run guard. */
+const PINNED = [1012, 1074, 2274, 2380, 2492]
 
 type Cell = { v: string; bytes: number; sha: string }
 type Row = { cmd: string; src: string; v: Record<string, Record<string, Cell>> }
@@ -36,4 +47,15 @@ describe('T-1835 bash front-end verdict table', () => {
     expect([...seen].sort()).toEqual(expect.arrayContaining(['allow', 'deny', 'notice']))
   })
 
+  test(`replays ${FULL ? 'every row' : 'a sample of rows'} with no changed cell`, () => {
+    const rows = FULL ? null : [...new Set([...table.rows.keys()].filter((i) => i % 16 === 0).concat(PINNED))].sort((a, b) => a - b)
+    const ctx = path.join(tmpDir('bash-front-end-'), 'ctx')
+    const r = spawnSync('python3', ['-I', '-B', path.join(DIR, 'replay.py'), 'check', TREE, TABLE, ctx,
+      ...(rows ? ['--rows', rows.join(',')] : []), '--jobs', '6'],
+    { encoding: 'utf8', timeout: subprocessTimeout('doctor') * (FULL ? 20 : 4) })
+    const out = r.stdout.trim().split('\n')
+    expect(out.slice(0, -1), r.stderr).toEqual([])
+    expect(out.at(-1)).toBe(`checked ${rows ? rows.length : table.rows.length} rows, 0 changed cells`)
+    expect(r.status).toBe(0)
+  }, subprocessTimeout('doctor') * (FULL ? 21 : 5))
 })

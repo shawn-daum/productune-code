@@ -9,6 +9,14 @@ with a ticket, a code checkout and a track worktree). Commands carry @@SB@@ @@P@
 placeholders for those paths. A cell = {v: allow|notice|deny|…, bytes, sha} of stdout with the tree and ctx
 paths folded to {TREE} · {SB}. Contexts: po (prdt-po), dev (prdt-developer worker with a worktree [ctx]),
 main (no agent_type); each row gets its own session / agent id, so once-per-session markers never carry over.
+
+Nothing about the caller may reach a verdict (a vitest run flipped 3 dev cells against a direct run, T-1835):
+  - the context always sits at <ctx-dir>/scratchpad/replay, so every path in it has a `scratchpad` segment whose
+    next segment is not the row dispatch id (worktree-guard's scratch-run guard, tool-notes' pid-file rule both read
+    that segment) — the baseline table was recorded under a session scratchpad; <ctx-dir> must lie under a temp root
+    (/tmp · /var/folders), which worktree-guard treats apart from the session's own folders;
+  - `ps` is a stub on PATH printing one fixed process table (a vitest suite running, no pgrep loop): tool-notes'
+    suite-running and sibling-pgrep checks otherwise read the host's live processes.
 """
 import concurrent.futures as cf, hashlib, json, os, shutil, subprocess, sys
 
@@ -16,10 +24,25 @@ HOOKS = ["prdt-moment-overrides-gate", "prdt-playbook-notice", "prdt-tool-notes"
 CTXS = ["po", "dev", "main"]
 
 
-def setup(tree, sb):
+TMP_ROOTS = ("/private/tmp/", "/private/var/folders/")
+# tool-notes runs `ps -axo args=` (suite running?) and `ps -axww -o pid=,ppid=,command=` (a sibling pgrep loop?)
+PS_STUB = """#!/bin/sh
+# replay.py stub: one fixed process table, whatever runs on the host
+case "$*" in
+  *pid=*) echo "    1     0 node /replay/node_modules/vitest/vitest.mjs run" ;;
+  *) echo "node /replay/node_modules/vitest/vitest.mjs run" ;;
+esac
+"""
+
+
+def setup(tree, root):
+    """Rebuild <root> and the context at <root>/scratchpad/replay; returns the placeholder map (+ @@BIN@@)."""
     core = os.path.join(tree, "packages", "core")
-    if os.path.lexists(sb):
-        shutil.rmtree(sb)
+    if not (root + "/").startswith(TMP_ROOTS):
+        sys.exit(f"replay.py: ctx-dir {root} is not under a temp root ({' · '.join(TMP_ROOTS)})")
+    if os.path.lexists(root):
+        shutil.rmtree(root)
+    sb = os.path.join(root, "scratchpad", "replay")
     P, PH, H = os.path.join(sb, "proj"), os.path.join(sb, "prdt"), os.path.join(sb, "home")
     for d in (os.path.join(P, ".prdt"), os.path.join(P, "code", "src"), os.path.join(P, "tracks", "T-9", "src"),
               os.path.join(P, "docs", "_shared", "wiki"), os.path.join(P, "docs", "p", "tickets"),
@@ -39,6 +62,9 @@ def setup(tree, sb):
     w(os.path.join(sb, "projects", "sess-po.jsonl"),
       json.dumps({"type": "user", "message": {"role": "user", "content": po_prompt}}) + "\n")
     w(os.path.join(sb, "projects", "sess-main.jsonl"), "")
+    os.makedirs(os.path.join(sb, "bin"))
+    w(os.path.join(sb, "bin", "ps"), PS_STUB)
+    os.chmod(os.path.join(sb, "bin", "ps"), 0o755)
     return {"@@SB@@": sb, "@@P@@": P, "@@PH@@": PH, "@@H@@": H, "@@WT@@": os.path.join(P, "tracks", "T-9"),
             "@@CORE@@": core}
 
@@ -95,10 +121,11 @@ def main(argv):
         table, sb = json.load(open(argv[3])), argv[4]
         rows = table["rows"]
         pick = [int(x) for x in argv[argv.index("--rows") + 1].split(",")] if "--rows" in argv else list(range(len(rows)))
-    sb = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(sb))), os.path.basename(sb))   # hooks print real paths
-    subs = setup(tree, sb)
+    root = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(sb))), os.path.basename(sb))   # hooks print real paths
+    subs = setup(tree, root)
+    sb = subs["@@SB@@"]
     hooks_dir = os.path.join(tree, "packages", "core", "scripts", "hooks")
-    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": subs["@@H@@"], "PRDT_HOME": subs["@@PH@@"],
+    env = {"PATH": os.path.join(sb, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": subs["@@H@@"], "PRDT_HOME": subs["@@PH@@"],
            "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8", "TMPDIR": os.path.join(sb, "scratchpad")}
 
     def expand(c):
