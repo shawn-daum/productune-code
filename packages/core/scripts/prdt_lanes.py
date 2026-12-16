@@ -1739,6 +1739,8 @@ SCHEDULE_DISPATCHABLE = ("designer", "developer", "qa")
 # ticket (design|impl|qa) holding a filled option row and no user quote in that slice waits on
 # the user, so the ask stays in the "waiting on user" list. Quote shapes and the
 # `### 확인` / `### confirm` label are the dispatch gate's own (prdt-dispatch-gate.sh).
+# T-1832: that table no longer makes a work ticket wait (`work_ticket_waits_on_options`) — the ask is a
+# decision ticket in its `deps` (T-1638); `ticket_body_waits_on_options` stays for prdt-question-check.sh.
 WORK_TICKET_TYPES = ("design", "impl", "qa")
 _OPT_H2_RE = re.compile(r"^##[ \t]+(options|대안)[ \t]*$", re.I)
 _CONFIRM_H3_RE = re.compile(r"^###[ \t]+(확인|confirm)([ \t(:,./?-]|$)", re.I)
@@ -1850,10 +1852,10 @@ def ticket_body_waits_on_options(text):
 READBACK_TICKET_TYPES = ("design", "impl")
 
 
-def ticket_body_waits_on_readback(text):
-    """True when `## problem` holds a `*"…"*` / “…” user quote outside its `### 확인` / `### confirm` slice
-    and no user quote (「…」 too) under any `### 확인` / `### confirm` slice of the body (T-1734: one
-    moved under `## options`, as T-1460's was, still answers)."""
+def _readback_prose(text):
+    """The read-back wait's prose reading (T-1653 · T-1734): (asked, answered) — asked = a `*"…"*` / “…”
+    user quote in `## problem` outside its `### 확인` / `### confirm` slice; answered = a user quote
+    (「…」 too) under any `### 확인` / `### confirm` slice of the body."""
     if text.startswith("---\n"):
         end = text.find("\n---", 4)
         text = text[end + 4:] if end >= 0 else text
@@ -1876,19 +1878,179 @@ def ticket_body_waits_on_readback(text):
             answered = True   # T-1734 (T-1460): a `### 확인` slice under any H2 answers the read-back
         elif in_problem and not in_confirm and _line_holds_user_started_quote(ln):
             asked = True
-    return asked and not answered
+    return asked, answered
+
+
+def ticket_body_waits_on_readback(text):
+    """True when the ticket is user-started and its problem definition is not yet confirmed
+    (`problem_frame`: frontmatter `started_by: user` · `problem_confirmed` first, T-1832); a key absent →
+    the prose reading — a `*"…"*` / “…” user quote in `## problem` outside its `### 확인` / `### confirm`
+    slice and no user quote (「…」 too) under any `### 확인` slice of the body (T-1734: one moved under
+    `## options`, as T-1460's was, still answers)."""
+    text = str(text or "")
+    memo = []
+
+    def prose():
+        if not memo:
+            memo.append(_readback_prose(text))
+        return memo[0]
+    fr = problem_frame(text, lambda t: prose()[0], lambda t: prose()[1])
+    return fr["started"] and not fr["confirmed"]
+
+
+# ── T-1832: the user-started frame, keys first ──────────────────────────────────────────────────
+# contracts/tickets.md §The frame: a user-started design|impl ticket carries `started_by: user` and, once the
+# user answered the PO's read-back, `problem_confirmed: <YYYY-MM-DD>`; a ticket without them → the
+# `### 목적` / `### 확인` headings. ONE judgement for every reader — the dispatch gate (T-1151 frame check,
+# rule-text check B), the read-back wait the schedule, lanes, `req` (prdt-user-prompt.sh · statusline) and
+# `prdt tickets` read (`ticket_body_waits_on_readback`), JS twin `problemFrame` (packages/viewer/lib/home-graph.mjs).
+# Each reader passes its own prose reading as the fallback, so a keyless ticket keeps the verdict it had
+# (T-1831 `decision_answer` pattern).
+_FRAME_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+
+def is_calendar_date(v):
+    """`v` is a real calendar day written YYYY-MM-DD in ASCII digits (2026-13-45 · 2026-02-30 · fullwidth
+    digits → False). The value check for `problem_confirmed` · `answered` (fmt --check, keyed_confirmed)."""
+    if not (isinstance(v, str) and _FRAME_DATE_RE.match(v)):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _fm_scalar(fm, key):
+    v = fm.get(key) if isinstance(fm, dict) else None
+    return v.strip().strip("'\"").strip() if isinstance(v, str) else ""
+
+
+def problem_frame(text, prose_started, prose_confirmed):
+    """→ {started, confirmed, keyed_started, keyed_confirmed} for one ticket `text` (frontmatter first).
+    started = `started_by: user`; confirmed = `problem_confirmed` holding a real YYYY-MM-DD day. A key absent
+    or not of that shape → `prose_started(text)` / `prose_confirmed(text)`, called only then."""
+    fm, _body = parse_frontmatter_text(str(text or ""))
+    ks = _fm_scalar(fm, "started_by") == "user"
+    kc = is_calendar_date(_fm_scalar(fm, "problem_confirmed"))
+    return {
+        "started": True if ks else bool(prose_started(text)),
+        "confirmed": True if kc else bool(prose_confirmed(text)),
+        "keyed_started": ks,
+        "keyed_confirmed": kc,
+    }
+
+
+_GATE_H2_RE = re.compile(r"^##[ \t]")
+_GATE_H3_RE = re.compile(r"^###[ \t]")
+_GATE_PROBLEM_RE = re.compile(r"^##[ \t]+(problem|문제)")
+_GATE_WHY_RE = re.compile(r"^###[ \t]+(목적|why)([ \t(:,./?-]|$)")
+_GATE_CONFIRM_RE = re.compile(r"^###[ \t]+(확인|confirm)([ \t(:,./?-]|$)")
+_GATE_GO_RE = re.compile(r"바로[ \t]*진행|go-?ahead|just[ \t]*go")
+_GATE_FM_RE = re.compile(r"^---[ \t]*$")
+
+
+def _gate_frame_prose(text):
+    """The dispatch gate's own prose reading (prdt-dispatch-gate.sh T-1151, the awk it replaced, line for
+    line): {typ, sym, wq, cq, go}. typ = the frontmatter `type:` value; sym = a `*"…"*` / “…” user quote
+    in `## problem`; wq / cq = any user quote (「…」 too) under a `### 목적` / `### 확인` slice of any H2;
+    go = that `### 확인` heading marked `바로 진행` · `go-ahead` · `just go`. Fences and inline code unread."""
+    fm = fence = 0
+    inprob, kind, gok = False, "", False
+    typ, sym, wq, cq, go = "", False, False, False, False
+    for nr, ln in enumerate(str(text or "").split("\n"), 1):
+        if nr == 1 and _GATE_FM_RE.match(ln):
+            fm = 1
+            continue
+        if fm == 1:
+            if _GATE_FM_RE.match(ln):
+                fm = 2
+            elif ln.startswith("type:"):
+                typ = re.sub(r"[ \t]+$", "", re.sub(r"^type:[ \t]*", "", ln))
+            continue
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        if _GATE_H2_RE.match(ln):
+            inprob, kind = bool(_GATE_PROBLEM_RE.match(ln.lower())), ""
+            continue
+        if _GATE_H3_RE.match(ln):
+            h, kind = ln.lower(), ""
+            if _GATE_WHY_RE.match(h):
+                kind = "why"
+            elif _GATE_CONFIRM_RE.match(h):
+                kind, gok = "confirm", bool(_GATE_GO_RE.search(h))
+            continue
+        if ln.startswith("#"):
+            continue
+        u = _line_holds_user_started_quote(ln)
+        w = _line_holds_user_quote(ln)
+        if u and inprob:
+            sym = True
+        if u or w:
+            if kind == "why":
+                wq = True
+            elif kind == "confirm":
+                cq = True
+                go = go or gok
+    return {"typ": typ, "sym": sym, "wq": wq, "cq": cq, "go": go}
+
+
+def dispatch_frame_verdict(text):
+    """The dispatch gate's T-1151 verdict over one ticket `text`: '' (pass) or what is missing — `purpose`
+    · `confirm` · `both`. Binds a `type: design|impl` ticket that is user-started and whose problem is not
+    confirmed (`problem_frame`); with the keys absent the reading is the gate's prose one (both quotes
+    under `### 목적` and `### 확인`, or one under `### 확인 (바로 진행)`)."""
+    p = _gate_frame_prose(text)
+    if p["typ"] not in ("design", "impl"):
+        return ""
+    fr = problem_frame(text, lambda t: p["sym"], lambda t: p["go"] or (p["wq"] and p["cq"]))
+    if not fr["started"] or fr["confirmed"]:
+        return ""
+    return "confirm" if p["wq"] else ("purpose" if p["cq"] else "both")
+
+
+# T-1832: the fixed acceptance slot (contracts/tickets.md: one `- ` line = one item; a superseded line sits
+# under `### 이전` / `### superseded`, which readers skip). `prdt dispatch ctx` → `[ctx].acceptance`.
+_ACC_SUPERSEDED_H3_RE = re.compile(r"^###[ \t]+(이전|superseded)([ \t(:,./?-]|$)", re.I)
+
+
+def acceptance_items(text):
+    """The ticket's `## acceptance` items: each `- <text>` line of an H2 starting `acceptance`, in order,
+    the lines under a `### 이전` / `### superseded` heading (up to the next `###` / `##`) left out."""
+    acc, inside, old = [], False, False
+    for ln in str(text or "").splitlines():
+        if ln.startswith("## "):
+            inside, old = ln[3:].strip().lower().startswith("acceptance"), False
+            continue
+        if inside and re.match(r"^###[ \t]", ln):
+            old = bool(_ACC_SUPERSEDED_H3_RE.match(ln))
+            continue
+        if inside and not old and re.match(r"\A- \S", ln):
+            acc.append(ln[2:].strip())
+    return acc
+
+
+_ACC_CASE_ID_RE = re.compile(r"(^|[^A-Za-z0-9_-])C-[0-9]{3,}($|[^A-Za-z0-9_])")
+
+
+def acceptance_names_case(text):
+    """A current `## acceptance` item (`acceptance_items`: `### 이전` / `### superseded` lines skipped) names a
+    case-ledger id `C-NNN` — the dispatch gate's rule-text check D (T-1712 · T-1832)."""
+    return any(_ACC_CASE_ID_RE.search(a) for a in acceptance_items(text))
 
 
 def work_ticket_waits_on_options(ttype, path):
-    """The schedule's read of one work ticket file: an unanswered `## options` fork
-    (`ticket_body_waits_on_options`) or, for design|impl, a request read-back awaiting its
-    `### 확인` reply (`ticket_body_waits_on_readback`, T-1653)."""
-    if ttype not in WORK_TICKET_TYPES:
+    """The schedule's read of one work ticket file: for design|impl, a request read-back awaiting the
+    user's confirmation (`ticket_body_waits_on_readback`, T-1653; keys first, T-1832). An ask with options
+    waits through `deps` on its open decision ticket (T-1638 · T-1832), never through an option table in
+    the work ticket's own body — so `qa` never waits here."""
+    if ttype not in READBACK_TICKET_TYPES:
         return False
     try:
-        text = read_ticket_text(path)
-        return ticket_body_waits_on_options(text) or (
-            ttype in READBACK_TICKET_TYPES and ticket_body_waits_on_readback(text))
+        return ticket_body_waits_on_readback(read_ticket_text(path))
     except (OSError, UnicodeDecodeError):
         return False
 

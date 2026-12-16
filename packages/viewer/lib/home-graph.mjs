@@ -246,18 +246,17 @@ export function buildHomeGraph({ tickets, gatePath = '', riderKey = 'riders' }) 
       rider: key === riderKey && !spine.has(id),
       // a ticket the user must answer or do: an open decision, or `waitsOnUserNow` (assignee: user or an unanswered
       // options fork, T-1491, with every dep closed — T-1583; deps read among this graph's tickets)
-      waits: fm.status === 'open' && ((fm.type === 'decision' && !decisionAnswered(byId.get(id).body, fm)) || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body) })),
+      waits: fm.status === 'open' && ((fm.type === 'decision' && !decisionAnswered(byId.get(id).body, fm)) || waitsOnUserNow({ type: fm.type, assignee: fm.assignee, deps: ticketDeps(fm), depOpen: (d) => byId.get(d)?.frontmatter?.status === 'open', optionsWait: () => workTicketWaitsOnOptions(fm.type, byId.get(id).body, fm) })),
     }
   })
   return { connected, nodes, edges, spine, cp, cpIsSpine, empty: open.length === 0 }
 }
 
 // ---------- work ticket waiting on options (T-1491) ----------
-// JS twin of prdt_lanes.ticket_body_waits_on_options (the schedule's rule, the statusline's too):
-// a design|impl|qa ticket whose `## options` holds a filled option row and no user quote in that
-// section's own `### 확인` / `### confirm` slice waits on the user. Quote shapes are the dispatch
-// gate's (`*"…"*`, curly quotes, 「…」), backticked spans ignored.
-const WORK_TICKET_TYPES = new Set(['design', 'impl', 'qa'])
+// JS twin of prdt_lanes.ticket_body_waits_on_options: a body whose `## options` holds a filled option
+// row and no user quote in that section's own `### 확인` / `### confirm` slice. T-1832: no longer a work
+// ticket's wait — an ask waits through `deps` on its open decision ticket (`workTicketWaitsOnOptions`).
+// Quote shapes are the dispatch gate's (`*"…"*`, curly quotes, 「…」), backticked spans ignored.
 const OPT_H2_RE = /^##[ \t]+(options|대안)[ \t]*$/i
 const CONFIRM_H3_RE = /^###[ \t]+(확인|confirm)([ \t(:,./?-]|$)/i
 const SEP_CELL_RE = /^:?-+:?$/
@@ -309,7 +308,7 @@ export function ticketBodyWaitsOnOptions(body) {
 const READBACK_TICKET_TYPES = new Set(['design', 'impl'])
 const PROBLEM_H2_RE = /^##[ \t]+(problem|문제)[ \t]*$/i
 
-export function ticketBodyWaitsOnReadback(body) {
+function readbackProse(body) {
   let inFence = false, inProblem = false, inConfirm = false, asked = false, answered = false
   for (const ln of String(body || '').split(/\r?\n/)) {
     if (/^[ \t]*(```|~~~)/.test(ln)) { inFence = !inFence; continue }
@@ -319,14 +318,51 @@ export function ticketBodyWaitsOnReadback(body) {
     if (inConfirm && lineHoldsUserQuote(ln)) answered = true   // T-1734 (T-1460): a 확인 slice under any H2 answers
     else if (inProblem && !inConfirm && lineHoldsUserStartedQuote(ln)) asked = true
   }
-  return asked && !answered
+  return { asked, answered }
 }
 
-/** An open work ticket (design|impl|qa) whose options fork is unanswered, or (design|impl) whose request
- *  read-back awaits its `### 확인` reply (T-1653); `body` = the ticket's markdown body. */
-export function workTicketWaitsOnOptions(type, body) {
-  return WORK_TICKET_TYPES.has(type) && typeof body === 'string' &&
-    (ticketBodyWaitsOnOptions(body) || (READBACK_TICKET_TYPES.has(type) && ticketBodyWaitsOnReadback(body)))
+// T-1832: JS twin of prdt_lanes.problem_frame — frontmatter `started_by: user` · `problem_confirmed: <YYYY-MM-DD>`
+// first (contracts/tickets.md §The frame), a key absent → the caller's prose reading. Parity:
+// packages/core/test/scripts/frame-keys.test.ts.
+const FRAME_DATE_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/
+/** A real calendar day, YYYY-MM-DD in ASCII digits (prdt_lanes.is_calendar_date): 2026-02-30 · 2026-13-45 → false. */
+function isCalendarDate(v) {
+  if (!FRAME_DATE_RE.test(v)) return false
+  const [y, m, d] = v.split('-').map(Number)
+  if (y < 1) return false
+  const t = new Date(0)
+  t.setUTCFullYear(y, m - 1, d)
+  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d
+}
+function fmScalar(fm, k) {
+  const v = fm && Object.prototype.hasOwnProperty.call(fm, k) ? fm[k] : null
+  if (v instanceof Date && !Number.isNaN(v.getTime())) return v.toISOString().slice(0, 10)
+  return typeof v === 'string' ? v.trim().replace(/^['"]|['"]$/g, '').trim() : ''
+}
+export function problemFrame(fm, proseStarted, proseConfirmed) {
+  const keyedStarted = fmScalar(fm, 'started_by') === 'user'
+  const keyedConfirmed = isCalendarDate(fmScalar(fm, 'problem_confirmed'))
+  return {
+    started: keyedStarted || Boolean(proseStarted()),
+    confirmed: keyedConfirmed || Boolean(proseConfirmed()),
+    keyedStarted,
+    keyedConfirmed,
+  }
+}
+
+/** User-started and its problem definition not yet confirmed: keys first (`fm`), else the body's prose. */
+export function ticketBodyWaitsOnReadback(body, fm = null) {
+  let memo = null
+  const prose = () => (memo ??= readbackProse(body))
+  const fr = problemFrame(fm, () => prose().asked, () => prose().answered)
+  return fr.started && !fr.confirmed
+}
+
+/** An open design|impl ticket whose request read-back awaits the user's confirmation (T-1653; keys first,
+ *  T-1832); `body` = the ticket's markdown body, `fm` its frontmatter. An ask with options waits through
+ *  `deps` on its open decision ticket (T-1638 · T-1832), never through an option table in this body. */
+export function workTicketWaitsOnOptions(type, body, fm = null) {
+  return READBACK_TICKET_TYPES.has(type) && typeof body === 'string' && ticketBodyWaitsOnReadback(body, fm)
 }
 
 // ---------- waiting on the user now (T-1583) ----------
@@ -369,7 +405,7 @@ export function waitLists(rows, allRows = rows) {
   return {
     dec: open.filter((r) => r.fm.type === 'decision' && !decisionAnswered(r.body, r.fm)).map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
     req: open
-      .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body) }))
+      .filter((r) => waitsOnUserNow({ type: r.fm.type, assignee: r.fm.assignee, deps: ticketDeps(r.fm), depOpen: (d) => openIds.has(d), optionsWait: () => workTicketWaitsOnOptions(r.fm.type, r.body, r.fm) }))
       .map((r) => r.fm).sort((a, b) => compareTicketIds(a.id, b.id)),
   }
 }

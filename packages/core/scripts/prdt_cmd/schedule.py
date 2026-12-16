@@ -280,7 +280,8 @@ def cmd_dispatch_ctx(args):
     `slug` (the ticket's `slug:`), `prd_path` (the ticket's product + that
     product's open version), a fresh `dispatch_id` (`d-<ver>-t<id>-<persona><n>`,
     n = 1 + the highest already in schedule.jsonl), `user_lang` (~/.prdt/user-lang),
-    `change_meta.stage` and `acceptance` (the ticket's `## acceptance` bullets).
+    `change_meta.stage` and `acceptance` (the ticket's `## acceptance` bullets, those under
+    `### 이전` / `### superseded` skipped — `prdt_lanes.acceptance_items`, T-1832).
     `goal`, `change_meta.files` / `user_facing` / `risk_flags` and `wiki_refs`
     are left for the PO. Read-only; an id with no ticket file exits 1."""
     import prdt_lanes as pl
@@ -327,13 +328,7 @@ def cmd_dispatch_ctx(args):
         text = tpath.read_text(encoding="utf-8")
     except OSError:
         text = ""
-    acc, inside = [], False
-    for ln in text.splitlines():
-        if ln.startswith("## "):
-            inside = ln[3:].strip().lower().startswith("acceptance")
-            continue
-        if inside and re.match(r"\A- \S", ln):
-            acc.append(ln[2:].strip())
+    acc = pl.acceptance_items(text)
     fm, _body = pl.parse_frontmatter(tpath)
     stage = fm.get("stage") if isinstance(fm.get("stage"), str) and fm.get("stage") else (_stage or "")
     ctx = {"ticket": tid, "slug": row.get("slug") or "", "goal": "",

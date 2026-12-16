@@ -360,6 +360,11 @@ describe('T-1555 B: a rule-text designer dispatch needs `### 확인`', () => {
     expect(judge(homeR, tk('feature: discipline', WITH_CONF)).permissionDecision).toBeUndefined()
   })
 
+  test('T-1832: `problem_confirmed: <date>` passes like the quote under `### 확인`; a non-date value does not', () => {
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2026-12-16', NO_CONF)).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: pending', NO_CONF)).permissionDecision).toBe('deny')
+  })
+
   test('not rule text, a developer dispatch, or no rule-text moment file → not judged', () => {
     expect(judge(homeR, tk('feature: viewer', NO_CONF)).permissionDecision).toBeUndefined()
     expect(judge(homeR, tk('feature: discipline', NO_CONF), 'prdt-developer').permissionDecision).toBeUndefined()
@@ -410,6 +415,28 @@ describe('T-1712 D: a rule-text dispatch needs a case-ledger id in its acceptanc
     expect(judge(homeR, tk({ acc: '- replay C-001..C-003 hold' }), { files: DISC }).permissionDecision).toBeUndefined()
     expect(judge(homeR, tk(), { files: DISC, acc: ['flips C-004 (new case)'] }).permissionDecision).toBeUndefined()
     expect(judge(homeR, tk(), { files: DISC, acc: 'C-1234 holds' }).permissionDecision).toBeUndefined()
+  })
+
+  test('T-1832: an id only on a superseded acceptance line (`### 이전` · `### superseded`) does not count — with or without prdt_lanes', () => {
+    const old = (h: string) => tk({ acc: `- behaves\n\n${h}\n\n- replay C-001 holds` })
+    for (const h of ['### 이전', '### superseded (v1)', '### Superseded']) {
+      expect(judge(homeR, old(h), { files: DISC }).permissionDecision, h).toBe('deny')
+    }
+    expect(judge(homeR, tk({ acc: '- a\n\n### 이전\n\n- C-001\n\n### 추가\n\n- flips C-003' }), { files: DISC }).permissionDecision).toBeUndefined()
+    // no prdt_lanes beside the hook copy → the awk alone, which skips those slices too
+    const root = tmp('prdt-t1832-d-')
+    fs.cpSync(path.dirname(HOOK), path.join(root, 'hooks'), { recursive: true })   // the moment registry (session-start --plan) beside it
+    expect(fs.existsSync(path.join(root, 'prdt_lanes.py')) || fs.existsSync(path.join(root, 'bin', 'prdt_lanes.py'))).toBe(false)
+    const bare = (file: string) => {
+      const proj = makeProject({ [REL]: file })
+      const res = spawnSync('bash', [path.join(root, 'hooks', 'prdt-dispatch-gate.sh')], {
+        input: event({ cwd: proj, sid: 's-d', slug: SLUG, extra: '\nTicket: T-9101', files: DISC }), encoding: 'utf8', env: { ...process.env, PRDT_HOME: homeR } })
+      expect(res.stderr).toBe('')
+      return hso(res.stdout)
+    }
+    expect(bare(old('### 이전')).permissionDecision).toBe('deny')
+    expect(bare(old('### 이전')).permissionDecisionReason).toBe(judge(homeR, old('### 이전'), { files: DISC }).permissionDecisionReason)
+    expect(bare(tk({ acc: '- replay C-001 holds' })).permissionDecision).toBeUndefined()
   })
 
   test('an id outside `## acceptance`, or not C-NNN shaped, does not count', () => {
