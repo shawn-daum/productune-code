@@ -1,5 +1,6 @@
-# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
-# hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh · prdt-call-governor.sh · prdt-dispatch-gate.sh ----
+# hook_setting <key> <env var, or - for none> <env value that turns it off, or - for seconds, or + for a whole
+# number 1..9999 (T-1822)> <default> <projectRoot or "">
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
@@ -101,7 +102,7 @@ HS_EOF
 hook_setting() {
   local hs_lay hs_f hs_line hs_k hs_v
   HOOK_VAL="$4"; HOOK_LAYER=default
-  if [ -n "${!2+x}" ] && ! { [ "${!2}" = "$3" ] && case "$HS_PO_CHECKS" in *" $1 "*) true ;; *) false ;; esac; }; then
+  if [ "$2" != - ] && [ -n "${!2+x}" ] && ! { [ "${!2}" = "$3" ] && case "$HS_PO_CHECKS" in *" $1 "*) true ;; *) false ;; esac; }; then
     HOOK_LAYER=env
     if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
     elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
@@ -129,6 +130,10 @@ hook_setting() {
       if [ "$3" = - ]; then
         case "$hs_v" in ''|*[!0-9]*) continue ;; esac
         [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      elif [ "$3" = + ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 4 ] && [ "$((10#$hs_v))" -ge 1 ] || continue
+        hs_v="$((10#$hs_v))"
       else
         case "$hs_v" in on|off) ;; *) continue ;; esac
         [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue

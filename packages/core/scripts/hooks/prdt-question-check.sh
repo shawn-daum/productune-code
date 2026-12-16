@@ -2354,8 +2354,11 @@ def post_tool_main(ev, root):
 
 
 # ---- shared hook_settings.py (generated from scripts/hooks/shared/hook_settings.py: edit there, then run splice.py) ----
-# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
-# key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt-user-prompt.sh · prdt_cmd/settings.py ----
+# key · env var (read first, as before; None = no env layer) · the env value that turns it off (None = seconds,
+# "count" = a whole number 1..9999, "share" = a decimal 0..1) · default.
+# T-1822: the count / share keys are thresholds a hook had as a constant (the default = that constant); a value
+# that is not of the key's shape counts as absent, so the hook keeps the default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
 # Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
 # The PO's own checks (HOOK_PO_CHECKS) take no `off` from env (T-1785 A): that env value counts as unset.
@@ -2379,6 +2382,12 @@ HOOK_SETTINGS = (
     ("hook.layout-proposal", "PRDT_LAYOUT_PROPOSAL", "0", "on"),
     ("hook.auto-open-debounce-secs", "PRDT_AUTO_OPEN_DEBOUNCE_SECS", None, "30"),
     ("hook.viewer-regen-backoff-secs", "PRDT_VIEWER_REGEN_BACKOFF_SECS", None, "60"),
+    ("hook.governor-warn-at", None, "count", "40"),        # prdt-call-governor.sh WARN_AT (the deny line stays 60)
+    ("hook.batch-ask-min", None, "count", "4"),            # question-check BATCH_ASK_MIN · user-prompt MANY_DECISIONS_MIN
+    ("hook.lang-min-share", None, "share", "0.2"),         # prdt-user-prompt.sh LANG_MIN_SHARE
+    ("hook.hot-lines-every", None, "count", "3"),          # prdt-user-prompt.sh HOT_LINES_EVERY
+    ("hook.dispatch-stale-hours", None, "count", "4"),     # prdt-dispatch-gate.sh STALE_H (count axes only)
+    ("hook.dispatch-idle-mins", None, "count", "30"),      # prdt-dispatch-gate.sh IDLE_MIN (count axes only)
 )
 HOOK_PROJECT_OFF_ONLY = ("hook.meta-backup",)
 HOOK_PO_CHECKS = ("hook.lane-check", "hook.question-check")   # T-1774 · T-1775: the PO cannot switch these off
@@ -2397,6 +2406,11 @@ def hook_conf_value(key, value):
         return None
     if spec[0][2] is None:
         ok = value.isascii() and value.isdigit() and len(value) <= 5 and int(value) <= 86400
+    elif spec[0][2] == "count":
+        ok = value.isascii() and value.isdigit() and len(value) <= 4 and int(value) >= 1
+    elif spec[0][2] == "share":
+        import re
+        ok = re.fullmatch(r"[01]?\.[0-9]{1,4}|[01]", value) is not None and float(value) <= 1
     else:
         ok = value in ("on", "off")
     return value if ok else None
@@ -2553,7 +2567,7 @@ def hook_conf_paths(root):
 def hook_setting(key, root):
     """(value, layer) of one hook.* setting for the project at `root` (None = no project)."""
     _k, var, off, default = [s for s in HOOK_SETTINGS if s[0] == key][0]
-    if var in os.environ and not (key in HOOK_PO_CHECKS and os.environ[var] == off):
+    if var and var in os.environ and not (key in HOOK_PO_CHECKS and os.environ[var] == off):
         env = os.environ[var]
         if off is None:
             return (env or default), "env"
@@ -2587,6 +2601,8 @@ def main():
     root = project_root(ev.get("cwd"))
     if not root or hook_setting("hook.question-check", root)[0] == "off":   # T-1439
         return
+    global BATCH_ASK_MIN
+    BATCH_ASK_MIN = int(hook_setting("hook.batch-ask-min", root)[0])   # T-1822: project > machine > 4
     if event == "PostToolUse":
         post_tool_main(ev, root)
         return
