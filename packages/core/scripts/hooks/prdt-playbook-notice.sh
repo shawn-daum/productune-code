@@ -43,14 +43,20 @@ case "$pn_at" in
   prdt-developer|prdt-qa) ;;
   *) exit 0 ;;
 esac
-pn_id=""
+# ---- shared session_marker.sh (generated from scripts/hooks/shared/session_marker.sh: edit there, then run splice.py) ----
+# The once-per-session marker key (T-1815 group 4): `a-<agent_id>` for an Agent-spawned session, else
+# `s-<session_id>`, cut to 120 and every byte outside [A-Za-z0-9_.-] folded to `_`. Leftmost occurrence: the
+# real top-level keys precede tool_input in the payload; python re-reads every value structurally. An empty
+# id (neither key) stays "" — each hook decides what an empty or bare-prefix id means.
+sm_id=""
 case "$EV" in
-  *'"agent_id"'*) pn_id=${EV#*'"agent_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="a-${pn_id%%'"'*}" ;;
-  *'"session_id"'*) pn_id=${EV#*'"session_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="s-${pn_id%%'"'*}" ;;
+  *'"agent_id"'*) sm_id=${EV#*'"agent_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="a-${sm_id%%'"'*}" ;;
+  *'"session_id"'*) sm_id=${EV#*'"session_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="s-${sm_id%%'"'*}" ;;
 esac
-pn_id=${pn_id:0:120}; pn_id=${pn_id//[^A-Za-z0-9_.-]/_}
+sm_id=${sm_id:0:120}; sm_id=${sm_id//[^A-Za-z0-9_.-]/_}
+# ---- end shared session_marker.sh ----
 PN_DIR="${PRDT_HOME:-$HOME/.prdt}/run/playbook-notice"
-[ -n "$pn_id" ] && [ -e "$PN_DIR/$pn_id" ] && exit 0
+[ -n "$sm_id" ] && [ -e "$PN_DIR/$sm_id" ] && exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
 PN_HOOK_DIR=${BASH_SOURCE[0]%/*}
@@ -194,23 +200,87 @@ else:
 tp = ev.get("transcript_path")
 if not (isinstance(tp, str) and tp.startswith("/")):
     sys.exit(0)
-if key.startswith("a-"):
-    if os.path.basename(tp) != f"agent-{aid}.jsonl":
-        if not (isinstance(sid, str) and sid and "/" not in sid):
-            sys.exit(0)
-        tp = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
 
 
-def mark():
+# ---- shared ctx_reader.py (generated from scripts/hooks/shared/ctx_reader.py: edit there, then run splice.py) ----
+import json, os
+
+
+def agent_transcript(tp, aid, sid):
+    """This subagent's own transcript: `tp` when it is already `agent-<aid>.jsonl`, else
+    `<dir of tp>/<sid>/subagents/agent-<aid>.jsonl`; None on a missing or `/`-bearing id."""
+    if not (isinstance(aid, str) and aid and "/" not in aid and isinstance(tp, str) and tp):
+        return None
+    if os.path.basename(tp) == f"agent-{aid}.jsonl":
+        return tp
+    if isinstance(sid, str) and sid and "/" not in sid:
+        return os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    return None
+
+
+def record_text(rec, require_user=True):
+    """A transcript record's prompt text (a string content, or the first text block of a list), or None.
+    require_user: only a `type: user` record counts (tool-notes passes False: it reads any first record)."""
+    if not isinstance(rec, dict) or (require_user and rec.get("type") != "user"):
+        return None
+    content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
+    if isinstance(content, list):
+        texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        content = texts[0] if texts else None
+    return content if isinstance(content, str) else None
+
+
+def first_prompt(path, require_user=True):
+    """The first record of the transcript at `path`, as record_text reads it; None when unreadable."""
     try:
-        os.makedirs(mdir, exist_ok=True)
-        fd = os.open(os.path.join(mdir, key), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with open(path, encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+    except Exception:
+        return None
+    return record_text(rec, require_user)
+
+
+def ctx_line(prompt, loose=False):
+    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line.
+    Strict (default, T-789 parity): the first line starting `[ctx] {`, the rest of it one JSON object.
+    loose (playbook-notice): the first line starting `[ctx]` holding a `{`, raw_decode from that `{` — a request
+    may carry prose after the JSON on the same line (C-048 · C-057)."""
+    if not isinstance(prompt, str):
+        return False, None
+    for line in prompt.split("\n"):
+        if (line.startswith("[ctx]") and "{" in line) if loose else line.startswith("[ctx] {"):
+            try:
+                if loose:
+                    obj, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
+                else:
+                    obj = json.loads(line[len("[ctx] "):])
+            except Exception:
+                return False, None
+            return (True, obj) if isinstance(obj, dict) else (False, None)
+    return True, {}  # a prompt with no [ctx]: known, and no worktree
+# ---- end shared ctx_reader.py ----
+
+
+if key.startswith("a-"):
+    tp = agent_transcript(tp, aid, sid)
+    if tp is None:
+        sys.exit(0)
+
+
+# ---- shared session_marker.py (generated from scripts/hooks/shared/session_marker.py: edit there, then run splice.py) ----
+import json, os, time
+
+
+def claim_marker(mdir, path, dir_mode=0o777, file_mode=0o644, nofollow=False):
+    """Claim the once-per-session marker `path` (O_EXCL) under `mdir`; True only for the call that created
+    it. Modes and O_NOFOLLOW are the caller's: the two hooks holding this differ there on purpose (T-1815).
+    A successful claim prunes markers in `mdir` older than 14 days (one empty file each)."""
+    try:
+        os.makedirs(mdir, mode=dir_mode, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_NOFOLLOW if nofollow else 0), file_mode)
         os.close(fd)
-    except FileExistsError:
-        return False
     except Exception:
         return False
-    # prune markers older than 14 days (one empty file per session)
     try:
         cut = time.time() - 14 * 86400
         for n in os.listdir(mdir):
@@ -220,6 +290,25 @@ def mark():
     except Exception:
         pass
     return True
+
+
+def message_line(hooks, key, needle):
+    """The `en` text of `key` in prdt-messages.json (installed bin/ first, then beside hooks/) when it holds
+    `needle`; None otherwise — the caller falls back to its own line."""
+    for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                t = (json.load(f).get("en") or {}).get(key)
+            if isinstance(t, str) and needle in t:
+                return t
+        except Exception:
+            continue
+    return None
+# ---- end shared session_marker.py ----
+
+
+def mark():   # playbook-notice's frame: makedirs default mode, 0o644, no O_NOFOLLOW (unchanged, T-1815)
+    return claim_marker(mdir, os.path.join(mdir, key))
 
 
 ctx, opened = None, False
@@ -237,21 +326,10 @@ try:
                 continue
             content = (msg.get("message") or {}).get("content") if isinstance(msg.get("message"), dict) else None
             if msg.get("type") == "user" and ctx is None:
-                text = content
-                if isinstance(content, list):
-                    texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-                    text = texts[0] if texts else None
-                if isinstance(text, str):
-                    ctx = {}
-                    for line in text.split("\n"):
-                        if line.startswith("[ctx]") and "{" in line:
-                            # raw_decode: a request may carry prose after the JSON on the same line (C-048 · C-057)
-                            try:
-                                o, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
-                                ctx = o if isinstance(o, dict) else {}
-                            except Exception:
-                                pass
-                            break
+                text = record_text(msg)
+                if text is not None:   # the loose `[ctx]` read; unreadable = no ctx (T-1815: unchanged rule)
+                    known, obj = ctx_line(text, loose=True)
+                    ctx = obj if known else {}
                 continue
             if msg.get("type") != "assistant" or not isinstance(content, list):
                 continue
@@ -281,17 +359,7 @@ home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
 path = os.path.join(home, "discipline", persona, "playbooks", name + ".md")
 
 FALLBACK = "[prdt playbook] First write, no playbook body opened. Next tool call = Read {path}; check this write against it, then go on. Not a denial."
-tmpl = None
-hooks = os.environ.get("PRDT_PN_HOOKS", ".")
-for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
-    try:
-        with open(cand, encoding="utf-8") as f:
-            t = (json.load(f).get("en") or {}).get("hooks.playbook-unopened.notice")
-        if isinstance(t, str) and "{path}" in t:
-            tmpl = t
-            break
-    except Exception:
-        continue
+tmpl = message_line(os.environ.get("PRDT_PN_HOOKS", "."), "hooks.playbook-unopened.notice", "{path}")
 
 if not mark():
     sys.exit(0)  # a parallel call of the same session already notified

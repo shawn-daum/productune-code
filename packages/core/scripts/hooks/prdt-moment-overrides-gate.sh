@@ -64,18 +64,24 @@ case "$EV" in
   *) exit 0 ;;
 esac
 
-mo_id=""
+# ---- shared session_marker.sh (generated from scripts/hooks/shared/session_marker.sh: edit there, then run splice.py) ----
+# The once-per-session marker key (T-1815 group 4): `a-<agent_id>` for an Agent-spawned session, else
+# `s-<session_id>`, cut to 120 and every byte outside [A-Za-z0-9_.-] folded to `_`. Leftmost occurrence: the
+# real top-level keys precede tool_input in the payload; python re-reads every value structurally. An empty
+# id (neither key) stays "" — each hook decides what an empty or bare-prefix id means.
+sm_id=""
 case "$EV" in
-  *'"agent_id"'*) mo_id=${EV#*'"agent_id":'}; mo_id=${mo_id#' '}; mo_id=${mo_id#'"'}; mo_id="a-${mo_id%%'"'*}" ;;
-  *'"session_id"'*) mo_id=${EV#*'"session_id":'}; mo_id=${mo_id#' '}; mo_id=${mo_id#'"'}; mo_id="s-${mo_id%%'"'*}" ;;
+  *'"agent_id"'*) sm_id=${EV#*'"agent_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="a-${sm_id%%'"'*}" ;;
+  *'"session_id"'*) sm_id=${EV#*'"session_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="s-${sm_id%%'"'*}" ;;
 esac
-mo_id=${mo_id:0:120}; mo_id=${mo_id//[^A-Za-z0-9_.-]/_}
-[ -n "${mo_id#?-}" ] || exit 0
+sm_id=${sm_id:0:120}; sm_id=${sm_id//[^A-Za-z0-9_.-]/_}
+# ---- end shared session_marker.sh ----
+[ -n "${sm_id#?-}" ] || exit 0
 MO_HOME="${PRDT_HOME:-$HOME/.prdt}"
 MO_DIR="$MO_HOME/run/moment-overrides"
 mo_left=""
 for m in $mo_cand; do
-  [ -e "$MO_DIR/$mo_id.$m" ] || mo_left="$mo_left $m"
+  [ -e "$MO_DIR/$sm_id.$m" ] || mo_left="$mo_left $m"
 done
 [ -n "$mo_left" ] || exit 0
 
@@ -115,7 +121,7 @@ command -v python3 >/dev/null 2>&1 || exit 0
 
 MO_HOOK_DIR=${BASH_SOURCE[0]%/*}
 [ "$MO_HOOK_DIR" = "${BASH_SOURCE[0]}" ] && MO_HOOK_DIR=.
-PRDT_MO_DIR="$MO_DIR" PRDT_MO_KEY="$mo_id" PRDT_MO_WANT="$mo_want" PRDT_MO_HOOKS="$MO_HOOK_DIR" PRDT_MO_CWD="$mo_cwd" PRDT_MO_ROOT="$mo_root" \
+PRDT_MO_DIR="$MO_DIR" PRDT_MO_KEY="$sm_id" PRDT_MO_WANT="$mo_want" PRDT_MO_HOOKS="$MO_HOOK_DIR" PRDT_MO_CWD="$mo_cwd" PRDT_MO_ROOT="$mo_root" \
   PRDT_EVENT_JSON="$EV" python3 -I - <<'PYEOF'
 import json, os, re, subprocess, sys, time
 
@@ -320,14 +326,21 @@ blocks = [b for b in (render("prdt-overrides-inject.sh", []),
                       render("prdt-project-overrides-inject.sh", ["--cwd", cwd] if cwd else [])) if b.strip()]
 
 
-def mark():
+# ---- shared session_marker.py (generated from scripts/hooks/shared/session_marker.py: edit there, then run splice.py) ----
+import json, os, time
+
+
+def claim_marker(mdir, path, dir_mode=0o777, file_mode=0o644, nofollow=False):
+    """Claim the once-per-session marker `path` (O_EXCL) under `mdir`; True only for the call that created
+    it. Modes and O_NOFOLLOW are the caller's: the two hooks holding this differ there on purpose (T-1815).
+    A successful claim prunes markers in `mdir` older than 14 days (one empty file each)."""
     try:
-        os.makedirs(mdir, mode=0o700, exist_ok=True)
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.makedirs(mdir, mode=dir_mode, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_NOFOLLOW if nofollow else 0), file_mode)
         os.close(fd)
     except Exception:
         return False
-    try:   # prune markers older than 14 days (one empty file per session and moment)
+    try:
         cut = time.time() - 14 * 86400
         for n in os.listdir(mdir):
             p = os.path.join(mdir, n)
@@ -338,22 +351,32 @@ def mark():
     return True
 
 
+def message_line(hooks, key, needle):
+    """The `en` text of `key` in prdt-messages.json (installed bin/ first, then beside hooks/) when it holds
+    `needle`; None otherwise — the caller falls back to its own line."""
+    for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                t = (json.load(f).get("en") or {}).get(key)
+            if isinstance(t, str) and needle in t:
+                return t
+        except Exception:
+            continue
+    return None
+# ---- end shared session_marker.py ----
+
+
+def mark():   # the moment gate's frame: 0o700 dir, 0o600 file, O_NOFOLLOW (unchanged, T-1815)
+    return claim_marker(mdir, marker, 0o700, 0o600, True)
+
+
 if not blocks:
     mark()   # the marked text bound to nothing renderable: it rides the session start; stop looking
     sys.exit(0)
 
 FALLBACK = ("[prdt moment {moment}] Call not run: the override lines below bind this act. "
             "Apply them, then send the same call again; it proceeds.")
-lead = None
-for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
-    try:
-        with open(cand, encoding="utf-8") as f:
-            t = (json.load(f).get("en") or {}).get("hooks.moment-overrides.deny")
-        if isinstance(t, str) and "{moment}" in t:
-            lead = t
-            break
-    except Exception:
-        continue
+lead = message_line(hooks, "hooks.moment-overrides.deny", "{moment}")
 if not mark():
     sys.exit(0)   # a parallel call of the same session claimed the deny
 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",

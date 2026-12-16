@@ -183,7 +183,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-audience-inject.sh': 2,
   'core/scripts/hooks/prdt-auto-open.sh': 1,
   'core/scripts/hooks/prdt-call-governor.sh': 6,
-  'core/scripts/hooks/prdt-dispatch-gate.sh': 6, // T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
+  'core/scripts/hooks/prdt-dispatch-gate.sh': 7, // T-1822: +1 = the spliced hook_settings.sh reader (the signature check's process-substitution pipe, never a file); T-1248: +1 = the waiting record `: > $PRDT_HOME/run/dispatch-gate/waiting/<slug>` (tooling-owned run/, mtime is the datum); T-1280: -6 = quoted-text `>` (prose, jq strings) no longer counted; T-1283: -1 = a `<…>` in a `#` comment tail
   'core/scripts/hooks/prdt-identity-guard.sh': 2,
   'core/scripts/hooks/prdt-inbox-inject.sh': 2, // T-1300: +1 = the per-session seen record under $PRDT_HOME/run/inbox-seen/ (home, never .prdt/), tmp + os.replace
   'core/scripts/hooks/prdt-lane-check.sh': 3, // T-1439: +1 = os.write into an os.pipe() fd for the hooks.conf signature check (a pipe, never a file); T-1389: the once-per-turn report record under $PRDT_HOME/run/lane-check/turns/<sid>.json; T-1427: the schedule cache $PRDT_HOME/run/lane-check/schedule/<key>.json (home, never .prdt/), both tmp + os.replace
@@ -199,7 +199,7 @@ const ALLOW: Record<string, number> = {
   'core/scripts/hooks/prdt-return-check.sh': 6, // T-1283: -2 = `<…>` in docstring prose;  T-1173: +1 = append_inbox's leaf-O_NOFOLLOW os.open fallback (docs/_shared/wiki/inbox.md, never .prdt/), taken only when prdt_safe_fs.py is not installed — same shape as the existing fallback above it
   'core/scripts/hooks/prdt-secret-guard.sh': 3, // T-1109: +1 = embedded Perl `length($n) > length($b)` in is_store_path — a comparison the SH_REDIR scan reads as a redirect, no write
   'core/scripts/hooks/prdt-session-start.sh': 4,
-  'core/scripts/hooks/prdt-user-prompt.sh': 7, // T-1726: +1 = hot_lines_count's write of $PRDT_HOME/run/hot-lines/<sid> (home, never .prdt/); T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
+  'core/scripts/hooks/prdt-user-prompt.sh': 8, // T-1822: +1 = os.write into an os.pipe() fd for the hooks.conf signature check (the spliced hook_settings.py; a pipe, never a file); T-1726: +1 = hot_lines_count's write of $PRDT_HOME/run/hot-lines/<sid> (home, never .prdt/); T-1307: +1 = note_chat_lang's write of $PRDT_HOME/run/session-lang/<sid> (home, never .prdt/); T-1283: -1 = `<…>` in docstring prose;  T-1081: +1 = cap_jsonl's trim of $PRDT_HOME/run/form-outline-counts.jsonl (home, never .prdt/)
   'core/scripts/hooks/prdt-worktree-guard.sh': 4, // T-1634: +3 = the close watch's lock file and snapshot (tmp + os.replace) under $PRDT_HOME/run/close-watch/ (home, never .prdt/), and its revert of a ticket's `status:` line (docs/**/tickets/**, never .prdt/; a symlinked ticket is skipped)
   'core/scripts/statusline-prdt.sh': 2, // T-1283: -2 = `<…>` in python docstring prose (the T-1252 comment never counted once tails are skipped)
   'core/src/git-workflow/meta-backup.ts': 2,
