@@ -154,5 +154,24 @@ describe.skipIf(!PYTHON3)('prdt wiki — machine store (T-446)', () => {
     expect(injectsMachineStore('echo ok\ncat "$HOME/.prdt/wiki/index.md"\n')).toBe(true)
     expect(injectsMachineStore('body=$(cat "$PRDT_HOME/wiki/fact--x.md")  # inject\n')).toBe(true)
     expect(injectsMachineStore('    return "~/.prdt/wiki"\n')).toBe(true)
+    // T-1769: a Python content read of the store, as a spliced fragment would write it
+    expect(injectsMachineStore('    body = open(os.path.join(os.environ["PRDT_HOME"], "wiki", n + ".md")).read()\n')).toBe(true)
+    expect(injectsMachineStore('    hint = "~/.prdt/wiki/" + a[len(WN_MACHINE):] + ".md"\n')).toBe(true)
+  })
+
+  test('the wiki title notice fragment names a machine chunk by its absolute path, never its bytes (T-1769)', () => {
+    // the fragment is spliced into hooks/*.sh, so it passes the scan above by its own source — no allowlist
+    const frag = path.join(CORE_ROOT, 'scripts', 'hooks', 'shared', 'wiki_notice.py')
+    expect(injectsMachineStore(fs.readFileSync(frag, 'utf-8'))).toBe(false)
+    // and the line it emits for a machine address carries the address's path only, not the page body
+    writeMachinePage('fact--sentinel', { title: 'sentinel page', type: 'fact' }, 'BODY-SENTINEL-7f3a must never reach a hook output.')
+    const proj = projectAt('proj')
+    const code = 'import sys\nns = {}\nexec(open(sys.argv[1], encoding="utf-8").read(), ns)\n' +
+      'print(ns["wn_notice"](sys.argv[2], "s-t1769", ["machine:fact--sentinel"]))\n'
+    const out = execFileSync('python3', ['-c', code, frag, proj], {
+      env: { ...process.env, PRDT_HOME: machineHome }, encoding: 'utf-8', timeout: subprocessTimeout('cli'),
+    }).trim()
+    expect(out).toBe(`[prdt wiki] May bear on this work; Read one only if it does: ${path.join(machineHome, 'wiki', 'fact--sentinel.md')}`)
+    expect(out).not.toMatch(/SENTINEL|sentinel page/)
   })
 })

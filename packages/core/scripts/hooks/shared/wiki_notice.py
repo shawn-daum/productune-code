@@ -343,7 +343,7 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
 
 
 def wn_line(root, addrs):
-    """`[prdt wiki] …: <root>/docs/_shared/wiki/{a,b}.md <PRDT_HOME>/wiki/m.md` — absolute paths (Read takes no
+    """`[prdt wiki] …: <root>/docs/_shared/wiki/{a,b}.md <machine home>/wiki/m.md` — absolute paths (Read takes no
     relative or `~` path, and a worker's cwd may be a track worktree): project chunks under one brace (chunks of
     one page: `<root>/docs/_shared/wiki/<page>/{a,b}.md`), machine ones each as its own path; '' for no address."""
     proj = [a for a in addrs if not a.startswith(WN_MACHINE)]
@@ -422,6 +422,6 @@ def wn_lint(root):
     out = ["wiki-notice: %s %s" % (rel, p) for p in probs]
     for row in rows:
         out += ["wiki-notice: %s line %d: address %s does not resolve (%s)" % (rel, row["line"], a,
-                os.path.relpath(wn_addr_file(root, a), root) if not a.startswith(WN_MACHINE) else "~/.prdt/wiki/" + a[len(WN_MACHINE):] + ".md")
+                wn_addr_file(root, a) if a.startswith(WN_MACHINE) else os.path.relpath(wn_addr_file(root, a), root))
                 for a in row["addrs"] if not os.path.isfile(wn_addr_file(root, a))]
     return out

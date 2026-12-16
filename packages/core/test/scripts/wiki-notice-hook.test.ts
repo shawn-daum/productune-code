@@ -340,10 +340,13 @@ print(json.dumps({"miss": bool(miss), "ms": ms, "miss2": bool(miss2), "ms2": ms2
 
   test('prdt wiki lint warns on an address that does not resolve and on a row with no record', () => {
     put('docs/_shared/wiki-notice.md', fs.readFileSync(path.join(root, 'docs', '_shared', 'wiki-notice.md'), 'utf8') +
-      '| path | `x/**` | - | `fact--nope/missing` | #1 |\n| stage | `define` | - | `fact--test-suite/run-v112` | |\n')
+      '| path | `x/**` | - | `fact--nope/missing` | #1 |\n| stage | `define` | - | `fact--test-suite/run-v112` | |\n' +
+      '| path | `y/**` | - | `machine:fact--gone` | #2 |\n')
     const r = spawnSync('python3', [PRDT, 'wiki', 'lint'], { cwd: root, encoding: 'utf8', env: { ...process.env, PRDT_HOME: home } })
     expect(r.stdout).toMatch(/wiki-notice: docs\/_shared\/wiki-notice\.md line \d+: address fact--nope\/missing does not resolve/)
     expect(r.stdout).toMatch(/wiki-notice: docs\/_shared\/wiki-notice\.md line \d+: no record/)
     expect(r.stdout).not.toMatch(/address fact--static-viewer/)
+    // a machine address names its absolute file — Read does not expand `~`
+    expect(r.stdout).toContain(`address machine:fact--gone does not resolve (${path.join(home, 'wiki', 'fact--gone.md')})`)
   })
 })
