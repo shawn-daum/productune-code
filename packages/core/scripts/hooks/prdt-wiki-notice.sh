@@ -315,18 +315,19 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
 
 
 def wn_line(root, addrs):
-    """`[prdt wiki] …: docs/_shared/wiki/{a,b}.md ~/.prdt/wiki/m.md` — project chunks under one brace (chunks
-    of one page: `docs/_shared/wiki/<page>/{a,b}.md`), machine ones each as its own path; '' for no address."""
+    """`[prdt wiki] …: <root>/docs/_shared/wiki/{a,b}.md <PRDT_HOME>/wiki/m.md` — absolute paths (Read takes no
+    relative or `~` path, and a worker's cwd may be a track worktree): project chunks under one brace (chunks of
+    one page: `<root>/docs/_shared/wiki/<page>/{a,b}.md`), machine ones each as its own path; '' for no address."""
     proj = [a for a in addrs if not a.startswith(WN_MACHINE)]
-    mach = [a[len(WN_MACHINE):] for a in addrs if a.startswith(WN_MACHINE)]
+    mach = [a for a in addrs if a.startswith(WN_MACHINE)]
     parts = []
     if proj:
-        lab = wn_wiki_label(root)
+        lab = os.path.join(root, wn_wiki_label(root))
         page = proj[0].split("/")[0] + "/" if "/" in proj[0] else ""
         if len(proj) > 1 and page and all(a.startswith(page) for a in proj):   # one page: its dir joins the prefix
             lab, proj = lab + page, [a[len(page):] for a in proj]
         parts.append(lab + (proj[0] if len(proj) == 1 else "{" + ",".join(proj) + "}") + ".md")
-    parts += ["~/.prdt/wiki/%s.md" % m for m in mach]
+    parts += [wn_addr_file(root, m) for m in mach]
     return WN_HEAD + " ".join(parts) if parts else ""
 
 

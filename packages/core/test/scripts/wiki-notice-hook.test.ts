@@ -79,17 +79,22 @@ function line(out: string, event: string): string {
   expect(t).not.toContain('\n')
   return t
 }
-/** The addresses a line names (`docs/_shared/wiki/{a,b}.md` and `~/.prdt/wiki/m.md`). */
+/** The addresses a line names — absolute paths only (`<root>/docs/_shared/wiki/{a,b}.md` · `<PRDT_HOME>/wiki/m.md`):
+ *  Read takes no relative or `~` path, and a worker's cwd may be a track worktree with no docs/_shared/ under it. */
 function addrs(t: string): string[] {
   const out: string[] = []
   for (const part of t.slice(HEAD.length).split(' ')) {
-    const m = /^docs\/_shared\/wiki\/(.*?)(?:\{(.*)\})?\.md$/.exec(part)
-    if (m) out.push(...(m[2] !== undefined ? m[2].split(',').map((x) => m[1] + x) : [m[1]]))
-    const mm = /^~\/\.prdt\/wiki\/(.*)\.md$/.exec(part)
+    expect(part.startsWith('/'), part).toBe(true)
+    const m = /^\/.*?\/docs\/_shared\/wiki\/(.*?)(?:\{(.*)\})?\.md$/.exec(part)
+    if (m) { out.push(...(m[2] !== undefined ? m[2].split(',').map((x) => m[1] + x) : [m[1]])); continue }
+    const mm = /^\/.*\/wiki\/(.*)\.md$/.exec(part)
     if (mm) out.push(`machine:${mm[1]}`)
   }
   return out
 }
+/** Path-free bytes: the line with each absolute root + `/` cut (the project root before `docs/_shared/wiki/`, PRDT_HOME
+ *  before `wiki/`) — the machine-independent part; a root adds its length + 1 once per path it opens. */
+const pathFree = (t: string, ...roots: string[]) => Buffer.byteLength(roots.reduce((x, r) => x.split(r + '/').join(''), t))
 const record = () => path.join(home, 'run', 'wiki-notice', `a-${AID}`)
 const shown = () => fs.readFileSync(record(), 'utf8').split('\n').filter(Boolean)
 
@@ -157,22 +162,23 @@ describe.skipIf(!PY)('T-1769 — wiki title notice', () => {
     expect(addrs(line(write(path.join(root, 'docs', 'pa', 'artifacts', 'v1.0', 'screen-set.html')), 'PreToolUse'))).toEqual(['fact--ds-craft/screen-set-build'])
   })
 
-  test('PreToolUse Bash: cmd rows by command + cwd; machine chunks print as ~/.prdt/wiki paths; irrelevant commands 0 B', () => {
+  test('PreToolUse Bash: cmd rows by command + cwd; machine chunks print as absolute PRDT_HOME/wiki paths; irrelevant commands 0 B', () => {
     expect(bash('git status --short')).toBe('')
     expect(bash('ls packages/viewer/lib', path.join(root, 'code'))).toBe('')
     expect(bash('pnpm vitest run test/scripts/doctor.test.ts', path.join(root, 'code', 'packages', 'core'))).toBe('')
     const g = line(bash('npx vitest run src/x.test.ts', path.join(root, 'code', 'packages', 'gui')), 'PreToolUse')
     expect(addrs(g)).toEqual(['fact--test-suite/shared-checkout-worktree'])
     const c = line(bash("claude -p 'hi'"), 'PreToolUse')
-    expect(c).toBe(`${HEAD}~/.prdt/wiki/fact--claude-code-host-runs.md`)
+    expect(c).toBe(`${HEAD}${home}/wiki/fact--claude-code-host-runs.md`)
     expect(bash('curl -s https://x.vercel.app/')).toBe('')   // same chunk, already shown
   })
 
-  test('text bytes per firing over the fixture: 3 addresses ≤210 B; 1 address ≤130 B but for the one 51-char address (133 B)', () => {
+  test('text bytes per firing over the fixture, path-free (absolute roots cut): 3 addresses ≤210 B; 1 address ≤130 B but for the one 51-char address (133 B)', () => {
     const r = spawnSync('python3', [path.join(FX, 'replay.py'), FRAG, path.join(sb, 'replay')], { encoding: 'utf8', env: { ...process.env } })
     expect(r.status, r.stderr).toBe(0)
     const d = JSON.parse(r.stdout)
-    const sizes = Object.values(d.lines as Record<string, string>).map((l) => [addrs(l).length, Buffer.byteLength(l), addrs(l)[0]] as const)
+    const roots = [path.join(sb, 'replay', 'proj'), path.join(sb, 'replay', 'prdt-home')]
+    const sizes = Object.values(d.lines as Record<string, string>).map((l) => [addrs(l).length, pathFree(l, ...roots), addrs(l)[0]] as const)
     expect(sizes.filter(([n]) => n === 3).length).toBeGreaterThan(0)
     for (const [n, b, a] of sizes) {
       if (n === 3) expect(b).toBeLessThanOrEqual(210)
