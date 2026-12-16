@@ -45,6 +45,8 @@ from prdt_lanes import (
     options_linked_ids,
     waits_on_user_now,
     decision_path_answered,
+    DECISION_ANSWER_KEYS,
+    _fm_quote_value,
     decision_answer,
     decision_answer_fm,
     dep_open_in,
@@ -2979,10 +2981,14 @@ def main():
                                        "· effect-check --gate: the close refusal's judge (T-1440; hook entry) "
                                        "· carry T-NNN --when <intake|gate-met|ship-entry> [--ground <kind>] [--note <text>]: "
                                        "move an open ticket to the next version folder + `carried:` entry + `## log` line, "
-                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones")
-    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry"),
+                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones "
+                                       "· answer T-NNN [<pick>…] --quote \"<reply verbatim>\": a `type: decision` ticket gets "
+                                       "`answer` · `answered` (today) · `answer_quote` and the quote line in `## outcome` (T-1831)")
+    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry",
+                                                 "answer"),
                    help="omit for the plain listing")
-    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id")
+    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id "
+                                                        "· answer: the decision id, then the picked option ids")
     p.add_argument("--hook", action="store_true",
                    help="prior: read a PostToolUse payload on stdin — the entry prdt-prior-tickets.sh calls")
     p.add_argument("--gate", action="store_true",
@@ -3040,6 +3046,7 @@ def main():
     p.add_argument("--ground", choices=CARRY_GROUNDS,
                    help="carry: the ground kind (gate-met · ship-entry take it; intake is `none`)")
     p.add_argument("--note", help="carry: the ground's own words (user quote · commit), onto the `## log` line")
+    p.add_argument("--quote", help="answer: the user's reply verbatim → `answer_quote` + the `## outcome` quote line (T-1831)")
     p.add_argument("--carried", action="store_true",
                    help="list: tickets with a `carried:` entry (carried over from an earlier version; T-1547)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "

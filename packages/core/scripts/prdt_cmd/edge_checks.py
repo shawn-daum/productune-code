@@ -125,7 +125,11 @@ def wiki_version_edge_warnings(root, st):
 # `related` 1) — `prd_item` is E4's reserved key name (T-663 gives it a value
 # check; this slice never flags it as an unknown relation key).
 _TICKET_KNOWN_KEYS = frozenset(TICKET_INDEX_FIELDS) | {"deps", "prd_item", "also", "request", "bundles", "carried", "target",
-                                                        "vercel_deployment", "try"}
+                                                        "vercel_deployment", "try",
+                                                        # T-1831: answer keys (`reversed_by: T-NNN` is relation-shaped,
+                                                        # not a deprecated relation key) + the T-1830 frontmatter keys
+                                                        "answer", "answered", "answer_quote", "recommend", "reversed_by",
+                                                        "started_by", "problem_confirmed", "stage"}
 
 
 def _relation_shaped(value):
