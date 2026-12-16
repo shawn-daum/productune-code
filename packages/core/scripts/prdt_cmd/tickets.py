@@ -1000,13 +1000,27 @@ def _fm_set_scalar(header, key, rendered, before="created"):
     return "\n".join(lines[:at] + [new] + lines[at:])
 
 
-def _body_outcome_quote(body, line):
+_LINE_BREAKS_RE = re.compile(r"\s*[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]\s*")
+
+
+def _body_outcome_quote(body, line, own_re=None):
     """`body` with `line` as the first line of `## outcome` (before `### why`); the section is made before
-    `## log` when absent. A body already holding that exact line is returned unchanged."""
-    if any(ln.rstrip() == line for ln in body.splitlines()):
-        return body
+    `## log` when absent. A body already holding that exact line is returned unchanged; an earlier quote
+    line of this command's own shape (`own_re`, matched against a whole line inside `## outcome`) is
+    replaced in place, so a re-answer leaves one quote line. Lines are split on `\\n` only."""
     spans = [(m.start(), m.end(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
     at = next(((st, en) for st, en, k in spans if k == "outcome"), None)
+    if at is not None and own_re is not None:
+        end = next((st for st, _en, _k in spans if st > at[0]), len(body))
+        sect = body[at[1]:end].split("\n")
+        hit = [i for i, ln in enumerate(sect) if own_re.fullmatch(ln.rstrip())]
+        if hit:
+            sect[hit[0]] = line
+            for i in reversed(hit[1:]):
+                del sect[i]
+            return body[:at[1]] + "\n".join(sect) + body[end:]
+    if any(ln.rstrip() == line for ln in body.split("\n")):
+        return body
     if at is None:
         frame = f"## outcome\n\n{line}\n\n"
         lg = next((st for st, _en, k in spans if k == "log"), None)
@@ -1050,16 +1064,26 @@ def cmd_tickets_answer(args, root):
             sys.exit(msg(mt, "tickets.answer.error.pick", id=tid, pick=p, ids=" · ".join(ids) or "-"))
         if k not in norm:
             norm.append(k)
-    today = datetime.now().strftime("%Y-%m-%d")
+    date_arg = getattr(args, "date", None)
+    if date_arg is not None:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_arg):
+                raise ValueError(date_arg)
+            datetime.strptime(date_arg, "%Y-%m-%d")
+        except ValueError:
+            sys.exit(msg(mt, "tickets.answer.error.date", id=tid, date=date_arg))
+    today = date_arg or datetime.now().strftime("%Y-%m-%d")
     header = _fm_set_list(header, "answer", norm)
     header = _fm_set_scalar(header, "answered", today)
     header = _fm_set_scalar(header, "answer_quote", json.dumps(quote, ensure_ascii=False))
-    one_line = re.sub(r"\s*\n\s*", " ", quote.strip())
-    body = _body_outcome_quote(body, msg(mt, "tickets.answer.outcome_line", date=today, quote=one_line))
+    one_line = _LINE_BREAKS_RE.sub(" ", quote.strip())
+    tmpl = msg(mt, "tickets.answer.outcome_line", date="\x00D", quote="\x00Q")
+    own_re = re.compile(re.escape(tmpl).replace("\x00D", r"\d{4}-\d{2}-\d{2}").replace("\x00Q", r".*"))
+    body = _body_outcome_quote(body, msg(mt, "tickets.answer.outcome_line", date=today, quote=one_line), own_re)
     if header + body != text:
         state_write(root, path, header + body, create_dirs=False)
         reindex_tickets(root, open_db(root))
-    print(msg(mt, "tickets.answer.done", id=tid, picks=", ".join(norm) or "[]", date=today))
+    print(msg(mt, "tickets.answer.done", id=tid, picks=", ".join(norm), date=today))
 
 
 def ticket_answer_key_problems(fm, text):

@@ -3047,6 +3047,7 @@ def main():
                    help="carry: the ground kind (gate-met · ship-entry take it; intake is `none`)")
     p.add_argument("--note", help="carry: the ground's own words (user quote · commit), onto the `## log` line")
     p.add_argument("--quote", help="answer: the user's reply verbatim → `answer_quote` + the `## outcome` quote line (T-1831)")
+    p.add_argument("--date", help="answer: YYYY-MM-DD the user replied (backfill); default today")
     p.add_argument("--carried", action="store_true",
                    help="list: tickets with a `carried:` entry (carried over from an earlier version; T-1547)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "

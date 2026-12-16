@@ -36,7 +36,16 @@ describe('T-1259: decisionRecord', () => {
     expect(decisionRecord(NEW)).toMatchObject({ why: '이유 문장.', how: '방식 문장.', what: 'A. 답 문장.', answer: 'A' })
     expect(decisionRecord(OLD)).toMatchObject({ why: null, how: null, what: null, answer: '2건', parts: [{ label: '①', what: '첫째 답.' }, { label: '②', what: 'b' }] })
     expect(decisionRecord(BARE).answer).toBeNull()
+    expect(decisionRecord(WHY_ONLY)).toMatchObject({ what: null, answer: 'ㅇㅇ' })  // the short quote, never the why text
+    expect(decisionRecord(WHY_ONLY).why).toBe('이유만 적은 결정.')
     expect(decisionRecord(OPEN)).toMatchObject({ question: '열린 질문 한 줄', recommend: 'A 로 간다.' })
+  })
+})
+
+describe('T-1831: answer_quote is literal text', () => {
+  it('shows asterisks as typed, not markdown', () => {
+    const rec = decisionRecord('## outcome\n\n### why\n\n- x\n', { answer_quote: 'Never- * lists *이거만*' })
+    expect(rec).toMatchObject({ what: 'Never- * lists *이거만*', whatLiteral: true })
   })
 })
 
@@ -71,6 +80,7 @@ describe('T-1259: decision screen rows', () => {
     const r = row('T-5')
     expect(r).toContain('<b>이유</b><span>이유만 적은 결정.')
     expect(r).not.toContain('<b>방식</b>')
+    expect(r).not.toContain('<b>답</b>')
     expect(r).not.toContain('기록 없음')
   })
   it('an open decision is waiting and folds to 질문 · 추천', () => {

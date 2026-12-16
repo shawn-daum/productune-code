@@ -68,6 +68,33 @@ describe('prdt tickets answer (T-1831)', () => {
     expect(cli(p, ['tickets', 'fmt', 'T-5', '--check']).out).toContain('T-5: ok')
   }, T)
 
+  test('re-answer replaces its own outcome quote line; no pick prints `answer []`; --date backfills `answered`', () => {
+    const p = project()
+    p.put('docs/home/tickets/v1.2/T-5.md', DEC('T-5'))
+    const f = path.join(p.root, 'docs/home/tickets/v1.2/T-5.md')
+    expect(cli(p, ['tickets', 'answer', 'T-5', 'B', '--quote', 'first']).code).toBe(0)
+    const r = cli(p, ['tickets', 'answer', 'T-5', '--quote', 'second', '--date', '2026-01-02'])
+    expect(r.code, r.err).toBe(0)
+    expect(r.out).toContain('answer [] ')
+    expect(r.out).not.toContain('[[]]')
+    const text = fs.readFileSync(f, 'utf8')
+    expect(text.match(/- user answer \(/g)).toHaveLength(1)
+    expect(text).toContain('- user answer (2026-01-02): *"second"*\n\n### why')
+    expect(text).toContain('\nanswered: 2026-01-02\n')
+    expect(cli(p, ['tickets', 'answer', 'T-5', '--quote', 'x', '--date', '2026-1-2']).code).not.toBe(0)
+  }, T)
+
+  test('a quote with U+2028 / NEL stays one outcome line, and the viewer reads the same value', () => {
+    const p = project()
+    p.put('docs/home/tickets/v1.2/T-5.md', DEC('T-5'))
+    const q = 'a\u2028b\u2029c\u0085d'
+    expect(cli(p, ['tickets', 'answer', 'T-5', 'B', '--quote', q]).code).toBe(0)
+    const text = fs.readFileSync(path.join(p.root, 'docs/home/tickets/v1.2/T-5.md'), 'utf8')
+    expect(text).toContain('- user answer (' + today() + '): *"a b c d"*\n')
+    const { data, body } = parseFrontmatter(text)
+    expect(decisionAnswer(data, body).quote).toBe(q)
+  }, T)
+
   test('refuses a non-decision ticket, a pick not in the options table, and an empty quote — nothing written', () => {
     const p = project()
     p.put('docs/home/tickets/v1.2/T-5.md', DEC('T-5'))

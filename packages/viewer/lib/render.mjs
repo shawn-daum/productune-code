@@ -975,8 +975,10 @@ export function decisionRecord(body, fm = null) {
   })
   // V3: a decision closed before the `### what` key existed still has its answer on record — the text after the first `→`
   // (first sentence), else the first bullet that is not the user's verbatim line (the PO's own reading of it)
+  // T-1831 QA: only the lead of `## outcome`, up to its first `### why|how|module|what` — a why line is never the answer
+  const lead = outcome.split(/^### (?:why|how|module|what)[ \t]*$/m)[0]
   const recordedAnswer = () => {
-    const lines = outcome.split('\n').filter((l) => /^\s*-\s+/.test(l))
+    const lines = lead.split('\n').filter((l) => /^\s*-\s+/.test(l))
     for (const l of lines) {
       const a = /→\s*(.+)$/.exec(l)
       if (a) return a[1].split(/(?<=[.。])\s+(?=\S)/)[0].trim() || null
@@ -994,7 +996,7 @@ export function decisionRecord(body, fm = null) {
   const problem = /^## problem[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)
   const firstProblem = problem ? (/^\s*-\s+(.+)$/m.exec(problem[1]) || [])[1] ?? null : null
   const rec = /^-\s*추천:\s*(.+)$/m.exec(text)
-  return { why: sub('why'), how: sub('how'), what, parts, answer: answer || null, question: firstProblem, recommend: keys.recommend || (rec ? rec[1].trim() : null) }
+  return { why: sub('why'), how: sub('how'), what, whatLiteral: recordedWhat == null && Boolean(keys.quote), parts, answer: answer || null, question: firstProblem, recommend: keys.recommend || (rec ? rec[1].trim() : null) }
 }
 
 /** T-1259: the one 「줄」 of the decision screen — id · title · status · answer, folding to 이유 · 방식 · 답.
@@ -1005,14 +1007,14 @@ function decisionViewRow(t) {
   const V = HOME.decisionView
   const open = fm.status === 'open'
   const rec = decisionRecord(t.body, fm)
-  const kv = (label, val, miss = V.missing) => `<div class="dv-kv"><b>${escapeHtml(label)}</b>${val ? `<span>${inlineMd(val)}</span>` : `<span class="dv-miss">${escapeHtml(miss)}</span>`}</div>`
+  const kv = (label, val, miss = V.missing, literal = false) => `<div class="dv-kv"><b>${escapeHtml(label)}</b>${val ? `<span>${literal ? escapeHtml(val) : inlineMd(val)}</span>` : `<span class="dv-miss">${escapeHtml(miss)}</span>`}</div>`
   const status = open ? V.waiting : fm.status === 'done' ? V.closed : ticketStatusText(fm.status)
   const who = open ? fm.assignee || '' : rec.answer ? V.answer(rec.answer) : ''
   const body = open
     ? kv(V.question, rec.question) + kv(V.recommend, rec.recommend)
     : rec.parts.length > 0
       ? rec.parts.map((p) => kv(p.label, p.what)).join('')
-      : kv(V.why, rec.why, V.missingWhy) + (rec.how ? kv(V.how, rec.how) : '') + (rec.what ? kv(V.what, rec.what) : '')
+      : kv(V.why, rec.why, V.missingWhy) + (rec.how ? kv(V.how, rec.how) : '') + (rec.what ? kv(V.what, rec.what, V.missing, rec.whatLiteral) : '')
   return `<div class="dv-row${open ? ' dv-wait' : ''}" data-dv-id="${escapeHtml(id)}" tabindex="0" role="button" aria-expanded="false"><div class="dv-top"><span class="tid">${escapeHtml(id)}</span><span class="tt">${escapeHtml(fm.title || fm.slug || id)}</span><span class="tst${fm.status === 'done' ? ' done' : ''}">${escapeHtml(status)}</span><span class="who">${escapeHtml(who)}</span></div><div class="dv-body">${body}</div></div>\n`
 }
 
