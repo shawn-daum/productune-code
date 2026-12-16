@@ -45,6 +45,10 @@ from prdt_lanes import (
     options_linked_ids,
     waits_on_user_now,
     decision_path_answered,
+    DECISION_ANSWER_KEYS,
+    _fm_quote_value,
+    decision_answer,
+    decision_answer_fm,
     dep_open_in,
     LANE_HEADING_RE,
     LANE_NAME_RE,
@@ -222,17 +226,19 @@ TICKET_OPTIONS_TABLE_SCAFFOLD = (
     "| | | | | |\n"
     "| | | | | |\n"
 )
-# T-1258 (L1 I2, user approval T-1245): a `decision` ticket's `outcome` carries
-# four `###` keys — why (the fork's cause) · how (the principle the chosen answer
-# follows) · module (the shared principle/term group) · what (the act it ends in).
-# `###`, so the H2 frame in `fmt_ticket_body` is untouched; `new` scaffolds them,
+# T-1258 → T-1831 (contracts/tickets.md §type: decision): a `decision` ticket's
+# `outcome` = the user's reply quoted verbatim + `### why` (the reason, for people).
+# `###`, so the H2 frame in `fmt_ticket_body` is untouched; `new` scaffolds `### why`,
 # doctor warns (advisory) on a decision closed after TICKET_DECISION_OUTCOME_LANDING_DATE
-# whose `outcome` lacks any. A scaffold of bare headings is NOT a filled outcome.
-TICKET_DECISION_OUTCOME_KEYS = ("why", "how", "module", "what")
+# whose `outcome` lacks it. T-1245's `### how` · `### module` · `### what` are no longer
+# written (the user reversed them, 2026-12-16) but old tickets still carry them: a
+# scaffold of bare legacy headings is NOT a filled outcome either.
+TICKET_DECISION_OUTCOME_KEYS = ("why",)
+TICKET_DECISION_OUTCOME_LEGACY_KEYS = ("why", "how", "module", "what")
 TICKET_DECISION_OUTCOME_LANDING_DATE = "2026-10-26"
 TICKET_DECISION_OUTCOME_SCAFFOLD = "".join(f"### {k}\n\n" for k in TICKET_DECISION_OUTCOME_KEYS)
 _DECISION_OUTCOME_HEADING_RE = re.compile(
-    r"^### (%s)[ \t]*$" % "|".join(TICKET_DECISION_OUTCOME_KEYS), re.M)
+    r"^### (%s)[ \t]*$" % "|".join(TICKET_DECISION_OUTCOME_LEGACY_KEYS), re.M)
 
 
 
@@ -2975,10 +2981,14 @@ def main():
                                        "· effect-check --gate: the close refusal's judge (T-1440; hook entry) "
                                        "· carry T-NNN --when <intake|gate-met|ship-entry> [--ground <kind>] [--note <text>]: "
                                        "move an open ticket to the next version folder + `carried:` entry + `## log` line, "
-                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones")
-    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry"),
+                                       "out of its lane record's `bundles:` (T-1547) · --carried lists the carried-over ones "
+                                       "· answer T-NNN [<pick>…] --quote \"<reply verbatim>\": a `type: decision` ticket gets "
+                                       "`answer` · `answered` (today) · `answer_quote` and the quote line in `## outcome` (T-1831)")
+    p.add_argument("action", nargs="?", choices=("new", "fmt", "prior", "options", "check-place", "effect-check", "carry",
+                                                 "answer"),
                    help="omit for the plain listing")
-    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id")
+    p.add_argument("ids", nargs="*", metavar="ID", help="fmt: one or more ticket ids · prior · carry: one ticket id "
+                                                        "· answer: the decision id, then the picked option ids")
     p.add_argument("--hook", action="store_true",
                    help="prior: read a PostToolUse payload on stdin — the entry prdt-prior-tickets.sh calls")
     p.add_argument("--gate", action="store_true",
@@ -3036,6 +3046,8 @@ def main():
     p.add_argument("--ground", choices=CARRY_GROUNDS,
                    help="carry: the ground kind (gate-met · ship-entry take it; intake is `none`)")
     p.add_argument("--note", help="carry: the ground's own words (user quote · commit), onto the `## log` line")
+    p.add_argument("--quote", help="answer: the user's reply verbatim → `answer_quote` + the `## outcome` quote line (T-1831)")
+    p.add_argument("--date", help="answer: YYYY-MM-DD the user replied (backfill); default today")
     p.add_argument("--carried", action="store_true",
                    help="list: tickets with a `carried:` entry (carried over from an earlier version; T-1547)")
     p.add_argument("--dry-run", action="store_true", help="fmt: print the diff, write nothing · new: print the would-be path and "

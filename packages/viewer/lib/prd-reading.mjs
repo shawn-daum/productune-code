@@ -9,6 +9,7 @@
 // hash-pinned INTERACTION_SCRIPT, so the CSP does not change.
 
 import { PRD_READING as L } from './labels.mjs'
+import { decisionAnswer } from './decision-answer.mjs'
 
 const HEADING_RE = /^(#{1,4})\s+(.*?)\s*#*\s*$/
 const FENCE_RE = /^\s*(```|~~~)/
@@ -175,7 +176,8 @@ export function openDecisionTickets(tickets) {
 
 /**
  * This version's answered decisions (`type: decision`, `status: done`, bucket = the open version), one line each:
- * the ticket title plus the first line of `outcome` (`### what` when present). Only tickets that hold a body count.
+ * the ticket title plus the user's recorded answer: `answer_quote` (T-1831, `decisionAnswer`), else the first line of
+ * `outcome` (`### what` when present). Only tickets that hold a body count.
  * @param {{included: object[]}} tickets
  * @param {string} currentVersion
  * @param {(a:string,b:string)=>boolean} sameVersion
@@ -190,7 +192,8 @@ export function answeredDecisionTickets(tickets, currentVersion, sameVersion) {
       const outcome = sec ? sec[1] : ''
       const what = /^### what[ \t]*\n([\s\S]*?)(?=^#{2,3} |(?![\s\S]))/m.exec(outcome)
       const pick = (txt) => (txt ?? '').split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#')) ?? ''
-      const answer = clean(pick(what ? what[1] : outcome))
+      const keys = decisionAnswer(t.frontmatter, t.body ?? '')
+      const answer = keys.quote ? plainInline(keys.quote) : clean(pick(what ? what[1] : outcome))
       return { id: String(t.frontmatter.id), name: String(t.frontmatter.title || t.frontmatter.slug || t.frontmatter.id), answer }
     })
     .sort(ticketOrder)

@@ -54,6 +54,7 @@ import { shipDate, versionSummary } from './version-archive.mjs'
 import { mermaidBlock, hasMermaid, mermaidScript, MERMAID_CSS } from './mermaid.mjs'
 import { buildDisciplineIndex, linkDisciplineText, linkDisciplineCode } from './discipline-links.mjs'
 import { HOME_STAGES, stageSegments, waitLists, compareTicketIds } from './home-graph.mjs'
+import { decisionAnswer } from './decision-answer.mjs'
 import { buildLaneGraph } from './lane-graph.mjs'
 import { disciplineLoadCard, DISCIPLINE_LOAD_CSS, disciplineLoadScript } from './discipline-load.mjs'
 import { renderPrdReading, openDecisionTickets, answeredDecisionTickets, PRD_READING_CSS, PRD_READING_SCRIPT } from './prd-reading.mjs'
@@ -636,10 +637,11 @@ hardenedRenderer.image = function ({ href, title, text, tokens }) {
  *   `text` contains is resolved against this, never against viewer.html's own.
  * @param {string} [repoRootHref] path from the generated page's own directory
  *   back to the repo root (see `renderPage`).
- * @param {{discipline?: boolean}} [opts] `discipline`: link the names of discipline documents (T-886).
+ * @param {{discipline?: boolean, decision?: boolean|object}} [opts] `discipline`: link the names of discipline documents (T-886).
+ *   `decision`: draw a decision's `options` table as cards — the ticket's frontmatter (T-1831: its answer keys), or true.
  */
 function md(text, sourceDirRel = '', repoRootHref = DEFAULT_REPO_ROOT_HREF, { discipline = false, decision = false } = {}) {
-  linkContext = { sourceDirRel, repoRootHref, disc: discipline ? pageDisciplineIndex : null, docs: pageDocTargets, ids: pageTicketIds, decision: decision ? { chosen: decisionChosen(text ?? '') } : null }
+  linkContext = { sourceDirRel, repoRootHref, disc: discipline ? pageDisciplineIndex : null, docs: pageDocTargets, ids: pageTicketIds, decision: decision ? { picks: decisionPicks(text ?? '', decision === true ? null : decision) } : null }
   try {
     return marked.parse(text ?? '', { gfm: true, renderer: hardenedRenderer, tokenizer: strictDelTokenizer })
   } finally {
@@ -651,18 +653,29 @@ function md(text, sourceDirRel = '', repoRootHref = DEFAULT_REPO_ROOT_HREF, { di
 // per option. Only a ticket body asks for it (`md(..., { decision: true })`);
 // the ticket md keeps the contract's table. Columns are mapped by header name.
 /**
- * The letter the user's answer picked, read from the ticket's `## outcome`
- * section: the PO's "= B" reading first, then a lone letter inside the
- * verbatim quote, then "A 안". null when there is none (an open decision).
+ * The option id(s) the user's answer picked: the `answer:` key (T-1831, `decisionAnswer`), else read from the
+ * ticket's `## outcome` section: the PO's "= B" reading first, then a lone letter inside the verbatim quote,
+ * then "A 안". null when there is none (an open decision).
  * @param {string} body
+ * @param {Record<string, unknown>|null} [fm]
  * @returns {string|null}
  */
-function decisionChosen(body) {
+export function decisionChosen(body, fm = null) {
+  const picks = decisionPicks(body, fm)
+  return picks.length ? picks.join(' · ') : null
+}
+
+function decisionPicks(body, fm = null) {
+  return decisionAnswer(fm, body, { prosePicks: decisionProsePicks }).picks
+}
+
+/** Today's prose reading of the picked letter (the fallback of a decision without the `answer:` key). */
+function decisionProsePicks(body) {
   const sec = /^## outcome[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(body)
-  if (!sec) return null
+  if (!sec) return []
   const t = sec[1]
   const m = OPTION_CARD.pickPatterns.reduce((hit, re) => hit || re.exec(t), null)
-  return m ? m[1].toUpperCase() : null
+  return m ? [m[1].toUpperCase()] : []
 }
 
 const inlineMd = (text) => marked.parseInline(text, { gfm: true, renderer: hardenedRenderer, tokenizer: strictDelTokenizer })
@@ -687,9 +700,9 @@ function renderOptionCards(token, parser) {
     const recText = recCell ? recCell.text.trim() : ''
     const isRec = recText !== '' && !OPTION_CARD.noRec.test(recText)
     const why = isRec ? recText.replace(OPTION_CARD.recPrefix, '') : ''
-    const chosen = linkContext.decision?.chosen
-    const isChosen = !!chosen && letter === chosen
-    const isDim = !!chosen && !isChosen
+    const picks = linkContext.decision?.picks ?? []
+    const isChosen = !!letter && picks.includes(letter)
+    const isDim = picks.length > 0 && !isChosen
     const marks = (isRec ? `<span class="opt-mk opt-mk-rec">${OPTION_CARD.recommended}</span>` : '') + (isChosen ? `<span class="opt-mk opt-mk-chosen">${OPTION_CARD.chosen}</span>` : '')
     let html = `<article class="opt-card${isChosen ? ' is-chosen' : ''}${isDim ? ' is-dim' : ''}"><header class="opt-h">${letter ? `<span class="opt-letter">${escapeHtml(letter)}</span>` : ''}<h4>${title}</h4><span class="opt-marks">${marks}</span></header>`
     const ex = cell('example')
@@ -920,11 +933,14 @@ function decisionTicketsOf(tickets) {
 /**
  * T-1259: one decision ticket's record, read from its body — `## outcome`'s `### why / how / what` (T-1258 keys; each null
  * when absent) and the answer shown on the row (the picked option letter, else the user's last verbatim reply). An open
- * decision carries its first problem line and the 추천 line instead.
+ * decision carries its first problem line and the 추천 line instead. T-1831: the answer keys (`decisionAnswer`) come first —
+ * `answer:` is the row's answer, `answer_quote` the 답 text when no `### what` is recorded, `recommend:` the 추천.
  * @param {string} body
+ * @param {Record<string, unknown>|null} [fm]
  */
-export function decisionRecord(body) {
+export function decisionRecord(body, fm = null) {
   const text = body ?? ''
+  const keys = decisionAnswer(fm, text)
   const sec = /^## outcome[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)
   const outcome = sec ? sec[1] : ''
   const sub = (key) => {
@@ -959,8 +975,10 @@ export function decisionRecord(body) {
   })
   // V3: a decision closed before the `### what` key existed still has its answer on record — the text after the first `→`
   // (first sentence), else the first bullet that is not the user's verbatim line (the PO's own reading of it)
+  // T-1831 QA: only the lead of `## outcome`, up to its first `### why|how|module|what` — a why line is never the answer
+  const lead = outcome.split(/^### (?:why|how|module|what)[ \t]*$/m)[0]
   const recordedAnswer = () => {
-    const lines = outcome.split('\n').filter((l) => /^\s*-\s+/.test(l))
+    const lines = lead.split('\n').filter((l) => /^\s*-\s+/.test(l))
     for (const l of lines) {
       const a = /→\s*(.+)$/.exec(l)
       if (a) return a[1].split(/(?<=[.。])\s+(?=\S)/)[0].trim() || null
@@ -969,33 +987,34 @@ export function decisionRecord(body) {
     return own || null
   }
   const recordedWhat = sub('what')
-  const what = recordedWhat ?? (parts.length === 0 ? recordedAnswer() : null)
+  const what = recordedWhat ?? (keys.quote || null) ?? (parts.length === 0 ? recordedAnswer() : null)
   const quotes = [...outcome.matchAll(/\*"([^"\n]+)"\*/g)].map((m) => m[1].trim())
   const quote = quotes.length ? quotes[quotes.length - 1] : ''
   // no recorded `what`: the picked option letter, else a short verbatim reply (never a cut-off long one)
-  const fallback = decisionChosen(text) ?? (quote.length <= 12 ? quote : null)
-  const answer = parts.length > 0 ? `${parts.length}건` : clause(recordedWhat) ?? fallback
+  const fallback = decisionChosen(text, fm) ?? (keys.quote ? (keys.quote.length <= 12 ? keys.quote : null) : quote.length <= 12 ? quote : null)
+  const answer = keys.picks.length > 0 ? keys.picks.join(' · ') : parts.length > 0 ? `${parts.length}건` : clause(recordedWhat) ?? fallback
   const problem = /^## problem[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)
   const firstProblem = problem ? (/^\s*-\s+(.+)$/m.exec(problem[1]) || [])[1] ?? null : null
   const rec = /^-\s*추천:\s*(.+)$/m.exec(text)
-  return { why: sub('why'), how: sub('how'), what, parts, answer: answer || null, question: firstProblem, recommend: rec ? rec[1].trim() : null }
+  return { why: sub('why'), how: sub('how'), what, whatLiteral: recordedWhat == null && Boolean(keys.quote), parts, answer: answer || null, question: firstProblem, recommend: keys.recommend || (rec ? rec[1].trim() : null) }
 }
 
-/** T-1259: the one 「줄」 of the decision screen — id · title · status · answer, folding to 이유 · 방식 · 답. */
+/** T-1259: the one 「줄」 of the decision screen — id · title · status · answer, folding to 이유 · 방식 · 답.
+ * T-1831: a decision now records quote + `### why` only — 방식 · 답 unfold only when the record has them (older tickets). */
 function decisionViewRow(t) {
   const fm = t.frontmatter
   const id = fm.id || t.rel
   const V = HOME.decisionView
   const open = fm.status === 'open'
-  const rec = decisionRecord(t.body)
-  const kv = (label, val, miss = V.missing) => `<div class="dv-kv"><b>${escapeHtml(label)}</b>${val ? `<span>${inlineMd(val)}</span>` : `<span class="dv-miss">${escapeHtml(miss)}</span>`}</div>`
+  const rec = decisionRecord(t.body, fm)
+  const kv = (label, val, miss = V.missing, literal = false) => `<div class="dv-kv"><b>${escapeHtml(label)}</b>${val ? `<span>${literal ? escapeHtml(val) : inlineMd(val)}</span>` : `<span class="dv-miss">${escapeHtml(miss)}</span>`}</div>`
   const status = open ? V.waiting : fm.status === 'done' ? V.closed : ticketStatusText(fm.status)
   const who = open ? fm.assignee || '' : rec.answer ? V.answer(rec.answer) : ''
   const body = open
     ? kv(V.question, rec.question) + kv(V.recommend, rec.recommend)
     : rec.parts.length > 0
       ? rec.parts.map((p) => kv(p.label, p.what)).join('')
-      : kv(V.why, rec.why, V.missingWhy) + kv(V.how, rec.how) + kv(V.what, rec.what)
+      : kv(V.why, rec.why, V.missingWhy) + (rec.how ? kv(V.how, rec.how) : '') + (rec.what ? kv(V.what, rec.what, V.missing, rec.whatLiteral) : '')
   return `<div class="dv-row${open ? ' dv-wait' : ''}" data-dv-id="${escapeHtml(id)}" tabindex="0" role="button" aria-expanded="false"><div class="dv-top"><span class="tid">${escapeHtml(id)}</span><span class="tt">${escapeHtml(fm.title || fm.slug || id)}</span><span class="tst${fm.status === 'done' ? ' done' : ''}">${escapeHtml(status)}</span><span class="who">${escapeHtml(who)}</span></div><div class="dv-body">${body}</div></div>\n`
 }
 
@@ -1212,7 +1231,7 @@ function ticketDetailEntries(tickets, repoRootHref, lineTickets = []) {
       assignee: fm.assignee || '',
       created: fm.created || '',
       path: t.rel,
-      body: md(t.body, path.dirname(t.rel), repoRootHref, { discipline: true, decision: true }),
+      body: md(t.body, path.dirname(t.rel), repoRootHref, { discipline: true, decision: fm }),
     }
   }
   for (const bucket of tickets.omitted) {
@@ -1268,7 +1287,7 @@ export function pastTicketDataFiles(tickets, { repoRootHref = DEFAULT_REPO_ROOT_
       const raw = Object.prototype.hasOwnProperty.call(bucket.bodies, t.rel) ? bucket.bodies[t.rel] : undefined
       if (typeof raw !== 'string') continue
       const id = t.frontmatter.id || t.rel
-      const body = md(raw, path.dirname(t.rel), repoRootHref, { discipline: true, decision: true })
+      const body = md(raw, path.dirname(t.rel), repoRootHref, { discipline: true, decision: t.frontmatter })
       rows[id] = { path: t.rel, body }
       bodies.push(body)
     }

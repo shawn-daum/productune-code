@@ -9,8 +9,8 @@
 # (T-1494 = B: code, not the judge model, asks "does this need a decision ticket").
 # The ticket is matched to the place by its frontmatter `place:` key — never by slug or
 # title words — and to the version by the folder it sits in. Closed = `type: decision` ·
-# `status: done` · a user quote line in `## outcome` (`_dec_user_quote`, the reader
-# `prdt decisions find` uses). The deploy place also needs the ticket body to point at the
+# `status: done` · the user's quote: `answer_quote` (T-1831, `decision_answer`), else a user quote line
+# in `## outcome` (`_dec_user_quote`, the reader `prdt decisions find` uses). The deploy place also needs the ticket body to point at the
 # version's RELEASES.md section (the release-notes confirm is enforced there, T-1495 = B).
 # Callers: prdt-worktree-guard.sh (po-state stage → build, push main · tag push) through
 # `prdt tickets check-place --json`. (`prdt deploy record` matches by tree instead: `place_target_check`, T-1565.)
@@ -76,7 +76,7 @@ def place_decision_check(root, place, version_id):
         status = fm.get("status") if isinstance(fm.get("status"), str) else None
         if status != "done":
             miss = "not-closed"
-        elif not _dec_user_quote(_dec_section(body, "outcome")):
+        elif not decision_answer(text, prose_quote=_dec_outcome_quote)["quote"]:
             miss = "no-quote"
         elif place == "deploy" and not _releases_pointer(body, version_id):
             miss = "no-pointer"

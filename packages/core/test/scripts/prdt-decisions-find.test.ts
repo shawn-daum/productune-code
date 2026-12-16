@@ -167,6 +167,33 @@ describe('prdt decisions find', () => {
     }
   })
 
+  test('D6 (T-1831): a work ticket quoting a user reply in its log or outcome is no decision record', () => {
+    const T = 'docs/tickets/v1.0/T-16.md'
+    ticket('T-16', 'impl', '2026-10-22', {
+      outcome: '- 사용자 (원문): *"Frobnicator 는 빼"*', log: '- 2026-10-22 사용자 「Frobnicator 는 빼」 → 반영',
+    })
+    try {
+      const recs = JSON.parse(runPrdt(['decisions', 'find', 'Frobnicator', '--json'])) as Array<Record<string, unknown>>
+      expect(recs.map((r) => r.id)).not.toContain('T-16')
+      expect(recs.map((r) => r.id)).toContain('T-12') // the same search still finds the decisions
+    } finally {
+      fs.rmSync(path.join(projectDir, T), { force: true })
+    }
+  })
+
+  test('T-1831: a quote + ### why decision prints why and the quote, no how · module', () => {
+    const T = 'docs/tickets/v1.0/T-17.md'
+    ticket('T-17', 'decision', '2026-10-23', {
+      outcome: ['- 사용자 (원문): *"ㅇㅇ"*', '', '### why', '', '- Frobnicator 는 한 곳에서만 고친다'].join('\n'),
+    })
+    try {
+      const line = runPrdt(['decisions', 'find', 'Frobnicator']).split('\n').find((l) => l.startsWith('T-17'))!
+      expect(line).toBe('T-17 · 2026-10-23 · done · why: Frobnicator 는 한 곳에서만 고친다 · what: fixture-t-17 · 원문 「ㅇㅇ」')
+    } finally {
+      fs.rmSync(path.join(projectDir, T), { force: true })
+    }
+  })
+
   test('no hit prints one clear line', () => {
     expect(runPrdt(['decisions', 'find', 'zzzqqq'], 'en').trim()).toBe('no recorded decision')
   })

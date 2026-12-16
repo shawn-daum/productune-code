@@ -1923,18 +1923,102 @@ def dep_open_in(tickets):
 _OUTCOME_H2_RE = re.compile(r"^##[ \t]+outcome[ \t]*$", re.I)
 
 
-def decision_answered(text):
-    """T-1803: True when a decision ticket's `## outcome` holds the user's answer — any line there that
-    is not blank and not a bare `### key` scaffold heading. The ticket stays `open` for the PO to apply
-    it (ticket moment rule); it no longer waits on the user, so `dec` never counts it. JS twin:
-    `decisionAnswered` (packages/viewer/lib/home-graph.mjs)."""
+def _outcome_prose_answered(body):
+    """T-1803 prose rule: `## outcome` holds a line that is not blank and not a bare `### key` heading."""
     in_outcome = False
-    for ln in str(text or "").splitlines():
+    for ln in str(body or "").splitlines():
         if re.match(r"^##[ \t]", ln):
             in_outcome = bool(_OUTCOME_H2_RE.match(ln.rstrip()))
         elif in_outcome and ln.strip() and not re.match(r"^###[ \t]", ln):
             return True
     return False
+
+
+# ── T-1831: THE decision-answer judgement (contracts/tickets.md §type: decision) ──────────────
+# A decision's answer lives in frontmatter keys written by the closing write (`prdt tickets answer`):
+# `answer: [<id>…]` · `answered: <YYYY-MM-DD>` · `answer_quote: "<reply verbatim>"`, plus
+# `recommend: <id>` (at creation) and `reversed_by: <T-NNN>`. Every reader of "was it answered · what
+# was picked · what did the user say" calls `decision_answer`; a key that is absent falls back to that
+# reader's own prose reading (passed in), so a decision closed before the keys keeps today's verdict.
+# JS twin: `decisionAnswer` (packages/viewer/lib/decision-answer.mjs); parity:
+# packages/core/test/scripts/decision-answer-keys.test.ts.
+DECISION_ANSWER_KEYS = ("answer", "answered", "answer_quote", "recommend", "reversed_by")
+_FM_BLOCK_RE = re.compile(r"\A---\n(.*?)\n---", re.S)
+
+
+def _fm_quote_value(text, key):
+    """The raw `key:` value of a frontmatter block, a double-quoted one unescaped JSON-style
+    (`prdt tickets answer` writes `json.dumps`); None when the key is absent."""
+    m = _FM_BLOCK_RE.match(str(text or ""))
+    if not m:
+        return None
+    k = re.search(r"^%s:[ \t]*(.*?)[ \t]*$" % re.escape(key), m.group(1), re.M)
+    if not k:
+        return None
+    v = k.group(1)
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        inner = v[1:-1]
+        if v[0] == '"' and "\\" in inner:
+            try:
+                return json.loads(v)
+            except ValueError:
+                return inner
+        return inner
+    return v
+
+
+def _answer_ids(value):
+    """`answer:` → list of option ids (`[B]` · `[A, B]` · `B` · `[]`); None when absent."""
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    s = str(value).strip()
+    return [s] if s else []
+
+
+def decision_answer(text, prose_quote=None, prose_picks=None, prose_reversed=None, prose_answered=None):
+    """One decision ticket's answer, read from `text` (the whole file, frontmatter first).
+    → {keyed, answered, picks, quote, date, recommend, reversed_by}. `keyed` = any of `answer` ·
+    `answered` · `answer_quote` present. Each value comes from its key; an absent key → the caller's
+    prose reading over the body (`prose_quote(body)` → str, `prose_picks(body)` → [id],
+    `prose_reversed(body)` → str, `prose_answered(body)` → bool; default answered = T-1803 rule)."""
+    fm, body = parse_frontmatter_text(str(text or ""))
+    quote = _fm_quote_value(text, "answer_quote") if "answer_quote" in fm else None
+    return decision_answer_fm(fm, body, quote, prose_quote, prose_picks, prose_reversed, prose_answered)
+
+
+def decision_answer_fm(fm, body, quote=None, prose_quote=None, prose_picks=None, prose_reversed=None, prose_answered=None):
+    """`decision_answer` over frontmatter already parsed (`fm` dict) and its body; `quote` = the raw-read
+    `answer_quote` when the caller has the text, else the parsed value is used."""
+    fm = fm if isinstance(fm, dict) else {}
+    if quote is None and "answer_quote" in fm:
+        quote = str(fm.get("answer_quote") or "")
+    picks = _answer_ids(fm.get("answer")) if "answer" in fm else None
+    date = str(fm.get("answered") or "").strip() if "answered" in fm else None
+    keyed = picks is not None or quote is not None or date is not None
+    if keyed:
+        answered = bool(date) or bool(quote) or bool(picks)
+    else:
+        answered = bool(prose_answered(body)) if prose_answered else _outcome_prose_answered(body)
+    rev = str(fm.get("reversed_by") or "").strip() if "reversed_by" in fm else None
+    return {
+        "keyed": keyed,
+        "answered": answered,
+        "picks": picks if picks is not None else list(prose_picks(body) or []) if prose_picks else [],
+        "quote": quote if quote is not None else (prose_quote(body) or "") if prose_quote else "",
+        "date": date or "",
+        "recommend": str(fm.get("recommend") or "").strip(),
+        "reversed_by": rev if rev is not None else (prose_reversed(body) or "") if prose_reversed else "",
+    }
+
+
+def decision_answered(text):
+    """T-1803: True when a decision ticket holds the user's answer — its answer keys (T-1831,
+    `decision_answer`), else any `## outcome` line that is not blank and not a bare `### key` scaffold
+    heading. The ticket stays `open` for the PO to apply it (ticket moment rule); it no longer waits on
+    the user, so `dec` never counts it. JS twin: `decisionAnswered` (packages/viewer/lib/home-graph.mjs)."""
+    return decision_answer(text)["answered"]
 
 
 def decision_path_answered(path):

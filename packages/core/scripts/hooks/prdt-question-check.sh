@@ -1161,8 +1161,26 @@ def decision_brief(path):
         # so the judge compared asks with a bare slug. Say what the record is.
         said = re.findall(r"「([^」]+)」", _md_section(body, "outcome"))
         q += "\n" + THIN_QUESTION_NOTE + "".join("\nthe subject, in the user's words: " + w for w in said[:2])
-    a = "\n".join(ln for ln in _md_section(body, "outcome").splitlines()
-                  if ln.strip() and not ln.lstrip().startswith("#"))
+    prose = [ln for ln in _md_section(body, "outcome").splitlines()
+             if ln.strip() and not ln.lstrip().startswith("#")]
+    # T-1831: the answer keys (`answer` · `answer_quote`) through the one judgement,
+    # prdt_lanes.decision_answer; a decision without them, or prdt_lanes unavailable → the prose above.
+    lanes = load_lanes()
+    da = None
+    if lanes is not None:
+        try:
+            da = lanes.decision_answer(text)
+        except Exception:
+            da = None
+    if da and da.get("keyed"):
+        head = []
+        if da.get("picks"):
+            head.append("picked: " + " · ".join(da["picks"]))
+        if da.get("quote"):
+            head.append("user's words: " + da["quote"])
+        one = re.sub(r"\s*\n\s*", " ", (da.get("quote") or "").strip())
+        prose = head + [ln for ln in prose if not (one and one in ln)]
+    a = "\n".join(prose)
     return _clip(q, BRIEF_QUESTION_CHARS), _clip(a, BRIEF_ANSWER_CHARS)
 
 
