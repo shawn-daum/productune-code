@@ -95,6 +95,14 @@ function addrs(t: string): string[] {
 /** Path-free bytes: the line with each absolute root + `/` cut (the project root before `docs/_shared/wiki/`, PRDT_HOME
  *  before `wiki/`) — the machine-independent part; a root adds its length + 1 once per path it opens. */
 const pathFree = (t: string, ...roots: string[]) => Buffer.byteLength(roots.reduce((x, r) => x.split(r + '/').join(''), t))
+/** Runs `code` with the shared reader loaded and `R` = the sandbox project root (its table + `extraRows`); its stdout JSON. */
+function reader(code: string, extraRows = ''): any {
+  if (extraRows) fs.appendFileSync(path.join(root, 'docs', '_shared', 'wiki-notice.md'), extraRows)
+  const src = `import sys\nns = {}\nexec(open(sys.argv[1], encoding="utf-8").read(), ns)\nglobals().update(ns)\nR = sys.argv[2]\n${code}`
+  const r = spawnSync('python3', ['-c', src, FRAG, root], { encoding: 'utf8', env: { ...process.env, PRDT_HOME: home } })
+  expect(r.status, r.stderr).toBe(0)
+  return JSON.parse(r.stdout)
+}
 const record = () => path.join(home, 'run', 'wiki-notice', `a-${AID}`)
 const shown = () => fs.readFileSync(record(), 'utf8').split('\n').filter(Boolean)
 
@@ -242,6 +250,92 @@ describe.skipIf(!PY)('T-1769 — wiki title notice', () => {
     const l = ctx.split('\n').find((x) => x.startsWith('[prdt wiki]')) as string
     expect(addrs(l)).toEqual(['fact--test-suite/run-v112'])
     expect(JSON.parse(run().stdout).hookSpecificOutput.additionalContext).not.toContain('[prdt wiki]')
+  })
+
+  test('table parser: one span `a\\|b` and two spans `a` \\| `b` split alike, no backtick kept; every row of the real table parses to its raw trigger count; lint names a trigger that keeps a backtick', () => {
+    const d = reader(`
+import json
+raw = []
+for ln in open(wn_table_path(R), encoding="utf-8").read().split("\\n"):
+    c = ln.split(" | ")
+    if ln.startswith("| ") and len(c) >= 5 and c[0][2:] in WN_KINDS:
+        raw.append(c[1].count("\\\\|") + 1)
+print(json.dumps({"rows": [r["triggers"] for r in wn_rows(R)], "raw": raw,
+                  "one": _wn_triggers("\`a|b\`"), "two": _wn_triggers("\`a\` | \`b\`")}))`)
+    expect(d.one).toEqual(['a', 'b'])
+    expect(d.two).toEqual(['a', 'b'])
+    const rows = d.rows as string[][]
+    expect(rows.length).toBe(d.raw.length)
+    expect(rows.map((t) => t.length)).toEqual(d.raw)
+    expect(rows.flat().filter((t) => /[`'"]/.test(t))).toEqual([])
+    expect(rows.some((t) => t.join() === 'product_dir_name,PRODUCT_RESERVED_NAMES')).toBe(true)
+    // the real row now matches the written text
+    expect(addrs(line(write(path.join(root, 'code', 'x', 'product.py'), {}, { content: 'name = product_dir_name(x)' }), 'PreToolUse')))
+      .toEqual(['fact--v1.14-tooling/product-dir-name-copies'])
+    const e = reader(`
+import json
+probs = []
+rows = wn_rows(R, probs)
+print(json.dumps({"last": [r["triggers"] for r in rows][-2:], "probs": probs}))`,
+    '| text | `p\\|q` | - | `fact--test-suite/run-v112` | #1 |\n| text | `` a`b `` | - | `fact--test-suite/run-v112` | #2 |\n')
+    expect(e.last[0]).toEqual(['p', 'q'])
+    expect((e.probs as string[]).filter((p) => /keeps a backtick/.test(p))).toHaveLength(1)
+  })
+
+  test('path glob is bounded: 25 `**/` against a 60-segment path that does not match returns in <50 ms', () => {
+    const d = reader(`
+import json, time
+g = "**/a/" * 25 + "z.ts"
+p = "/".join(["a"] * 60) + "/y.ts"
+t = time.perf_counter()
+miss = wn_glob_re(g).fullmatch(p)
+ms = (time.perf_counter() - t) * 1000
+g2 = "**/" * 25 + "z.ts"
+t = time.perf_counter()
+miss2 = wn_glob_re(g2).fullmatch(p)
+ms2 = (time.perf_counter() - t) * 1000
+print(json.dumps({"miss": bool(miss), "ms": ms, "miss2": bool(miss2), "ms2": ms2,
+  "hit": bool(wn_glob_re(g).fullmatch("/".join(["a"] * 60) + "/z.ts")),
+  "cases": [bool(wn_glob_re(x).fullmatch(y)) for x, y in [("**/x/**", "x/y"), ("**/x/**", "a/b/x/y/z"), ("docs/*/a/**/*.html", "docs/p/a/s.html"),
+    ("docs/*/a/**/*.html", "docs/p/q/a/s.html"), ("*.ts", "a/b.ts"), ("A?c", "abc"), ("a?c", "a/c"), ("**/T*.md", "x/t1.md")]]}))`)
+    expect(d.miss).toBe(false)
+    expect(d.miss2).toBe(false)
+    expect(d.hit).toBe(true)
+    expect(d.ms).toBeLessThan(50)
+    expect(d.ms2).toBeLessThan(50)
+    expect(d.cases).toEqual([true, true, true, false, false, true, false, true])
+  })
+
+  test('cmd rows match a command that runs the program, not one that mentions it', () => {
+    const gui = path.join(root, 'code', 'packages', 'gui')
+    fs.mkdirSync(gui, { recursive: true })
+    for (const c of ['git log --oneline --grep playwright', 'grep -n vitest package.json', 'ls node_modules/.bin | grep -c playwright',
+      'cat vitest.config.ts', 'git diff dev...HEAD -- vitest.config.ts', 'git commit -m "run vitest; then playwright"'])
+      expect(bash(c, gui), c).toBe('')
+    expect(bash("rg -n 'claude -p' docs/")).toBe('')
+    expect(addrs(line(bash('cd packages/gui && npx -y playwright test e2e/a.spec.ts', path.join(root, 'code')), 'PreToolUse'))).toContain('fact--test-suite/playwright-gui-v110')
+    expect(addrs(line(bash('FOO=1 pnpm exec vitest run src/a.test.ts 2>&1 | tail -5', gui), 'PreToolUse'))).toEqual(['fact--test-suite/shared-checkout-worktree'])
+  })
+
+  test('hot path: a write whose path and text no row can match starts no python3; a matching one does', () => {
+    const bin = path.join(sb, 'pybin')
+    fs.mkdirSync(bin)
+    const mark = path.join(sb, 'py-started')
+    fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho x >> '${mark}'\ncat >/dev/null\nexit 0\n`, { mode: 0o755 })
+    const env = { PATH: `${bin}:${process.env.PATH}` }
+    const ed = (file: string, text = 'x', tool = 'Edit') =>
+      hook({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { file_path: file, old_string: 'a', new_string: text } }, env)
+    ed(path.join(root, 'code', 'packages', 'core', 'src', 'index.ts'), 'b'.repeat(5000))
+    ed(path.join(root, 'code', 'packages', 'gui', 'src', 'Board.tsx'))
+    ed(path.join(root, 'code', 'packages', 'gui', 'electron', 'po-runner.envgate.test.ts'))
+    hook({ hook_event_name: 'PreToolUse', tool_name: 'NotebookEdit', tool_input: { notebook_path: path.join(root, 'n.ipynb'), new_source: 'x' } }, env)
+    expect(fs.existsSync(mark)).toBe(false)
+    ed(path.join(root, 'code', 'packages', 'core', 'scripts', 'hooks', 'x.sh'))   // path row
+    expect(fs.readFileSync(mark, 'utf8').split('\n').filter(Boolean)).toHaveLength(1)
+    ed(path.join(root, 'code', 'src', 'a.ts'), 'X = META_EXCLUDE')                  // text row
+    ed('relative/a.ts')                                                             // the reader resolves it
+    ed(path.join(root, 'code', 'docs', 'P', 'Artifacts', 's.HTML'))                  // `docs/*/artifacts/**/*.html`, no dir between
+    expect(fs.readFileSync(mark, 'utf8').split('\n').filter(Boolean)).toHaveLength(4)
   })
 
   test('prdt wiki lint warns on an address that does not resolve and on a row with no record', () => {

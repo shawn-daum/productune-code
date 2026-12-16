@@ -910,6 +910,19 @@ def _wn_unquote(t):
     return t[1:-1] if len(t) >= 2 and t[0] == "`" and t[-1] == "`" else t
 
 
+def _wn_triggers(cell):
+    """A trigger cell → triggers: split on `|` (written `\\|`), each piece's backtick taken off either side, so
+    one span `a\\|b` and two spans `a` \\| `b` read alike."""
+    out = []
+    for t in cell.split("|"):
+        t = t.strip()
+        t = t[1:] if t.startswith("`") else t
+        t = (t[:-1] if t.endswith("`") else t).strip()
+        if t:
+            out.append(t)
+    return out
+
+
 def wn_addresses(cell):
     """An address cell → addresses: backticked or bare items split on `,` and spaces outside braces;
     `prefix/{a,b}` expands to `prefix/a`, `prefix/b`."""
@@ -952,7 +965,7 @@ def wn_rows(root, problems=None):
                 problems.append("line %d: %d cells, want kind | trigger | where | addresses | record" % (n, len(c)))
             continue
         kind = c[0].lower()
-        trig = [_wn_unquote(t) for t in c[1].split("|") if _wn_unquote(t)]
+        trig = _wn_triggers(c[1])
         addrs = wn_addresses(c[3])
         bad = [a for a in addrs if not WN_ADDR_RE.match(a)]
         if problems is not None:
@@ -960,6 +973,7 @@ def wn_rows(root, problems=None):
                 problems.append("line %d: kind %r is not one of %s" % (n, kind, " · ".join(WN_KINDS)))
             if not trig or not addrs:
                 problems.append("line %d: a row needs a trigger and an address" % n)
+            problems += ["line %d: trigger %r keeps a backtick" % (n, t) for t in trig if "`" in t]
             if not c[4].strip(" -"):
                 problems.append("line %d: no record (the rule # or case id this row comes from)" % n)
             problems += ["line %d: %r is not a wiki chunk address" % (n, a) for a in bad]
@@ -969,21 +983,125 @@ def wn_rows(root, problems=None):
     return rows
 
 
+class _WnGlob:
+    """A compiled path glob. fullmatch runs the tokens as a set of states over the string, one pass, no
+    backtracking: time is len(tokens) × len(string) whatever the `**/` count."""
+
+    def __init__(self, toks):
+        self.toks = toks
+
+    def _close(self, states):
+        out, stack = set(), list(states)
+        while stack:
+            i = stack.pop()
+            if i in out:
+                continue
+            out.add(i)
+            if i < len(self.toks) and self.toks[i][0] in ("star", "any", "dirs"):
+                stack.append(i + 1)   # each may match nothing
+        return out
+
+    def fullmatch(self, s):
+        n, cur = len(self.toks), self._close({0})
+        for ch in s.lower():
+            nxt = set()
+            for i in cur:
+                if i == n:
+                    continue
+                k, v = self.toks[i]
+                if k == "lit":
+                    if ch == v:
+                        nxt.add(i + 1)
+                elif k == "one":
+                    if ch != "/":
+                        nxt.add(i + 1)
+                elif k == "star":
+                    if ch != "/":
+                        nxt.add(i)
+                elif k == "any":
+                    nxt.add(i)
+                else:   # dirs = (?:.*/)? : stay inside, or leave right after a `/`
+                    nxt.add(i)
+                    if ch == "/":
+                        nxt.add(i + 1)
+            if not nxt:
+                return False
+            cur = self._close(nxt)
+        return n in cur
+
+
+_WN_GLOBS = {}
+
+
 def wn_glob_re(g):
-    """Case-insensitive path glob: `**/` = any leading dirs (or none), `**` = anything, `*` = within a segment."""
-    out, i = [], 0
+    """Case-insensitive path glob (an object with .fullmatch(s) → bool): `**/` = any leading dirs (or none),
+    `**` = anything, `*` = within a segment, `?` = one char but `/`."""
+    if g in _WN_GLOBS:
+        return _WN_GLOBS[g]
+    toks, i = [], 0
     while i < len(g):
         if g.startswith("**/", i):
-            out.append("(?:.*/)?"); i += 3
+            if not (toks and toks[-1][0] == "dirs"):   # `**/**/` = `**/`
+                toks.append(("dirs", None))
+            i += 3
         elif g.startswith("**", i):
-            out.append(".*"); i += 2
+            toks.append(("any", None)); i += 2
         elif g[i] == "*":
-            out.append("[^/]*"); i += 1
+            toks.append(("star", None)); i += 1
         elif g[i] == "?":
-            out.append("[^/]"); i += 1
+            toks.append(("one", None)); i += 1
         else:
-            out.append(re.escape(g[i])); i += 1
-    return re.compile("".join(out), re.I | re.S)
+            toks.append(("lit", g[i].lower())); i += 1
+    _WN_GLOBS[g] = _WnGlob(toks)
+    return _WN_GLOBS[g]
+
+
+WN_RUNNERS = ("npx", "bunx", "pnpx")
+
+
+def wn_cmd_forms(cmd):
+    """The spellings a cmd trigger is matched against, one set per simple command (the command line split on
+    `;` `&` `|` `(` `)` newline and backtick outside quotes): the command as written, without its leading
+    VAR=value words, and without a runner (npx · bunx · pnpx and its flags · pnpm / yarn [exec · dlx · run] ·
+    npm run · exec · x), so `playwright*` matches `cd gui && npx playwright test`, never `git log --grep playwright`."""
+    parts, cur, q, i = [], [], None, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if q:
+            if ch == "\\" and q == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i:i + 2]); i += 2; continue
+            if ch == q:
+                q = None
+        elif ch in "'\"":
+            q = ch
+        elif ch == "\\" and i + 1 < len(cmd):
+            cur.append(cmd[i:i + 2]); i += 2; continue
+        elif ch in ";&|()\n`":
+            parts.append("".join(cur)); cur = []; i += 1; continue
+        cur.append(ch); i += 1
+    parts.append("".join(cur))
+    out = []
+    for p in parts:
+        w = p.split()
+        if not w:
+            continue
+        forms = [" ".join(w)]
+        while w and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+            w = w[1:]
+        forms.append(" ".join(w))
+        if w and w[0] in WN_RUNNERS:
+            w = w[1:]
+            while w and w[0].startswith("-"):
+                w = w[1:]
+        elif w and w[0] in ("pnpm", "yarn"):
+            w = w[2:] if len(w) > 1 and w[1] in ("exec", "dlx", "run") else w[1:]
+        elif len(w) > 1 and w[0] == "npm" and w[1] in ("run", "run-script", "exec", "x"):
+            w = w[2:]
+        while w and w[0] == "--":
+            w = w[1:]
+        forms.append(" ".join(w))
+        out.append([f.lower() for f in dict.fromkeys(forms) if f])
+    return out
 
 
 def wn_rel_paths(root, p, cwd=None):
@@ -1044,6 +1162,7 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
     words = _wn_tokens(" ".join(rels) + " " + (cmd or "") + " " + (slug or ""))
     testy = any(re.search(r"(^|[/._-])(test|tests|spec|e2e)([/._-]|$)", r, re.I) for r in rels)
     cwd_rels = wn_rel_paths(root, cwd + "/") if isinstance(cwd, str) and cwd.startswith("/") else []
+    cforms = [f for fs in wn_cmd_forms(cmd) for f in fs] if isinstance(cmd, str) else []
     cands = []
     for order, row in enumerate(rows):
         k, best = row["kind"], -1
@@ -1060,7 +1179,7 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
             elif k == "text" and isinstance(text, str):
                 hit = t in text
             elif k == "cmd" and isinstance(cmd, str):
-                hit = fnmatch.fnmatchcase(" ".join(cmd.split()).lower(), t.lower())
+                hit = any(fnmatch.fnmatchcase(f, t.lower()) for f in cforms)
                 w = row["where"].strip("*/").lower()
                 if hit and w:
                     hit = any(fnmatch.fnmatchcase(c.rstrip("/").lower(), row["where"].lower()) or c.lower().startswith(w + "/")
