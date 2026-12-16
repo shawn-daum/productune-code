@@ -17,6 +17,7 @@ const SPLICE = path.join(SHARED, 'splice.py')
 
 /** Where each fragment is spliced: the ticket's copy lists. Moving a reader in or out of a hook edits this. */
 const REGIONS: Record<string, string[]> = {
+  'ctx_reader.py': ['hooks/prdt-playbook-notice.sh', 'hooks/prdt-tool-notes.sh', 'hooks/prdt-worktree-guard.sh'],
   'hook_settings.py': ['hooks/prdt-auto-open.sh', 'hooks/prdt-lane-check.sh', 'hooks/prdt-question-check.sh', 'prdt_cmd/settings.py'],
   'hook_settings.sh': ['hooks/prdt-auto-open.sh', 'hooks/prdt-session-start.sh'],
   'quote_py.sh': ['hooks/prdt-overrides-inject.sh', 'hooks/prdt-project-overrides-inject.sh', 'hooks/prdt-session-start.sh'],

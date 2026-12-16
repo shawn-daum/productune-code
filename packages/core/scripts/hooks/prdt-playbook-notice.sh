@@ -200,11 +200,71 @@ else:
 tp = ev.get("transcript_path")
 if not (isinstance(tp, str) and tp.startswith("/")):
     sys.exit(0)
+
+
+# ---- shared ctx_reader.py (generated from scripts/hooks/shared/ctx_reader.py: edit there, then run splice.py) ----
+import json, os
+
+
+def agent_transcript(tp, aid, sid):
+    """This subagent's own transcript: `tp` when it is already `agent-<aid>.jsonl`, else
+    `<dir of tp>/<sid>/subagents/agent-<aid>.jsonl`; None on a missing or `/`-bearing id."""
+    if not (isinstance(aid, str) and aid and "/" not in aid and isinstance(tp, str) and tp):
+        return None
+    if os.path.basename(tp) == f"agent-{aid}.jsonl":
+        return tp
+    if isinstance(sid, str) and sid and "/" not in sid:
+        return os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    return None
+
+
+def record_text(rec, require_user=True):
+    """A transcript record's prompt text (a string content, or the first text block of a list), or None.
+    require_user: only a `type: user` record counts (tool-notes passes False: it reads any first record)."""
+    if not isinstance(rec, dict) or (require_user and rec.get("type") != "user"):
+        return None
+    content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
+    if isinstance(content, list):
+        texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        content = texts[0] if texts else None
+    return content if isinstance(content, str) else None
+
+
+def first_prompt(path, require_user=True):
+    """The first record of the transcript at `path`, as record_text reads it; None when unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+    except Exception:
+        return None
+    return record_text(rec, require_user)
+
+
+def ctx_line(prompt, loose=False):
+    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line.
+    Strict (default, T-789 parity): the first line starting `[ctx] {`, the rest of it one JSON object.
+    loose (playbook-notice): the first line starting `[ctx]` holding a `{`, raw_decode from that `{` — a request
+    may carry prose after the JSON on the same line (C-048 · C-057)."""
+    if not isinstance(prompt, str):
+        return False, None
+    for line in prompt.split("\n"):
+        if (line.startswith("[ctx]") and "{" in line) if loose else line.startswith("[ctx] {"):
+            try:
+                if loose:
+                    obj, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
+                else:
+                    obj = json.loads(line[len("[ctx] "):])
+            except Exception:
+                return False, None
+            return (True, obj) if isinstance(obj, dict) else (False, None)
+    return True, {}  # a prompt with no [ctx]: known, and no worktree
+# ---- end shared ctx_reader.py ----
+
+
 if key.startswith("a-"):
-    if os.path.basename(tp) != f"agent-{aid}.jsonl":
-        if not (isinstance(sid, str) and sid and "/" not in sid):
-            sys.exit(0)
-        tp = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    tp = agent_transcript(tp, aid, sid)
+    if tp is None:
+        sys.exit(0)
 
 
 # ---- shared session_marker.py (generated from scripts/hooks/shared/session_marker.py: edit there, then run splice.py) ----
@@ -266,21 +326,10 @@ try:
                 continue
             content = (msg.get("message") or {}).get("content") if isinstance(msg.get("message"), dict) else None
             if msg.get("type") == "user" and ctx is None:
-                text = content
-                if isinstance(content, list):
-                    texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-                    text = texts[0] if texts else None
-                if isinstance(text, str):
-                    ctx = {}
-                    for line in text.split("\n"):
-                        if line.startswith("[ctx]") and "{" in line:
-                            # raw_decode: a request may carry prose after the JSON on the same line (C-048 · C-057)
-                            try:
-                                o, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
-                                ctx = o if isinstance(o, dict) else {}
-                            except Exception:
-                                pass
-                            break
+                text = record_text(msg)
+                if text is not None:   # the loose `[ctx]` read; unreadable = no ctx (T-1815: unchanged rule)
+                    known, obj = ctx_line(text, loose=True)
+                    ctx = obj if known else {}
                 continue
             if msg.get("type") != "assistant" or not isinstance(content, list):
                 continue
