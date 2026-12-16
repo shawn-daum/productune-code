@@ -205,7 +205,9 @@ def decisions_collect(root, words, feature=None):
             continue
         fm, body = parse_frontmatter_text(text)
         outcome, log = _dec_section(body, "outcome"), _dec_section(body, "log")
-        is_dec = row["type"] == "decision" or bool(_dec_user_quote(outcome + "\n" + log))
+        # D6 (T-1831, contracts/tickets.md): only `type: decision` is a decision — a quoted question
+        # and reply in a work ticket's `log` or `outcome` never counts as one
+        is_dec = row["type"] == "decision"
         if not is_dec or (pats and not _dec_hits(pats, text)):
             continue
         items = _dec_items(outcome)
