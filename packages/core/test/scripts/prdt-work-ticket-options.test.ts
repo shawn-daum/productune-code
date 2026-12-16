@@ -1,8 +1,9 @@
 /**
- * prdt-work-ticket-options.test.ts — T-1491: a work ticket (design|impl|qa) with a
- * filled `## options` table and no user quote under `### 확인` waits on the user
- * (schedule state `waiting-user`, `prdt tickets --waiting`), and `prdt tickets
- * options <id>` / `tickets new --options` put the options table frame in.
+ * prdt-work-ticket-options.test.ts — T-1491 → T-1832: a work ticket's ask waits through
+ * `deps` on its open `type: decision` ticket (T-1638); an option table left in the work
+ * ticket's own `## options` no longer makes it wait (schedule state, `prdt tickets
+ * --waiting`, lanes, `req`, viewer twin). `prdt tickets options <id>` / `tickets new
+ * --options` open or link that decision ticket.
  * Black-box over the real `prdt` CLI (idiom: prdt-schedule.test.ts).
  */
 
@@ -81,36 +82,25 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }) })
 
 describe.skipIf(!PYTHON3)('work ticket options waits on the user (T-1491)', () => {
-  test('filled options + no quote in the options section → waiting-user for design|impl|qa; listed in schedule text and --waiting', () => {
+  test('T-1832: an option table in a work ticket waits on nothing — quoted or not, any work type', () => {
     writeTicket('T-001', { type: 'impl', options: FILLED, confirm: '' })
     writeTicket('T-002', { type: 'design', options: FILLED })
     writeTicket('T-003', { type: 'qa', options: FILLED, optConfirm: '', optConfirmHeading: 'confirm' })
-    const st = states()
-    expect(st).toEqual({ 'T-001': 'waiting-user', 'T-002': 'waiting-user', 'T-003': 'waiting-user' })
-    expect(run(['schedule']).out).toMatch(/^waiting on user: T-001 T-002 T-003$/m)
-    expect(run(['schedule']).out).toMatch(/^dispatch next: \(none\)$/m)
-  })
-
-  test('a user quote in the options section\'s own ### 확인 releases the ticket (all quote shapes, label note allowed)', () => {
-    writeTicket('T-001', { options: FILLED, optConfirm: '*"A로 가"* (2026-11-10)' })
-    writeTicket('T-002', { options: FILLED, optConfirm: '“B 로 해”', optConfirmHeading: '확인 (바로 진행)' })
-    writeTicket('T-003', { options: FILLED, optConfirm: '「C」' })
-    // a PO line with no quote does not release it
     writeTicket('T-004', { options: FILLED, optConfirm: 'PO 가 A 로 읽음' })
-    const st = states()
-    expect(st['T-001']).toBe('ready')
-    expect(st['T-002']).toBe('ready')
-    expect(st['T-003']).toBe('ready')
-    expect(st['T-004']).toBe('waiting-user')
+    writeTicket('T-005', { options: FILLED, optConfirm: '*"A로 가"* (2026-11-10)' })
+    expect(states()).toEqual({ 'T-001': 'ready', 'T-002': 'ready', 'T-003': 'ready', 'T-004': 'ready', 'T-005': 'ready' })
+    expect(run(['schedule']).out).not.toMatch(/^waiting on user: .*T-00/m)
   })
 
-  test('T-1491 shape: a quote under problem ### 확인 (filled before the table existed) does not release a filled options table', () => {
-    writeTicket('T-001', { options: FILLED, confirm: '*"바로 진행"* (2026-11-10)' })
-    // the same ticket answered inside options leaves the state
-    writeTicket('T-002', { options: FILLED, confirm: '*"바로 진행"*', optConfirm: '*"A"*' })
+  test('T-1832: the ask waits through deps — the open decision waits on the user, the work ticket on it', () => {
+    writeTicket('T-001', { type: 'decision', assignee: 'user', options: FILLED })
+    writeTicket('T-002', { options: '- T-001\n' })
+    const dir = path.join(projectDir, 'docs', 'tickets', 'v0.1', 'T-002.md')
+    fs.writeFileSync(dir, fs.readFileSync(dir, 'utf8').replace('created: 2026-11-10', 'deps: [T-001]\ncreated: 2026-11-10'))
     const st = states()
     expect(st['T-001']).toBe('waiting-user')
-    expect(st['T-002']).toBe('ready')
+    expect(st['T-002']).not.toBe('ready')
+    expect(st['T-002']).not.toBe('waiting-user')
     const w = run(['tickets', '--waiting']).out
     expect(w).toContain('T-001')
     expect(w).not.toContain('T-002')
@@ -141,7 +131,7 @@ describe.skipIf(!PYTHON3)('work ticket options waits on the user (T-1491)', () =
     writeTicket('T-004', {})
     writeTicket('T-005', { options: FILLED, optConfirm: '*"A"*' })
     const w = run(['tickets', '--waiting']).out
-    expect(w).toContain('T-001')
+    expect(w).not.toContain('T-001')   // T-1832: a table alone is no wait
     expect(w).toContain('T-002')
     expect(w).toContain('T-003')
     expect(w).not.toContain('T-004')
@@ -267,7 +257,7 @@ describe.skipIf(!PYTHON3)('options CLI on a work ticket opens or links a decisio
 })
 
 // The viewer home: the same rule as a JS twin (T-1491) — waiting lists and the graph's waiting mark.
-describe('viewer home counts work tickets waiting on options (T-1491)', () => {
+describe('viewer home: a work ticket\'s option table is no wait (T-1491 → T-1832)', () => {
   const body = (opts: string, confirm = '') => `## problem\n\n### 확인\n\n*"진행"*\n\n## options\n\n${opts}${confirm}`
   const fm = (id: string, extra: Record<string, unknown> = {}) => ({ id, slug: id, type: 'impl', status: 'open', assignee: 'developer', ...extra })
 
@@ -290,12 +280,12 @@ describe('viewer home counts work tickets waiting on options (T-1491)', () => {
     ]
     const { dec, req } = waitLists(rows)
     expect(dec.map((f: any) => f.id)).toEqual(['T-3'])
-    expect(req.map((f: any) => f.id)).toEqual(['T-1', 'T-4'])
+    expect(req.map((f: any) => f.id)).toEqual(['T-4'])
   })
 
-  test('graph waits mark includes the waiting work ticket', () => {
-    const waiting = buildHomeGraph({ tickets: [{ frontmatter: fm('T-1'), body: body(FILLED) }] })
-    expect(waiting.nodes.map((n: any) => [n.id, n.waits])).toEqual([['T-1', true]])
+  test('graph waits mark: an option table alone does not mark a work ticket', () => {
+    const table = buildHomeGraph({ tickets: [{ frontmatter: fm('T-1'), body: body(FILLED) }] })
+    expect(table.nodes.map((n: any) => [n.id, n.waits])).toEqual([['T-1', false]])
     const answered = buildHomeGraph({ tickets: [{ frontmatter: fm('T-2'), body: body(FILLED, '### 확인\n\n*"A"*\n') }] })
     expect(answered.nodes.map((n: any) => [n.id, n.waits])).toEqual([['T-2', false]])
     const scaffold = buildHomeGraph({ tickets: [{ frontmatter: fm('T-3'), body: body(EMPTY) }] })
@@ -316,15 +306,12 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
   }
   const lane = () => JSON.parse(run(['schedule', '--json']).out).lanes[0]
 
-  test('a waiting work ticket is a lane blocker, not ready / next; the lane line names it as a request', () => {
+  test('T-1832: a work ticket with an option table is lane-ready, no blocker', () => {
     laneProject({ options: FILLED })
     const l = lane()
-    expect(l.ready).toEqual([])
-    expect(l.next).toEqual([])
-    expect(l.blockers).toEqual([{ id: 'T-001', kind: 'request' }])
-    const out = run(['schedule']).out
-    expect(out).not.toMatch(/next T-001/)
-    expect(out).toMatch(/^기본 0\/2 \| working 0 \| blocker T-001 \(request\)/m)
+    expect(l.ready).toEqual(['T-001'])
+    expect(l.next).toEqual(['T-001'])
+    expect(l.blockers).toEqual([])
   })
 
   test('the same ticket answered inside options is lane-ready again; assignee:user keeps its blocker', () => {
@@ -336,7 +323,7 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
     expect(lane().blockers).toEqual([{ id: 'T-001', kind: 'request' }])
   })
 
-  test('the PO per-turn [prdt state] dec / req names the waiting work ticket', () => {
+  test('T-1832: the PO per-turn [prdt state] req leaves a work ticket with an option table out', () => {
     laneProject({ options: FILLED })
     fs.mkdirSync(path.join(projectDir, '.prdt'), { recursive: true })
     fs.writeFileSync(path.join(projectDir, '.prdt', 'po-state.json'),
@@ -348,7 +335,7 @@ describe.skipIf(!PYTHON3)('work ticket options in a version with lanes (T-1491)'
       })
       return (JSON.parse(out).hookSpecificOutput.additionalContext as string).split('\n').find((l) => l.startsWith('[prdt state] ')) as string
     }
-    expect(hook()).toMatch(/ · dec=none · req=T-001/)
+    expect(hook()).toMatch(/ · dec=none · req=none/)
     writeTicket('T-001', { options: FILLED, optConfirm: '*"A"*' })
     expect(hook()).toMatch(/ · dec=none · req=none/)
   })

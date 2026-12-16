@@ -876,50 +876,31 @@ fi
 # user quote anywhere (symptom or request; a PO label in 「…」 alone is not one).
 # Verdict: purpose (목적 missing) · confirm (확인 missing) · both. Fenced code and
 # inline `code` are never read.
+# KEYS FIRST (T-1832): frontmatter `started_by: user` marks a user-started ticket and
+# `problem_confirmed: <YYYY-MM-DD>` its confirmed problem definition; a key absent →
+# the headings above (prdt_lanes.dispatch_frame_verdict, one judgement with the read-back wait).
 # FAIL OPEN on every unreadable case: no ticket resolved (the lookup above
-# failed open), unreadable file, awk failure. The deny echoes only the
+# failed open), unreadable file, no python3 / prdt_lanes.py, a crash. The deny echoes only the
 # ticket id (validated `T-<digits>` from the filename) and fixed text.
 if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
   if :; then
     case "$T_HITS" in
       ''|*$'\n'*) ;;   # no ticket resolved (fail open above)
       *)
-        T_VERDICT="$(awk '
-          BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
-          NR == 1 && /^---[ \t]*$/ { fm = 1; next }
-          fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
-                    if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/[ \t]+$/, "", typ) }
-                    next }
-          /^[ \t]*(```|~~~)/ { fence = !fence; next }
-          fence { next }
-          {
-            l = $0
-            if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-            # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
-            # user-started (sym) is still read in `## problem` only.
-            if (l ~ /^###[ \t]/) {
-              h = tolower(l); kind = ""
-              if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
-              else if (h ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) {
-                kind = "confirm"; gok = (h ~ /바로[ \t]*진행|go-?ahead|just[ \t]*go/)
-              }
-              next
-            }
-            if (l ~ /^#/) next
-            gsub(/`[^`]*`/, " ", l)
-            gsub(/\*"/, "\001", l); gsub(/"\*/, "\002", l)
-            gsub(/“/, "\001", l);  gsub(/”/, "\002", l)
-            gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
-            u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
-            w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
-            if (u && inprob) sym = 1
-            if (u || w) {
-              if (kind == "why") wq = 1
-              else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
-            }
-          }
-          END { if ((typ == "design" || typ == "impl") && sym && !go && !(wq && cq)) print (wq ? "confirm" : (cq ? "purpose" : "both")) }
-        ' "$T_HITS" 2>/dev/null)"
+        # T-1832: the judgement is prdt_lanes.dispatch_frame_verdict — frontmatter `started_by: user` ·
+        # `problem_confirmed: <date>` first, else the prose reading above (the awk this replaced, line for line).
+        T_LANES=""
+        T_HD="${BASH_SOURCE[0]%/*}"; [ "$T_HD" = "${BASH_SOURCE[0]}" ] && T_HD="."
+        if [ -f "$T_HD/../bin/prdt_lanes.py" ]; then T_LANES="$T_HD/../bin"; elif [ -f "$T_HD/../prdt_lanes.py" ]; then T_LANES="$T_HD/.."; fi
+        T_VERDICT=""
+        [ -n "$T_LANES" ] && T_VERDICT="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+v = prdt_lanes.dispatch_frame_verdict(prdt_lanes.read_ticket_text(sys.argv[2]))
+if v in ("purpose", "confirm", "both"):
+    sys.stdout.write(v)
+' "$T_LANES" "$T_HITS" 2>/dev/null)"
         if [ -n "$T_VERDICT" ]; then
           T_ID="${T_HITS##*/}"; T_ID="${T_ID%.md}"
           [[ "$T_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || T_ID="this ticket"   # T-1298: T-NNN or T-<PREFIX>-<n>
@@ -1154,6 +1135,18 @@ sys.stdout.write(text)
         END { print rule " " cq }
       ' "$M5_TICKET" 2>/dev/null)"
       case "$M5_TV" in "1 "*) M5_RULE=1 ;; esac
+      # T-1832: `problem_confirmed: <date>` confirms without the 확인 quote (prdt_lanes.problem_frame, keys first).
+      if [ "$M5_TV" = "1 0" ]; then
+        M5_LANES=""
+        if [ -f "$M5_HD/../bin/prdt_lanes.py" ]; then M5_LANES="$M5_HD/../bin"; elif [ -f "$M5_HD/../prdt_lanes.py" ]; then M5_LANES="$M5_HD/.."; fi
+        [ -n "$M5_LANES" ] && [ "$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+fr = prdt_lanes.problem_frame(prdt_lanes.read_ticket_text(sys.argv[2]), lambda t: False, lambda t: False)
+sys.stdout.write("1" if fr["keyed_confirmed"] else "0")
+' "$M5_LANES" "$M5_TICKET" 2>/dev/null)" = "1" ] && M5_TV="1 1"
+      fi
     fi
 
     # B — a rule-text designer dispatch needs the user's `### 확인`.

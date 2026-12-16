@@ -536,20 +536,25 @@ describe.skipIf(!PYTHON3)('T-682 slice 2 — statusline running/waiting footer s
     expect(out).not.toMatch(/\b(waiting|CP)\b/)
   })
 
-  test('T-1491: dec/req count a design|impl|qa ticket whose `## options` waits on the user; a user quote in that section, a quote only under problem, or a decision do not change the other rows', () => {
+  // T-1832 (acceptance: option-table judgement on work tickets replaced by `deps` to the decision ticket):
+  // was T-1491 — a design|impl|qa ticket's own `## options` table put it on req (T-901 waited; req 'T-901 T-906').
+  // Now a work ticket's option table never makes it wait: the ask is a decision ticket the work ticket names in
+  // `deps`, shown on dec, and the work ticket stays off req while that decision is open (req 'T-906').
+  test('T-1832: dec/req — a work ticket\'s own `## options` table no longer waits on the user; the ask is the decision ticket in its deps', () => {
     const tbl = '| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| A | x | y | - | yes |\n'
     const empty = '| 선택지 | pros | cons | trade-off | recommend |\n|---|---|---|---|---|\n| | | | | |\n'
     const problemQuote = '## problem\n\n### 확인\n\n*"진행해"*\n\n'
-    writeTicket('T-901', {}, 'open', VERSION, `${problemQuote}## options\n\n${tbl}`) // problem 확인 filled before the table — waits
+    writeTicket('T-901', {}, 'open', VERSION, `${problemQuote}## options\n\n${tbl}`) // problem 확인 filled, table in the body — no wait (was: waits)
     writeTicket('T-902', { type: 'design' }, 'open', 'v9.8', `## options\n\n${tbl}\n### 확인\n\n*"A"*\n`) // answered inside options
     writeTicket('T-903', {}, 'open', VERSION, `## options\n\n${empty}`) // scaffold only
     writeTicket('T-904', {}, 'open', VERSION, 'no options') // plain
     writeTicket('T-905', { type: 'decision' }, 'open', VERSION, `## options\n\n${tbl}`) // decision stays dec only
     writeTicket('T-906', { assignee: 'user' }, 'open', VERSION, `## options\n\n${tbl}`) // user assignee counted once
     writeTicket('T-907', {}, 'open', 'backlog', `## options\n\n${tbl}`) // backlog is no version dir
+    writeTicket('T-908', { assignee: 'user', deps: '[T-905]' }, 'open', VERSION, `## options\n\n${tbl}`) // would be req; waits through deps on the open decision instead
     const out = runStatusline()
     expect(segment(out, 'dec')).toBe('T-905')
-    expect(segment(out, 'req')).toBe('T-901 T-906')
+    expect(segment(out, 'req')).toBe('T-906') // T-901's table alone no longer waits; T-908 waits as T-905 on dec
   })
 
   test('T-922: `<slug> <version>` is ONE OSC 8 link to viewer.html when it exists, plain text when it does not; full layout with empty lists', () => {

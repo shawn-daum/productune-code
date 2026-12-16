@@ -1799,6 +1799,41 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     expect(judge(withBoth)).toEqual({})
   })
 
+  // T-1832: frontmatter `started_by: user` · `problem_confirmed: <date>` are read first; a key absent → the headings.
+  describe('T-1832: started_by · problem_confirmed keys give the verdict of their prose twin', () => {
+    /** `body` judged with extra frontmatter lines after `type:`. */
+    function judgeKeyed(body: string, keys: string[], type = 'design') {
+      const text = ticket({ id: 'T-1179', slug: SLUG, type }, body).replace(`type: ${type}\n`, `type: ${type}\n${keys.join('\n')}\n`)
+      return dispatchOn(projWith({ [REL]: text }), SLUG)
+    }
+    const NO_QUOTE = T1179_AT_DISPATCH.replace(/\*"[^\n]*"\*/, '어지러움 (사용자 말)')
+    for (const type of ['design', 'impl']) {
+      test(`${type}: started_by: user with no quote denies with the prose twin's exact text (both missing)`, () => {
+        const prose = judge(T1179_AT_DISPATCH, type)
+        expect(prose.deny).toBeTruthy()
+        expect(judgeKeyed(NO_QUOTE, ['started_by: user'], type)).toEqual(prose)
+      })
+      test(`${type}: problem_confirmed passes like the prose twin with 목적 + 확인`, () => {
+        expect(judge(withBoth, type)).toEqual({})
+        expect(judgeKeyed(NO_QUOTE, ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual({})
+        expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: 2026-12-16'], type)).toEqual({})
+      })
+      test(`${type}: started_by alone keeps reading the headings for what is missing`, () => {
+        expect(judgeKeyed(inProblem(NO_QUOTE, WHY_H, '', WHY_Q), ['started_by: user'], type)).toEqual(judge(withWhy, type))
+        expect(judgeKeyed(inProblem(NO_QUOTE, CONF_H, '', CONF_Q), ['started_by: user'], type)).toEqual(judge(withConf, type))
+        expect(judgeKeyed(inProblem(NO_QUOTE, WHY_H, '', WHY_Q, '', CONF_H, '', CONF_Q), ['started_by: user'], type)).toEqual({})
+      })
+    }
+    test('a key not of its shape falls back to the prose (no started_by: user → not user-started; a non-date problem_confirmed → unconfirmed)', () => {
+      expect(judgeKeyed(NO_QUOTE, ['started_by: po'])).toEqual({})
+      expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: pending'])).toEqual(judge(T1179_AT_DISPATCH))
+    })
+    test('qa / ops tickets stay out of scope with the keys too', () => {
+      expect(judgeKeyed(NO_QUOTE, ['started_by: user'], 'qa')).toEqual({})
+    })
+  })
+
+
   test('either heading alone is denied, naming what is missing', () => {
     const noConfirm = judge(withWhy).deny!
     expect(noConfirm).toContain('confirmation')

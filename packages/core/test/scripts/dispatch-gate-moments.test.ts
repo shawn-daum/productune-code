@@ -360,6 +360,11 @@ describe('T-1555 B: a rule-text designer dispatch needs `### 확인`', () => {
     expect(judge(homeR, tk('feature: discipline', WITH_CONF)).permissionDecision).toBeUndefined()
   })
 
+  test('T-1832: `problem_confirmed: <date>` passes like the quote under `### 확인`; a non-date value does not', () => {
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2026-12-16', NO_CONF)).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: pending', NO_CONF)).permissionDecision).toBe('deny')
+  })
+
   test('not rule text, a developer dispatch, or no rule-text moment file → not judged', () => {
     expect(judge(homeR, tk('feature: viewer', NO_CONF)).permissionDecision).toBeUndefined()
     expect(judge(homeR, tk('feature: discipline', NO_CONF), 'prdt-developer').permissionDecision).toBeUndefined()
