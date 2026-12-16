@@ -1562,6 +1562,7 @@ def _priority_report(m, key, before, now):
 
 
 
+# ---- shared hook_settings.py (generated from scripts/hooks/shared/hook_settings.py: edit there, then run splice.py) ----
 # ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
@@ -1774,6 +1775,7 @@ def hook_setting(key, root):
                 value, layer = got, lay
     return value, layer
 # ---- end hook settings ----
+# ---- end shared hook_settings.py ----
 
 
 # T-1439: the hooks that may never be switched by a file (contracts §Overrides floor). They read no hooks.conf;

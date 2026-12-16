@@ -181,6 +181,7 @@ find_proj() {
   return 0
 }
 
+# ---- shared hook_settings.sh (generated from scripts/hooks/shared/hook_settings.sh: edit there, then run splice.py) ----
 # ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
 # hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
@@ -324,6 +325,7 @@ HS_EOF
   return 0
 }
 # ---- end hook settings ----
+# ---- end shared hook_settings.sh ----
 
 # Schedule a background `prdt viewer --no-open` for the project root holding
 # $1 (a just-written docs/**/*.md file). Never blocks the caller: this
@@ -423,6 +425,7 @@ def unlink(name):
     except OSError:
         pass
 
+# ---- shared hook_settings.py (generated from scripts/hooks/shared/hook_settings.py: edit there, then run splice.py) ----
 # ---- hook settings (T-1439): KEEP byte-identical in prdt-lane-check.sh · prdt-question-check.sh · prdt-auto-open.sh · prdt_cmd/settings.py ----
 # key · env var (read first, as before) · the env value that turns it off (None = seconds) · default.
 # Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
@@ -635,6 +638,7 @@ def hook_setting(key, root):
                 value, layer = got, lay
     return value, layer
 # ---- end hook settings ----
+# ---- end shared hook_settings.py ----
 
 try:
     backoff = float(hook_setting("hook.viewer-regen-backoff-secs", root)[0])   # T-1439

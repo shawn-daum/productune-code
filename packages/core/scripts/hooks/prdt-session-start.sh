@@ -165,6 +165,7 @@ find_proj() {
   return 0
 }
 
+# ---- shared hook_settings.sh (generated from scripts/hooks/shared/hook_settings.sh: edit there, then run splice.py) ----
 # ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh ----
 # hook_setting <key> <env var> <env value that turns it off, or - for seconds> <default> <projectRoot or "">
 # sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
@@ -308,6 +309,7 @@ HS_EOF
   return 0
 }
 # ---- end hook settings ----
+# ---- end shared hook_settings.sh ----
 
 PERSONA=""
 case "$AGENT_TYPE" in
@@ -479,6 +481,7 @@ fi
 # python3 rather than awk: macOS awk is byte-oriented and splits records on LF
 # only, so the multi-byte break classes above cannot be folded there, and a NUL
 # silently truncates the record. install.sh already hard-requires python3.
+# ---- shared quote_py.sh (generated from scripts/hooks/shared/quote_py.sh: edit there, then run splice.py) ----
 PRDT_QUOTE_PY='import sys
 # T-1783: a body whose every non-blank line is EXACTLY the heading an override file
 # opens with carries no rule: `# <Persona> overrides — this machine.`, and only when
@@ -533,6 +536,7 @@ if sys.argv[3:4] == ["skip-empty"] and heading_only(text, *(sys.argv[4:6] + ["",
     raise SystemExit(0)
 sys.stdout.write("".join("| %s\n" % ln for ln in (text.splitlines() or [""])))
 '
+# ---- end shared quote_py.sh ----
 quote_body() { # $1 file, $2 noun for the withheld notice; $3 `skip-empty` $4 project $5 playbook: heading-only body → no output (T-1783)
   # The defense must not fail OPEN. python3 missing, or the program itself
   # failing: say so INSIDE the block, still behind the gutter, rather than
