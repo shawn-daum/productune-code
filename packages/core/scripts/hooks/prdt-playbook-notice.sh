@@ -43,14 +43,20 @@ case "$pn_at" in
   prdt-developer|prdt-qa) ;;
   *) exit 0 ;;
 esac
-pn_id=""
+# ---- shared session_marker.sh (generated from scripts/hooks/shared/session_marker.sh: edit there, then run splice.py) ----
+# The once-per-session marker key (T-1815 group 4): `a-<agent_id>` for an Agent-spawned session, else
+# `s-<session_id>`, cut to 120 and every byte outside [A-Za-z0-9_.-] folded to `_`. Leftmost occurrence: the
+# real top-level keys precede tool_input in the payload; python re-reads every value structurally. An empty
+# id (neither key) stays "" — each hook decides what an empty or bare-prefix id means.
+sm_id=""
 case "$EV" in
-  *'"agent_id"'*) pn_id=${EV#*'"agent_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="a-${pn_id%%'"'*}" ;;
-  *'"session_id"'*) pn_id=${EV#*'"session_id":'}; pn_id=${pn_id#' '}; pn_id=${pn_id#'"'}; pn_id="s-${pn_id%%'"'*}" ;;
+  *'"agent_id"'*) sm_id=${EV#*'"agent_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="a-${sm_id%%'"'*}" ;;
+  *'"session_id"'*) sm_id=${EV#*'"session_id":'}; sm_id=${sm_id#' '}; sm_id=${sm_id#'"'}; sm_id="s-${sm_id%%'"'*}" ;;
 esac
-pn_id=${pn_id:0:120}; pn_id=${pn_id//[^A-Za-z0-9_.-]/_}
+sm_id=${sm_id:0:120}; sm_id=${sm_id//[^A-Za-z0-9_.-]/_}
+# ---- end shared session_marker.sh ----
 PN_DIR="${PRDT_HOME:-$HOME/.prdt}/run/playbook-notice"
-[ -n "$pn_id" ] && [ -e "$PN_DIR/$pn_id" ] && exit 0
+[ -n "$sm_id" ] && [ -e "$PN_DIR/$sm_id" ] && exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
 PN_HOOK_DIR=${BASH_SOURCE[0]%/*}
@@ -201,16 +207,20 @@ if key.startswith("a-"):
         tp = os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
 
 
-def mark():
+# ---- shared session_marker.py (generated from scripts/hooks/shared/session_marker.py: edit there, then run splice.py) ----
+import json, os, time
+
+
+def claim_marker(mdir, path, dir_mode=0o777, file_mode=0o644, nofollow=False):
+    """Claim the once-per-session marker `path` (O_EXCL) under `mdir`; True only for the call that created
+    it. Modes and O_NOFOLLOW are the caller's: the two hooks holding this differ there on purpose (T-1815).
+    A successful claim prunes markers in `mdir` older than 14 days (one empty file each)."""
     try:
-        os.makedirs(mdir, exist_ok=True)
-        fd = os.open(os.path.join(mdir, key), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        os.makedirs(mdir, mode=dir_mode, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_NOFOLLOW if nofollow else 0), file_mode)
         os.close(fd)
-    except FileExistsError:
-        return False
     except Exception:
         return False
-    # prune markers older than 14 days (one empty file per session)
     try:
         cut = time.time() - 14 * 86400
         for n in os.listdir(mdir):
@@ -220,6 +230,25 @@ def mark():
     except Exception:
         pass
     return True
+
+
+def message_line(hooks, key, needle):
+    """The `en` text of `key` in prdt-messages.json (installed bin/ first, then beside hooks/) when it holds
+    `needle`; None otherwise — the caller falls back to its own line."""
+    for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
+        try:
+            with open(cand, encoding="utf-8") as f:
+                t = (json.load(f).get("en") or {}).get(key)
+            if isinstance(t, str) and needle in t:
+                return t
+        except Exception:
+            continue
+    return None
+# ---- end shared session_marker.py ----
+
+
+def mark():   # playbook-notice's frame: makedirs default mode, 0o644, no O_NOFOLLOW (unchanged, T-1815)
+    return claim_marker(mdir, os.path.join(mdir, key))
 
 
 ctx, opened = None, False
@@ -281,17 +310,7 @@ home = os.environ.get("PRDT_HOME") or os.path.expanduser("~/.prdt")
 path = os.path.join(home, "discipline", persona, "playbooks", name + ".md")
 
 FALLBACK = "[prdt playbook] First write, no playbook body opened. Next tool call = Read {path}; check this write against it, then go on. Not a denial."
-tmpl = None
-hooks = os.environ.get("PRDT_PN_HOOKS", ".")
-for cand in (os.path.join(hooks, "..", "bin", "prdt-messages.json"), os.path.join(hooks, "..", "prdt-messages.json")):
-    try:
-        with open(cand, encoding="utf-8") as f:
-            t = (json.load(f).get("en") or {}).get("hooks.playbook-unopened.notice")
-        if isinstance(t, str) and "{path}" in t:
-            tmpl = t
-            break
-    except Exception:
-        continue
+tmpl = message_line(os.environ.get("PRDT_PN_HOOKS", "."), "hooks.playbook-unopened.notice", "{path}")
 
 if not mark():
     sys.exit(0)  # a parallel call of the same session already notified

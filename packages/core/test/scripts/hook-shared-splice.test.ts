@@ -20,6 +20,8 @@ const REGIONS: Record<string, string[]> = {
   'hook_settings.py': ['hooks/prdt-auto-open.sh', 'hooks/prdt-lane-check.sh', 'hooks/prdt-question-check.sh', 'prdt_cmd/settings.py'],
   'hook_settings.sh': ['hooks/prdt-auto-open.sh', 'hooks/prdt-session-start.sh'],
   'quote_py.sh': ['hooks/prdt-overrides-inject.sh', 'hooks/prdt-project-overrides-inject.sh', 'hooks/prdt-session-start.sh'],
+  'session_marker.py': ['hooks/prdt-moment-overrides-gate.sh', 'hooks/prdt-playbook-notice.sh'],
+  'session_marker.sh': ['hooks/prdt-moment-overrides-gate.sh', 'hooks/prdt-playbook-notice.sh'],
 }
 
 const begin = (name: string) =>
