@@ -10,6 +10,7 @@ import { renderPage, decisionRecord } from '@productune/viewer/lib/render.mjs'
 const NEW = `## problem\n\n- 질문 한 줄\n\n## outcome\n\n- 사용자 (원문 그대로): *"ㄱㄱ"*\n\n### why\n\n- 이유 문장.\n\n### how\n\n- 방식 문장.\n\n### module\n\n- 모듈.\n\n### what\n\n- A. 답 문장.\n\n## log\n`
 const OLD = `## problem\n\n- 질문\n\n## outcome\n\n### ①\n\n- 사용자: *"a"*\n- what: 첫째 답. how: 방식.\n\n### ②\n\n- 사용자: *"b"*\n\n## log\n`
 const BARE = `## problem\n\n- 질문\n\n## outcome\n\n- 사용자 (원문 그대로): *"아주 긴 원문 답이라 열두 글자를 넘는다"*\n\n## log\n`
+const WHY_ONLY = `## problem\n\n- 질문\n\n## outcome\n\n- 사용자 (원문 그대로): *"ㅇㅇ"*\n\n### why\n\n- 이유만 적은 결정.\n\n## log\n`
 const OPEN = `## problem\n\n- 열린 질문 한 줄\n\n## options\n\n- 추천: A 로 간다.\n\n## outcome\n\n## log\n`
 
 function project() {
@@ -26,6 +27,7 @@ function project() {
   t('T-2', 'done', OLD)
   t('T-3', 'open', OPEN)
   t('T-4', 'done', BARE)
+  t('T-5', 'done', WHY_ONLY)
   return root
 }
 
@@ -59,10 +61,17 @@ describe('T-1259: decision screen rows', () => {
     expect(r).toContain('<b>②</b><span>b')
     expect(r).not.toContain('기록 없음')
   })
-  it('a decision with no recorded keys shows 「기록 없음」 in each fold slot and no cut-off answer', () => {
+  it('a decision with no recorded keys shows 「기록 없음」 for 이유 only — 방식 · 답 stay hidden — and no cut-off answer', () => {
     const r = row('T-4')
-    expect(r.match(/기록 없음/g)).toHaveLength(3)
+    expect(r.match(/기록 없음/g)).toHaveLength(1)
+    expect(r).not.toContain('<b>방식</b>')
     expect(r).toContain('class="who"></span>')
+  })
+  it('T-1831: a quote + ### why decision folds to 이유, never an empty 방식 slot', () => {
+    const r = row('T-5')
+    expect(r).toContain('<b>이유</b><span>이유만 적은 결정.')
+    expect(r).not.toContain('<b>방식</b>')
+    expect(r).not.toContain('기록 없음')
   })
   it('an open decision is waiting and folds to 질문 · 추천', () => {
     const r = row('T-3')

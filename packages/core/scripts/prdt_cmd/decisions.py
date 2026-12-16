@@ -8,6 +8,9 @@
 # The lookup the PO runs before asking the user anything: closed decision
 # tickets · wiki `decision--*` pages · user-quoted `log.md` lines, one line each.
 # Read-only; a candidate list, never a verdict (the PO judges the match).
+# T-1831: a decision written now carries a quote line + `### why` only; `how` ·
+# `module` · `what` are read when an older ticket has them, never expected —
+# each is printed only when present (`what:` falls back to the answer ids, then the slug).
 DECISION_KEYS = ("why", "how", "module", "what")
 _DEC_KEY_HEAD_RE = re.compile(r"^###\s+(?:(\S+)\s+)?(why|how|module|what)\s*$", re.I)
 _DEC_INLINE_RE = re.compile(r"(?<![\w#`])(why|how|module|what)\s*[:：]\s*(.+?)(?=\s+(?:why|how|module|what)\s*[:：]|$)", re.I)
@@ -57,8 +60,8 @@ def _dec_section(body, name):
 
 def _dec_items(text):
     """Outcome-shaped text → list of {label, why, how, module, what, quote, text}.
-    `### why|how|module|what` headings (optional leading item label such as `①`)
-    are the design-D6 keys; any other `###` heading starts a labelled item whose
+    `### why` (and, on older tickets, `### how|module|what`) headings, optional
+    leading item label such as `①`, are keys; any other `###` heading starts a labelled item whose
     bullets may carry inline `what: … how: …`. Text with no `###` is one item."""
     blocks, cur = [], {"label": "", "head": None, "lines": []}
     for ln in text.splitlines():

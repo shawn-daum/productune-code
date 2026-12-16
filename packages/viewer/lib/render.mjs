@@ -997,7 +997,8 @@ export function decisionRecord(body, fm = null) {
   return { why: sub('why'), how: sub('how'), what, parts, answer: answer || null, question: firstProblem, recommend: keys.recommend || (rec ? rec[1].trim() : null) }
 }
 
-/** T-1259: the one 「줄」 of the decision screen — id · title · status · answer, folding to 이유 · 방식 · 답. */
+/** T-1259: the one 「줄」 of the decision screen — id · title · status · answer, folding to 이유 · 방식 · 답.
+ * T-1831: a decision now records quote + `### why` only — 방식 · 답 unfold only when the record has them (older tickets). */
 function decisionViewRow(t) {
   const fm = t.frontmatter
   const id = fm.id || t.rel
@@ -1011,7 +1012,7 @@ function decisionViewRow(t) {
     ? kv(V.question, rec.question) + kv(V.recommend, rec.recommend)
     : rec.parts.length > 0
       ? rec.parts.map((p) => kv(p.label, p.what)).join('')
-      : kv(V.why, rec.why, V.missingWhy) + kv(V.how, rec.how) + kv(V.what, rec.what)
+      : kv(V.why, rec.why, V.missingWhy) + (rec.how ? kv(V.how, rec.how) : '') + (rec.what ? kv(V.what, rec.what) : '')
   return `<div class="dv-row${open ? ' dv-wait' : ''}" data-dv-id="${escapeHtml(id)}" tabindex="0" role="button" aria-expanded="false"><div class="dv-top"><span class="tid">${escapeHtml(id)}</span><span class="tt">${escapeHtml(fm.title || fm.slug || id)}</span><span class="tst${fm.status === 'done' ? ' done' : ''}">${escapeHtml(status)}</span><span class="who">${escapeHtml(who)}</span></div><div class="dv-body">${body}</div></div>\n`
 }
 

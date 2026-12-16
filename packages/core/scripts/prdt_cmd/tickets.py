@@ -591,7 +591,7 @@ def fmt_ticket_body(body, ttype, status):
             violations.append("type: decision requires `options` with a `recommend` cell")
         elif "recommend" not in opts.lower():
             violations.append("`options` is missing a `recommend` cell (required for type: decision)")
-    # T-1258: a `decision` scaffold's bare `### why|how|module|what` lines are
+    # T-1258: a `decision` scaffold's bare `### why` (and legacy `### how|module|what`) lines are
     # structure, not content — they never satisfy "done requires outcome".
     outcome_text = _DECISION_OUTCOME_HEADING_RE.sub("", "".join(key_content.get("outcome", [])))
     if status == "done" and not outcome_text.strip():

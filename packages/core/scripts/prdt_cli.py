@@ -224,17 +224,19 @@ TICKET_OPTIONS_TABLE_SCAFFOLD = (
     "| | | | | |\n"
     "| | | | | |\n"
 )
-# T-1258 (L1 I2, user approval T-1245): a `decision` ticket's `outcome` carries
-# four `###` keys — why (the fork's cause) · how (the principle the chosen answer
-# follows) · module (the shared principle/term group) · what (the act it ends in).
-# `###`, so the H2 frame in `fmt_ticket_body` is untouched; `new` scaffolds them,
+# T-1258 → T-1831 (contracts/tickets.md §type: decision): a `decision` ticket's
+# `outcome` = the user's reply quoted verbatim + `### why` (the reason, for people).
+# `###`, so the H2 frame in `fmt_ticket_body` is untouched; `new` scaffolds `### why`,
 # doctor warns (advisory) on a decision closed after TICKET_DECISION_OUTCOME_LANDING_DATE
-# whose `outcome` lacks any. A scaffold of bare headings is NOT a filled outcome.
-TICKET_DECISION_OUTCOME_KEYS = ("why", "how", "module", "what")
+# whose `outcome` lacks it. T-1245's `### how` · `### module` · `### what` are no longer
+# written (the user reversed them, 2026-12-16) but old tickets still carry them: a
+# scaffold of bare legacy headings is NOT a filled outcome either.
+TICKET_DECISION_OUTCOME_KEYS = ("why",)
+TICKET_DECISION_OUTCOME_LEGACY_KEYS = ("why", "how", "module", "what")
 TICKET_DECISION_OUTCOME_LANDING_DATE = "2026-10-26"
 TICKET_DECISION_OUTCOME_SCAFFOLD = "".join(f"### {k}\n\n" for k in TICKET_DECISION_OUTCOME_KEYS)
 _DECISION_OUTCOME_HEADING_RE = re.compile(
-    r"^### (%s)[ \t]*$" % "|".join(TICKET_DECISION_OUTCOME_KEYS), re.M)
+    r"^### (%s)[ \t]*$" % "|".join(TICKET_DECISION_OUTCOME_LEGACY_KEYS), re.M)
 
 
 
