@@ -21,7 +21,7 @@ import { CORE_ROOT } from '../helpers/install-fixture'
 
 const SCRIPTS = path.join(CORE_ROOT, 'scripts')
 const READY = spawnSync('python3', ['--version']).status === 0
-export const GRILL: { ordinary: string[]; pending: string[]; real_false: Array<{ ticket: string; line: string; section: string; before: string }> } =
+export const GRILL: { ordinary: string[]; pending: string[]; pending_qa2: string[]; real_false: Array<{ ticket: string; line: string; section: string; before: string }> } =
   JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'pending-choice-grill.json'), 'utf8'))
 
 function py(code: string, input: unknown): any {
@@ -37,6 +37,28 @@ describe.skipIf(!READY)('T-1836 — pending-choice gate pieces', () => {
     const got = pre(GRILL.pending)
     GRILL.pending.forEach((l, i) => expect(got[i], l).toBe(true))
     expect(GRILL.pending).toHaveLength(28)
+  })
+
+  test('pre-filter by shape (QA d-v119-t1836-qa2): the user named + a choice or wait shape reaches the judge, whatever the verbs', () => {
+    const got = pre(GRILL.pending_qa2)
+    GRILL.pending_qa2.forEach((l, i) => expect(got[i], l).toBe(true))
+    expect(GRILL.pending_qa2).toHaveLength(10)
+    // each door alone is not enough: the user named with no shape, a shape with no user
+    expect(pre(['- 2026-12-16 PO: 션님이 만든 시안 반영함.', '- 이메일 링크로 갈지 비밀번호로 갈지 정리.', '- user-facing 문구 1안 반영.', '- users table migrated.']))
+      .toEqual([false, false, false, false])
+    // 「-ㄹ지 / -ㄹ까」 by syllable shape, not a word list; 님 ending with a particle; 사용자 · user
+    expect(pre(['- 레인을 나눌지 션님께 묻기 전', '- 사용자, 리포트 주기 주간으로 할까요', '- 션님께 표 보내드림, OK 오면 반영', '- the user still has to say yes or no']))
+      .toEqual([true, true, true, true])
+  })
+
+  test('pre-filter: this machine\'s register `address` names the user too', () => {
+    const home = fs.realpathSync(tmpDir('pc-addr-'))
+    const line = 'Up to Shawn: keep the free tier or drop it.'
+    const run = (env: Record<string, string>) => spawnSync('python3', ['-I', '-c', `import sys\nsys.path.insert(0, ${JSON.stringify(SCRIPTS)})\nimport prdt_lanes as L\nprint(L.pc_prefilter_line(${JSON.stringify(line)}))`],
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: home, PRDT_HOME: home, ...env } }).stdout.trim()
+    expect(run({})).toBe('False')
+    fs.writeFileSync(path.join(home, 'register'), 'audience=developer\naddress=Shawn\n')
+    expect(run({})).toBe('True')
   })
 
   test('pre-filter is a filter: plain status lines never reach the judge', () => {
@@ -121,6 +143,13 @@ describe.skipIf(!READY)('T-1836 — pending-choice gate pieces', () => {
     const pyw = w(`python3 - <<'PY'\nopen('${t}','a').write('- PO: 션님 결정 필요: A vs B\\n')\nPY`)
     expect(pyw[0][0]).toBe(t)
     expect(pyw[0][1]).toContain('- PO: 션님 결정 필요: A vs B')
+    // awk / sed into a file then moved onto the ticket (QA d-v119-t1836-qa2): the text it adds
+    expect(w(`awk '/^## log/{print; print "- PO: 션님 선택 기다림 (A 유지 / B 교체)"; next}1' ${t} > ${t}.tmp && mv ${t}.tmp ${t}`))
+      .toEqual([[t, ['- PO: 션님 선택 기다림 (A 유지 / B 교체)']]])
+    expect(w(`awk -v l='- PO: 1안/2안 션님 몫' '{print} END{print l}' ${t} > /tmp/pc.$$ && mv -f /tmp/pc.$$ ${t}`)).toEqual([[t, ['- PO: 1안/2안 션님 몫']]])
+    expect(w(`sed '$ a - PO: 션님 답 오면 진행' ${t} > /tmp/pc.y; mv /tmp/pc.y ${t}`)).toEqual([[t, ['- PO: 션님 답 오면 진행']]])
+    expect(w(`awk '{print}' ${t} > /tmp/pc.z && mv /tmp/pc.z ${t}`)).toEqual([])          // copies the old text: adds none
+    expect(w(`awk '/x/' ${t} > /tmp/pc.hits`)).toEqual([])                                  // a read into elsewhere
     expect(w(`echo 'x' >> ${path.join(root, 'docs', 'p', 'notes.md')}`)).toEqual([])   // not a ticket
     expect(w(`echo 'unbalanced >> ${t}`)).toEqual([])                                   // unparsable: nothing
   })

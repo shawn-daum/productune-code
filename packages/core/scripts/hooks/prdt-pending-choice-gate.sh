@@ -10,15 +10,17 @@
 #
 # RULE: a `prdt-po` call (agent_type, exact key) that writes a ticket under docs/**/tickets/** — the lines a
 # Write · Edit · MultiEdit adds, or the TEXT a Bash command writes into a ticket (prdt_lanes.bash_ticket_writes:
-# echo · printf · heredoc · tee · sed -i replacement · python string literals; never the command line, so
-# grep · wc · sed deletions write nothing) — goes through (1) a broad wording pre-filter per body line
-# (prdt_lanes.pc_candidates), (2) minus lines naming an open decision id of that version folder (that line
+# echo · printf · heredoc · tee · awk · sed -i replacement · python string literals · a file then mv'd onto the
+# ticket, minus lines the ticket already holds; never the command line, so grep · wc · sed deletions write
+# nothing) — goes through (1) a broad pre-filter per body line: pending wording, or the user named in the
+# shape of a choice or a wait (prdt_lanes.pc_candidates), (2) minus lines naming an open decision id of that version folder (that line
 # only), (3) a haiku judge on what is left (prdt_lanes.pc_judge, `claude -p`, chunks of 6 lines side by side,
 # one 5 s cap counted from the hook's start), told the version's open decisions. A frame placeholder — one
 # parenthesized line under `### 목적` · `### 확인` (「- (확인 대기)」) — never reaches the judge. A line the judge calls pending → deny ONCE; the identical write again passes (marker
 # $PRDT_HOME/run/pending-choice/<session>.<sha256 of the judged lines>, tooling-owned run/, claimed O_EXCL,
-# checked before the judge so the retry costs no call). A decision ticket, a non-PO session, a non-ticket
-# file, a command that opens a decision ticket: no deny.
+# checked before the judge so the retry costs no call). A decision ticket, an `assignee: user` ticket (it
+# waits on the user in its own lane), a non-PO session, a non-ticket file, a command that opens a decision
+# ticket: no deny.
 # FAILS OPEN, no output: prdt_lanes import or any error · ticket or version folder unreadable · no `claude` ·
 # judge error, error result (no credentials), unreadable answer · marker unwritable. At the cap, chunks
 # not answered pass; lines an answered chunk judged pending are still refused.
@@ -108,6 +110,8 @@ def main():
             cur = current(p)
             if cur is None:
                 return
+            have = set(cur.split("\n"))   # text written = the new file minus the old (awk … > tmp && mv tmp T-1.md)
+            lines = [ln for ln in lines if ln not in have]
             targets.append((p, cur, cur.rstrip("\n") + "\n" + "\n".join(lines), lines))
     if not targets:
         return
@@ -115,8 +119,8 @@ def main():
     judged = []
     for p, cur, after, add in targets:
         fm, _ = L.parse_frontmatter_text(after if tool == "Write" else cur)
-        if fm.get("type") == "decision":
-            continue
+        if fm.get("type") == "decision" or fm.get("assignee") == "user":
+            continue   # a user ticket already waits on the user in its own lane (waits_on_user_now)
         cands = L.pc_candidates(add, after)
         if not cands:
             continue

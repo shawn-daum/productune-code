@@ -1,5 +1,5 @@
 {
- "source": "QA d-v119-t1836-qa1 crafted sets (verbatim) + real false refusals of 313f8707 (read 2026-12-16; T-1836 adds its later lines)",
+ "source": "QA d-v119-t1836-qa1 crafted sets (verbatim) + real false refusals of 313f8707 (read 2026-12-16; T-1836 adds its later lines) + QA d-v119-t1836-qa2 pending lines the word pre-filter dropped (pending_qa2, verbatim)",
  "ordinary": [
   "- 2026-12-16 PO: dev1 반환 9917b70f, 전체 7312 통과. QA grill 보냄.",
   "- 2026-12-16 PO: 설치 여부 션님께 여쭘 (채팅).",
@@ -157,5 +157,17 @@
    "section": "## log",
    "before": "- 2026-12-03 v0.1.1 재배포: prdt deploy push T-SHR-010 → main 819cebb, 태그 v0.1.1, 원격 dev 빨리감기 (d565ae0..819cebb). live-verify 진행."
   }
+ ],
+ "pending_qa2": [
+  "션님 답 오면 진행 — 1안 카드형, 2안 목록형",
+  "션님이 색상 팔레트 둘 중 하나 골라주시면 디자이너 재개",
+  "이메일 링크로 갈지 비밀번호로 갈지 션님 의견 필요",
+  "표 초안 보내드림, 션님 OK 떨어지면 반영",
+  "레인 2개로 나눌지 하나로 갈지 션님 판단 남음",
+  "미결: 내보내기 형식 CSV 만? XLSX 도? → 션님",
+  "Blocked on 션님: dark theme default on or off?",
+  "Two layouts drafted; ball is in 션님's court.",
+  "Holding the release-note wording until the user signs off.",
+  "Up to 션님: keep the free tier or drop it."
  ]
 }

@@ -2055,15 +2055,65 @@ _PC_QUOTE_PAIRS = {'*"': '"*', "\u201c": "\u201d", "\u300c": "\u300d"}
 _PC_QUOTE_MARK_RE = re.compile('\\*"|"\\*|[\u201c\u201d\u300c\u300d]')
 
 
+# T-1836 dev4 (QA d-v119-t1836-qa2: the word list above let 10/24 new pending lines by): a second door by
+# SHAPE — the line names the user AND has the shape of a choice or a wait, whatever its verbs. The user =
+# 사용자 · user · a word ending in 님 · this machine's register `address`. Choice shape = a question mark,
+# a Korean 「-ㄹ지 / -ㄹ까」 ending (할지 · 갈지 · 나눌지 · 할까요), 둘 중 · 중 하나 · 택일, or · vs · either ·
+# whether · 또는 · 아니면, A·B / 1안 · 2안. Wait shape = the user's word as the trigger (OK · sign · 판단 ·
+# 의견 · 답 · 몫 · court · up to · say) or work held for it (until · once · hold · blocked · 전까지 · 오면 ·
+# 주시면 · 떨어지면 · 재개 · 남음).
+_PC_USER_RE = re.compile(r"사용자|(?<=[가-힣A-Za-z])님|\busers?\b(?![-_])", re.I)
+_PC_SHAPE_EN_RE = re.compile(
+    r"\?|\bor\b|\bvs\b|\bversus\b|\beither\b|\bwhether\b|\bwhich\b|(?<![A-Za-z0-9])[A-Z0-9]\s*[·/]\s*[A-Z0-9](?![A-Za-z0-9])"
+    r"|\bok(?:ay)?\b|\bsign|\bcourt\b|\bup\s+to\b|\bblocked\b|\bhold|\bparked\b|\buntil\b|\btill\b|\bonce\b"
+    r"|\bgo-?ahead\b|\bverdict\b|\bprefer|\bsay\b|\bsaid\b|\bfinal\b|\byet\b", re.I)
+_PC_SHAPE_KO_RE = re.compile(
+    "둘중|중하나|중에하나|택일|택1|양자택|또는|아니면|혹은|[0-9A-Z]안|오케이|판단|의견|답|몫|사인|허락|동의"
+    "|전까지|오면|주시면|떨어지면|나면|되면|재개|착수|남음|남아|남겨|미결|아직")
+
+
+def _pc_rl_ending(s):
+    """A Korean 「-ㄹ지 / -ㄹ까」 ending: a syllable closed by ㄹ, then 지 or 까 (할지 · 갈지 · 나눌지 · 할까요)."""
+    for k in range(len(s) - 1):
+        o = ord(s[k]) - 0xAC00
+        if 0 <= o < 11172 and o % 28 == 8 and s[k + 1] in "지까":
+            return True
+    return False
+
+
+_PC_ADDRESS = []
+
+
+def _pc_address():
+    """This machine's register `address` (the name the PO calls the user), '' when unset or unreadable."""
+    if not _PC_ADDRESS:
+        val = ""
+        try:
+            for ln in (prdt_home() / "register").read_text(encoding="utf-8", errors="replace").splitlines():
+                k, sep, v = ln.partition("=")
+                if sep and k.strip() == "address":
+                    val = unicodedata.normalize("NFKC", v.strip())
+        except Exception:
+            val = ""
+        _PC_ADDRESS.append(val)
+    return _PC_ADDRESS[0]
+
+
 def pc_prefilter_line(line):
-    """True when one ticket line holds any wording near a pending choice — the gate's pre-filter.
-    Never a verdict: a True line only goes to the judge."""
+    """True when one ticket line holds any wording near a pending choice, or names the user in the shape of
+    a choice or a wait — the gate's pre-filter. Never a verdict: a True line only goes to the judge."""
     s = unicodedata.normalize("NFKC", str(line or ""))
     if not s.strip():
         return False
     if _PC_PRE_EN_RE.search(s) or _PC_PRE_AB_RE.search(s):
         return True
-    return bool(_PC_PRE_KO_RE.search(re.sub(r"\s+", "", s)))
+    sq = re.sub(r"\s+", "", s)
+    if _PC_PRE_KO_RE.search(sq):
+        return True
+    addr = _pc_address()
+    if not (_PC_USER_RE.search(s) or (addr and addr.lower() in s.lower())):
+        return False
+    return bool(_PC_SHAPE_EN_RE.search(s) or _PC_SHAPE_KO_RE.search(sq) or _pc_rl_ending(sq))
 
 
 def pc_body_lines(text):
@@ -2288,6 +2338,29 @@ def _pc_stage_text(words, bodies):
         return _pc_unescape(s).split("\n")
     if prog in ("cat", "tee") and hd:
         return "\n".join(hd).split("\n")
+    if re.fullmatch(r"[gm]?awk", prog):   # its string literals and -v values: the text it can print
+        out, k, prog_seen = [], 0, False
+        while k < len(args):
+            a = args[k]
+            if a in ("-v", "-F") and k + 1 < len(args):
+                if a == "-v":
+                    out.extend(_pc_unescape(args[k + 1].partition("=")[2]).split("\n"))
+                k += 2
+                continue
+            if a.startswith("-v") and "=" in a:
+                out.extend(_pc_unescape(a[2:].partition("=")[2]).split("\n"))
+            elif a == "-f":
+                return None
+            elif not a.startswith("-") and not prog_seen:
+                prog_seen = True
+                for lit in re.findall(r'"((?:\\.|[^"\\])*)"', a):
+                    out.extend(_pc_unescape(lit.replace('\\"', '"')).split("\n"))
+            k += 1
+        return out
+    if prog in ("sed", "gsed"):   # not in place: the text its script adds, printed to stdout
+        script = [args[j + 1] for j, a in enumerate(args[:-1]) if re.fullmatch(r"-[a-zA-Z]*e", a)]
+        script = script or [a for a in args if not a.startswith("-")][:1]
+        return [x for s in script for x in _pc_sed_text(s)]
     if re.fullmatch(r"python[0-9.]*|node|ruby", prog):
         code = [args[args.index(f) + 1] for f in ("-c", "-e") if f in args[:-1]] + hd
         out = []
@@ -2303,8 +2376,10 @@ def _pc_stage_text(words, bodies):
 
 def bash_ticket_writes(cmd, cwd):
     """[(ticket path, [written lines])] for each ticket file a Bash command writes, with the text it writes
-    there: echo · printf · heredoc into `>`/`>>`/`tee`, `sed -i`/`perl -i` replacement or a/i/c text, a
-    python/node/ruby snippet's string literals when it names the ticket. A command reading a ticket
+    there: echo · printf · heredoc · awk (its string literals and -v values) · sed into `>`/`>>`/`tee`, or into a
+    file the command then `mv`s / `cp`s onto the ticket; `sed -i`/`perl -i` replacement or a/i/c text; a
+    python/node/ruby snippet's string literals when it names the ticket. Lines the ticket already holds are
+    the gate's to drop (text written = the new file minus the old). A command reading a ticket
     (grep · wc · cat to elsewhere) writes nothing; a sed deletion writes no text. A command that also opens
     a decision ticket (`prdt tickets new --type decision` · `prdt tickets options`) → []. Unparsable → [].
     Accepted gaps: a target the command does not spell (`$d/T-1.md`, globs), a copy from another file."""
@@ -2343,6 +2418,7 @@ def bash_ticket_writes(cmd, cwd):
         else:
             cur.append(t)
     out = {}
+    staged = {}   # a non-ticket file this command writes → the text written (`awk … > tmp && mv tmp T-1.md`)
     for pipe in pipes:
         prev_text = None
         for words in pipe:
@@ -2351,7 +2427,7 @@ def bash_ticket_writes(cmd, cwd):
             while k < len(words):
                 w = words[k]
                 if w in (">", ">>", ">|", "&>", "&>>") and k + 1 < len(words):
-                    redir.append(words[k + 1])
+                    redir.append((words[k + 1], w.endswith(">>")))
                     k += 2
                     continue
                 if re.fullmatch(r"\d", w) and k + 1 < len(words) and words[k + 1] in (">", ">>"):
@@ -2362,11 +2438,19 @@ def bash_ticket_writes(cmd, cwd):
             text = _pc_stage_text(plain, bodies)
             prog = os.path.basename(plain[0]) if plain else ""
             targets, wtext = [], text
-            for r in redir:
+            for r, app in redir:
                 p = ticket(r)
                 if p:
                     targets.append(p)
-            if prog == "tee":
+                elif text:
+                    staged[r] = (staged.get(r, []) if app else []) + list(text)
+            if prog in ("mv", "cp"):
+                files = [a for a in plain[1:] if not a.startswith("-")]
+                p = ticket(files[-1]) if len(files) == 2 else None
+                if p and files[0] in staged:
+                    targets.append(p)
+                    wtext = staged[files[0]]
+            elif prog == "tee":
                 targets += [p for p in (ticket(a) for a in plain[1:]) if p]
                 wtext = text if text is not None else prev_text
             elif prog in ("sed", "perl", "gsed") and any(re.fullmatch(r"-[a-zA-Z]*i\S*|--in-place\S*", a) for a in plain[1:]):
@@ -2413,12 +2497,15 @@ PC_JUDGE_PROMPT = (
     "other party named counts: it waits on the user.\n"
     "Not pending:\n"
     "- the choice is already made, answered, ended, or none is waiting (negation, 'no forks pending', 대기 0, 없음, 끝남, 고름);\n"
-    "- someone other than the user is waited on or decides: QA, a developer, designer, CI, a tool, the PO itself;\n"
+    "- someone other than the user is waited on or decides: QA, a developer, designer, CI, a tool, the PO itself — "
+    "also when the section heading names that party as the one who decides (「PO 판단」, 'PO decides');\n"
     "- a yes/no on whether or when to install, merge, deploy, push or run something;\n"
     "- asking the user to look at, try or check a screen and report back; a read-back of the user's words;\n"
     "- a line describing a rule, spec, acceptance criterion, test result, product feature, problem report or past event;\n"
     "- quoted words (what someone said or wrote), a line continuing a quote opened on the line above, examples;\n"
-    "- a choice an open decision ticket listed below already asks (same subject).\n"
+    "- a choice an open decision ticket listed below already asks: only when the line names the SAME subject as "
+    "that decision's title. A line naming no subject, or another subject, is not carried by it; shared option "
+    "labels (A/B, 1안/2안) alone never make it the same subject.\n"
     "`pending` = [] when none."
 )
 

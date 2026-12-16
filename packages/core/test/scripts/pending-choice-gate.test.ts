@@ -171,6 +171,26 @@ describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ti
     expect(deny(run(bash(`cat >> ${t} <<'EOF'\n- PO: options A/B awaiting 션님\nEOF`)).out)).toContain('options A/B awaiting')
   })
 
+  test('Bash: awk into a temp file moved onto the ticket — the judge sees the new file minus the old (QA d-v119-t1836-qa2)', () => {
+    const t = T12()
+    const add = '- 2026-12-16 PO: 션님 선택 기다림 (A 유지 / B 교체)'
+    const r = deny(run(bash(`awk '/^## log/{print; print "${add}"; next}1' ${t} > ${sb}/t.tmp && mv ${sb}/t.tmp ${t}`)).out)
+    expect(r).toContain('A 유지 / B 교체')
+    expect(calls()).toHaveLength(1)
+    expect(calls()[0]).toContain(`1| ${add}`)
+    expect(calls()[0]).not.toMatch(/^\d+\| (## log|- 2026-12-16 PO: dev1 dispatched\.)$/m)   // lines the ticket already holds
+    expect(run(bash(`awk '{print} END{print "- 2026-12-16 PO: dev1 dispatched."}' ${t} > ${sb}/u.tmp && mv ${sb}/u.tmp ${t}`)).out).toBe('')
+    expect(calls()).toHaveLength(1)
+  })
+
+  test('an `assignee: user` ticket waits on the user in its own lane: its `### decisions` lines call no judge', () => {
+    const user = work().replace('assignee: developer', 'assignee: user').replace('## log', '### decisions\n- 키를 로컬 테스트 키와 같이 쓸지 따로 발급할지: 션님 결정.\n\n## log')
+    expect(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-30.md'), content: user } }).out).toBe('')
+    fs.writeFileSync(path.join(vdir, 'T-30.md'), user)
+    expect(run(editLog(LINE, path.join(vdir, 'T-30.md'))).out).toBe('')
+    expect(calls()).toHaveLength(0)
+  })
+
   test('carrying: a line naming an open decision passes without a judge call; it carries no other pending line of the ticket', () => {
     fs.writeFileSync(path.join(vdir, 'T-13.md'), decision('T-13', 'T-12 의 No.5 · No.6'))
     expect(run(editLog(LINE + ' → T-13')).out).toBe('')
