@@ -325,6 +325,15 @@ function readbackProse(body) {
 // first (contracts/tickets.md §The frame), a key absent → the caller's prose reading. Parity:
 // packages/core/test/scripts/frame-keys.test.ts.
 const FRAME_DATE_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/
+/** A real calendar day, YYYY-MM-DD in ASCII digits (prdt_lanes.is_calendar_date): 2026-02-30 · 2026-13-45 → false. */
+function isCalendarDate(v) {
+  if (!FRAME_DATE_RE.test(v)) return false
+  const [y, m, d] = v.split('-').map(Number)
+  if (y < 1) return false
+  const t = new Date(0)
+  t.setUTCFullYear(y, m - 1, d)
+  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d
+}
 function fmScalar(fm, k) {
   const v = fm && Object.prototype.hasOwnProperty.call(fm, k) ? fm[k] : null
   if (v instanceof Date && !Number.isNaN(v.getTime())) return v.toISOString().slice(0, 10)
@@ -332,7 +341,7 @@ function fmScalar(fm, k) {
 }
 export function problemFrame(fm, proseStarted, proseConfirmed) {
   const keyedStarted = fmScalar(fm, 'started_by') === 'user'
-  const keyedConfirmed = FRAME_DATE_RE.test(fmScalar(fm, 'problem_confirmed'))
+  const keyedConfirmed = isCalendarDate(fmScalar(fm, 'problem_confirmed'))
   return {
     started: keyedStarted || Boolean(proseStarted()),
     confirmed: keyedConfirmed || Boolean(proseConfirmed()),

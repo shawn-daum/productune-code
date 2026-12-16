@@ -19,6 +19,7 @@ if _HERE not in sys.path:
     sys.path.append(_HERE)
 from prdt_lanes import (
     COUNTED_STAGES,
+    is_calendar_date,
     meta_git_dir,
     _scrubbed_git_env,
     _git,

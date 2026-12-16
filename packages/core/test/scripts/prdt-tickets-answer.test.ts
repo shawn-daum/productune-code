@@ -167,6 +167,19 @@ describe('prdt tickets answer (T-1831)', () => {
     expect(r.out).not.toContain('T-6: stage:')
   }, T)
 
+  test('fmt --check: `answered` · `problem_confirmed` take a real calendar day in ASCII digits only (T-1832)', () => {
+    const out = execFileSync('python3', ['-I', '-c',
+      'import sys,json\nfrom importlib.machinery import SourceFileLoader\nsys.path.insert(0,sys.argv[1])\n' +
+      'cli=SourceFileLoader("prdt_cli_t1832d",sys.argv[1]+"/prdt_cli.py").load_module()\n' +
+      'print(json.dumps([cli.ticket_answer_key_problems({"type":"decision",k:v},"") for k in ("answered","problem_confirmed") for v in json.loads(sys.argv[2])]))',
+      SCRIPTS, JSON.stringify(['2026-12-16', '2024-02-29', '2026-13-45', '2026-02-30', '２０２６-１２-１６', '2026-12-16\n'])],
+    { encoding: 'utf8', env: { ...process.env, PRDT_HOME: path.join(SCRIPTS, '__no_home__') } })
+    const rows = JSON.parse(out) as string[][]
+    const bad = (k: string, v: string) => [`${k}: '${v}' is not a date (YYYY-MM-DD)`]
+    expect(rows).toEqual(['answered', 'problem_confirmed'].flatMap((k) =>
+      [[], [], bad(k, '2026-13-45'), bad(k, '2026-02-30'), bad(k, '２０２６-１２-１６'), []]))
+  }, T)
+
   test('edge_checks E5 does not read reversed_by: T-NNN as a deprecated relation key', () => {
     const out = execFileSync('python3', ['-I', '-c',
       'import sys\nfrom importlib.machinery import SourceFileLoader\nsys.path.insert(0,sys.argv[1])\n' +

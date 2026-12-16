@@ -891,7 +891,9 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
         # T-1832: the judgement is prdt_lanes.dispatch_frame_verdict — frontmatter `started_by: user` ·
         # `problem_confirmed: <date>` first, else the prose reading above (the awk below, line for line).
         # A judgement prdt_lanes did not finish — no python3, no prdt_lanes.py, an import error, a crash —
-        # prints no `ok:` and falls back to that awk (the prose reading alone), never to an allow.
+        # prints no `ok:` and falls back to that awk (the prose reading alone), never to an allow. So does a
+        # finished judgement that is not exactly one known verdict ('' · purpose · confirm · both): None,
+        # 'PURPOSE', 'purpose\n', a list, a number → no `ok:`, the awk decides.
         T_LANES=""
         T_HD="${BASH_SOURCE[0]%/*}"; [ "$T_HD" = "${BASH_SOURCE[0]}" ] && T_HD="."
         if [ -f "$T_HD/../bin/prdt_lanes.py" ]; then T_LANES="$T_HD/../bin"; elif [ -f "$T_HD/../prdt_lanes.py" ]; then T_LANES="$T_HD/.."; fi
@@ -901,7 +903,8 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import prdt_lanes
 v = prdt_lanes.dispatch_frame_verdict(prdt_lanes.read_ticket_text(sys.argv[2]))
-sys.stdout.write("ok:" + (v if v in ("purpose", "confirm", "both") else ""))
+if type(v) is str and v in ("", "purpose", "confirm", "both"):
+    sys.stdout.write("ok:" + v)
 ' "$T_LANES" "$T_HITS" 2>/dev/null)"
         case "$T_PY" in
           ok:*) T_VERDICT="${T_PY#ok:}" ;;
@@ -1187,7 +1190,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import prdt_lanes
 fr = prdt_lanes.problem_frame(prdt_lanes.read_ticket_text(sys.argv[2]), lambda t: False, lambda t: False)
-sys.stdout.write("1" if fr["keyed_confirmed"] else "0")
+sys.stdout.write("1" if fr["keyed_confirmed"] is True else "0")
 ' "$M5_LANES" "$M5_TICKET" 2>/dev/null)" = "1" ] && M5_TV="1 1"
       fi
     fi
@@ -1208,7 +1211,7 @@ sys.stdout.write("1" if fr["keyed_confirmed"] else "0")
       M5_TD="0 0 0"
       if [ -n "$M5_TICKET" ]; then
         M5_TD="$(awk '
-          BEGIN { fm = 0; fence = 0; inacc = 0; inprob = 0; feat = 0; src = 0; cs = 0
+          BEGIN { fm = 0; fence = 0; inacc = 0; old = 0; inprob = 0; feat = 0; src = 0; cs = 0
                   SRC = "(discipline|overrides|override-defaults)\\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]" }
           { sub(/\r$/, "") }
           NR == 1 && /^---[ \t]*$/ { fm = 1; next }
@@ -1218,11 +1221,12 @@ sys.stdout.write("1" if fr["keyed_confirmed"] else "0")
                     next }
           /^[ \t]*(```|~~~)/ { fence = !fence; next }
           fence { next }
-          /^##[ \t]/ { h = tolower($0)
+          /^##[ \t]/ { h = tolower($0); old = 0
                        inacc = (h ~ /^##[ \t]+acceptance([^a-z0-9_]|$)/)
                        inprob = (h ~ /^##[ \t]+(problem([^a-z0-9_]|$)|문제)/); next }
+          inacc && /^###[ \t]/ { old = (tolower($0) ~ /^###[ \t]+(이전|superseded)([ \t(:,.\/?-]|$)/) }
           (inacc || inprob) && $0 ~ SRC { src = 1 }
-          inacc && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
+          inacc && !old && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
           END { print feat " " src " " cs }
         ' "$M5_TICKET" 2>/dev/null)"
       fi
@@ -1230,6 +1234,26 @@ sys.stdout.write("1" if fr["keyed_confirmed"] else "0")
         [01]" "[01]" "[01]) ;;
         *) M5_TD="" ;;   # unreadable ticket → fail open
       esac
+      # T-1832: the case id must sit in a current acceptance item too (prdt_lanes.acceptance_names_case:
+      # `- ` lines, `### 이전` / `### superseded` skipped). A finished `ok:0` clears the awk's field (python
+      # only ever narrows it: `## acceptances` · a fenced id stay unread); no python3 / prdt_lanes or a
+      # crash keeps the awk's, which skips those slices too.
+      if [ -n "$M5_TD" ]; then
+        M5_DL=""
+        if [ -f "$M5_HD/../bin/prdt_lanes.py" ]; then M5_DL="$M5_HD/../bin"; elif [ -f "$M5_HD/../prdt_lanes.py" ]; then M5_DL="$M5_HD/.."; fi
+        M5_DPY=""
+        [ -n "$M5_DL" ] && M5_DPY="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+v = prdt_lanes.acceptance_names_case(prdt_lanes.read_ticket_text(sys.argv[2]))
+if v is True or v is False:
+    sys.stdout.write("ok:" + ("1" if v else "0"))
+' "$M5_DL" "$M5_TICKET" 2>/dev/null)"
+        case "$M5_DPY" in
+          ok:0) M5_TD="${M5_TD% *} 0" ;;
+        esac
+      fi
       if [ -n "$M5_TD" ] && [ "${M5_TD##* }" = "0" ]; then
         M5_TSRC="${M5_TD#* }"; M5_TSRC="${M5_TSRC%% *}"
         if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && [ "$M5_TSRC" = "1" ]; }; then

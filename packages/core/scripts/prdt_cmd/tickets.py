@@ -1100,7 +1100,7 @@ def ticket_answer_key_problems(fm, text):
         if bad:
             out.append(f"answer: {v!r} is not a list of option ids ([A, B] · [] when none fits)")
     for k in ("answered", "problem_confirmed"):
-        if k in fm and not (isinstance(fm[k], str) and TICKET_CREATED_DATE_RE.match(fm[k].strip())):
+        if k in fm and not (isinstance(fm[k], str) and is_calendar_date(fm[k].strip())):
             out.append(f"{k}: {fm[k]!r} is not a date (YYYY-MM-DD)")
     if "answer_quote" in fm and not (_fm_quote_value(text, "answer_quote") or "").strip():
         out.append("answer_quote: is empty (the user's reply verbatim)")

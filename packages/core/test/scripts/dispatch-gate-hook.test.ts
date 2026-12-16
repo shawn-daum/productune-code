@@ -1888,6 +1888,19 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
         expect(h.permissionDecisionReason).toBe(base())
       }
     })
+    test('a finished verdict that is not exactly \'\' · purpose · confirm · both → the same deny', () => {
+      const real = fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_lanes.py'), 'utf8')
+      for (const ret of ['None', '"PURPOSE"', '"purpose\\n"', '" purpose"', '["purpose"]', '0', '1', 'True', 'b"purpose"',
+        'type("S", (str,), {})("purpose")']) {
+        const h = judgeWith(hookCopy(real + `\ndef dispatch_frame_verdict(t):\n    return ${ret}\n`), T1179_AT_DISPATCH)
+        expect(h.permissionDecision, ret).toBe('deny')
+        expect(h.permissionDecisionReason, ret).toBe(base())
+      }
+      // each known verdict is taken as finished: '' → allow, a known word → that deny
+      expect(judgeWith(hookCopy(real + '\ndef dispatch_frame_verdict(t):\n    return ""\n'), T1179_AT_DISPATCH)).toEqual({})
+      const conf = judgeWith(hookCopy(real + '\ndef dispatch_frame_verdict(t):\n    return "confirm"\n'), T1179_AT_DISPATCH)
+      expect(conf.permissionDecisionReason).toBe(judge(withWhy).deny)
+    })
     test('python3 missing on PATH → the same deny; a covered ticket still passes', () => {
       const nopy = pathWithoutPython()
       expect(spawnSync('bash', ['-c', 'command -v python3'], { env: { PATH: nopy } }).status).not.toBe(0)

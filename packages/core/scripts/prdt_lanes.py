@@ -1909,6 +1909,18 @@ def ticket_body_waits_on_readback(text):
 _FRAME_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
+def is_calendar_date(v):
+    """`v` is a real calendar day written YYYY-MM-DD in ASCII digits (2026-13-45 · 2026-02-30 · fullwidth
+    digits → False). The value check for `problem_confirmed` · `answered` (fmt --check, keyed_confirmed)."""
+    if not (isinstance(v, str) and _FRAME_DATE_RE.match(v)):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
 def _fm_scalar(fm, key):
     v = fm.get(key) if isinstance(fm, dict) else None
     return v.strip().strip("'\"").strip() if isinstance(v, str) else ""
@@ -1916,11 +1928,11 @@ def _fm_scalar(fm, key):
 
 def problem_frame(text, prose_started, prose_confirmed):
     """→ {started, confirmed, keyed_started, keyed_confirmed} for one ticket `text` (frontmatter first).
-    started = `started_by: user`; confirmed = `problem_confirmed` holding a YYYY-MM-DD date. A key absent
+    started = `started_by: user`; confirmed = `problem_confirmed` holding a real YYYY-MM-DD day. A key absent
     or not of that shape → `prose_started(text)` / `prose_confirmed(text)`, called only then."""
     fm, _body = parse_frontmatter_text(str(text or ""))
     ks = _fm_scalar(fm, "started_by") == "user"
-    kc = bool(_FRAME_DATE_RE.match(_fm_scalar(fm, "problem_confirmed")))
+    kc = is_calendar_date(_fm_scalar(fm, "problem_confirmed"))
     return {
         "started": True if ks else bool(prose_started(text)),
         "confirmed": True if kc else bool(prose_confirmed(text)),
@@ -2019,6 +2031,15 @@ def acceptance_items(text):
         if inside and not old and re.match(r"\A- \S", ln):
             acc.append(ln[2:].strip())
     return acc
+
+
+_ACC_CASE_ID_RE = re.compile(r"(^|[^A-Za-z0-9_-])C-[0-9]{3,}($|[^A-Za-z0-9_])")
+
+
+def acceptance_names_case(text):
+    """A current `## acceptance` item (`acceptance_items`: `### 이전` / `### superseded` lines skipped) names a
+    case-ledger id `C-NNN` — the dispatch gate's rule-text check D (T-1712 · T-1832)."""
+    return any(_ACC_CASE_ID_RE.search(a) for a in acceptance_items(text))
 
 
 def work_ticket_waits_on_options(ttype, path):
