@@ -54,6 +54,18 @@ describe.skipIf(!READY)('T-1836 — pending-choice gate pieces', () => {
     expect(got).toEqual([{ line: '- 2026-12-16 PO: No.5/No.6 forks pending 션님.', section: '## log', before: '- 2026-12-16 PO: dev1 dispatched.' }])
   })
 
+  test('frame placeholders: a whole-parenthesized line under ### 목적 / ### 확인 (### why / ### confirm) never reaches the judge; a real pending line there still does', () => {
+    const text = ['---', 'id: T-1', '---', '## problem', '- x', '### 목적', '- (확인 대기)', '(사용자 답 대기)', '- 션님 확인 대기: A/B 중 고르기',
+      '### 확인 (10-19 답)', '- (답 대기: 정리 자리)', '### why', '- (awaiting the user)', '### confirm', '* (pending reply: wording)',
+      '## log', '- (션님 답 대기: A/B)', '### 목적된 일', '- (확인 대기 중)'].join('\n')
+    const got = py('print(json.dumps([c["line"] for c in L.pc_candidates(d[0], d[1])]))', [text.split('\n'), text])
+    expect(got).toEqual(['- 션님 확인 대기: A/B 중 고르기', '- (션님 답 대기: A/B)', '- (확인 대기 중)'])
+    const ph = (l: string, h: string): boolean => py('print(json.dumps(L.pc_frame_placeholder(d[0], d[1])))', [l, h])
+    expect(ph('- (확인 대기) 그리고 (A/B 선택 대기)', '### 목적')).toBe(false)   // two parentheses, not one placeholder
+    expect(ph('- (확인 대기', '### 목적')).toBe(false)
+    expect(ph('- （답 대기）', '### 확인')).toBe(true)
+  })
+
   test('carrying: a line naming an open decision carries that line only, never the other pending lines of the ticket', () => {
     const cands = [{ line: '- No.5/No.6 forks pending 션님 → T-13', section: '## log', before: '' }, { line: '- PDF 읽기 방식 선택 대기', section: '## log', before: '' }]
     expect(py('print(json.dumps([c["line"] for c in L.pc_uncarried(d, {"T-13": ("t", "T-12 의 No.5")})]))', cands)).toEqual(['- PDF 읽기 방식 선택 대기'])
@@ -135,5 +147,27 @@ describe.skipIf(!READY)('T-1836 — pending-choice gate pieces', () => {
     expect(judge(1)).toBeNull()
     expect(Date.now() - t0).toBeLessThan(2900)
     expect(py(`print(json.dumps(L.pc_judge(d, {}, "T-12", cli=${JSON.stringify(path.join(dir, 'absent'))})))`, cands)).toBeNull()
+  })
+
+  test('pc_judge chunks: many lines go out in parallel chunks under one time cap; a chunk past the cap passes, the answered chunks still count', () => {
+    const dir = fs.realpathSync(tmpDir('pc-chunk-'))
+    const stub = path.join(dir, 'claude')
+    // each call: its input saved under a fresh name; a chunk holding a SLOW line answers after 3 s; every chunk calls its line 1 pending
+    fs.writeFileSync(stub, `#!/bin/bash\nf=$(mktemp ${JSON.stringify(dir)}/in.XXXXXX)\ncat > "$f"\ngrep -q SLOW "$f" && sleep 3\necho '{"is_error":false,"structured_output":{"pending":[1]},"total_cost_usd":0.001}'\n`)
+    fs.chmodSync(stub, 0o755)
+    const cands = (n: number, slow: number[] = []) => Array.from({ length: n }, (_, i) => ({ line: `- line ${i}${slow.includes(i) ? ' SLOW' : ''} 선택 대기`, section: '## log', before: '' }))
+    const judge = (c: unknown, timeout = 5) => py(`r=L.pc_judge(d, {}, "T-12", timeout=${timeout}, cli=${JSON.stringify(stub)}, chunk=2)\nprint(json.dumps(r))`, c)
+    const t0 = Date.now()
+    const all = judge(cands(5))
+    expect(Date.now() - t0).toBeLessThan(2900)                   // 3 calls side by side, not one after another
+    expect(all[0]).toEqual([0, 2, 4])                             // chunk-local 1 → its own first line
+    expect(all[1]).toBeCloseTo(0.003)
+    const ins = fs.readdirSync(dir).filter(n => n.startsWith('in.'))
+    expect(ins).toHaveLength(3)
+    ins.forEach(n => expect(fs.readFileSync(path.join(dir, n), 'utf8')).toMatch(/^1\| - line \d/m))
+    const t1 = Date.now()
+    expect(judge(cands(5, [2]), 1)).toEqual([[0, 4], 0.002])     // the SLOW chunk (lines 2-3) is past the cap: those lines pass
+    expect(Date.now() - t1).toBeLessThan(2900)
+    expect(judge(cands(2, [0]), 1)).toBeNull()                    // no chunk answered: fail open
   })
 })

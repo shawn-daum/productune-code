@@ -13,13 +13,15 @@
 # echo · printf · heredoc · tee · sed -i replacement · python string literals; never the command line, so
 # grep · wc · sed deletions write nothing) — goes through (1) a broad wording pre-filter per body line
 # (prdt_lanes.pc_candidates), (2) minus lines naming an open decision id of that version folder (that line
-# only), (3) a haiku judge on what is left (prdt_lanes.pc_judge, `claude -p`, ≤ 5 s), told the version's open
-# decisions. A line the judge calls pending → deny ONCE; the identical write again passes (marker
+# only), (3) a haiku judge on what is left (prdt_lanes.pc_judge, `claude -p`, chunks of 6 lines side by side,
+# one 5 s cap counted from the hook's start), told the version's open decisions. A frame placeholder — one
+# parenthesized line under `### 목적` · `### 확인` (「- (확인 대기)」) — never reaches the judge. A line the judge calls pending → deny ONCE; the identical write again passes (marker
 # $PRDT_HOME/run/pending-choice/<session>.<sha256 of the judged lines>, tooling-owned run/, claimed O_EXCL,
 # checked before the judge so the retry costs no call). A decision ticket, a non-PO session, a non-ticket
 # file, a command that opens a decision ticket: no deny.
 # FAILS OPEN, no output: prdt_lanes import or any error · ticket or version folder unreadable · no `claude` ·
-# judge timeout, non-zero exit, error result (no credentials), unreadable answer · marker unwritable.
+# judge error, error result (no credentials), unreadable answer · marker unwritable. At the cap, chunks
+# not answered pass; lines an answered chunk judged pending are still refused.
 #
 # LATENCY: every PreToolUse Write/Edit/MultiEdit/Bash of every session. Bash builtins only, no fork, until a
 # call is the PO's and mentions `tickets/` (Bash: with a write shape); then python3 (~50 ms); the judge
@@ -49,6 +51,7 @@ import hashlib, json, os, re, sys, time
 
 
 def main():
+    t0 = time.monotonic()
     ev = json.loads(os.environ.get("PRDT_EVENT_JSON", ""))
     if not isinstance(ev, dict) or ev.get("agent_type") != "prdt-po":
         return
@@ -136,12 +139,14 @@ def main():
     if os.path.lexists(marker):
         return   # this write was refused once already: it goes through
     pending = []
-    for p, fm, cands, decs in judged:
+    for p, fm, cands, decs in judged:   # one cap for the whole call, counted from the hook's start
+        left = t0 + L.PC_JUDGE_TIMEOUT_S - time.monotonic()
+        if left <= 0:
+            break
         base = os.path.basename(p)
-        got = L.pc_judge(cands, decs, str(fm.get("id") or base[:-3]))
-        if got is None:
-            return
-        pending += [cands[i]["line"] for i in got[0]]
+        got = L.pc_judge(cands, decs, str(fm.get("id") or base[:-3]), timeout=left)
+        if got is not None:   # None: this ticket's lines pass (fail open)
+            pending += [cands[i]["line"] for i in got[0]]
     if not pending:
         return
     os.makedirs(mdir, mode=0o700, exist_ok=True)

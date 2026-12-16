@@ -29,7 +29,7 @@ const work = () => '---\nid: T-12\nslug: w\ntype: impl\nstatus: open\nassignee: 
 const decision = (id: string, body: string) => `---\nid: ${id}\ntitle: ${body}\nslug: d\ntype: decision\nstatus: open\nassignee: user\ncreated: 2026-12-16\n---\n## problem\n${body}\n\n## options\n\n## outcome\n`
 
 // stub judge: mode file decides the answer; every call appends its stdin to calls.txt
-function stub(mode: 'all' | 'none' | 'error' | 'exit' | 'garbage' | 'sleep'): void {
+function stub(mode: 'all' | 'none' | 'error' | 'exit' | 'garbage' | 'sleep' | 'slowpart'): void {
   fs.writeFileSync(path.join(sb, 'mode'), mode)
 }
 function mk(): void {
@@ -54,6 +54,7 @@ case "$(cat ${JSON.stringify(path.join(sb, 'mode'))})" in
   exit) echo '{"structured_output":{"pending":[1]}}'; exit 1 ;;
   garbage) echo 'oops' ;;
   sleep) sleep 9; echo '{"structured_output":{"pending":[1]}}' ;;
+  slowpart) printf '%s\\n' "$in" | grep -qE '^[0-9]+\\| .*SLOW' && sleep 9; echo "{\\"is_error\\":false,\\"structured_output\\":{\\"pending\\":[$nums]}}" ;;
 esac
 `)
   fs.chmodSync(path.join(bin, 'claude'), 0o755)
@@ -128,6 +129,30 @@ describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ti
     expect(calls()[0]).toContain('1| - 확인 대기 중: PDF 읽기 방식')
     expect(calls()[0]).not.toMatch(/^\d+\| .*선택을 기다리고 있어요/m)   // judged lines only; the line above may show it
     expect(calls()[0]).not.toMatch(/^\d+\| .*forks pending user/m)
+  })
+
+  test('Write of a whole ticket: many lines go to the judge in chunks under one cap — a chunk past the cap passes, an answered chunk still refuses', () => {
+    stub('slowpart')
+    const lines = Array.from({ length: 30 }, (_, i) => `- 2026-12-16 PO: 갈래 ${i} 션님 선택 대기${i < 6 ? ' SLOW' : ''}.`)
+    const content = work().replace('- 2026-12-16 PO: dev1 dispatched.\n', lines.join('\n') + '\n')
+    const r = run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-21.md'), content } })
+    expect(r.ms).toBeLessThan(7000)
+    expect(deny(r.out)).toContain('갈래 6 션님 선택 대기')       // first line of the first answered chunk
+    expect(calls()).toHaveLength(5)                                // 30 lines → 5 chunks of 6, side by side
+    stub('sleep')
+    const all = run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-22.md'), content } })
+    expect([all.out, all.err]).toEqual(['', ''])                   // no chunk answered in time: fails open
+    expect(all.ms).toBeLessThan(7000)
+  })
+
+  test('frame placeholders under ### 목적 / ### 확인 never reach the judge; a real pending line under the same heading does', () => {
+    const frame = work().replace('## problem\n- x\n', '## problem\n- x\n\n### 목적\n- (확인 대기)\n\n### 확인\n- (답 대기: 정리 자리)\n')
+    expect(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-23.md'), content: frame } }).out).toBe('')
+    expect(calls()).toHaveLength(0)
+    const real = frame.replace('- (답 대기: 정리 자리)\n', '- (답 대기: 정리 자리)\n- 션님 확인 대기: 표 A/B 중 고르기\n')
+    expect(deny(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-24.md'), content: real } }).out)).toContain('표 A/B 중 고르기')
+    expect(calls()).toHaveLength(1)
+    expect(calls()[0]).not.toMatch(/^\d+\| .*\((확인|답) 대기/m)   // judged lines only; the line above may show it
   })
 
   test('Bash: the judged text is what the command writes into the ticket — reads, deletions and resolutions call no judge', () => {

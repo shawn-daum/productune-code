@@ -2104,6 +2104,33 @@ def pc_body_lines(text):
     return out
 
 
+# T-1836 dev3: the frame's `### 목적` (`### why`) · `### 확인` (`### confirm`) slots (contracts/tickets.md; the
+# heading starts with the label, a note may follow — prdt-dispatch-gate.sh's match). A PO writes a slot
+# not yet answered as one parenthesized placeholder (「- (확인 대기)」 · 「- (답 대기: 정리 자리)」): a slot,
+# not a fork, so it never reaches the judge (PO decision). Any other line under those headings still does.
+_PC_FRAME_SLOT_RE = re.compile(r"^###[ \t]+(?:목적|why|확인|confirm)(?:[ \t(:,./?-]|$)", re.I)
+_PC_PAREN = {"(": ")", "\uff08": "\uff09"}
+
+
+def pc_frame_placeholder(line, section):
+    """True when `line` is a frame placeholder: under a `### 목적|why|확인|confirm` heading, and its whole
+    content (a list bullet aside) is ONE parenthesized text — the opening parenthesis closes at the line's end."""
+    if not _PC_FRAME_SLOT_RE.match(str(section or "").strip()):
+        return False
+    s = re.sub(r"^[-*+][ \t]+", "", unicodedata.normalize("NFC", str(line or "")).strip()).strip()
+    if len(s) < 2 or s[0] not in _PC_PAREN or s[-1] != _PC_PAREN[s[0]]:
+        return False
+    depth = 0
+    for k, ch in enumerate(s):
+        if ch in "(\uff08":
+            depth += 1
+        elif ch in ")\uff09":
+            depth -= 1
+            if depth == 0 and k != len(s) - 1:
+                return False   # 「(a) 또는 (b)」: closes before the end — not one placeholder
+    return depth == 0
+
+
 def pc_candidates(added, text_after):
     """The added lines the judge sees: [{"line", "section", "before"}] for each added line that passes
     pc_prefilter_line and sits in the ticket's body (per `text_after`, the ticket as the write leaves it,
@@ -2126,6 +2153,8 @@ def pc_candidates(added, text_after):
                 continue
         else:
             continue   # frontmatter, fence, heading, blockquote — or not found: nothing to say
+        if pc_frame_placeholder(ln, head):
+            continue
         before = ""
         if i is not None:
             for k in range(i - 1, -1, -1):
@@ -2366,6 +2395,12 @@ def bash_ticket_writes(cmd, cwd):
 # ── the judge ──
 PC_JUDGE_MODEL = "haiku"
 PC_JUDGE_TIMEOUT_S = 5
+# Lines per judge call; the calls of one write run side by side, at most PC_JUDGE_CALLS of them (a bigger write
+# gets bigger chunks). Measured T-1521 whole-ticket Write, 66 lines (dev3): one call 19.5 s, 12-line chunks
+# 11.7 s, 6-line chunks 6.5 s, 4-line 8.4 s — the haiku thinks longest on the few lines that look pending, so
+# the cap still cuts the slowest chunk; the answered chunks count.
+PC_JUDGE_CHUNK = 6
+PC_JUDGE_CALLS = 12
 PC_JUDGE_SCHEMA = '{"type":"object","properties":{"pending":{"type":"array","items":{"type":"integer"}}},"required":["pending"]}'
 # Model-facing text for the separate `claude -p` call only, never injected into any persona's input.
 PC_JUDGE_PROMPT = (
@@ -2402,49 +2437,70 @@ def pc_judge_input(cands, decisions, ticket_id=""):
     return "\n".join(out)
 
 
-def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=None):
-    """(0-based indexes of `cands` the model judges pending, cost in USD or None); None when the judge
-    cannot answer — no `claude` on PATH, a timeout, a non-zero exit, an error result (no credentials), an
-    unreadable answer. Runs from an empty dir with no settings, tools, MCP, session record or cmux hooks."""
-    import shutil, tempfile
+def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=None, chunk=PC_JUDGE_CHUNK):
+    """(0-based indexes of `cands` the model judges pending, summed cost in USD or None); None when the judge
+    cannot answer at all — no `claude` on PATH, or no chunk answered (timeout, non-zero exit, error result
+    such as no credentials, unreadable answer). The lines go out in chunks of `chunk`, every chunk its own
+    call, all started at once under the one `timeout` (T-1836 dev3: a 66-line whole-ticket Write in one call
+    passed the 5 s cap and went unchecked); a chunk not answered by then is killed and its lines pass, the
+    answered chunks still count. Runs from an empty dir with no settings, tools, MCP, session record or
+    cmux hooks."""
+    import shutil, tempfile, threading, time
     if not cands:
         return [], None
     cli = cli or shutil.which("claude")
     if not cli:
         return None
+    deadline = time.monotonic() + max(0.0, float(timeout))
     cmd = [cli, "-p", "--model", PC_JUDGE_MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
            "--no-session-persistence", "--disable-slash-commands", "--output-format", "json",
            "--json-schema", PC_JUDGE_SCHEMA, "--system-prompt", PC_JUDGE_PROMPT]
     env = dict(os.environ, PRDT_QUESTION_CHECK="off", PRDT_PENDING_CHOICE="off", CMUX_CLAUDE_HOOKS_DISABLED="1")
-    try:
-        wd = tempfile.mkdtemp(prefix="prdt-pc-judge-")
-    except OSError:
+    size = max(1, int(chunk or len(cands)), -(-len(cands) // PC_JUDGE_CALLS))
+    parts = [cands[k:k + size] for k in range(0, len(cands), size)]
+    results = [None] * len(parts)
+
+    def one(j):
+        part, proc, wd = parts[j], None, None
+        try:
+            wd = tempfile.mkdtemp(prefix="prdt-pc-judge-")
+            # own process group: a timeout kills the CLI and anything it started, so no child holding the
+            # pipe stretches the wait past the cap
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, env=env, cwd=wd, start_new_session=True)
+            out, _ = proc.communicate(pc_judge_input(part, decisions, ticket_id),
+                                      timeout=max(0.01, deadline - time.monotonic()))
+            d = json.loads(out)
+            if proc.returncode != 0 or not isinstance(d, dict) or d.get("is_error"):
+                return
+            nums = (d.get("structured_output") or {}).get("pending")
+            if not isinstance(nums, list) or not all(isinstance(n, int) and not isinstance(n, bool) for n in nums):
+                return
+            cost = d.get("total_cost_usd")
+            base = j * size
+            results[j] = ({base + n - 1 for n in nums if 1 <= n <= len(part)},
+                          cost if isinstance(cost, (int, float)) else None)
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, 9)
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+        finally:
+            if wd:
+                shutil.rmtree(wd, ignore_errors=True)
+
+    threads = [threading.Thread(target=one, args=(j,), daemon=True) for j in range(len(parts))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()) + 2)
+    got = [r for r in results if r is not None]
+    if not got:
         return None
-    proc = None
-    try:
-        # own process group: a timeout kills the CLI and anything it started, so no child holding the
-        # pipe stretches the wait past `timeout`
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, env=env, cwd=wd, start_new_session=True)
-        out, _ = proc.communicate(pc_judge_input(cands, decisions, ticket_id), timeout=timeout)
-        d = json.loads(out)
-        if proc.returncode != 0 or not isinstance(d, dict) or d.get("is_error"):
-            return None
-        nums = (d.get("structured_output") or {}).get("pending")
-        if not isinstance(nums, list) or not all(isinstance(n, int) and not isinstance(n, bool) for n in nums):
-            return None
-        cost = d.get("total_cost_usd")
-        return sorted({n - 1 for n in nums if 1 <= n <= len(cands)}), (cost if isinstance(cost, (int, float)) else None)
-    except Exception:
-        if proc is not None and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, 9)
-                proc.wait(timeout=1)
-            except Exception:
-                pass
-        return None
-    finally:
-        shutil.rmtree(wd, ignore_errors=True)
+    costs = [c for _, c in got if c is not None]
+    return sorted(set().union(*(p for p, _ in got))), (sum(costs) if costs else None)
 
 
 def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):
