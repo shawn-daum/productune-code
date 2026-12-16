@@ -880,7 +880,8 @@ fi
 # `problem_confirmed: <YYYY-MM-DD>` its confirmed problem definition; a key absent →
 # the headings above (prdt_lanes.dispatch_frame_verdict, one judgement with the read-back wait).
 # FAIL OPEN on every unreadable case: no ticket resolved (the lookup above
-# failed open), unreadable file, no python3 / prdt_lanes.py, a crash. The deny echoes only the
+# failed open), unreadable file, awk failure. No python3 / prdt_lanes.py or a crash in it is NOT
+# one: that falls back to the awk prose reading (T-1832), never to an allow. The deny echoes only the
 # ticket id (validated `T-<digits>` from the filename) and fixed text.
 if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
   if :; then
@@ -888,19 +889,61 @@ if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
       ''|*$'\n'*) ;;   # no ticket resolved (fail open above)
       *)
         # T-1832: the judgement is prdt_lanes.dispatch_frame_verdict — frontmatter `started_by: user` ·
-        # `problem_confirmed: <date>` first, else the prose reading above (the awk this replaced, line for line).
+        # `problem_confirmed: <date>` first, else the prose reading above (the awk below, line for line).
+        # A judgement prdt_lanes did not finish — no python3, no prdt_lanes.py, an import error, a crash —
+        # prints no `ok:` and falls back to that awk (the prose reading alone), never to an allow.
         T_LANES=""
         T_HD="${BASH_SOURCE[0]%/*}"; [ "$T_HD" = "${BASH_SOURCE[0]}" ] && T_HD="."
         if [ -f "$T_HD/../bin/prdt_lanes.py" ]; then T_LANES="$T_HD/../bin"; elif [ -f "$T_HD/../prdt_lanes.py" ]; then T_LANES="$T_HD/.."; fi
-        T_VERDICT=""
-        [ -n "$T_LANES" ] && T_VERDICT="$(python3 -I -c '
+        T_PY=""
+        [ -n "$T_LANES" ] && T_PY="$(python3 -I -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 import prdt_lanes
 v = prdt_lanes.dispatch_frame_verdict(prdt_lanes.read_ticket_text(sys.argv[2]))
-if v in ("purpose", "confirm", "both"):
-    sys.stdout.write(v)
+sys.stdout.write("ok:" + (v if v in ("purpose", "confirm", "both") else ""))
 ' "$T_LANES" "$T_HITS" 2>/dev/null)"
+        case "$T_PY" in
+          ok:*) T_VERDICT="${T_PY#ok:}" ;;
+          *)
+            T_VERDICT="$(awk '
+              BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
+              NR == 1 && /^---[ \t]*$/ { fm = 1; next }
+              fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
+                        if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/[ \t]+$/, "", typ) }
+                        next }
+              /^[ \t]*(```|~~~)/ { fence = !fence; next }
+              fence { next }
+              {
+                l = $0
+                if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
+                # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
+                # user-started (sym) is still read in `## problem` only.
+                if (l ~ /^###[ \t]/) {
+                  h = tolower(l); kind = ""
+                  if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
+                  else if (h ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) {
+                    kind = "confirm"; gok = (h ~ /바로[ \t]*진행|go-?ahead|just[ \t]*go/)
+                  }
+                  next
+                }
+                if (l ~ /^#/) next
+                gsub(/`[^`]*`/, " ", l)
+                gsub(/\*"/, "\001", l); gsub(/"\*/, "\002", l)
+                gsub(/“/, "\001", l);  gsub(/”/, "\002", l)
+                gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
+                u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
+                w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
+                if (u && inprob) sym = 1
+                if (u || w) {
+                  if (kind == "why") wq = 1
+                  else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
+                }
+              }
+              END { if ((typ == "design" || typ == "impl") && sym && !go && !(wq && cq)) print (wq ? "confirm" : (cq ? "purpose" : "both")) }
+            ' "$T_HITS" 2>/dev/null)"
+            ;;
+        esac
         if [ -n "$T_VERDICT" ]; then
           T_ID="${T_HITS##*/}"; T_ID="${T_ID%.md}"
           [[ "$T_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || T_ID="this ticket"   # T-1298: T-NNN or T-<PREFIX>-<n>

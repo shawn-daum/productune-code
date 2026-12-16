@@ -1833,6 +1833,70 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     })
   })
 
+  // T-1832: the gate is a safety gate and the awk it replaced needed neither python3 nor
+  // prdt_lanes — a judgement prdt_lanes cannot finish falls back to that awk, never to an allow.
+  describe('T-1832: no python3 / prdt_lanes → the prose (awk) verdict, never an allow', () => {
+    /** The hook copied into `<root>/hooks/`; `lanes` = the prdt_lanes.py placed at `<root>/` (none when undefined). */
+    function hookCopy(lanes?: string): string {
+      const root = tmp('prdt-t1832-hook-')
+      fs.mkdirSync(path.join(root, 'hooks'))
+      fs.copyFileSync(HOOK, path.join(root, 'hooks', 'prdt-dispatch-gate.sh'))
+      if (lanes !== undefined) fs.writeFileSync(path.join(root, 'prdt_lanes.py'), lanes)
+      return path.join(root, 'hooks', 'prdt-dispatch-gate.sh')
+    }
+    /** PATH with every command of the test PATH but `python3*` (first hit per name, as the shell resolves it). */
+    function pathWithoutPython(): string {
+      const bin = tmp('prdt-t1832-nopy-')
+      for (const dir of envFor().env.PATH!.split(':')) {
+        let names: string[]
+        try { names = fs.readdirSync(dir) } catch { continue }
+        for (const n of names) {
+          if (n.startsWith('python3') || fs.existsSync(path.join(bin, n))) continue
+          try { fs.symlinkSync(path.join(dir, n), path.join(bin, n)) } catch { /* name already taken */ }
+        }
+      }
+      return bin
+    }
+    function judgeWith(hook: string, body: string, env: NodeJS.ProcessEnv = {}) {
+      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG, type: 'design' }, body) })
+      const ev = eventJson({ cwd: proj, subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14 }) })
+      const res = spawnSync('bash', [hook], { input: ev, encoding: 'utf8', env: { ...envFor().env, ...env } })
+      expect(res.stderr).toBe('')
+      expect(res.status).toBe(0)
+      return res.stdout === '' ? {} : JSON.parse(res.stdout).hookSpecificOutput
+    }
+    const base = () => {
+      const d = judge(T1179_AT_DISPATCH)
+      expect(d.deny).toBeTruthy()
+      return d.deny
+    }
+    test('prdt_lanes.py absent → the same deny', () => {
+      const h = judgeWith(hookCopy(), T1179_AT_DISPATCH)
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+    })
+    test('prdt_lanes import error → the same deny', () => {
+      const h = judgeWith(hookCopy('raise ImportError("broken install")\n'), T1179_AT_DISPATCH)
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+    })
+    test('dispatch_frame_verdict missing or raising → the same deny', () => {
+      for (const lanes of ['def read_ticket_text(p):\n    return ""\n',
+        'def read_ticket_text(p):\n    return ""\ndef dispatch_frame_verdict(t):\n    raise RuntimeError("x")\n']) {
+        const h = judgeWith(hookCopy(lanes), T1179_AT_DISPATCH)
+        expect(h.permissionDecision).toBe('deny')
+        expect(h.permissionDecisionReason).toBe(base())
+      }
+    })
+    test('python3 missing on PATH → the same deny; a covered ticket still passes', () => {
+      const nopy = pathWithoutPython()
+      expect(spawnSync('bash', ['-c', 'command -v python3'], { env: { PATH: nopy } }).status).not.toBe(0)
+      const h = judgeWith(HOOK, T1179_AT_DISPATCH, { PATH: nopy })
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+      expect(judgeWith(HOOK, withBoth, { PATH: nopy })).toEqual({})
+    })
+  })
 
   test('either heading alone is denied, naming what is missing', () => {
     const noConfirm = judge(withWhy).deny!
