@@ -1,11 +1,14 @@
 /**
- * prdt-pending-choice-gate.sh — T-1836.
+ * prdt-pending-choice-gate.sh — T-1836 (decision T-1839 = B).
  *
  * WHY: po/unticketed-question, 7th recurrence (story-studio T-STR-126 · 128): the PO wrote the user's pending
- * choices only into work-ticket log lines, no open decision ticket carried them. The hook refuses that write
- * once (PreToolUse deny naming `prdt tickets new --type decision`); the identical write again passes.
+ * choices only into work-ticket log lines, no open decision ticket carried them. The hook pre-filters the
+ * lines a PO ticket write adds, asks a haiku judge about what is left, and refuses once (PreToolUse deny
+ * naming `prdt tickets new --type decision`); the identical write again passes without a second judge call.
+ * Every failure to read or judge passes silently (QA d-v119-t1836-qa1 found unreadable tickets denied).
  *
- * Every run uses a sandbox PRDT_HOME and project (never ~/.prdt).
+ * The judge here is a stub `claude` on PATH (records its input, answers per mode); the real model's
+ * accuracy is measured live by the T-1836 return. Every run uses a sandbox PRDT_HOME and project.
  */
 
 import { spawnSync } from 'child_process'
@@ -14,41 +17,67 @@ import path from 'path'
 import { beforeEach, describe, expect, test } from 'vitest'
 import { tmpDir } from '../helpers/tmp-dir'
 import { CORE_ROOT } from '../helpers/install-fixture'
-import { RECORDED } from './pending-choice-matcher.test'
 
 const HOOK = path.join(CORE_ROOT, 'scripts', 'hooks', 'prdt-pending-choice-gate.sh')
 const READY = spawnSync('python3', ['--version']).status === 0
+const PY3 = READY ? fs.realpathSync(spawnSync('python3', ['-c', 'import sys;print(sys.executable)'], { encoding: 'utf8' }).stdout.trim()) : ''
 const SID = 'sess-1836'
+const ROOT_USER = process.getuid ? process.getuid() === 0 : true
 
-let sb: string, home: string, proj: string, vdir: string, n = 0
+let sb: string, home: string, proj: string, vdir: string, bin: string, n = 0
 const work = () => '---\nid: T-12\nslug: w\ntype: impl\nstatus: open\nassignee: developer\ncreated: 2026-12-16\n---\n## problem\n- x\n\n## log\n- 2026-12-16 PO: dev1 dispatched.\n'
-const decision = (id: string, body: string) => `---\nid: ${id}\nslug: d\ntype: decision\nstatus: open\nassignee: user\ncreated: 2026-12-16\n---\n## problem\n${body}\n\n## options\n\n## outcome\n`
+const decision = (id: string, body: string) => `---\nid: ${id}\ntitle: ${body}\nslug: d\ntype: decision\nstatus: open\nassignee: user\ncreated: 2026-12-16\n---\n## problem\n${body}\n\n## options\n\n## outcome\n`
 
+// stub judge: mode file decides the answer; every call appends its stdin to calls.txt
+function stub(mode: 'all' | 'none' | 'error' | 'exit' | 'garbage' | 'sleep'): void {
+  fs.writeFileSync(path.join(sb, 'mode'), mode)
+}
 function mk(): void {
   sb = fs.realpathSync(tmpDir('pc-gate-'))
   home = path.join(sb, 'prdt')
   fs.mkdirSync(home, { recursive: true })
-  fs.cpSync(path.join(CORE_ROOT, 'discipline'), path.join(home, 'discipline'), { recursive: true })
-  fs.copyFileSync(path.join(CORE_ROOT, 'doctrine.md'), path.join(home, 'doctrine.md'))
   proj = path.join(sb, 'proj')
   fs.mkdirSync(path.join(proj, '.prdt'), { recursive: true })
-  fs.writeFileSync(path.join(proj, '.prdt', 'po-state.json'), '{}')
   vdir = path.join(proj, 'docs', 'p', 'tickets', 'v1.0')
   fs.mkdirSync(vdir, { recursive: true })
   fs.writeFileSync(path.join(vdir, 'T-12.md'), work())
+  bin = path.join(sb, 'bin')
+  fs.mkdirSync(bin)
+  fs.symlinkSync(PY3, path.join(bin, 'python3'))
+  fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/bash
+in=$(cat); printf '%s\\n----\\n' "$in" >> ${JSON.stringify(path.join(sb, 'calls.txt'))}
+nums=$(printf '%s\\n' "$in" | grep -oE '^[0-9]+\\|' | tr -d '|' | paste -sd, -)
+case "$(cat ${JSON.stringify(path.join(sb, 'mode'))})" in
+  all) echo "{\\"is_error\\":false,\\"structured_output\\":{\\"pending\\":[$nums]},\\"total_cost_usd\\":0.0002}" ;;
+  none) echo '{"is_error":false,"structured_output":{"pending":[]}}' ;;
+  error) echo '{"is_error":true,"result":"Not logged in"}' ;;
+  exit) echo '{"structured_output":{"pending":[1]}}'; exit 1 ;;
+  garbage) echo 'oops' ;;
+  sleep) sleep 9; echo '{"structured_output":{"pending":[1]}}' ;;
+esac
+`)
+  fs.chmodSync(path.join(bin, 'claude'), 0o755)
+  stub('all')
 }
 const T12 = () => path.join(vdir, 'T-12.md')
+const calls = (): string[] => { try { return fs.readFileSync(path.join(sb, 'calls.txt'), 'utf8').split('\n----\n').filter(Boolean) } catch { return [] } }
 
 interface Ev { atype?: string | null; tool: string; input: Record<string, unknown>; sid?: string }
-function run(e: Ev): { out: string; ms: number } {
+function run(e: Ev, opt: { hook?: string; noClaude?: boolean } = {}): { out: string; err: string; ms: number } {
   const ev: Record<string, unknown> = { session_id: e.sid ?? SID, transcript_path: path.join(sb, 't.jsonl'), cwd: proj }
   if (e.atype !== null) ev.agent_type = e.atype ?? 'prdt-po'
   Object.assign(ev, { hook_event_name: 'PreToolUse', tool_name: e.tool, tool_input: e.input, tool_use_id: `toolu_${++n}` })
+  let PATH = `${bin}:/usr/bin:/bin`
+  if (opt.noClaude) {
+    const nb = path.join(sb, 'nobin')
+    if (!fs.existsSync(nb)) { fs.mkdirSync(nb); fs.symlinkSync(PY3, path.join(nb, 'python3')) }
+    PATH = `${nb}:/bin`
+  }
   const t0 = process.hrtime.bigint()
-  const r = spawnSync('bash', [HOOK], { input: JSON.stringify(ev), encoding: 'utf8', cwd: proj, env: { ...process.env, PRDT_HOME: home } })
+  const r = spawnSync('/bin/bash', [opt.hook ?? HOOK], { input: JSON.stringify(ev), encoding: 'utf8', cwd: proj, env: { HOME: sb, PATH, PRDT_HOME: home } })
   const ms = Number(process.hrtime.bigint() - t0) / 1e6
   expect(r.status, r.stderr).toBe(0)
-  return { out: r.stdout, ms }
+  return { out: r.stdout, err: r.stderr, ms }
 }
 function deny(out: string): string {
   expect(out, 'expected a deny').not.toBe('')
@@ -56,63 +85,135 @@ function deny(out: string): string {
   expect(j.hookSpecificOutput.permissionDecision).toBe('deny')
   return j.hookSpecificOutput.permissionDecisionReason as string
 }
+const LINE = '- 2026-12-16 PO: No.5/No.6 forks pending 션님.'
 const editLog = (line: string, file = T12()) => ({ tool: 'Edit', input: { file_path: file, old_string: '- 2026-12-16 PO: dev1 dispatched.\n', new_string: `- 2026-12-16 PO: dev1 dispatched.\n${line}\n` } })
-const echoLog = (line: string) => ({ tool: 'Bash', input: { command: `cd ${path.join(proj, 'docs', 'p', 'tickets')} && printf '%s\\n' "${line}" >> v1.0/T-12.md` } })
-const pyLog = (line: string) => ({ tool: 'Bash', input: { command: `python3 - <<'EOF'\np='docs/p/tickets/v1.0/T-12.md'; s=open(p).read()\nopen(p,'w').write(s+${JSON.stringify(line + '\n')})\nEOF` } })
+const bash = (command: string) => ({ tool: 'Bash', input: { command } })
 
 describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ticket', () => {
   beforeEach(mk)
 
-  test('Edit: refused once naming `prdt tickets new --type decision`; the identical write again passes', () => {
-    const line = '- 2026-12-16 PO: No.5/No.6 forks pending 션님.'
-    const r = deny(run(editLog(line)).out)
+  test('Edit: the judge sees the added line with its section; refused once naming `prdt tickets new --type decision`; the identical write again passes with no judge call', () => {
+    const r = deny(run(editLog(LINE)).out)
     expect(r).toMatch(/^\[prdt pending choice\] /)
     expect(r).toContain('`prdt tickets new --type decision`')
     expect(r).toContain('No.5/No.6 forks pending')
     expect(Buffer.byteLength(r)).toBeLessThan(400)
-    expect(run(editLog(line)).out).toBe('')
-    // another pending choice in the same session is refused on its own
+    expect(calls()).toHaveLength(1)
+    expect(calls()[0]).toContain(`1| ${LINE}`)
+    expect(calls()[0]).toContain('section: ## log')
+    expect(run(editLog(LINE)).out).toBe('')
+    expect(calls()).toHaveLength(1)
+    // another pending line in the same session is judged and refused on its own
     expect(deny(run(editLog('- 2026-12-16 PO: 입력 방식 두 갈래 션님 선택 대기.')).out)).toContain('선택 대기')
     expect(fs.readdirSync(path.join(home, 'run', 'pending-choice')).every(f => f.startsWith(`${SID}.`))).toBe(true)
   })
 
-  test('replay of the recorded shapes as fixture writes: each refused (Edit · printf >> · python heredoc · Write)', () => {
-    for (const [name, line] of RECORDED) {
-      for (const shape of [editLog, echoLog, pyLog]) {
-        mk()
-        expect(deny(run(shape(line)).out), `${name} via ${shape.name}`).toContain('[prdt pending choice]')
-      }
-      mk()
-      expect(deny(run({ tool: 'Write', input: { file_path: T12(), content: work() + line + '\n' } }).out), `${name} via Write`).toContain('`prdt tickets new --type decision`')
-    }
-  })
-
-  test('no refusal: decision ticket · line naming an open decision · decision in deps · quoted answer · non-PO · non-ticket · ordinary line', () => {
-    const line = '- 2026-12-16 PO: No.5/No.6 forks pending 션님.'
-    fs.writeFileSync(path.join(vdir, 'T-13.md'), decision('T-13', 'No.5 vs No.6'))
-    expect(run(editLog(line, path.join(vdir, 'T-13.md'))).out).toBe('')                       // the decision ticket itself
-    expect(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-14.md'), content: decision('T-14', line) } }).out).toBe('') // a new decision
-    expect(run(editLog(line + ' → T-13')).out).toBe('')                                        // names the open decision
-    fs.writeFileSync(T12(), work().replace('created:', 'deps: [T-13]\ncreated:'))
-    expect(run(editLog(line)).out).toBe('')                                                    // deps carry it
-    fs.writeFileSync(T12(), work())
-    expect(run(editLog('- 2026-12-16 PO: 션님 「b」 → No.6 으로 감, 선택 대기 끝.')).out).toBe('') // closed, quoting the answer
-    expect(run({ ...editLog(line), atype: 'prdt-developer' }).out).toBe('')                   // not the PO
-    expect(run({ ...editLog(line), atype: null }).out).toBe('')                               // plain session
-    const doc = path.join(proj, 'docs', 'p', 'artifacts', 'v1.0', 'a.md')
-    expect(run({ tool: 'Write', input: { file_path: doc, content: line } }).out).toBe('')      // not a ticket
-    expect(run(editLog('- 2026-12-16 PO: 병합 통과, dev 반영. 설치 여부 션님 답 대기.')).out).toBe('') // a whether-ask
-    expect(run({ tool: 'Bash', input: { command: `grep -n "forks pending 션님" docs/p/tickets/v1.0/T-12.md` } }).out).toBe('') // a read
+  test('the judge decides: an answer of none → no refusal, no marker', () => {
+    stub('none')
+    expect(run(editLog(LINE)).out).toBe('')
+    expect(calls()).toHaveLength(1)
     expect(fs.existsSync(path.join(home, 'run', 'pending-choice'))).toBe(false)
   })
 
-  test('per-call cost (N=40 each): PO ticket write that passes, a non-PO write, the refusal', () => {
+  test('pre-filter miss: an ordinary line never calls the judge', () => {
+    expect(run(editLog('- 2026-12-16 PO: dev2 → abc123, 관련 시험 통과.')).out).toBe('')
+    expect(calls()).toHaveLength(0)
+  })
+
+  test('Write of a new ticket: body lines go to the judge, a quote continued from the line above and blockquotes do not', () => {
+    stub('none')
+    const content = work().replace('## problem\n- x\n', '## problem\n- 션님: *"po가 이렇게만\n확인 대기 중: 선택을 기다리고 있어요."*\n> - forks pending user\n- 확인 대기 중: PDF 읽기 방식\n')
+    expect(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-20.md'), content } }).out).toBe('')
+    expect(calls()).toHaveLength(1)
+    expect(calls()[0]).toContain('1| - 확인 대기 중: PDF 읽기 방식')
+    expect(calls()[0]).not.toMatch(/^\d+\| .*선택을 기다리고 있어요/m)   // judged lines only; the line above may show it
+    expect(calls()[0]).not.toMatch(/^\d+\| .*forks pending user/m)
+  })
+
+  test('Bash: the judged text is what the command writes into the ticket — reads, deletions and resolutions call no judge', () => {
+    const t = T12()
+    for (const c of [`grep -n '선택 대기' ${t} > ${sb}/hits.txt`, `grep -q 'forks pending' ${t} >/dev/null`, `wc -l ${t} > ${sb}/n  # pending fork check`,
+      `sed -i '' '/션님 선택 대기/d' ${t}`, `sed -i '' 's/션님 선택 대기/션님 A 고름 (T-20)/' ${t}`,
+      `prdt tickets new --type decision --slug x && echo '- PO: 션님 선택 대기 → 새 결정 티켓' >> ${t}`]) {
+      expect(run(bash(c)).out, c).toBe('')
+    }
+    expect(calls()).toHaveLength(0)
+    const r = deny(run(bash(`cd ${path.join(proj, 'docs', 'p', 'tickets')} && printf '%s\\n' "${LINE}" >> v1.0/T-12.md`)).out)
+    expect(r).toContain('No.5/No.6 forks pending')
+    expect(r).not.toContain('printf')
+    expect(calls()[0]).toContain(`1| ${LINE}`)
+    expect(calls()[0]).not.toContain('>>')
+    expect(deny(run(bash(`cat >> ${t} <<'EOF'\n- PO: options A/B awaiting 션님\nEOF`)).out)).toContain('options A/B awaiting')
+  })
+
+  test('carrying: a line naming an open decision passes without a judge call; it carries no other pending line of the ticket', () => {
+    fs.writeFileSync(path.join(vdir, 'T-13.md'), decision('T-13', 'T-12 의 No.5 · No.6'))
+    expect(run(editLog(LINE + ' → T-13')).out).toBe('')
+    expect(calls()).toHaveLength(0)
+    expect(deny(run(editLog('- 2026-12-16 PO: PDF 읽기 방식 션님 선택 대기.')).out)).toContain('PDF 읽기 방식')   // QA: a decision naming T-12 no longer carries all
+    expect(calls()[0]).toContain('- T-13: T-12 의 No.5 · No.6')                                                      // the judge is told the open decisions
+  })
+
+  test('no refusal and no judge call: decision ticket · non-PO · plain session · non-ticket file', () => {
+    fs.writeFileSync(path.join(vdir, 'T-13.md'), decision('T-13', 'No.5 vs No.6'))
+    expect(run(editLog(LINE, path.join(vdir, 'T-13.md'))).out).toBe('')
+    expect(run({ tool: 'Write', input: { file_path: path.join(vdir, 'T-14.md'), content: decision('T-14', LINE) } }).out).toBe('')
+    expect(run({ ...editLog(LINE), atype: 'prdt-developer' }).out).toBe('')
+    expect(run({ ...editLog(LINE), atype: null }).out).toBe('')
+    expect(run({ tool: 'Write', input: { file_path: path.join(proj, 'docs', 'p', 'artifacts', 'v1.0', 'a.md'), content: LINE } }).out).toBe('')
+    expect(calls()).toHaveLength(0)
+  })
+
+  test('fails open with no output: judge error result · non-zero exit · garbage · timeout (≤ 5 s) · no claude CLI', () => {
+    for (const m of ['error', 'exit', 'garbage'] as const) {
+      stub(m)
+      const r = run(editLog(LINE))
+      expect([r.out, r.err], m).toEqual(['', ''])
+    }
+    stub('sleep')
+    const r = run(editLog(LINE))
+    expect([r.out, r.err]).toEqual(['', ''])
+    expect(r.ms).toBeLessThan(7000)
+    expect(run(editLog(LINE), { noClaude: true }).out).toBe('')
+    expect(fs.existsSync(path.join(home, 'run', 'pending-choice'))).toBe(false)
+  })
+
+  test.skipIf(ROOT_USER)('fails open with no output: unreadable or non-UTF-8 ticket · unlistable version folder', () => {
+    fs.chmodSync(T12(), 0o000)
+    expect(run(editLog(LINE)).out).toBe('')
+    expect(run(bash(`echo '${LINE}' >> ${T12()}`)).out).toBe('')
+    fs.chmodSync(T12(), 0o644)
+    fs.writeFileSync(T12(), Buffer.concat([Buffer.from(work()), Buffer.from([0xff, 0xfe, 0x0a])]))
+    expect(run(editLog(LINE)).out).toBe('')
+    fs.writeFileSync(T12(), work())
+    fs.chmodSync(vdir, 0o300)
+    expect(run(editLog(LINE)).out).toBe('')
+    fs.chmodSync(vdir, 0o755)
+    expect(calls()).toHaveLength(0)
+  })
+
+  test('fails open with no output: prdt_lanes missing, broken, or stale (no pending-choice functions)', () => {
+    const hooks = path.join(sb, 'inst', 'hooks')
+    fs.mkdirSync(hooks, { recursive: true })
+    const h = path.join(hooks, 'prdt-pending-choice-gate.sh')
+    fs.copyFileSync(HOOK, h)
+    for (const lanes of [null, 'raise ImportError("x")\n', 'def (:\n', 'def read_ticket_text(p):\n    return open(p).read()\n']) {
+      const lp = path.join(sb, 'inst', 'prdt_lanes.py')
+      if (lanes === null) fs.rmSync(lp, { force: true }); else fs.writeFileSync(lp, lanes)
+      const r = run(editLog(LINE), { hook: h })
+      expect([r.out, r.err], String(lanes)).toEqual(['', ''])
+    }
+  })
+
+  test('per-call cost (N=40 each): non-PO · PO pre-filter miss · PO judge path (stub judge) · refusal', () => {
     const med = (xs: number[]) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)]
-    const pass = Array.from({ length: 40 }, () => run(editLog('- 2026-12-16 PO: dev2 → abc123, 관련 시험 통과. 병합 대기.')).ms)
     const other = Array.from({ length: 40 }, () => run({ ...editLog('- x'), atype: 'prdt-developer' }).ms)
-    const refuse = Array.from({ length: 40 }, (_, i) => run({ ...editLog('- 2026-12-16 PO: No.5/No.6 forks pending 션님.'), sid: `cost-${i}` }).ms)
-    // reported by the T-1836 return; asserted only loosely (host load varies)
-    console.log(`[T-1836 cost] median ms — PO ticket write passing: ${med(pass).toFixed(1)} · non-PO: ${med(other).toFixed(1)} · refusal: ${med(refuse).toFixed(1)}`)
-    expect(med(other)).toBeLessThan(med(refuse))
+    const miss = Array.from({ length: 40 }, () => run(editLog('- 2026-12-16 PO: dev2 → abc123, 관련 시험 통과.')).ms)
+    stub('none')
+    const judged = Array.from({ length: 40 }, () => run(editLog(LINE)).ms)
+    stub('all')
+    const refuse = Array.from({ length: 40 }, (_, i) => run({ ...editLog(LINE), sid: `cost-${i}` }).ms)
+    console.log(`[T-1836 cost] median ms (N=40) — non-PO: ${med(other).toFixed(1)} · PO pre-filter miss: ${med(miss).toFixed(1)} · PO judge path, stub judge: ${med(judged).toFixed(1)} · refusal, stub judge: ${med(refuse).toFixed(1)}`)
+    expect(med(other)).toBeLessThan(med(judged))
   })
 })
