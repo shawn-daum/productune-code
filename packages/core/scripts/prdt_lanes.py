@@ -2029,6 +2029,124 @@ def decision_path_answered(path):
         return False
 
 
+# ── T-1836: a pending user choice written into a work ticket ──────────────────────────────────
+# The 7th po/unticketed-question recurrence (story-studio T-STR-126 · 128): the PO left the user's
+# choices only in work-ticket log lines (「No.5/No.6 forks pending 션님」), no open decision ticket
+# carried them, so `dec` stayed empty. prdt-pending-choice-gate.sh refuses that write once; these
+# functions are its judgement. A line is a pending choice when, outside quotes and code spans, it holds
+# — within one clause — a pending word AND a choice word (or `fork to <user>`), or a pending word or
+# 확인 필요 · 요청 + a confirm word + a body to confirm (문구 · 표 ·
+# 초안 · old → new) + an ask (a user reference or 요청), never a whether-ask (install · merge · deploy) —
+# moments/reply.md §Answer: whether · when · read-back asks are chat questions, no decision ticket.
+# Not one: a line quoting the user's answer (*"…"* · “…” · <name>님 「…」 · 사용자 「…」), a line
+# naming an open unanswered decision ticket. Replay over real logs: test/scripts/pending-choice-gate.test.ts.
+_PC_TICKET_ID_RE = re.compile(r"(?<![A-Za-z0-9-])(T-(?:[A-Z]{1,8}-)?\d{1,6})(?![\d.]*\d)")
+_PC_QUOTED_RE = re.compile("`[^`]*`|\\*\"[^\"]*\"\\*|\u201c[^\u201d]*\u201d|\u300c[^\u300d]*\u300d|\u2018[^\u2019]*\u2019")
+_PC_ANSWER_QUOTE_RE = re.compile("\\*\"[^\"]*\\S[^\"]*\"\\*|\u201c[^\u201d]*\\S[^\u201d]*\u201d|(?:\\S님|사용자|\\buser)\\s*\u300c")
+_PC_AGENT_FORK_RE = re.compile(r"\(fork\)|\bfork(?:ed)?\s+(?:agent|session|subagent|worker)s?\b", re.I)
+_PC_PENDING_RE = re.compile(
+    r"\bpending\b|\bawait(?:s|ing)?\b|\bwaiting\b|\bopen\s*:|\bto\s+decide\b|\bundecided\b"
+    r"|대기|기다리|기다림|답\s*(?:필요|받아야)|물음|여쭘|여쭤|미정|안\s*정함", re.I)
+_PC_CONFIRM_ASK_RE = re.compile(r"확인\s*(?:필요|요청)|\bconfirm(?:ation)?\s+(?:needed|requested)\b", re.I)
+_PC_CHOICE_RE = re.compile(
+    r"\bforks?\b|\bchoices?\b|\bchoose\b|\bwhich\s+(?:one|way|option)\b"
+    r"|선택|갈림|갈래|고를[지까]|어느\s*(?:쪽|안|것|방식)", re.I)
+_PC_FORK_USER_RE = re.compile(r"\bforks?\s+(?:to|for)\s+\S", re.I)
+_PC_CONFIRM_RE = re.compile(r"확인|\bconfirm", re.I)
+_PC_BODY_RE = re.compile(
+    r"문구|초안|시안|(?<![가-힣])표(?![가-힣])|old\s*(?:→|->)\s*new|옛\s*(?:→|->)\s*새|\bwording\b|\bcopy\b|\bdraft\b", re.I)
+_PC_ASKED_RE = re.compile(r"\S님(?![\w])|사용자|\buser\b|요청|\brequest", re.I)
+_PC_WHETHER_RE = re.compile(r"설치|install|병합|merge|배포|deploy|여부", re.I)
+# one clause = up to a sentence end, a comma or semicolon, or a spaced dash: the words of one ask sit together
+_PC_CLAUSE_RE = re.compile(r"(?<=[.。!?])\s+|[;,，]|\s[—–-]\s")
+
+
+def pending_choice_line(line):
+    """True when one ticket line leaves a user choice pending (T-1836 rule above)."""
+    s = str(line or "")
+    if not s.strip() or _PC_ANSWER_QUOTE_RE.search(s):
+        return False
+    s = _PC_AGENT_FORK_RE.sub(" ", _PC_QUOTED_RE.sub(" ", s))
+    for c in _PC_CLAUSE_RE.split(s):
+        if _PC_FORK_USER_RE.search(c) and _PC_ASKED_RE.search(c):
+            return True
+        pend = _PC_PENDING_RE.search(c)
+        if pend and _PC_CHOICE_RE.search(c):
+            return True
+        if ((pend or _PC_CONFIRM_ASK_RE.search(c)) and _PC_CONFIRM_RE.search(c) and _PC_BODY_RE.search(c) and _PC_ASKED_RE.search(c)
+                and not _PC_WHETHER_RE.search(c)):
+            return True
+    return False
+
+
+def pending_choice_lines(text):
+    """The lines of `text` that `pending_choice_line` flags — frontmatter, fences and headings skipped."""
+    t = str(text or "")
+    if t.startswith("---\n"):
+        end = t.find("\n---", 4)
+        t = t[end + 4:] if end >= 0 else t
+    out, in_fence = [], False
+    for ln in t.splitlines():
+        if re.match(r"^[ \t]*(```|~~~)", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence or ln.lstrip().startswith("#"):
+            continue
+        if pending_choice_line(ln):
+            out.append(ln)
+    return out
+
+
+def open_decisions_in(vdir):
+    """{id: text} of the open, unanswered `type: decision` tickets directly in one version folder."""
+    out = {}
+    try:
+        names = sorted(os.listdir(vdir))
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".md"):
+            continue
+        p = os.path.join(vdir, n)
+        try:
+            text = read_ticket_text(p)
+        except (OSError, UnicodeDecodeError):
+            continue
+        fm, _ = parse_frontmatter_text(text)
+        if fm.get("type") == "decision" and fm.get("status") == "open" and not decision_answered(text):
+            out[str(fm.get("id") or n[:-3])] = text
+    return out
+
+
+def uncarried_pending_choices(ticket_path, new_lines, ticket_text=None):
+    """The pending-choice lines among `new_lines` that no open decision ticket in the ticket's version
+    folder carries. Carried = the line names an open decision id · the ticket's own `deps` or `## options`
+    names one · an open decision's text names this ticket's id. A decision ticket → [] (it is the carrier)."""
+    flagged = [ln for ln in new_lines if pending_choice_line(ln)]
+    if not flagged:
+        return []
+    if ticket_text is None:
+        try:
+            ticket_text = read_ticket_text(ticket_path)
+        except (OSError, UnicodeDecodeError):
+            ticket_text = ""
+    fm, _ = parse_frontmatter_text(ticket_text or "")
+    if fm.get("type") == "decision":
+        return []
+    base = os.path.basename(ticket_path)
+    tid = str(fm.get("id") or (base[:-3] if base.endswith(".md") else ""))
+    decs = open_decisions_in(os.path.dirname(ticket_path))
+    if decs:
+        deps = fm.get("deps") or []
+        own = set(deps if isinstance(deps, list) else [deps]) | set(options_linked_ids(ticket_text or ""))
+        if own & set(decs):
+            return []
+        if tid and any(tid in _PC_TICKET_ID_RE.findall(t) for t in decs.values()):
+            return []
+        flagged = [ln for ln in flagged if not set(_PC_TICKET_ID_RE.findall(ln)) & set(decs)]
+    return flagged
+
+
 def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):
     """True when an OPEN ticket waits on the user now: not a decision (those are `dec`), `assignee: user`
     or an unanswered `## options` fork (`options_wait()`, read only when needed), and no id in `deps`

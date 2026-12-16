@@ -37,7 +37,8 @@
     "prdt-tool-notes.sh",
     "prdt-artifact-sync.sh",
     "prdt-playbook-notice.sh",
-    "prdt-moment-overrides-gate.sh"
+    "prdt-moment-overrides-gate.sh",
+    "prdt-pending-choice-gate.sh"
   ],
   "retired": ["prdt-link-check.sh"],
   "registrations": [
@@ -172,6 +173,11 @@
       "event": "PreToolUse",
       "matcher": "Write|Edit|MultiEdit|Bash",
       "hooks": ["prdt-moment-overrides-gate.sh"]
+    },
+    {
+      "event": "PreToolUse",
+      "matcher": "Write|Edit|MultiEdit|Bash",
+      "hooks": ["prdt-pending-choice-gate.sh"]
     },
     {
       "event": "PreToolUse",
