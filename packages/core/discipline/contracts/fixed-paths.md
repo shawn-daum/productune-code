@@ -31,7 +31,7 @@ Continues `contracts.md` §Fixed paths; binds every persona the same way, loaded
 - Scope items under What are H4s `#### <key> — <label>`: `<key>` matches `^[a-z0-9]+(-[a-z0-9]+)*$`, unique in the section, immutable once the section closes. A ticket addresses one with frontmatter `prd_item: v<N>.<m>#<key>` (outside the product folder `<product>/v<N>.<m>#<key>`) — never an ordinal, a heading string or a line number. An H4 under `### As-Is` · `### To-Be` is a pair group (designer `prd-clarity`), never an item.
 
 ## PRD — closing a `## Phase N` section
-- Closing one rewrites that heading away into a `완료된 라운드` snapshot pointer — same precedent as Phase 1~3 — never left in place with an appended note.
+- Closing one rewrites that heading away into a snapshot pointer under `## 완료된 버전` — same precedent as Phase 1~3 — never left in place with an appended note.
 
 ## `features/<feature>.md` — what a spec file holds
 - Holds the CURRENT contract only — every fact carries `(vX~)` or `(vX~vY, replaced-by …)`, and an invalidated fact is annotated, never deleted; history · lessons · provenance stay in the wiki.
