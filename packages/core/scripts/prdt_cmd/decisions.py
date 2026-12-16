@@ -97,6 +97,30 @@ def _dec_items(text):
     return [i for i in items if i["text"].strip()]
 
 
+def _dec_prose_quote(body):
+    """A decision body's prose user quote (no `answer_quote` key): `## outcome` first, else `## log`."""
+    return _dec_user_quote(_dec_section(body, "outcome")) or _dec_user_quote(_dec_section(body, "log"))
+
+
+def _dec_outcome_quote(body):
+    """The fixed-place gates' prose reading (no `answer_quote` key): a user quote line in `## outcome`."""
+    return _dec_user_quote(_dec_section(body, "outcome"))
+
+
+def _dec_prose_reversed(tid):
+    """D4 prose reading (no `reversed_by` key): the last `## log` line naming 뒤집 · overturn ·
+    supersede, its first ticket id other than `tid`."""
+    def read(body):
+        rev = ""
+        for ln in _dec_section(body, "log").splitlines():
+            if _DEC_REVERSED_RE.search(ln):
+                ids = [i for i in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", ln) if i != tid]
+                if ids:
+                    rev = ids[0]
+        return rev
+    return read
+
+
 def _dec_user_quote(text):
     q = ""
     user_re = _dec_user_line_re()
@@ -185,18 +209,14 @@ def decisions_collect(root, words, feature=None):
         if not is_dec or (pats and not _dec_hits(pats, text)):
             continue
         items = _dec_items(outcome)
-        quote = _dec_user_quote(outcome) or _dec_user_quote(log)
-        rev = ""
-        for ln in log.splitlines():
-            if _DEC_REVERSED_RE.search(ln):
-                ids = [i for i in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", ln) if i != row["id"]]
-                if ids:
-                    rev = ids[0]
+        # T-1831: the one answer judgement — keys first, this command's prose reading when a key is absent
+        ans = decision_answer(text, prose_quote=_dec_prose_quote, prose_reversed=_dec_prose_reversed(row["id"]))
+        if ans["picks"] and items and not items[0].get("what"):
+            items[0]["what"] = _dec_clip(" · ".join(ans["picks"]))
         recs.append({"id": row["id"], "date": row["closed"] or row["created"] or "",
                      "status": row["status"] or "-", "kind": "ticket", "items": items,
-                     "quote": quote, "slug": row["slug"], "reversed_by": rev, "text": text,
-                     # an answer = outcome text beyond empty key headings (T-1285)
-                     "answered": any(ln.strip() and not ln.lstrip().startswith("#") for ln in outcome.splitlines())})
+                     "quote": ans["quote"], "slug": row["slug"], "reversed_by": ans["reversed_by"], "text": text,
+                     "answered": ans["answered"]})
     wdirs = [shared_docs_dir(root) / "wiki"] + [d for _, d in product_docs_dirs(root, "wiki")]
     seen = set()
     for wd in wdirs:

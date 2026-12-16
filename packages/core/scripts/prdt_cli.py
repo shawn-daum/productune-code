@@ -45,6 +45,8 @@ from prdt_lanes import (
     options_linked_ids,
     waits_on_user_now,
     decision_path_answered,
+    decision_answer,
+    decision_answer_fm,
     dep_open_in,
     LANE_HEADING_RE,
     LANE_NAME_RE,
