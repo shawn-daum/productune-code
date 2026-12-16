@@ -10,7 +10,7 @@ hot_for: {shared: [designer, developer, qa]}
 - `contracts/fixed-paths.md`.
 
 ## Answer
-- Wiki chunk `title:` = its one fact as one sentence; chunk file name = its ascii kebab gloss.
+- Wiki chunk `title:` = its one fact as one sentence, a `term--` page's = `<term> (<english name>)`; chunk file name = its ascii kebab gloss.
 
 ## Shared
 - Creating, writing, moving or closing a file under `docs/` — design system · feature spec · review artifact · ticket · backlog · wiki — or naming any other path: `contracts/fixed-paths.md` first; every path comes from it.

@@ -16,5 +16,5 @@ Every new or changed term, every project. Adds two fields to each row of the PO'
 - A pair not distinguishable by name alone → rename proposal for the new term (old → new + the clash), listed apart from the table for the user to pick; an existing term's rename = a separate proposal. Never a silent reuse.
 
 ## English — every term
-- Each term carries an English name + an English one-clause meaning. Table: `English` column beside the term, `name: clause`. `term--` page: name in the title parenthesis `<term> (<english name>)` + line `English: **<english name>**: <clause>.` under the category line.
+- Each term carries an English name + an English one-clause meaning. Table: `English` column beside the term, `name: clause`. `term--` page: `title:` per `moments/docs-write.md` §Answer + line `English: **<english name>**: <clause>.` under the category line.
 - An existing term the draft touches with no English → add it in the same draft.
