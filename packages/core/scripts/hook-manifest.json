@@ -38,7 +38,6 @@
     "prdt-artifact-sync.sh",
     "prdt-playbook-notice.sh",
     "prdt-moment-overrides-gate.sh",
-    "prdt-pending-choice-gate.sh",
     "prdt-wiki-notice.sh"
   ],
   "retired": ["prdt-link-check.sh"],
@@ -174,11 +173,6 @@
       "event": "PreToolUse",
       "matcher": "Write|Edit|MultiEdit|Bash",
       "hooks": ["prdt-moment-overrides-gate.sh"]
-    },
-    {
-      "event": "PreToolUse",
-      "matcher": "Write|Edit|MultiEdit|Bash",
-      "hooks": ["prdt-pending-choice-gate.sh"]
     },
     {
       "event": "PreToolUse",
