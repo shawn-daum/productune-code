@@ -113,6 +113,12 @@ def _deploy_remote_tag_tree(code, remote, name, tree):
                     f"({tree[:8]}), so the recorded ref would point elsewhere on the remote")
 
 
+# T-1844: the flags each shipping action takes beside <T-NNN> — store_true flags only. `cmd_deploy` refuses a flag
+# on an action not listed here, and the deploy guard (prdt-worktree-guard.sh) passes the standalone
+# `prdt deploy <action> [flags] <T-NNN>` with exactly these, read from this table, never a copy of its own.
+DEPLOY_ACTION_FLAGS = {"merge": ("--hotfix",), "push": ("--hotfix",), "promote": ()}
+
+
 def cmd_deploy(args):
     """`prdt deploy record [<product>] [--ref R] [--version V] [--at YYYY-MM-DD]`;
     `merge|push <T-NNN>` → `cmd_deploy_ship` (T-1563); `promote <T-NNN>` → `cmd_deploy_promote` (T-1581)."""
@@ -122,7 +128,7 @@ def cmd_deploy(args):
     os.environ.pop("ALLOW_MAIN_PUSH", None)
     if args.action in ("merge", "push"):
         return cmd_deploy_ship(args)
-    if getattr(args, "hotfix", False) and args.action not in ("merge", "push"):
+    if getattr(args, "hotfix", False) and "--hotfix" not in DEPLOY_ACTION_FLAGS.get(args.action, ()):
         sys.exit(msg(load_messages(), "deploy.hotfix.misplaced", action=args.action))
     if args.action == "promote":
         return cmd_deploy_promote(args)

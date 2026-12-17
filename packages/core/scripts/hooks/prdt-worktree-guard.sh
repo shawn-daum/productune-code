@@ -152,7 +152,10 @@
 #   deploy-shaped Bash command (see deploy_shape: push to main · tag push · --all/--mirror · gh pr merge ·
 #   vercel/netlify prod · a merge into a checked-out main · `prdt deploy merge|push|promote`) is denied at any
 #   stage, except ONE shape: the whole input is `prdt deploy merge|push|promote <T-NNN>` alone — no env prefix,
-#   no other command, no redirect, no wrapper (STANDALONE_DEPLOY_RE). The guard never computes what a
+#   no other command, no redirect, no wrapper (standalone_deploy); beside <T-NNN>, in any position and each once,
+#   only the flags the CLI's DEPLOY_ACTION_FLAGS lists for that action (`--hotfix` on merge|push, T-1844 — the
+#   table read from the CLI, never copied here; a hotfix's ship entry is the same `_ship_entered` check the
+#   command runs, hotfix or not). The guard never computes what a
 #   command ships; `prdt deploy` sends the `target:` commit of that closed `place: deploy` decision and
 #   checks the decision itself. For that one shape the guard checks ship entry of the DECISION FOLDER's
 #   version (not po-state's): po-state stage `ship` at that version, or a `<version> readiness N/A-skip`
@@ -1471,7 +1474,13 @@ def place_check(proot, place, version_id):
 # T-1564 (deploy design §2.2 · I3): the one deploy shape that passes — the whole Bash input, nothing around it.
 # The ticket id is the CLI's TICKET_ID_RE. Separators are spaces/tabs only: a newline would be a second command.
 DEPLOY_ACTIONS = ("merge", "push", "promote")   # the CLI's `prdt deploy` actions that ship or change production
-STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|promote)[ \t]+(T-(?:[A-Z][A-Z0-9]*-)?[0-9]+)")
+# T-1844: the words after the action are exactly one <T-NNN> plus, each at most once and in any position, the
+# flags the CLI's own DEPLOY_ACTION_FLAGS lists for that action (`--hotfix` on merge|push) — read from the CLI
+# module, so a flag the CLI adds there is deployable here with no second copy. Any other word (a value, a
+# `--flag=x`, a quote, a redirect) or a CLI without that table → not the standalone shape.
+STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|promote)((?:[ \t]+[A-Za-z0-9-]+)+)")
+DEPLOY_TICKET_RE = re.compile(r"T-(?:[A-Z][A-Z0-9]*-)?[0-9]+")
+DEPLOY_FLAG_RE = re.compile(r"--[a-z][a-z0-9-]*")
 PRDT_DEPLOY_HOW = "Bash prdt deploy"   # deploy_shape's description prefix for a `prdt deploy merge|push|promote`
 _CLI_MOD = []   # [module or None] once loaded
 
@@ -1500,6 +1509,33 @@ def _cli_module():
             mod = None
         _CLI_MOD.append(mod)
     return _CLI_MOD[0]
+
+
+def deploy_action_flags(act):
+    """T-1844: the flags the CLI's `DEPLOY_ACTION_FLAGS` lists for `act` (a tuple of `--name`), else () — no CLI,
+    an older CLI without the table, or a malformed entry."""
+    mod = _cli_module()
+    table = getattr(mod, "DEPLOY_ACTION_FLAGS", None) if mod is not None else None
+    flags = table.get(act) if isinstance(table, dict) else None
+    if not isinstance(flags, (tuple, list)):
+        return ()
+    return tuple(f for f in flags if isinstance(f, str) and DEPLOY_FLAG_RE.fullmatch(f))
+
+
+def standalone_deploy(text):
+    """T-1564 · T-1844: (action, T-NNN) when the whole input is `prdt deploy merge|push|promote` + one <T-NNN> +
+    only flags the CLI takes on that action, each once; else None. The CLI is loaded only when a flag is there."""
+    m = STANDALONE_DEPLOY_RE.fullmatch(text)
+    if not m:
+        return None
+    act, words = m.group(1), m.group(2).split()
+    ids = [w for w in words if DEPLOY_TICKET_RE.fullmatch(w)]
+    flags = [w for w in words if not DEPLOY_TICKET_RE.fullmatch(w)]
+    if len(ids) != 1 or len(set(flags)) != len(flags):
+        return None
+    if flags and not set(flags) <= set(deploy_action_flags(act)):
+        return None
+    return act, ids[0]
 
 
 def ship_entry_gate(proot, tid):
@@ -2381,8 +2417,7 @@ if not isinstance(cmd, str) or not cmd.strip():
     out_open()
 if "overrides" in cmd:
     override_record(False)   # T-1527: the overrides before this call, compared at its PostToolUse
-_sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
-STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
+STANDALONE = standalone_deploy(cmd.strip(" \t\n"))   # T-1564 · T-1844: (action, T-NNN) or None
 
 SEPS = {";", "&&", "||", "|", "&", "|&", "\n", "{", "}"}
 # T-910: a wrapper → (short flags that take a value, long flags that take a
