@@ -153,8 +153,9 @@
 #   vercel/netlify prod · a merge into a checked-out main · `prdt deploy merge|push|promote`) is denied at any
 #   stage, except ONE shape: the whole input is `prdt deploy merge|push|promote <T-NNN>` alone — no env prefix,
 #   no other command, no redirect, no wrapper (standalone_deploy); beside <T-NNN>, in any position and each once,
-#   only the flags the CLI's DEPLOY_ACTION_FLAGS lists for that action (`--hotfix` on merge|push, T-1844 — the
-#   table read from the CLI, never copied here; a hotfix's ship entry is the same `_ship_entered` check the
+#   only the flags the CLI's DEPLOY_ACTION_FLAGS lists for that action and its parser declares store_true
+#   (`--hotfix` on merge|push, T-1844 — table and parser actions read from the CLI, never copied here; a
+#   parser that cannot be read admits no flag; a hotfix's ship entry is the same `_ship_entered` check the
 #   command runs, hotfix or not). The guard never computes what a
 #   command ships; `prdt deploy` sends the `target:` commit of that closed `place: deploy` decision and
 #   checks the decision itself. For that one shape the guard checks ship entry of the DECISION FOLDER's
@@ -1512,14 +1513,21 @@ def _cli_module():
 
 
 def deploy_action_flags(act):
-    """T-1844: the flags the CLI's `DEPLOY_ACTION_FLAGS` lists for `act` (a tuple of `--name`), else () — no CLI,
-    an older CLI without the table, or a malformed entry."""
+    """T-1844: the flags the CLI's `DEPLOY_ACTION_FLAGS` lists for `act` (a tuple of `--name`) that the CLI's own
+    deploy parser declares store_true — read from the parser's actions (`deploy_store_true`), never the usage
+    text; a flag that takes a value would read <T-NNN> as its value. () when there is no CLI, an older CLI
+    without the table or the parser reader, a parser that cannot be built, or a malformed entry."""
     mod = _cli_module()
     table = getattr(mod, "DEPLOY_ACTION_FLAGS", None) if mod is not None else None
     flags = table.get(act) if isinstance(table, dict) else None
-    if not isinstance(flags, (tuple, list)):
+    reader = getattr(mod, "deploy_store_true", None) if mod is not None else None
+    if not isinstance(flags, (tuple, list)) or not callable(reader):
         return ()
-    return tuple(f for f in flags if isinstance(f, str) and DEPLOY_FLAG_RE.fullmatch(f))
+    try:
+        bools = {s for opt in reader() for s in opt}
+    except BaseException:
+        return ()
+    return tuple(f for f in flags if isinstance(f, str) and DEPLOY_FLAG_RE.fullmatch(f) and f in bools)
 
 
 def standalone_deploy(text):

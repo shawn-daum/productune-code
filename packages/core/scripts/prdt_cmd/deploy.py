@@ -115,8 +115,50 @@ def _deploy_remote_tag_tree(code, remote, name, tree):
 
 # T-1844: the flags each shipping action takes beside <T-NNN> — store_true flags only. `cmd_deploy` refuses a flag
 # on an action not listed here, and the deploy guard (prdt-worktree-guard.sh) passes the standalone
-# `prdt deploy <action> [flags] <T-NNN>` with exactly these, read from this table, never a copy of its own.
+# `prdt deploy <action> [flags] <T-NNN>` with exactly these, read from this table, never a copy of its own —
+# and only those of them the parser `deploy_add_arguments` builds declares store_true (a flag that takes a value
+# would read the next word, <T-NNN> included, as that value).
 DEPLOY_ACTION_FLAGS = {"merge": ("--hotfix",), "push": ("--hotfix",), "promote": ()}
+# store_true options of `prdt deploy` deliberately kept off every shipping action (none today); the drift test
+# requires each store_true option to be in DEPLOY_ACTION_FLAGS or here.
+DEPLOY_FLAGS_NOT_SHIPPED = ()
+
+
+def deploy_add_arguments(p):
+    """The arguments of `prdt deploy` on parser `p` — the CLI's parser and the deploy guard's reading of it
+    (`deploy_store_true`) are built from this one definition."""
+    p.add_argument("action", choices=("record", "merge", "push", "promote"))
+    p.add_argument("product", nargs="?", metavar="product|T-NNN",
+                   help="record: product name (default: the first product) · merge/push/promote: the deploy decision ticket")
+    p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
+    p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
+    p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
+    p.add_argument("--hotfix", action="store_true",
+                   help="merge/push: emergency hotfix while a version is at define · build: a target copying "
+                        "dev work (cherry-pick · squash · rebase) passes only with this flag; wiki/log.md records it")
+
+
+def deploy_store_true(add_arguments=None):
+    """T-1844: the option strings of each store_true option the parser built by `add_arguments` (default
+    `deploy_add_arguments`) declares, read from the parser's actions — mutually exclusive groups included —
+    as a list of tuples (`("-n", "--dry-run")`). `-h/--help` is not one."""
+    p = argparse.ArgumentParser(add_help=False)
+    (add_arguments or deploy_add_arguments)(p)
+    return [tuple(a.option_strings) for a in p._actions if isinstance(a, argparse._StoreTrueAction)]
+
+
+def deploy_flag_drift(add_arguments=None, table=None, excluded=None):
+    """T-1844: drift between the deploy parser and its flag table, both ways — `unlisted <opt>`: a store_true
+    option none of whose strings is in the table or `excluded`; `not store_true <flag>`: a table flag the parser
+    does not declare store_true. [] when they agree. Defaults: the CLI's own parser, table and exclusions."""
+    table = DEPLOY_ACTION_FLAGS if table is None else table
+    excluded = DEPLOY_FLAGS_NOT_SHIPPED if excluded is None else excluded
+    opts = deploy_store_true(add_arguments)
+    listed = {f for flags in table.values() for f in flags} | set(excluded)
+    bool_strings = {s for o in opts for s in o}
+    out = [f"unlisted {', '.join(o)}" for o in opts if not listed & set(o)]
+    out += [f"not store_true {f}" for f in sorted({f for flags in table.values() for f in flags}) if f not in bool_strings]
+    return out
 
 
 def cmd_deploy(args):

@@ -3281,15 +3281,7 @@ def main():
                                       "deploy promote <T-NNN> (T-1581): promote that shipped decision's recorded Vercel "
                                       "deployment, only while <remote>/main holds its target tree — run only after the "
                                       "user's deploy consent in the session")
-    p.add_argument("action", choices=("record", "merge", "push", "promote"))
-    p.add_argument("product", nargs="?", metavar="product|T-NNN",
-                   help="record: product name (default: the first product) · merge/push/promote: the deploy decision ticket")
-    p.add_argument("--ref", help="record: tag to record (default: tag <version>); a tag only, carrying origin/main's tree")
-    p.add_argument("--version", help="record, check only: refused unless it is the version origin/main's deploy decision sits in")
-    p.add_argument("--at", help="deploy date YYYY-MM-DD (default: today, Asia/Seoul)")
-    p.add_argument("--hotfix", action="store_true",
-                   help="merge/push: emergency hotfix while a version is at define · build: a target copying "
-                        "dev work (cherry-pick · squash · rebase) passes only with this flag; wiki/log.md records it")
+    deploy_add_arguments(p)   # T-1844: one definition, read by the deploy guard too (prdt_cmd/deploy.py)
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("preflight", help="model availability canary before a dispatch: "
                                          "prdt preflight <model> [--fallback M] [--recheck] [--clear] "
