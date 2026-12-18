@@ -4,7 +4,7 @@
  * WHY: po/unticketed-question, 7th recurrence (story-studio T-STR-126 · 128): the PO wrote the user's pending
  * choices only into work-ticket log lines, no open decision ticket carried them. The hook pre-filters the
  * lines a PO ticket write adds, asks a haiku judge about what is left, and refuses once (PreToolUse deny
- * naming `prdt tickets new --type decision`); the identical write again passes without a second judge call.
+ * naming `prdt tickets options <id of this ticket>`); the identical write again passes without a second judge call.
  * Every failure to read or judge passes silently (QA d-v119-t1836-qa1 found unreadable tickets denied).
  *
  * The judge here is a stub `claude` on PATH (records its input, answers per mode); the real model's
@@ -93,10 +93,11 @@ const bash = (command: string) => ({ tool: 'Bash', input: { command } })
 describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ticket', () => {
   beforeEach(mk)
 
-  test('Edit: the judge sees the added line with its section; refused once naming `prdt tickets new --type decision`; the identical write again passes with no judge call', () => {
+  test('Edit: the judge sees the added line with its section; refused once naming `prdt tickets options`; the identical write again passes with no judge call', () => {
     const r = deny(run(editLog(LINE)).out)
     expect(r).toMatch(/^\[prdt pending choice\] /)
-    expect(r).toContain('`prdt tickets new --type decision`')
+    expect(r).toContain('`prdt tickets options <id of this ticket>`')
+    expect(r).toContain('naming the decision id it prints')
     expect(r).toContain('No.5/No.6 forks pending')
     expect(Buffer.byteLength(r)).toBeLessThan(400)
     expect(calls()).toHaveLength(1)

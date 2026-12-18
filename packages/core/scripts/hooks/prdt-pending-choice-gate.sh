@@ -166,8 +166,8 @@ def main():
     line = re.sub(r"\s+", " ", pending[0].strip())
     line = line if len(line) <= 120 else line[:119] + "…"
     # WORDING: draft — designer inject-edit owns it (moments/rule-text).
-    reason = ("[prdt pending choice] Not written: «%s» waits on the user, no open decision ticket carries it. "
-              "Open one with `prdt tickets new --type decision` and name its id on the line; the same write again goes through.") % line
+    reason = ("[prdt pending choice] Not written: «%s» waits on the user with no open decision ticket. "
+              "Run `prdt tickets options <id of this ticket>`, then write the line again naming the decision id it prints.") % line
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                              "permissionDecisionReason": reason}}, ensure_ascii=False))
 
