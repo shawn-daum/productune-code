@@ -1005,6 +1005,19 @@ describe('T-1822: hook thresholds as hooks.conf keys (default = the old constant
     expect(turns(sandbox('hook.governor-warn-at = -5\n'))).toBe('')
   })
 
+  test('hook.governor-warn-at (T-1860 F3): a key at or past the deny line still warns an enforced worker before the stop', () => {
+    const at = (sb: Sb, n: number) => {
+      const run = path.join(sb.home, 'run', 'call-governor')
+      fs.mkdirSync(run, { recursive: true })
+      fs.writeFileSync(path.join(run, 'sess-t1860.agent1860'), '.'.repeat(n))
+      fs.writeFileSync(path.join(run, '.hw-sess-t1860.agent1860'), '.'.repeat(n))
+      return hookRun(sb, 'prdt-call-governor.sh', { hook_event_name: 'PreToolUse', session_id: 'sess-t1860',
+        agent_id: 'agent1860', agent_type: 'prdt-developer', cwd: sb.proj, tool_name: 'Read', tool_input: {} })
+    }
+    expect(at(sandbox('hook.governor-warn-at = 80\n'), 59)).toContain('accumulated 59 API turns')
+    expect(at(sandbox('hook.governor-warn-at = 60\n'), 59)).toContain('accumulated 59 API turns')
+  })
+
   const MANY3 = '메모 앱 첫 화면 만들기 전에 정해야 할 걸 정리해줘. 내가 떠올린 건: 메모 삭제 동작(휴지통 vs 즉시 삭제), 목록 정렬 기준(최신순 vs 수정순), 빈 화면 안내 문구 톤. 이것들 포함해서 물어볼 건 물어봐줘.'
   test('hook.batch-ask-min: a request listing 3 decisions gets the many-decisions line only when the key says 3', () => {
     const ask = (sb: Sb) => ctx(hookRun(sb, 'prdt-user-prompt.sh',

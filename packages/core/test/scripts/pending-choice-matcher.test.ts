@@ -200,3 +200,40 @@ describe.skipIf(!READY)('T-1836 — pending-choice gate pieces', () => {
     expect(judge(cands(2, [0]), 1)).toBeNull()                    // no chunk answered: fail open
   })
 })
+
+describe.skipIf(!READY)('T-1860 — ship-review fixes (F2 F4 F5 F6)', () => {
+  test('F2: an unclosed quote never hides a later list item, heading or paragraph from pc_body_lines', () => {
+    const text = '---\nid: T-1\n---\n## log\n- 메모: “닫히지 않은 인용\n- PO: 션님 선택 대기\n\n그 다음 문단 선택 대기\n'
+    const got = py('print(json.dumps([x[1] for x in L.pc_body_lines(d)]))', text)
+    expect(got).toEqual(['- 메모: “닫히지 않은 인용', '- PO: 션님 선택 대기', '그 다음 문단 선택 대기'])
+    // a quote that closes on a continuation line still hides that line's words
+    const cont = '## log\n- 말: “첫 줄\n둘째 줄 선택 대기” 끝\n'
+    expect(py('print(json.dumps([x[1] for x in L.pc_body_lines(d)]))', cont)).toEqual(['- 말: “첫 줄'])
+  })
+
+  test('F4: `1>>` / `1>` is stdout (the text is read); `2>>` stays stderr', () => {
+    const root = fs.realpathSync(tmpDir('pc-bash-f4-'))
+    const v = path.join(root, 'docs', 'p', 'tickets', 'v1.0')
+    fs.mkdirSync(v, { recursive: true })
+    const t = path.join(v, 'T-12.md')
+    fs.writeFileSync(t, '---\nid: T-12\n---\n## log\n')
+    const w = (cmd: string) => py('print(json.dumps(L.bash_ticket_writes(d[0], d[1])))', [cmd, root])
+    expect(w(`echo '- PO: 션님 선택 대기' 1>> ${t}`)).toEqual([[t, ['- PO: 션님 선택 대기']]])
+    expect(w(`echo '- PO: 션님 선택 대기' 1> ${t}`)).toEqual([[t, ['- PO: 션님 선택 대기']]])
+    expect(w(`echo hi 2>> ${t}`)).toEqual([])
+  })
+
+  test('F5: CRLF frontmatter keys are read (started_by · problem_confirmed · answer_quote)', () => {
+    const text = '---\r\nid: T-1\r\nstarted_by: user\r\nproblem_confirmed: 2026-12-18\r\nanswer_quote: "A로 가자"\r\n---\r\n## problem\r\n'
+    const got = py('f=L.problem_frame(d, lambda t: False, lambda t: False)\nprint(json.dumps([f["keyed_started"], f["keyed_confirmed"], L._fm_quote_value(d, "answer_quote")]))', text)
+    expect(got).toEqual([true, true, 'A로 가자'])
+  })
+
+  test('F6: U+2028 / U+2029 inside a frontmatter value does not cut the block', () => {
+    const q = 'a\u2028b\u2029c'
+    const text = `---\nid: T-1\nanswer_quote: "${q}"\nstarted_by: user\n---\n## problem\n`
+    const got = py('fm, _b = L.parse_frontmatter_text(d)\nprint(json.dumps([fm.get("started_by"), fm.get("answer_quote")], ensure_ascii=False))', text)
+    expect(got).toEqual(['user', q])
+  })
+})
+

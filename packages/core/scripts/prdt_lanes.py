@@ -90,13 +90,14 @@ def parse_frontmatter(path):
 def parse_frontmatter_text(text):
     """`parse_frontmatter` over text already read (T-1079: a caller that read
     the file through a link-refusing descriptor parses the same bytes)."""
+    text = text.replace("\r\n", "\n")   # a CRLF ticket reads like an LF one (keys carry no stray \r)
     if not text.startswith("---\n"):
         return {}, text
     end = text.find("\n---", 4)
     if end < 0:
         return {}, text
     fm, body = {}, text[end + 4:].lstrip("\n")
-    lines = text[4:end].splitlines()
+    lines = text[4:end].split("\n")   # not splitlines(): U+2028 · U+2029 inside a value is not a line break
     i = 0
     while i < len(lines):
         m = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", lines[i])
@@ -2105,7 +2106,7 @@ def _outcome_prose_answered(body):
 # JS twin: `decisionAnswer` (packages/viewer/lib/decision-answer.mjs); parity:
 # packages/core/test/scripts/decision-answer-keys.test.ts.
 DECISION_ANSWER_KEYS = ("answer", "answered", "answer_quote", "recommend", "reversed_by")
-_FM_BLOCK_RE = re.compile(r"\A---\n(.*?)\n---", re.S)
+_FM_BLOCK_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---", re.S)
 
 
 def _fm_quote_value(text, key):
@@ -2114,7 +2115,7 @@ def _fm_quote_value(text, key):
     m = _FM_BLOCK_RE.match(str(text or ""))
     if not m:
         return None
-    k = re.search(r"^%s:[ \t]*(.*?)[ \t]*$" % re.escape(key), m.group(1), re.M)
+    k = re.search(r"^%s:[ \t]*(.*?)[ \t]*$" % re.escape(key), m.group(1).replace("\r\n", "\n"), re.M)
     if not k:
         return None
     v = k.group(1)
@@ -2278,6 +2279,9 @@ def pc_prefilter_line(line):
     return bool(_PC_SHAPE_EN_RE.search(s) or _PC_SHAPE_KO_RE.search(sq) or _pc_rl_ending(sq))
 
 
+_PC_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]")
+
+
 def pc_body_lines(text):
     """(index, line, section heading) for the lines of a ticket text that can hold a status — frontmatter,
     fenced code, headings, blockquotes and table rules left out."""
@@ -2297,6 +2301,8 @@ def pc_body_lines(text):
             continue
         if in_fence:
             continue
+        if inq is not None and (not ln.strip() or ln.lstrip().startswith("#") or _PC_LIST_ITEM_RE.match(ln)):
+            inq = None   # a blank line · heading · list item ends a prose span: an unclosed quote never outlives it
         quoted = inq is not None   # the line starts inside a quote opened on a line above: quoted words
         for m in _PC_QUOTE_MARK_RE.finditer(ln):
             mk = m.group(0)
@@ -2591,6 +2597,10 @@ def bash_ticket_writes(cmd, cwd):
                 if w in (">", ">>", ">|", "&>", "&>>") and k + 1 < len(words):
                     redir.append((words[k + 1], w.endswith(">>")))
                     k += 2
+                    continue
+                if w == "1" and k + 2 < len(words) and words[k + 1] in (">", ">>"):
+                    redir.append((words[k + 2], words[k + 1] == ">>"))   # 1>file · 1>>file: stdout, the text
+                    k += 3
                     continue
                 if re.fullmatch(r"\d", w) and k + 1 < len(words) and words[k + 1] in (">", ">>"):
                     k += 3   # 2>file: stderr, never the text

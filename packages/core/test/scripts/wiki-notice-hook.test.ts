@@ -136,6 +136,11 @@ describe.skipIf(!PY)('T-1769 — wiki title notice', () => {
     expect(fs.existsSync(path.join(home, 'run', 'wiki-notice', 'a-other'))).toBe(false)
   })
 
+  test('SubagentStart (T-1860 F1): a [ctx] without `ticket` takes the ticket from a lowercase `d-<ver>-t<id>-…` dispatch_id', () => {
+    fs.writeFileSync(parentTp, agentCall('t1', ctxOf(['code/packages/core/src/index.ts'], { dispatch_id: 'd-v119-t7-dev1' })))
+    expect(addrs(line(start(), 'SubagentStart'))).toEqual(['fact--static-viewer/interaction-tests-v110'])
+  })
+
   test('SubagentStart: a finished call is not this worker\'s; prdt-po and a non-prdt agent get nothing', () => {
     fs.writeFileSync(parentTp, agentCall('t1', ctxOf(['code/packages/viewer/x.mjs'])) + toolResult('t1'))
     expect(start()).toBe('')

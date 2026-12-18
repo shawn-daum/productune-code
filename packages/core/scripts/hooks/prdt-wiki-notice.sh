@@ -681,7 +681,7 @@ def ticket_features(root, ctx):
     """The `feature:` values of the ticket `[ctx].ticket` names (else the first T-id in `dispatch_id`)."""
     tid = ctx.get("ticket")
     if not (isinstance(tid, str) and re.fullmatch(r"[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)?-\d+", tid)):
-        m = re.search(r"(?<![A-Za-z0-9])T-?(\d{1,5})(?![0-9])", str(ctx.get("dispatch_id") or ""))
+        m = re.search(r"(?<![A-Za-z0-9])T-?(\d{1,5})(?![0-9])", str(ctx.get("dispatch_id") or ""), re.I)
         tid = "T-" + m.group(1) if m else None
     if not tid:
         return []

@@ -701,6 +701,8 @@ if [ -f "${PRDT_HOME:-$HOME/.prdt}/overrides/hooks.conf" ] || [ -f "$DIR/.prdt/o
   hook_setting hook.governor-warn-at - + "$WARN_AT" "$DIR"
   WARN_AT="$HOOK_VAL"
 fi
+# An enforced persona keeps a warn band before the hard stop: a key at or past the deny line clamps below it.
+if [ -n "$ENFORCE" ] && [ "$WARN_AT" -ge "$DENY_AT" ]; then WARN_AT=$((DENY_AT - 1)); fi
 [ "$N" -ge "$WARN_AT" ] || exit 0
 
 # Which warning band this call falls in. Enforced personas get two: the warn
