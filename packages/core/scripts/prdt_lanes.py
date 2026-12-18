@@ -2191,6 +2191,567 @@ def decision_path_answered(path):
         return False
 
 
+# ── T-1836: a pending user choice written into a work ticket ──────────────────────────────────
+# The 7th po/unticketed-question recurrence (story-studio T-STR-126 · 128): the PO left the user's
+# choices only in work-ticket log lines (「No.5/No.6 forks pending 션님」), no open decision ticket
+# carried them, so `dec` stayed empty. prdt-pending-choice-gate.sh refuses that write once; these
+# functions are its judgement, shaped by decision T-1839 = B (wording alone failed QA d-v119-t1836-qa1
+# both ways): a broad wording pre-filter (pc_prefilter_line, recall only — it never refuses by itself)
+# picks the added lines worth asking about, and a small model (pc_judge, `claude -p --model haiku`, the
+# prdt-question-check judge's call shape) decides which of them leave a user choice pending that no open
+# decision ticket of the version carries. Every unreadable input and every judge failure → no refusal.
+_PC_TICKET_ID_RE = re.compile(r"(?<![A-Za-z0-9-])(T-(?:[A-Z]{1,8}-)?\d{1,6})(?![\d.]*\d)")
+# Recall over precision: any word near waiting, choosing, deciding or asking. Korean is matched with the
+# spaces squeezed out (「선 택 대 기」), every line NFKC-folded first (「Ｐｅｎｄｉｎｇ」).
+_PC_PRE_EN_RE = re.compile(
+    r"\bpending\b|\bawait|\bwait(?:s|ing)?\b|\bopen\s*(?:questions?|q|items?)?\s*:|\bdecid|\bdecision|\bchoice|\bchoos"
+    r"|\bpick|\boptions?\b|\bforks?\b|\bcall\b|\bvs\b|\bconfirm|\bapprov|\bsign-?off|\btbd\b|\bask(?:s|ed|ing)?\b", re.I)
+_PC_PRE_AB_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z0-9]\s*(?:/|\bor\b|\bvs\.?)\s*[A-Z0-9](?![A-Za-z0-9])")
+_PC_PRE_KO_RE = re.compile(
+    "대기|기다리|기다림|물어|물음|묻는|여쭘|여쭤|여쭙|미정|결정|선택|고를|고르|갈래|갈림|어느쪽|어느안|어느것"
+    "|확인필요|확인요청|답필요|답대기|답을기다|보류|승인|컨펌|정해|정할|정하")
+_PC_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+_PC_TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{2,}")
+# quote marks a user's words open and close with (T-1836's own 「*"…\n…"*」 problem line)
+_PC_QUOTE_PAIRS = {'*"': '"*', "\u201c": "\u201d", "\u300c": "\u300d"}
+_PC_QUOTE_MARK_RE = re.compile('\\*"|"\\*|[\u201c\u201d\u300c\u300d]')
+
+
+# T-1836 dev4 (QA d-v119-t1836-qa2: the word list above let 10/24 new pending lines by): a second door by
+# SHAPE — the line names the user AND has the shape of a choice or a wait, whatever its verbs. The user =
+# 사용자 · user · a word ending in 님 · this machine's register `address`. Choice shape = a question mark,
+# a Korean 「-ㄹ지 / -ㄹ까」 ending (할지 · 갈지 · 나눌지 · 할까요), 둘 중 · 중 하나 · 택일, or · vs · either ·
+# whether · 또는 · 아니면, A·B / 1안 · 2안. Wait shape = the user's word as the trigger (OK · sign · 판단 ·
+# 의견 · 답 · 몫 · court · up to · say) or work held for it (until · once · hold · blocked · 전까지 · 오면 ·
+# 주시면 · 떨어지면 · 재개 · 남음).
+_PC_USER_RE = re.compile(r"사용자|(?<=[가-힣A-Za-z])님|\busers?\b(?![-_])", re.I)
+_PC_SHAPE_EN_RE = re.compile(
+    r"\?|\bor\b|\bvs\b|\bversus\b|\beither\b|\bwhether\b|\bwhich\b|(?<![A-Za-z0-9])[A-Z0-9]\s*[·/]\s*[A-Z0-9](?![A-Za-z0-9])"
+    r"|\bok(?:ay)?\b|\bsign|\bcourt\b|\bup\s+to\b|\bblocked\b|\bhold|\bparked\b|\buntil\b|\btill\b|\bonce\b"
+    r"|\bgo-?ahead\b|\bverdict\b|\bprefer|\bsay\b|\bsaid\b|\bfinal\b|\byet\b", re.I)
+_PC_SHAPE_KO_RE = re.compile(
+    "둘중|중하나|중에하나|택일|택1|양자택|또는|아니면|혹은|[0-9A-Z]안|오케이|판단|의견|답|몫|사인|허락|동의"
+    "|전까지|오면|주시면|떨어지면|나면|되면|재개|착수|남음|남아|남겨|미결|아직")
+
+
+def _pc_rl_ending(s):
+    """A Korean 「-ㄹ지 / -ㄹ까」 ending: a syllable closed by ㄹ, then 지 or 까 (할지 · 갈지 · 나눌지 · 할까요)."""
+    for k in range(len(s) - 1):
+        o = ord(s[k]) - 0xAC00
+        if 0 <= o < 11172 and o % 28 == 8 and s[k + 1] in "지까":
+            return True
+    return False
+
+
+_PC_ADDRESS = []
+
+
+def _pc_address():
+    """This machine's register `address` (the name the PO calls the user), '' when unset or unreadable."""
+    if not _PC_ADDRESS:
+        val = ""
+        try:
+            for ln in (prdt_home() / "register").read_text(encoding="utf-8", errors="replace").splitlines():
+                k, sep, v = ln.partition("=")
+                if sep and k.strip() == "address":
+                    val = unicodedata.normalize("NFKC", v.strip())
+        except Exception:
+            val = ""
+        _PC_ADDRESS.append(val)
+    return _PC_ADDRESS[0]
+
+
+def pc_prefilter_line(line):
+    """True when one ticket line holds any wording near a pending choice, or names the user in the shape of
+    a choice or a wait — the gate's pre-filter. Never a verdict: a True line only goes to the judge."""
+    s = unicodedata.normalize("NFKC", str(line or ""))
+    if not s.strip():
+        return False
+    if _PC_PRE_EN_RE.search(s) or _PC_PRE_AB_RE.search(s):
+        return True
+    sq = re.sub(r"\s+", "", s)
+    if _PC_PRE_KO_RE.search(sq):
+        return True
+    addr = _pc_address()
+    if not (_PC_USER_RE.search(s) or (addr and addr.lower() in s.lower())):
+        return False
+    return bool(_PC_SHAPE_EN_RE.search(s) or _PC_SHAPE_KO_RE.search(sq) or _pc_rl_ending(sq))
+
+
+def pc_body_lines(text):
+    """(index, line, section heading) for the lines of a ticket text that can hold a status — frontmatter,
+    fenced code, headings, blockquotes and table rules left out."""
+    t = str(text or "")
+    lines = t.split("\n")
+    start = 0
+    if lines and lines[0].strip() == "---":
+        for k in range(1, len(lines)):
+            if lines[k].strip() == "---":
+                start = k + 1
+                break
+    out, in_fence, head, inq = [], False, "", None
+    for i in range(start, len(lines)):
+        ln = lines[i]
+        if _PC_FENCE_RE.match(ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        quoted = inq is not None   # the line starts inside a quote opened on a line above: quoted words
+        for m in _PC_QUOTE_MARK_RE.finditer(ln):
+            mk = m.group(0)
+            if inq is None and mk in _PC_QUOTE_PAIRS:
+                inq = _PC_QUOTE_PAIRS[mk]
+            elif inq is not None and mk == inq:
+                inq = None
+        if quoted:
+            continue
+        st = ln.lstrip()
+        if st.startswith("#"):
+            head = st
+            continue
+        if not st or st.startswith(">") or _PC_TABLE_RULE_RE.match(st):
+            continue
+        out.append((i, ln, head))
+    return out
+
+
+# T-1836 dev3: the frame's `### 목적` (`### why`) · `### 확인` (`### confirm`) slots (contracts/tickets.md; the
+# heading starts with the label, a note may follow — prdt-dispatch-gate.sh's match). A PO writes a slot
+# not yet answered as one parenthesized placeholder (「- (확인 대기)」 · 「- (답 대기: 정리 자리)」): a slot,
+# not a fork, so it never reaches the judge (PO decision). Any other line under those headings still does.
+_PC_FRAME_SLOT_RE = re.compile(r"^###[ \t]+(?:목적|why|확인|confirm)(?:[ \t(:,./?-]|$)", re.I)
+_PC_PAREN = {"(": ")", "\uff08": "\uff09"}
+
+
+def pc_frame_placeholder(line, section):
+    """True when `line` is a frame placeholder: under a `### 목적|why|확인|confirm` heading, and its whole
+    content (a list bullet aside) is ONE parenthesized text — the opening parenthesis closes at the line's end."""
+    if not _PC_FRAME_SLOT_RE.match(str(section or "").strip()):
+        return False
+    s = re.sub(r"^[-*+][ \t]+", "", unicodedata.normalize("NFC", str(line or "")).strip()).strip()
+    if len(s) < 2 or s[0] not in _PC_PAREN or s[-1] != _PC_PAREN[s[0]]:
+        return False
+    depth = 0
+    for k, ch in enumerate(s):
+        if ch in "(\uff08":
+            depth += 1
+        elif ch in ")\uff09":
+            depth -= 1
+            if depth == 0 and k != len(s) - 1:
+                return False   # 「(a) 또는 (b)」: closes before the end — not one placeholder
+    return depth == 0
+
+
+def pc_candidates(added, text_after):
+    """The added lines the judge sees: [{"line", "section", "before"}] for each added line that passes
+    pc_prefilter_line and sits in the ticket's body (per `text_after`, the ticket as the write leaves it,
+    as far as known). `section` = its heading, `before` = the nonblank line above it — so a line inside a
+    multi-line quote or under `## acceptance` reaches the judge with what it belongs to."""
+    lines = str(text_after or "").split("\n")
+    body = {ln: (i, head) for i, ln, head in reversed(pc_body_lines(text_after))}
+    out, seen = [], set()
+    for ln in added:
+        ln = str(ln)
+        if ln in seen or not pc_prefilter_line(ln):
+            continue
+        seen.add(ln)
+        if ln in body:
+            i, head = body[ln]
+        elif not text_after:
+            i, head = None, ""
+            st = ln.lstrip()
+            if st.startswith(("#", ">")):
+                continue
+        else:
+            continue   # frontmatter, fence, heading, blockquote — or not found: nothing to say
+        if pc_frame_placeholder(ln, head):
+            continue
+        before = ""
+        if i is not None:
+            for k in range(i - 1, -1, -1):
+                if lines[k].strip():
+                    before = lines[k].strip()
+                    break
+        out.append({"line": ln, "section": head, "before": before})
+    return out
+
+
+def open_decisions_in(vdir):
+    """{id: (title, text)} of the open, unanswered `type: decision` tickets directly in one version folder;
+    None when the folder or any ticket in it cannot be read (the gate then fails open)."""
+    out = {}
+    try:
+        names = sorted(os.listdir(vdir))
+    except OSError:
+        return None
+    for n in names:
+        if not n.endswith(".md"):
+            continue
+        try:
+            text = read_ticket_text(os.path.join(vdir, n))
+        except (OSError, UnicodeDecodeError):
+            return None
+        fm, _ = parse_frontmatter_text(text)
+        if fm.get("type") == "decision" and fm.get("status") == "open" and not decision_answered(text):
+            out[str(fm.get("id") or n[:-3])] = (str(fm.get("title") or fm.get("slug") or ""), text)
+    return out
+
+
+def pc_uncarried(cands, decisions):
+    """Drop each candidate whose own line names an open decision id — that line only (QA d-v119-t1836-qa1:
+    an open decision naming the work ticket must not carry every other line of it)."""
+    ids = set(decisions or {})
+    return [c for c in cands if not set(_PC_TICKET_ID_RE.findall(c["line"])) & ids]
+
+
+# ── Bash: the text a command writes into a ticket (never the command line itself) ──
+_PC_TICKET_PATH_RE = re.compile(r"(?:\A|/)docs/(?:[^/]+/)*tickets/[^/]+/[^/]+\.md\Z")
+_PC_TICKET_TOKEN_RE = re.compile(r"""[^\s'"<>|;&()=`]*T-(?:[A-Z]{1,8}-)?\d{1,6}\.md""")
+_PC_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_PC_SEP = {";", "&&", "||", "&", "\n", "(", ")", "|"}
+_PC_SED_S_RE = re.compile(r"s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1")
+_PC_SED_AIC_RE = re.compile(r"(?:^|[;\n])\s*(?:\d+|\$|/(?:\\.|[^/])*/)?\s*[aic]\\?\s*\n?(.+)")
+_PC_DECISION_NEW_RE = re.compile(r"\bprdt\s+tickets\s+(?:new\b[^\n;&|]*--type[ =]decision|options\b)")
+
+
+def _pc_unescape(s):
+    return s.replace("\\n", "\n").replace("\\t", "\t")
+
+
+def _pc_py_strings(code):
+    """The string constants of a Python snippet (the text it could write); all its lines if unparsable."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except Exception:
+        return code.split("\n")
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.extend(node.value.split("\n"))
+    return out
+
+
+def _pc_sed_text(script):
+    out = []
+    for m in _PC_SED_S_RE.finditer(script):
+        out.extend(_pc_unescape(m.group(3)).split("\n"))
+    if not out:
+        for m in _PC_SED_AIC_RE.finditer(script):
+            out.extend(_pc_unescape(m.group(1)).split("\n"))
+    return out
+
+
+def _pc_tokens(cmd):
+    """shlex words and operators of a command, heredoc bodies cut out first: ([token], {placeholder: body}).
+    None when the command does not tokenize."""
+    import shlex
+    lines, bodies, out = cmd.split("\n"), {}, []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        i += 1
+        tags = list(_PC_HEREDOC_RE.finditer(ln))
+        keys = []
+        for m in tags:
+            body = []
+            while i < len(lines):
+                b = lines[i]
+                i += 1
+                if (b.lstrip("\t") if m.group(1) else b) == m.group(3):
+                    break
+                body.append(b)
+            keys.append("__PRDT_HD%d__" % len(bodies))
+            bodies[keys[-1]] = "\n".join(body)
+        for m, key in reversed(list(zip(tags, keys))):
+            ln = ln[:m.start()] + " " + key + " " + ln[m.end():]
+        out.append(ln)
+    try:
+        lx = shlex.shlex("\n".join(out), posix=True, punctuation_chars=";&|<>()\n")
+        lx.whitespace = " \t\r"
+        lx.whitespace_split = True
+        toks = list(lx)
+    except ValueError:
+        return None
+    return toks, bodies
+
+
+def _pc_stage_text(words, bodies):
+    """The text one pipeline stage prints, as lines — None when unknown (a file copy, any other program)."""
+    if not words:
+        return None
+    prog = os.path.basename(words[0])
+    args = [w for w in words[1:] if w not in bodies]
+    hd = [bodies[w] for w in words[1:] if w in bodies]
+    if prog == "echo":
+        e = False
+        while args and re.fullmatch(r"-[neE]+", args[0]):
+            e = e or "e" in args[0]
+            args = args[1:]
+        s = " ".join(args)
+        return (_pc_unescape(s) if e else s).split("\n")
+    if prog == "printf":
+        args = [a for a in args if a != "--"]
+        if not args:
+            return None
+        rest = args[1:]
+        s = re.sub(r"%[sbd]", lambda m: rest.pop(0) if rest else "", args[0]) + " ".join(rest)
+        return _pc_unescape(s).split("\n")
+    if prog in ("cat", "tee") and hd:
+        return "\n".join(hd).split("\n")
+    if re.fullmatch(r"[gm]?awk", prog):   # its string literals and -v values: the text it can print
+        out, k, prog_seen = [], 0, False
+        while k < len(args):
+            a = args[k]
+            if a in ("-v", "-F") and k + 1 < len(args):
+                if a == "-v":
+                    out.extend(_pc_unescape(args[k + 1].partition("=")[2]).split("\n"))
+                k += 2
+                continue
+            if a.startswith("-v") and "=" in a:
+                out.extend(_pc_unescape(a[2:].partition("=")[2]).split("\n"))
+            elif a == "-f":
+                return None
+            elif not a.startswith("-") and not prog_seen:
+                prog_seen = True
+                for lit in re.findall(r'"((?:\\.|[^"\\])*)"', a):
+                    out.extend(_pc_unescape(lit.replace('\\"', '"')).split("\n"))
+            k += 1
+        return out
+    if prog in ("sed", "gsed"):   # not in place: the text its script adds, printed to stdout
+        script = [args[j + 1] for j, a in enumerate(args[:-1]) if re.fullmatch(r"-[a-zA-Z]*e", a)]
+        script = script or [a for a in args if not a.startswith("-")][:1]
+        return [x for s in script for x in _pc_sed_text(s)]
+    if re.fullmatch(r"python[0-9.]*|node|ruby", prog):
+        code = [args[args.index(f) + 1] for f in ("-c", "-e") if f in args[:-1]] + hd
+        out = []
+        for c in code:
+            if prog.startswith("python"):
+                out.extend(_pc_py_strings(c))
+            else:
+                for _q, lit in re.findall(r"""(['"`])((?:\\.|(?!\1).)*)\1""", c):
+                    out.extend(_pc_unescape(lit).split("\n"))
+        return out
+    return None
+
+
+def bash_ticket_writes(cmd, cwd):
+    """[(ticket path, [written lines])] for each ticket file a Bash command writes, with the text it writes
+    there: echo · printf · heredoc · awk (its string literals and -v values) · sed into `>`/`>>`/`tee`, or into a
+    file the command then `mv`s / `cp`s onto the ticket; `sed -i`/`perl -i` replacement or a/i/c text; a
+    python/node/ruby snippet's string literals when it names the ticket. Lines the ticket already holds are
+    the gate's to drop (text written = the new file minus the old). A command reading a ticket
+    (grep · wc · cat to elsewhere) writes nothing; a sed deletion writes no text. A command that also opens
+    a decision ticket (`prdt tickets new --type decision` · `prdt tickets options`) → []. Unparsable → [].
+    Accepted gaps: a target the command does not spell (`$d/T-1.md`, globs), a copy from another file."""
+    if not isinstance(cmd, str) or _PC_DECISION_NEW_RE.search(cmd):
+        return []
+    got = _pc_tokens(cmd)
+    if got is None:
+        return []
+    toks, bodies = got
+    bases = [cwd]
+    for k, t in enumerate(toks[:-1]):
+        if t == "cd" and (k == 0 or toks[k - 1] in _PC_SEP) and "$" not in toks[k + 1] and not toks[k + 1].startswith("~"):
+            bases.append(os.path.normpath(os.path.join(cwd, toks[k + 1])))
+
+    def ticket(tok):
+        if not isinstance(tok, str) or not _PC_TICKET_TOKEN_RE.fullmatch(tok):
+            return None
+        for b in bases:
+            p = os.path.normpath(tok if tok.startswith("/") else os.path.join(b, tok))
+            if _PC_TICKET_PATH_RE.search(p) and (os.path.isfile(p) or os.path.isdir(os.path.dirname(p))):
+                return p
+        return None
+
+    # pipelines → stages → words (redirect targets pulled out)
+    pipes, cur_pipe, cur = [], [], []
+    for t in toks + [";"]:
+        if t in _PC_SEP and t != "|":
+            if cur:
+                cur_pipe.append(cur)
+            if cur_pipe:
+                pipes.append(cur_pipe)
+            cur_pipe, cur = [], []
+        elif t == "|":
+            cur_pipe.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    out = {}
+    staged = {}   # a non-ticket file this command writes → the text written (`awk … > tmp && mv tmp T-1.md`)
+    for pipe in pipes:
+        prev_text = None
+        for words in pipe:
+            plain, redir = [], []
+            k = 0
+            while k < len(words):
+                w = words[k]
+                if w in (">", ">>", ">|", "&>", "&>>") and k + 1 < len(words):
+                    redir.append((words[k + 1], w.endswith(">>")))
+                    k += 2
+                    continue
+                if re.fullmatch(r"\d", w) and k + 1 < len(words) and words[k + 1] in (">", ">>"):
+                    k += 3   # 2>file: stderr, never the text
+                    continue
+                plain.append(w)
+                k += 1
+            text = _pc_stage_text(plain, bodies)
+            prog = os.path.basename(plain[0]) if plain else ""
+            targets, wtext = [], text
+            for r, app in redir:
+                p = ticket(r)
+                if p:
+                    targets.append(p)
+                elif text:
+                    staged[r] = (staged.get(r, []) if app else []) + list(text)
+            if prog in ("mv", "cp"):
+                files = [a for a in plain[1:] if not a.startswith("-")]
+                p = ticket(files[-1]) if len(files) == 2 else None
+                if p and files[0] in staged:
+                    targets.append(p)
+                    wtext = staged[files[0]]
+            elif prog == "tee":
+                targets += [p for p in (ticket(a) for a in plain[1:]) if p]
+                wtext = text if text is not None else prev_text
+            elif prog in ("sed", "perl", "gsed") and any(re.fullmatch(r"-[a-zA-Z]*i\S*|--in-place\S*", a) for a in plain[1:]):
+                files = [p for p in (ticket(a) for a in plain[1:]) if p]
+                script = []
+                rest = plain[1:]
+                for j, a in enumerate(rest):
+                    if a in ("-e", "-pe", "-ne", "-ie") or re.fullmatch(r"-[a-zA-Z]*e", a):
+                        if j + 1 < len(rest):
+                            script.append(rest[j + 1])
+                if not script:
+                    script = [a for a in rest if a and not a.startswith("-") and not ticket(a)][:1]
+                targets += files
+                wtext = [x for s in script for x in _pc_sed_text(s)]
+            elif re.fullmatch(r"python[0-9.]*|node|ruby", prog):
+                code = " ".join(plain[1:]) + "\n" + "\n".join(bodies[w] for w in plain[1:] if w in bodies)
+                targets += [p for p in (ticket(t) for t in _PC_TICKET_TOKEN_RE.findall(code)) if p]
+            for p in targets:
+                if wtext:
+                    out.setdefault(p, [])
+                    out[p] += [x for x in wtext if x not in out[p]]
+            prev_text = text
+    return list(out.items())
+
+
+# ── the judge ──
+PC_JUDGE_MODEL = "haiku"
+PC_JUDGE_TIMEOUT_S = 5
+# Lines per judge call; the calls of one write run side by side, at most PC_JUDGE_CALLS of them (a bigger write
+# gets bigger chunks). Measured T-1521 whole-ticket Write, 66 lines (dev3): one call 19.5 s, 12-line chunks
+# 11.7 s, 6-line chunks 6.5 s, 4-line 8.4 s — the haiku thinks longest on the few lines that look pending, so
+# the cap still cuts the slowest chunk; the answered chunks count.
+PC_JUDGE_CHUNK = 6
+PC_JUDGE_CALLS = 12
+PC_JUDGE_SCHEMA = '{"type":"object","properties":{"pending":{"type":"array","items":{"type":"integer"}}},"required":["pending"]}'
+# Model-facing text for the separate `claude -p` call only, never injected into any persona's input.
+PC_JUDGE_PROMPT = (
+    "An AI product owner (PO) works for one person, the user (often written as a name + 님, e.g. 션님, or 'user'). "
+    "The PO is about to write lines into one of its work tickets. Each line comes as `N| text`, with the ticket "
+    "section it sits under and the line just above it.\n"
+    "`pending` = numbers of lines that, as the ticket's CURRENT state, record that the work now waits on THE USER "
+    "to choose, pick between options, decide, or approve a draft, wording, table or plan — whatever the words. "
+    "A short status item such as 「확인 대기 중: <topic>」, 'pending: <topic>' or 'pending <user>: <items>' with no "
+    "other party named counts: it waits on the user.\n"
+    "Not pending:\n"
+    "- the choice is already made, answered, ended, or none is waiting (negation, 'no forks pending', 대기 0, 없음, 끝남, 고름);\n"
+    "- someone other than the user is waited on or decides: QA, a developer, designer, CI, a tool, the PO itself — "
+    "also when the section heading names that party as the one who decides (「PO 판단」, 'PO decides');\n"
+    "- a yes/no on whether or when to install, merge, deploy, push or run something;\n"
+    "- asking the user to look at, try or check a screen and report back; a read-back of the user's words;\n"
+    "- a line describing a rule, spec, acceptance criterion, test result, product feature, problem report or past event;\n"
+    "- quoted words (what someone said or wrote), a line continuing a quote opened on the line above, examples;\n"
+    "- a choice an open decision ticket listed below already asks: only when the line names the SAME subject as "
+    "that decision's title. A line naming no subject, or another subject, is not carried by it; shared option "
+    "labels (A/B, 1안/2안) alone never make it the same subject.\n"
+    "`pending` = [] when none."
+)
+
+
+def pc_judge_input(cands, decisions, ticket_id=""):
+    out = ["Work ticket: %s" % (ticket_id or "(unknown)"), "Open decision tickets in this version:"]
+    if decisions:
+        for k, (title, _t) in sorted(decisions.items()):
+            out.append("- %s: %s" % (k, title))
+    else:
+        out.append("- none")
+    out += ["", "Lines:"]
+    for n, c in enumerate(cands, 1):
+        out.append("%d| %s" % (n, c["line"].strip()))
+        out.append("   (section: %s; line above: %s)" % (c.get("section") or "-", (c.get("before") or "-")[:300]))
+    return "\n".join(out)
+
+
+def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=None, chunk=PC_JUDGE_CHUNK):
+    """(0-based indexes of `cands` the model judges pending, summed cost in USD or None); None when the judge
+    cannot answer at all — no `claude` on PATH, or no chunk answered (timeout, non-zero exit, error result
+    such as no credentials, unreadable answer). The lines go out in chunks of `chunk`, every chunk its own
+    call, all started at once under the one `timeout` (T-1836 dev3: a 66-line whole-ticket Write in one call
+    passed the 5 s cap and went unchecked); a chunk not answered by then is killed and its lines pass, the
+    answered chunks still count. Runs from an empty dir with no settings, tools, MCP, session record or
+    cmux hooks."""
+    import shutil, tempfile, threading, time
+    if not cands:
+        return [], None
+    cli = cli or shutil.which("claude")
+    if not cli:
+        return None
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    cmd = [cli, "-p", "--model", PC_JUDGE_MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
+           "--no-session-persistence", "--disable-slash-commands", "--output-format", "json",
+           "--json-schema", PC_JUDGE_SCHEMA, "--system-prompt", PC_JUDGE_PROMPT]
+    env = dict(os.environ, PRDT_QUESTION_CHECK="off", PRDT_PENDING_CHOICE="off", CMUX_CLAUDE_HOOKS_DISABLED="1")
+    size = max(1, int(chunk or len(cands)), -(-len(cands) // PC_JUDGE_CALLS))
+    parts = [cands[k:k + size] for k in range(0, len(cands), size)]
+    results = [None] * len(parts)
+
+    def one(j):
+        part, proc, wd = parts[j], None, None
+        try:
+            wd = tempfile.mkdtemp(prefix="prdt-pc-judge-")
+            # own process group: a timeout kills the CLI and anything it started, so no child holding the
+            # pipe stretches the wait past the cap
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, env=env, cwd=wd, start_new_session=True)
+            out, _ = proc.communicate(pc_judge_input(part, decisions, ticket_id),
+                                      timeout=max(0.01, deadline - time.monotonic()))
+            d = json.loads(out)
+            if proc.returncode != 0 or not isinstance(d, dict) or d.get("is_error"):
+                return
+            nums = (d.get("structured_output") or {}).get("pending")
+            if not isinstance(nums, list) or not all(isinstance(n, int) and not isinstance(n, bool) for n in nums):
+                return
+            cost = d.get("total_cost_usd")
+            base = j * size
+            results[j] = ({base + n - 1 for n in nums if 1 <= n <= len(part)},
+                          cost if isinstance(cost, (int, float)) else None)
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, 9)
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+        finally:
+            if wd:
+                shutil.rmtree(wd, ignore_errors=True)
+
+    threads = [threading.Thread(target=one, args=(j,), daemon=True) for j in range(len(parts))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()) + 2)
+    got = [r for r in results if r is not None]
+    if not got:
+        return None
+    costs = [c for _, c in got if c is not None]
+    return sorted(set().union(*(p for p, _ in got))), (sum(costs) if costs else None)
+
+
 def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):
     """True when an OPEN ticket waits on the user now: not a decision (those are `dec`), `assignee: user`
     or an unanswered `## options` fork (`options_wait()`, read only when needed), and no id in `deps`
