@@ -912,9 +912,13 @@ if type(v) is str and v in ("", "purpose", "confirm", "both"):
           *)
             T_VERDICT="$(awk '
               BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
+              { sub(/\r$/, "") }   # T-1862: a CRLF ticket reads as LF
               NR == 1 && /^---[ \t]*$/ { fm = 1; next }
               fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
-                        if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/[ \t]+$/, "", typ) }
+                        # T-1862: `type: "impl"` · `type: impl # c` read as `type: impl` (prdt_lanes._gate_type_value)
+                        if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/(^|[ \t])#.*$/, "", typ)
+                                             sub(/^[ \t]+/, "", typ); sub(/[ \t]+$/, "", typ)
+                                             if (typ ~ /^".*"$/ || typ ~ /^\047.*\047$/) { typ = substr(typ, 2, length(typ) - 2); sub(/^[ \t]+/, "", typ); sub(/[ \t]+$/, "", typ) } }
                         next }
               /^[ \t]*(```|~~~)/ { fence = !fence; next }
               fence { next }
@@ -1160,6 +1164,7 @@ sys.stdout.write(text)
       # "<rule 0|1> <confirm-quote 0|1>"
       M5_TV="$(awk '
         BEGIN { fm = 0; inprob = 0; kind = ""; rule = 0; cq = 0; fence = 0 }
+        { sub(/\r$/, "") }   # T-1862: a CRLF ticket reads as LF
         NR == 1 && /^---[ \t]*$/ { fm = 1; next }
         fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
                   if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) rule = 1

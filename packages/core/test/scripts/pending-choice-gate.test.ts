@@ -75,7 +75,7 @@ function run(e: Ev, opt: { hook?: string; noClaude?: boolean } = {}): { out: str
     PATH = `${nb}:/bin`
   }
   const t0 = process.hrtime.bigint()
-  const r = spawnSync('/bin/bash', [opt.hook ?? HOOK], { input: JSON.stringify(ev), encoding: 'utf8', cwd: proj, env: { HOME: sb, PATH, PRDT_HOME: home } })
+  const r = spawnSync('/bin/bash', [opt.hook ?? HOOK], { input: JSON.stringify(ev), encoding: 'utf8', cwd: proj, env: { HOME: sb, PATH, PRDT_HOME: home }, timeout: 30000 })   // T-1862: a blocked hook fails, never hangs
   const ms = Number(process.hrtime.bigint() - t0) / 1e6
   expect(r.status, r.stderr).toBe(0)
   return { out: r.stdout, err: r.stderr, ms }
@@ -263,6 +263,27 @@ describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ti
     const r = run(editLog(LINE))
     expect([r.out, r.err]).toEqual(['', ''])
     expect(fs.readFileSync(target, 'utf8')).toBe('keep\n')
+  })
+
+  // T-1862 (QA d-v119-t1862-qa1): a hardlinked log let the truncate reach another file; a FIFO blocked the hook.
+  test('T-1862: the judge-fail log refuses a hardlink (other file untouched, even past the cap) and a FIFO (no block)', () => {
+    const run_ = path.join(home, 'run')
+    fs.mkdirSync(run_, { recursive: true })
+    const log = path.join(run_, 'pending-choice-judge.log')
+    const other = path.join(sb, 'other.txt')
+    const big = 'k'.repeat(64 * 1024)
+    fs.writeFileSync(other, big)
+    fs.linkSync(other, log)
+    stub('error')
+    const r = run(editLog(LINE))
+    expect([r.out, r.err]).toEqual(['', ''])
+    expect(fs.readFileSync(other, 'utf8')).toBe(big)
+    fs.rmSync(log)
+    expect(spawnSync('mkfifo', [log]).status).toBe(0)
+    const f = run(editLog(LINE))
+    expect([f.out, f.err]).toEqual(['', ''])
+    expect(f.ms).toBeLessThan(5000)
+    expect(fs.lstatSync(log).isFIFO()).toBe(true)
   })
 
   test.skipIf(ROOT_USER)('fails open with no output: unreadable or non-UTF-8 ticket · unlistable version folder', () => {

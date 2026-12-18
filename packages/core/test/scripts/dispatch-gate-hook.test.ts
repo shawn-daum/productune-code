@@ -1915,6 +1915,28 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
       expect(h.permissionDecisionReason).toBe(base())
       expect(judgeWith(HOOK, withBoth, { PATH: nopy })).toEqual({})
     })
+    // T-1862 (QA d-v119-t1862-qa1): `type: impl\r` (CRLF) · `type: "impl"` · `type: impl # c` read as no
+    // design|impl type and passed. The python verdict and the awk fallback both read them as plain.
+    test('T-1862: CRLF and quoted / commented `type:` are judged, python and awk fallback alike', () => {
+      const nopy = pathWithoutPython()
+      const variants = (t: string) => [
+        t.replace(/\n/g, '\r\n'), t.replace('type: design', 'type: "design"'),
+        t.replace('type: design', 'type: design # c'), t.replace('type: design', "type: 'design' # c"),
+      ]
+      const proj = (text: string) => projWith({ [REL]: text })
+      const run = (text: string, env: NodeJS.ProcessEnv = {}) => {
+        const ev = eventJson({ cwd: proj(text), subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14 }) })
+        const res = spawnSync('bash', [HOOK], { input: ev, encoding: 'utf8', env: { ...envFor().env, ...env } })
+        expect(res.status).toBe(0)
+        return res.stdout === '' ? {} : JSON.parse(res.stdout).hookSpecificOutput
+      }
+      const denied = variants(ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH))
+      const covered = variants(ticket({ id: 'T-1179', slug: SLUG }, withBoth))
+      for (const env of [{}, { PATH: nopy }]) {
+        denied.forEach((t, i) => expect(run(t, env).permissionDecisionReason, `${i} ${env.PATH ? 'awk' : 'py'}`).toBe(base()))
+        covered.forEach((t, i) => expect(run(t, env), `${i} ${env.PATH ? 'awk' : 'py'}`).toEqual({}))
+      }
+    })
   })
 
   test('either heading alone is denied, naming what is missing', () => {

@@ -91,6 +91,33 @@ describe('T-1862: problem_confirmed counts at the gate only with a user quote an
       SCRIPTS], { input: JSON.stringify([k('2026-12-18', CONF_ONLY), k('2026-12-19', CONF_ONLY), k('2026-12-18', PO_ONLY), tk(['started_by: user'], CONF_ONLY)]), encoding: 'utf8' }))
     expect(out).toEqual([true, false, false, false])
   })
+  // T-1862 (QA d-v119-t1862-qa1): a date + one line that only looks like a user quote passed.
+  test('QA bypasses denied: placeholder, code span, indented / fenced code, HTML comment, inexact or deeper heading, slice outside ## problem', () => {
+    const P = '## problem\n\n- 사용자 *"정렬을 바꿔줘"*\n\n'
+    const bypass = [
+      '### 목적\n\n- 「…」\n', '### 확인\n\n- *"…"*\n', '### 확인\n\n- 「...」\n', '### 확인\n\n- 「(확인 대기)」\n',
+      '### 확인\n\n- ``「x」``\n', '### 확인\n\n- `「x」`\n', '### 확인\n\n    「x」\n', '### 확인\n\n```\n「x」\n```\n',
+      '### 확인\n\n<!-- 「x」 -->\n', '### 확인\n\n<!--\n- 「x」\n-->\n',
+      '### 확인 필요 없음\n\n- 「x」\n', '### why-not\n\n- 「x」\n', '### 목적\n\n#### PO 메모\n\n- 「x」\n',
+      '## log\n\n### 목적\n\n- 「x」\n',
+    ]
+    const v = py('dispatch_frame_verdict', bypass.map((b) => k('2026-12-16', P + b)))
+    v.forEach((x, i) => expect(x, bypass[i]).not.toBe(''))
+    const real = [
+      '### 확인\n\n- 션님 *"응"*\n', '### 목적\n\n- 「빨리 찾으려고」\n', '### 확인 (바로 진행)\n\n- 「그대로 가」\n',
+      '### why\n\n- “fast”\n', '### confirm\n\n- 「ok」\n', '### 확인\n\n- 션님\n\n    - 「응」\n',
+      '### 확인\n\n- 「응」 `code` 끝\n',
+    ]
+    expect(py('dispatch_frame_verdict', real.map((b) => k('2026-12-16', P + b)))).toEqual(real.map(() => ''))
+  })
+  test('CRLF and quoted / commented `type:` read as LF / plain: QA S1-with-CRLF denied', () => {
+    const S1 = '## problem\n\n- 사용자 *"정렬을 바꿔줘"*\n\n## acceptance\n\n- x\n'
+    const t = (type: string) => tk(['started_by: user', 'problem_confirmed: 2026-12-16'], S1, type)
+    const texts = [t('impl'), t('impl').replace(/\n/g, '\r\n'), t('"impl"'), t('impl # c'), t("'design'"), t('"impl" # c')]
+    expect(py('dispatch_frame_verdict', texts)).toEqual(texts.map(() => 'both'))
+    const ok = k('2026-12-16', CONF_ONLY).replace(/\n/g, '\r\n')
+    expect(py('dispatch_frame_verdict', [ok])).toEqual([''])
+  })
   test('the read-back wait (problem_frame) keeps reading the key alone', () => {
     expect(py('ticket_body_waits_on_readback', [k('2026-12-18', PO_ONLY)])).toEqual([false])
   })

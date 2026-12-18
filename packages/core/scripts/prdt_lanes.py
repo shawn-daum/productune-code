@@ -1951,6 +1951,16 @@ _GATE_GO_RE = re.compile(r"바로[ \t]*진행|go-?ahead|just[ \t]*go")
 _GATE_FM_RE = re.compile(r"^---[ \t]*$")
 
 
+def _gate_type_value(ln):
+    """T-1862: the value of a frontmatter `type:` line as the gate reads it — a trailing ` # comment` and
+    one pair of surrounding quotes dropped (`type: "impl"` · `type: impl # c` = `type: impl`)."""
+    v = re.sub(r"^type:[ \t]*", "", ln)
+    v = re.sub(r"(^|[ \t])#.*$", "", v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    return v
+
+
 def _gate_frame_prose(text):
     """The dispatch gate's own prose reading (prdt-dispatch-gate.sh T-1151, the awk it replaced, line for
     line): {typ, sym, wq, cq, go}. typ = the frontmatter `type:` value; sym = a `*"…"*` / “…” user quote
@@ -1959,7 +1969,7 @@ def _gate_frame_prose(text):
     fm = fence = 0
     inprob, kind, gok = False, "", False
     typ, sym, wq, cq, go = "", False, False, False, False
-    for nr, ln in enumerate(str(text or "").split("\n"), 1):
+    for nr, ln in enumerate(str(text or "").replace("\r\n", "\n").split("\n"), 1):   # T-1862: CRLF = LF
         if nr == 1 and _GATE_FM_RE.match(ln):
             fm = 1
             continue
@@ -1967,7 +1977,7 @@ def _gate_frame_prose(text):
             if _GATE_FM_RE.match(ln):
                 fm = 2
             elif ln.startswith("type:"):
-                typ = re.sub(r"[ \t]+$", "", re.sub(r"^type:[ \t]*", "", ln))
+                typ = _gate_type_value(ln)
             continue
         if re.match(r"^[ \t]*(```|~~~)", ln):
             fence = not fence
@@ -2003,14 +2013,84 @@ def gate_keyed_confirmed(text, today=None, prose=None):
     """T-1862: `problem_confirmed` counts at the dispatch gate (T-1151 frame check · rule-text check B) only
     beside the user's own words — a non-empty user quote (「…」 too) under a `### 목적` / `### 확인` slice
     (`### 확인 (바로 진행)` is one) — and on a real day not after `today` (YYYY-MM-DD, default the local
-    date). A date the PO wrote alone, or one in the future, is no confirmation. `prose` = the ticket's
-    `_gate_frame_prose` when the caller already has it."""
+    date). A date the PO wrote alone, or one in the future, is no confirmation. The quote is read strictly
+    (`_gate_keyed_quote`); `prose` is accepted for callers' compatibility and not read."""
     fm, _body = parse_frontmatter_text(str(text or ""))
     v = _fm_scalar(fm, "problem_confirmed")
     if not is_calendar_date(v) or v > (today or datetime.now().strftime("%Y-%m-%d")):
         return False
-    p = prose if isinstance(prose, dict) else _gate_frame_prose(text)
-    return bool(p["wq"] or p["cq"])
+    return _gate_keyed_quote(text)
+
+
+# T-1862 (QA d-v119-t1862-qa1): the quote beside `problem_confirmed` is read strictly — one line under a
+# heading is the whole of the user's confirmation there, so text that only looks like a quote does not count.
+_GKQ_HEAD_RE = re.compile(r"^(목적|why|확인|confirm)([ \t]*[(（][^)）]*[)）])?$")
+_GKQ_LIST_RE = re.compile(r"^[ \t]*([-*+]|[0-9]+[.)])[ \t]")
+_GKQ_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+_GKQ_QUOTE_RE = re.compile("\x01([^\x01\x02]*)\x02|\x03([^\x03\x04]*)\x04")
+_GKQ_FILL_RE = re.compile(r"^[\s.\u2026\u00b7\u22ef]*$")
+_GKQ_PAREN_RE = re.compile(r"^[(（\[［][^)）\]］]*[)）\]］]$")
+
+
+def _gkq_real(q):
+    """A quote body that is the user's words: not empty, not only `…` / `...` / `·`, not one parenthesised
+    status such as `(확인 대기)`."""
+    q = q.strip()
+    return not _GKQ_FILL_RE.match(q) and not _GKQ_PAREN_RE.match(q)
+
+
+def _gate_keyed_quote(text):
+    """T-1862: True when a `### 목적` / `### 확인` slice inside `## problem` holds a real user quote
+    (*"…"* · “…” · 「…」). The heading is exact — the name alone or with one parenthesised note
+    (`### 확인 (바로 진행)`), never `### 확인 필요 없음` · `### why-not`; a deeper heading ends the slice.
+    Not read: frontmatter, HTML comments, fenced and indented code blocks, code spans of any backtick count,
+    placeholder quotes (`_gkq_real`). CRLF reads as LF."""
+    t = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    _fm, body = parse_frontmatter_text(t) if t.startswith("---\n") else ({}, t)
+    body = re.sub(r"<!--.*?(-->|\Z)", " ", body, flags=re.S)
+    fence, inprob, slice_, prev_blank, in_list = None, False, False, True, False
+    for ln in body.split("\n"):
+        m = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", ln)
+        if fence is not None:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not ln.strip()[len(m.group(1)):].strip():
+                fence = None
+            prev_blank = False
+            continue
+        if m:
+            fence = m.group(1)
+            prev_blank = False
+            continue
+        if not ln.strip():
+            prev_blank = True
+            continue
+        indented = re.match(r"^( {4}|[ ]{0,3}\t)", ln) is not None
+        if indented and prev_blank and not in_list:
+            continue   # indented code block (CommonMark: after a blank line, outside a list)
+        was_blank, prev_blank = prev_blank, False
+        h = re.match(r"^[ ]{0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$", ln)
+        if h:
+            in_list = False
+            lvl, name = len(h.group(1)), h.group(2).strip().lower()
+            if lvl <= 2:
+                inprob, slice_ = lvl == 2 and bool(re.match(r"^(problem|문제)([ \t(:]|$)", name)), False
+            elif lvl == 3:
+                slice_ = inprob and bool(_GKQ_HEAD_RE.match(name))
+            else:
+                slice_ = False
+            continue
+        if _GKQ_LIST_RE.match(ln):
+            in_list = True
+        elif not (indented or not was_blank):
+            in_list = False
+        if not slice_:
+            continue
+        l = _GKQ_SPAN_RE.sub(" ", ln)
+        l = l.replace('*"', "\x01").replace('"*', "\x02").replace("\u201c", "\x01").replace("\u201d", "\x02")
+        l = l.replace("\u300c", "\x03").replace("\u300d", "\x04")
+        for a, b in _GKQ_QUOTE_RE.findall(l):
+            if _gkq_real(a or b):
+                return True
+    return False
 
 
 def dispatch_frame_verdict(text):
@@ -2800,7 +2880,7 @@ def pc_judge_fail_log(reason, home=None):
     """T-1862: one line `<UTC ISO time> judge-fail <reason class>` appended to
     `$PRDT_HOME/run/pending-choice-judge.log` when the pending-choice gate let a write through because the
     judge could not answer. No ticket text, path or id goes in. Tooling-owned run/ (contracts/runtime-writes.md):
-    opened O_NOFOLLOW · 0600; past PC_JUDGE_FAIL_LOG_MAX bytes the file starts over. Never raises."""
+    opened O_NOFOLLOW · O_NONBLOCK · 0600, written only when a regular file with one link; past PC_JUDGE_FAIL_LOG_MAX bytes the file starts over. Never raises."""
     try:
         cls = re.sub(r"[^a-z-]", "", str(reason or "error"))[:20] or "error"
         home = home or os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
@@ -2808,11 +2888,13 @@ def pc_judge_fail_log(reason, home=None):
         os.makedirs(run, mode=0o700, exist_ok=True)
         if os.path.islink(run) or not os.path.isdir(run):
             return False
+        # T-1862 (QA): O_NONBLOCK so a FIFO planted here never blocks the hook; a hardlink (st_nlink > 1)
+        # would let the truncate or the write reach another file — both refused before any byte moves.
         fd = os.open(os.path.join(run, PC_JUDGE_FAIL_LOG),
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 return False
             if stat.S_IMODE(st.st_mode) != 0o600:
                 os.fchmod(fd, 0o600)
