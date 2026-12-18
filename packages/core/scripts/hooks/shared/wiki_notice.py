@@ -203,11 +203,13 @@ def wn_glob_re(g):
 
 
 WN_RUNNERS = ("npx", "bunx", "pnpx")
+WN_SHELL_KW = ("do", "then", "else", "elif", "if", "while", "until", "!", "{", "time")   # a compound's keywords: a simple command follows
 
 
 def wn_cmd_forms(cmd):
     """The spellings a cmd trigger is matched against, one set per simple command (the command line split on
-    `;` `&` `|` `(` `)` newline and backtick outside quotes): the command as written, without its leading
+    `;` `&` `|` `(` `)` newline and backtick outside quotes): the command as written (a leading shell keyword —
+    `do` · `then` · `else` · `if` · `while` · `!` · `{` · `time` — dropped, so a loop body counts), without its leading
     VAR=value words, and without a runner (npx · bunx · pnpx and its flags · pnpm / yarn [exec · dlx · run] ·
     npm run · exec · x), so `playwright*` matches `cd gui && npx playwright test`, never `git log --grep playwright`."""
     parts, cur, q, i = [], [], None, 0
@@ -229,6 +231,8 @@ def wn_cmd_forms(cmd):
     out = []
     for p in parts:
         w = p.split()
+        while w and w[0] in WN_SHELL_KW:   # `do claude -p …` of a loop · `then …` · `! cmd` · `{ cmd`: the command after the keyword
+            w = w[1:]
         if not w:
             continue
         forms = [" ".join(w)]
@@ -300,8 +304,8 @@ def wn_addr_file(root, addr):
 
 
 def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None, cmd=None, cwd=None):
-    """Ranked addresses (no cap, no session filter): rows the inputs match, longer trigger first, then the
-    title-word score of each address against the inputs, then table order. Never an address outside `rows`."""
+    """Ranked addresses (no cap, no session filter): rows the inputs match, a slug row (the ticket's own name)
+    before any other row, longer trigger first, then the title-word score of each address against the inputs, then table order. Never an address outside `rows`."""
     rels = [r for p in paths for r in wn_rel_paths(root, p, cwd)]
     feats = [f.lower() for f in features if isinstance(f, str) and f]
     stg = [s.lower() for s in stages if isinstance(s, str) and s]
@@ -309,6 +313,9 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
     testy = any(re.search(r"(^|[/._-])(test|tests|spec|e2e)([/._-]|$)", r, re.I) for r in rels)
     cwd_rels = wn_rel_paths(root, cwd + "/") if isinstance(cwd, str) and cwd.startswith("/") else []
     cforms = [f for fs in wn_cmd_forms(cmd) for f in fs] if isinstance(cmd, str) else []
+    # a text row reads what is written INTO the project: words in a scratch script outside it (a list of the words
+    # themselves) are not a violation (T-1850); no path given = unknown, read as inside
+    in_project = not paths or any(isinstance(p, str) and (not p.startswith("/") or p == root or p.startswith(root + "/")) for p in paths)
     cands = []
     for order, row in enumerate(rows):
         k, best = row["kind"], -1
@@ -323,7 +330,7 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
             elif k == "slug" and isinstance(slug, str):
                 hit = fnmatch.fnmatchcase(slug.lower(), t.lower()) if any(c in t for c in "*?[") else t.lower() in slug.lower()
             elif k == "text" and isinstance(text, str):
-                hit = t in text
+                hit = in_project and t in text
             elif k == "cmd" and isinstance(cmd, str):
                 hit = any(fnmatch.fnmatchcase(f, t.lower()) for f in cforms)
                 w = row["where"].strip("*/").lower()
@@ -338,7 +345,7 @@ def wn_select(root, rows, paths=(), features=(), stages=(), slug=None, text=None
             toks = _wn_tokens(a.split(":")[-1].replace("/", " ") + " " + wn_title(root, a))
             score = sum(1 for w in words if w in toks or (len(w) >= 4 and any(w in t for t in toks)))
             score += 1 if testy and toks & {"test", "vitest", "spec"} else 0
-            cands.append((-best, -score, order, a))
+            cands.append((0 if k == "slug" else 1, -best, -score, order, a))
     return list(dict.fromkeys(a for *_, a in sorted(cands)))
 
 

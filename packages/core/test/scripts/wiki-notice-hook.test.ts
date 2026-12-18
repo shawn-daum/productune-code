@@ -350,3 +350,100 @@ print(json.dumps({"miss": bool(miss), "ms": ms, "miss2": bool(miss2), "ms2": ms2
     expect(r.stdout).toContain(`address machine:fact--gone does not resolve (${path.join(home, 'wiki', 'fact--gone.md')})`)
   })
 })
+
+/** T-1850: the misses T-1834's replay recorded, one test each (rows = the real table's, see docs/_shared/wiki-notice.md). */
+describe.skipIf(!PY)('T-1850 — wiki title notice misses', () => {
+  const ROWS = [
+    '| path | `**/packages/*/test/**` | - | `fact--test-suite/{run-basics-v110,fixtures-v115,tmpdir-realpath-v111}` | #16 #55 #61 |',
+    '| path | `**/packages/*/test/**/*doctor*` | - | `fact--test-suite/doctor-tests-v110` | #62 |',
+    '| path | `**/packages/core/test/scripts/prdt-*.test.*` | - | `fact--test-suite/prdtcall-loader-pitfalls` | #66 |',
+    '| path | `**/packages/gui/electron/ipc/*.test.*` | - | `fact--test-suite/{real-home-cwd-guards,tmpdir-realpath-v111}` | #61 |',
+    '| path | `**/packages/*/vitest.config.*` | - | `fact--test-suite/run-basics-v110` | #16 |',
+    '| path | `**/packages/core/src/index.ts\\|**/packages/core/src/git-workflow/meta-git.ts` | - | `fact--test-suite/{run-v112,shared-checkout-worktree}` | #17 |',
+    '| path | `**/scripts/prdt` | - | `fact--claude-hooks/python-fullmatch` | #50 |',
+    '| path | `docs/design.md\\|docs/*/design.md` | - | `decision--product-voice` | #42 |',
+    '| slug | `execvp\\|claude-exit` | - | `fact--v1.13-tooling/claude-run-wrapper` | #49 |',
+    '| cmd | `chrome* --headless*\\|google-chrome* --headless*\\|/*chrome* --headless*\\|"/*chrome*" --headless*\\|chrome-headless-shell*\\|/*/chrome-headless-shell*` | - | `machine:{fact--host-a,fact--host-b}` | #8 |',
+  ].join('\n') + '\n'
+  let n = 0
+  beforeEach(() => {
+    mk()
+    const tp = path.join(root, 'docs', '_shared', 'wiki-notice.md')   // the fixture's one-row test folder → the real split rows
+    const keep = fs.readFileSync(tp, 'utf8').split('\n').filter((l) => !/^\| (path|slug) \| `(\*\*\/packages\/\*\/test\/\*\*|execvp)`/.test(l))
+    fs.writeFileSync(tp, keep.join('\n') + '\n' + ROWS)
+  })
+  const code = (...p: string[]) => path.join(root, 'code', ...p)
+  /** a fresh session per call, so an address already shown never hides a miss */
+  const w = (file: string, extra: Record<string, unknown> = {}) => { const o = write(file, { agent_id: `m${++n}` }, extra); return o ? addrs(line(o, 'PreToolUse')) : [] }
+  const b = (cmd: string, cwd = root) => { const o = hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: cmd }, cwd, agent_id: `m${++n}` }); return o ? addrs(line(o, 'PreToolUse')) : [] }
+
+  test('files that had no row: gui vitest config · core index.ts + meta-git.ts · design.md · scripts/prdt · gui electron/ipc tests', () => {
+    expect(w(code('packages', 'gui', 'vitest.config.ts'))).toEqual(['fact--test-suite/run-basics-v110'])
+    expect(w(code('packages', 'core', 'src', 'index.ts'))).toEqual(['fact--test-suite/run-v112', 'fact--test-suite/shared-checkout-worktree'])
+    expect(w(code('packages', 'core', 'src', 'git-workflow', 'meta-git.ts'))).toEqual(['fact--test-suite/run-v112', 'fact--test-suite/shared-checkout-worktree'])
+    expect(w(path.join(root, 'docs', 'design.md'))).toEqual(['decision--product-voice'])
+    expect(w(path.join(root, 'docs', '_shared', 'design.md'))).toEqual(['decision--product-voice'])
+    expect(w(code('packages', 'core', 'scripts', 'prdt'))).toEqual(['fact--claude-hooks/python-fullmatch'])
+    expect(w(code('packages', 'gui', 'electron', 'ipc', 'onboarding.hooks.test.ts'))).toEqual(['fact--test-suite/real-home-cwd-guards', 'fact--test-suite/tmpdir-realpath-v111'])
+    // the neighbours stay silent
+    for (const f of [code('packages', 'core', 'src', 'state', 'project-kind.ts'), code('packages', 'core', 'scripts', 'prdt_cmd', 'wiki.py'),
+      code('packages', 'gui', 'src', 'index.ts'), path.join(root, 'docs', 'pa', 'design-notes.md'), code('packages', 'gui', 'electron', 'ipc', 'onboarding.ts')])
+      expect(w(f), f).toEqual([])
+  })
+
+  test('chrome headless command (quoted app path or bare binary) names the host facts; a command that only mentions it stays silent', () => {
+    const want = [`machine:fact--host-a`, `machine:fact--host-b`]
+    expect(b('"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --dump-dom https://example.com')).toEqual(want)
+    expect(b('/opt/ms-playwright/chromium_headless_shell-1/chrome-headless-shell-mac-arm64/chrome-headless-shell --dump-dom x')).toEqual(want)
+    expect(b('google-chrome --headless --screenshot')).toEqual(want)
+    for (const c of ['ls /opt/chrome-headless-shell', 'echo chrome --headless', 'grep -rn "chrome --headless" docs/', 'curl -s https://googlechromelabs.github.io/chrome-for-testing/'])
+      expect(b(c), c).toEqual([])
+  })
+
+  test('cmd rows read every simple command of a compound: a loop body after `do`, `then`, `else`, `{`, `!`, `time`', () => {
+    const host = ['machine:fact--claude-code-host-runs']
+    expect(b('for i in 1 2 3 4; do claude -p "hi" > /tmp/o$i.txt & done; wait')).toEqual(host)
+    expect(b('while true; do HOME=/tmp/sbx claude -p hi; done')).toEqual(host)
+    expect(b('if test -f x; then claude -p hi; else echo no; fi')).toEqual(host)
+    expect(b('test -f x || { claude -p hi; }')).toEqual(host)
+    expect(b('cd /tmp && time claude -p hi')).toEqual(host)
+    expect(b('echo start && (claude -p hi & wait)')).toEqual(host)
+    // not the head, but not a mention either
+    for (const c of ['for i in 1 2; do echo claude -p; done', 'echo do claude -p x', 'git commit -m "do claude -p"'])
+      expect(b(c), c).toEqual([])
+    const f = reader(`print(json.dumps(wn_cmd_forms("for i in 1 2; do claude -p x & done; wait")))`.replace('print(', 'import json\nprint('))
+    expect(f.flat()).toContain('claude -p x')
+    expect(f.flat()).not.toContain('do claude -p x')
+  })
+
+  test('a text row reads only what is written into the project: a scratch script listing the words outside it is silent', () => {
+    const lanes = 'PRODUCT_RESERVED_NAMES = ["_shared"]\nMETA_EXCLUDE = []'
+    const outside = path.join(sb, 'scratch', 'evalmap.py')
+    expect(w(outside, { content: lanes })).toEqual([])
+    expect(w(code('scripts', 'prdt_lanes.py'), { content: lanes })).toEqual(['fact--v1.14-tooling/product-dir-name-copies', 'feature--meta-split'])
+    expect(w(path.join('relative', 'lanes.py'), { content: lanes }).length).toBeGreaterThan(0)
+    // a path row still reads an outside path (`~/.prdt/overrides/**` · scratch)
+    expect(w(path.join(sb, 'home', '.prdt', 'overrides', 'qa.md'))).toEqual(['fact--v1.17-tooling/empty-override-file-injected'])
+  })
+
+  test('slug row outranks path rows: T-957 (slug ghost-text-on-claude-exit) with test + scripts/prdt files still names the run wrapper first', () => {
+    fs.writeFileSync(parentTp, agentCall('t1', ctxOf(['packages/core/scripts/prdt', 'packages/core/test/scripts/prdt-launch-exit-restore.test.ts'], { slug: 'ghost-text-on-claude-exit' })))
+    const a = addrs(line(start(), 'SubagentStart'))
+    expect(a).toHaveLength(3)
+    expect(a[0]).toBe('fact--v1.13-tooling/claude-run-wrapper')
+    const r = reader(`
+rows = wn_rows(R)
+print(json.dumps({"slug": wn_select(R, rows, paths=["code/packages/core/test/a.test.ts"], slug="x-execvp")[:2],
+                  "none": wn_select(R, rows, paths=["code/packages/core/test/a.test.ts"], slug="plain")[:1]}))`.replace('\nrows', 'import json\nrows'))
+    expect(r.slug[0]).toBe('fact--v1.13-tooling/claude-run-wrapper')
+    expect(r.none[0]).not.toBe('fact--v1.13-tooling/claude-run-wrapper')
+  })
+
+  test('a same-folder test edit names fixtures-v115 on its first line (no more than 3 test chunks compete); doctor and prdt-* tests get their own', () => {
+    const t = (...p: string[]) => code('packages', 'core', 'test', ...p)
+    expect(w(t('scripts', 'dispatch-gate-hook.test.ts'))).toContain('fact--test-suite/fixtures-v115')
+    expect(w(t('scripts', 'prdt-doctor-meta-drift.test.ts'))).toContain('fact--test-suite/doctor-tests-v110')
+    expect(w(t('scripts', 'prdt-wiki-promote.test.ts'))).toContain('fact--test-suite/prdtcall-loader-pitfalls')
+    expect(w(t('scripts', 'dispatch-gate-hook.test.ts'))).not.toContain('fact--test-suite/doctor-tests-v110')
+  })
+})
