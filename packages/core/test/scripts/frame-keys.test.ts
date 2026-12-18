@@ -20,6 +20,7 @@ const tk = (keys: string[], body: string, type = 'impl') =>
   ['---', 'id: T-1', 'slug: s', `type: ${type}`, ...keys, 'status: open', 'assignee: developer', 'created: 2026-12-16', '---', '', body].join('\n')
 const ASKED = '## problem\n\n- 사용자 *"정렬을 바꿔줘"*\n\n## acceptance\n\n- x\n'
 const BARE = '## problem\n\n- 정렬을 바꿔 달라는 요청\n\n## acceptance\n\n- x\n'
+const CONF_ONLY = '## problem\n\n- 정렬을 바꿔 달라는 요청\n\n### 확인\n\n- 션님 *"응"*\n\n## acceptance\n\n- x\n'
 const CONFIRMED = '## problem\n\n- 사용자 *"정렬을 바꿔줘"*\n\n### 목적\n\n- *"빨리 찾으려고"*\n\n### 확인\n\n- *"응"*\n\n## acceptance\n\n- x\n'
 
 describe('T-1832: keyed ticket = its prose twin, python and viewer twin agree', () => {
@@ -39,8 +40,9 @@ describe('T-1832: keyed ticket = its prose twin, python and viewer twin agree', 
     expect(w).toEqual(p)
   })
   test('dispatch gate verdict', () => {
+    // T-1862: the date key alone (no user quote under 목적 / 확인) no longer passes the gate
     const v = py('dispatch_frame_verdict', pairs.flat())
-    expect(v).toEqual(['both', 'both', '', '', '', '', '', ''])
+    expect(v).toEqual(['both', 'both', '', 'both', '', '', '', 'both'])
     expect(py('dispatch_frame_verdict', [tk(['started_by: user'], BARE, 'qa')])).toEqual([''])
   })
   test('a key not of its shape is no key', () => {
@@ -55,9 +57,42 @@ describe('T-1832: keyed ticket = its prose twin, python and viewer twin agree', 
     expect(keyed).toEqual(want)
     const waits = want.map((w) => !w)
     expect(py('ticket_body_waits_on_readback', texts)).toEqual(waits)
-    expect(py('dispatch_frame_verdict', texts)).toEqual(waits.map((w) => (w ? 'both' : '')))
+    expect(py('dispatch_frame_verdict', texts)).toEqual(texts.map(() => 'both'))   // T-1862: no quote → no pass
+    const quoted = dates.map((d) => tk(['started_by: user', `problem_confirmed: ${d}`], CONF_ONLY))
+    expect(py('dispatch_frame_verdict', quoted)).toEqual(want.map((w) => (w ? '' : 'purpose')))
     const js = texts.map((t) => { const { data, body } = parseFrontmatter(t); return ticketBodyWaitsOnReadback(body, data) })
     expect(js).toEqual(waits)
+  })
+})
+
+// T-1862 (QA d-v119-t1860-qa1 S1): a date the PO writes is no confirmation without the user's words beside it.
+describe('T-1862: problem_confirmed counts at the gate only with a user quote and a date not after today', () => {
+  const PO_ONLY = '## problem\n\n- PO 요약만 있음\n\n## acceptance\n\n- x\n'
+  const WHY_ONLY = '## problem\n\n- x\n\n### 목적\n\n- *"빨리 찾으려고"*\n\n## acceptance\n\n- x\n'
+  const GO = '## problem\n\n- x\n\n### 확인 (바로 진행)\n\n- 「그대로 가」\n\n## acceptance\n\n- x\n'
+  const EMPTY = '## problem\n\n- x\n\n### 확인\n\n- *" "*\n\n### 목적\n\n- (확인 대기)\n\n## acceptance\n\n- x\n'
+  const k = (d: string, body: string) => tk(['started_by: user', `problem_confirmed: ${d}`], body)
+  test('QA inputs denied: PO summary only, today\'s date and a far-future date', () => {
+    expect(py('dispatch_frame_verdict', [k('2026-12-18', PO_ONLY), k('2099-01-01', PO_ONLY)])).toEqual(['both', 'both'])
+  })
+  test('a user quote under ### 확인 / ### 목적 / ### 확인 (바로 진행) with a past date passes; a future date does not', () => {
+    expect(py('dispatch_frame_verdict', [k('2026-12-16', CONF_ONLY), k('2026-12-16', WHY_ONLY), k('2026-12-16', GO), k('2026-12-16', CONFIRMED)]))
+      .toEqual(['', '', '', ''])
+    expect(py('dispatch_frame_verdict', [k('2099-01-01', CONF_ONLY), k('2099-01-01', WHY_ONLY)])).toEqual(['purpose', 'confirm'])
+    // the prose twin needs no key: both quotes, or the 바로 진행 one, still pass with any date
+    expect(py('dispatch_frame_verdict', [k('2099-01-01', GO), k('2099-01-01', CONFIRMED)])).toEqual(['', ''])
+  })
+  test('an empty quote or a placeholder is no quote', () => {
+    expect(py('dispatch_frame_verdict', [k('2026-12-16', EMPTY)])).toEqual(['both'])
+  })
+  test('gate_keyed_confirmed: today counts, tomorrow does not (today pinned)', () => {
+    const out = JSON.parse(execFileSync('python3', ['-I', '-c',
+      'import sys,json\nsys.path.insert(0,sys.argv[1])\nimport prdt_lanes as m\nt=json.loads(sys.stdin.read())\nprint(json.dumps([m.gate_keyed_confirmed(x,today="2026-12-18") for x in t]))',
+      SCRIPTS], { input: JSON.stringify([k('2026-12-18', CONF_ONLY), k('2026-12-19', CONF_ONLY), k('2026-12-18', PO_ONLY), tk(['started_by: user'], CONF_ONLY)]), encoding: 'utf8' }))
+    expect(out).toEqual([true, false, false, false])
+  })
+  test('the read-back wait (problem_frame) keeps reading the key alone', () => {
+    expect(py('ticket_body_waits_on_readback', [k('2026-12-18', PO_ONLY)])).toEqual([false])
   })
 })
 

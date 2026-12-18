@@ -1999,16 +1999,31 @@ def _gate_frame_prose(text):
     return {"typ": typ, "sym": sym, "wq": wq, "cq": cq, "go": go}
 
 
+def gate_keyed_confirmed(text, today=None, prose=None):
+    """T-1862: `problem_confirmed` counts at the dispatch gate (T-1151 frame check · rule-text check B) only
+    beside the user's own words — a non-empty user quote (「…」 too) under a `### 목적` / `### 확인` slice
+    (`### 확인 (바로 진행)` is one) — and on a real day not after `today` (YYYY-MM-DD, default the local
+    date). A date the PO wrote alone, or one in the future, is no confirmation. `prose` = the ticket's
+    `_gate_frame_prose` when the caller already has it."""
+    fm, _body = parse_frontmatter_text(str(text or ""))
+    v = _fm_scalar(fm, "problem_confirmed")
+    if not is_calendar_date(v) or v > (today or datetime.now().strftime("%Y-%m-%d")):
+        return False
+    p = prose if isinstance(prose, dict) else _gate_frame_prose(text)
+    return bool(p["wq"] or p["cq"])
+
+
 def dispatch_frame_verdict(text):
     """The dispatch gate's T-1151 verdict over one ticket `text`: '' (pass) or what is missing — `purpose`
-    · `confirm` · `both`. Binds a `type: design|impl` ticket that is user-started and whose problem is not
-    confirmed (`problem_frame`); with the keys absent the reading is the gate's prose one (both quotes
-    under `### 목적` and `### 확인`, or one under `### 확인 (바로 진행)`)."""
+    · `confirm` · `both`. Binds a `type: design|impl` ticket that is user-started (`problem_frame`) and
+    whose problem is not confirmed: `problem_confirmed` with a user quote beside it (`gate_keyed_confirmed`,
+    T-1862), or the gate's prose reading (both quotes under `### 목적` and `### 확인`, or one under
+    `### 확인 (바로 진행)`)."""
     p = _gate_frame_prose(text)
     if p["typ"] not in ("design", "impl"):
         return ""
-    fr = problem_frame(text, lambda t: p["sym"], lambda t: p["go"] or (p["wq"] and p["cq"]))
-    if not fr["started"] or fr["confirmed"]:
+    fr = problem_frame(text, lambda t: p["sym"], lambda t: False)
+    if not fr["started"] or p["go"] or (p["wq"] and p["cq"]) or gate_keyed_confirmed(text, prose=p):
         return ""
     return "confirm" if p["wq"] else ("purpose" if p["cq"] else "both")
 
@@ -2696,19 +2711,22 @@ def pc_judge_input(cands, decisions, ticket_id=""):
     return "\n".join(out)
 
 
-def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=None, chunk=PC_JUDGE_CHUNK):
+def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=None, chunk=PC_JUDGE_CHUNK, why=None):
     """(0-based indexes of `cands` the model judges pending, summed cost in USD or None); None when the judge
     cannot answer at all — no `claude` on PATH, or no chunk answered (timeout, non-zero exit, error result
     such as no credentials, unreadable answer). The lines go out in chunks of `chunk`, every chunk its own
     call, all started at once under the one `timeout` (T-1836 dev3: a 66-line whole-ticket Write in one call
     passed the 5 s cap and went unchecked); a chunk not answered by then is killed and its lines pass, the
     answered chunks still count. Runs from an empty dir with no settings, tools, MCP, session record or
-    cmux hooks."""
+    cmux hooks. `why`, a list, gets one reason class appended when the result is None (T-1862):
+    no-claude · timeout · error (non-zero exit, error result, a crash) · unreadable (answer not the schema)."""
     import shutil, tempfile, threading, time
     if not cands:
         return [], None
     cli = cli or shutil.which("claude")
     if not cli:
+        if isinstance(why, list):
+            why.append("no-claude")
         return None
     deadline = time.monotonic() + max(0.0, float(timeout))
     cmd = [cli, "-p", "--model", PC_JUDGE_MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
@@ -2718,6 +2736,7 @@ def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=Non
     size = max(1, int(chunk or len(cands)), -(-len(cands) // PC_JUDGE_CALLS))
     parts = [cands[k:k + size] for k in range(0, len(cands), size)]
     results = [None] * len(parts)
+    fails = [None] * len(parts)
 
     def one(j):
         part, proc, wd = parts[j], None, None
@@ -2729,17 +2748,26 @@ def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=Non
                                     text=True, env=env, cwd=wd, start_new_session=True)
             out, _ = proc.communicate(pc_judge_input(part, decisions, ticket_id),
                                       timeout=max(0.01, deadline - time.monotonic()))
+            if proc.returncode != 0:
+                fails[j] = "error"
+                return
+            fails[j] = "unreadable"
             d = json.loads(out)
-            if proc.returncode != 0 or not isinstance(d, dict) or d.get("is_error"):
+            if not isinstance(d, dict):
+                return
+            if d.get("is_error"):
+                fails[j] = "error"
                 return
             nums = (d.get("structured_output") or {}).get("pending")
             if not isinstance(nums, list) or not all(isinstance(n, int) and not isinstance(n, bool) for n in nums):
                 return
+            fails[j] = None
             cost = d.get("total_cost_usd")
             base = j * size
             results[j] = ({base + n - 1 for n in nums if 1 <= n <= len(part)},
                           cost if isinstance(cost, (int, float)) else None)
-        except Exception:
+        except Exception as e:
+            fails[j] = "timeout" if isinstance(e, subprocess.TimeoutExpired) else (fails[j] or "error")
             if proc is not None and proc.poll() is None:
                 try:
                     os.killpg(proc.pid, 9)
@@ -2757,9 +2785,46 @@ def pc_judge(cands, decisions, ticket_id="", timeout=PC_JUDGE_TIMEOUT_S, cli=Non
         t.join(max(0.0, deadline - time.monotonic()) + 2)
     got = [r for r in results if r is not None]
     if not got:
+        if isinstance(why, list):   # a chunk still running past the join = the cap ran out
+            why.append(next((f for f in fails if f), "timeout"))
         return None
     costs = [c for _, c in got if c is not None]
     return sorted(set().union(*(p for p, _ in got))), (sum(costs) if costs else None)
+
+
+PC_JUDGE_FAIL_LOG = "pending-choice-judge.log"
+PC_JUDGE_FAIL_LOG_MAX = 64 * 1024
+
+
+def pc_judge_fail_log(reason, home=None):
+    """T-1862: one line `<UTC ISO time> judge-fail <reason class>` appended to
+    `$PRDT_HOME/run/pending-choice-judge.log` when the pending-choice gate let a write through because the
+    judge could not answer. No ticket text, path or id goes in. Tooling-owned run/ (contracts/runtime-writes.md):
+    opened O_NOFOLLOW · 0600; past PC_JUDGE_FAIL_LOG_MAX bytes the file starts over. Never raises."""
+    try:
+        cls = re.sub(r"[^a-z-]", "", str(reason or "error"))[:20] or "error"
+        home = home or os.environ.get("PRDT_HOME") or os.path.join(os.path.expanduser("~"), ".prdt")
+        run = os.path.join(home, "run")
+        os.makedirs(run, mode=0o700, exist_ok=True)
+        if os.path.islink(run) or not os.path.isdir(run):
+            return False
+        fd = os.open(os.path.join(run, PC_JUDGE_FAIL_LOG),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            if st.st_size >= PC_JUDGE_FAIL_LOG_MAX:
+                os.ftruncate(fd, 0)
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            os.write(fd, ("%s judge-fail %s\n" % (ts, cls)).encode("ascii"))
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
 
 
 def waits_on_user_now(ttype, assignee, deps, dep_open, options_wait=lambda: False):

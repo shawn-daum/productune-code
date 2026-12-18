@@ -360,8 +360,11 @@ describe('T-1555 B: a rule-text designer dispatch needs `### 확인`', () => {
     expect(judge(homeR, tk('feature: discipline', WITH_CONF)).permissionDecision).toBeUndefined()
   })
 
-  test('T-1832: `problem_confirmed: <date>` passes like the quote under `### 확인`; a non-date value does not', () => {
-    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2026-12-16', NO_CONF)).permissionDecision).toBeUndefined()
+  test('T-1832 / T-1862: `problem_confirmed: <date>` passes only beside a user quote (목적) and on a day not after today', () => {
+    const WHY = NO_CONF.replace('## acceptance', '### 목적\n\n- *"짧게"*\n\n## acceptance')
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2026-12-16', WHY)).permissionDecision).toBeUndefined()
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2026-12-16', NO_CONF)).permissionDecision).toBe('deny')
+    expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: 2099-01-01', WHY)).permissionDecision).toBe('deny')
     expect(judge(homeR, tk('feature: discipline\nproblem_confirmed: pending', NO_CONF)).permissionDecision).toBe('deny')
   })
 

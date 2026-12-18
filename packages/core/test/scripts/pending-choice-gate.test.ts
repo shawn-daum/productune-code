@@ -224,6 +224,47 @@ describe.skipIf(!READY)('T-1836 — a pending user choice written into a work ti
     expect(fs.existsSync(path.join(home, 'run', 'pending-choice'))).toBe(false)
   })
 
+  // T-1862 (QA d-v119-t1860-qa1 S3): the fail-open used to leave nothing behind.
+  test('T-1862: each judge failure appends one line (UTC time · reason class, no ticket text) to run/pending-choice-judge.log, 0600', () => {
+    const log = path.join(home, 'run', 'pending-choice-judge.log')
+    const cases: [string, () => void, Parameters<typeof run>[1]][] = [
+      ['error', () => stub('error'), {}], ['error', () => stub('exit'), {}], ['unreadable', () => stub('garbage'), {}],
+      ['timeout', () => stub('sleep'), {}], ['no-claude', () => {}, { noClaude: true }],
+    ]
+    cases.forEach(([cls, set, opt], i) => {
+      set()
+      expect(run(editLog(LINE), opt).out, cls).toBe('')
+      const lines = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
+      expect(lines, cls).toHaveLength(i + 1)
+      expect(lines[i]).toMatch(new RegExp(`^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ judge-fail ${cls}$`))
+    })
+    const body = fs.readFileSync(log, 'utf8')
+    for (const leak of ['T-12', 'No.5', 'forks', proj]) expect(body).not.toContain(leak)
+    expect(fs.statSync(log).mode & 0o777).toBe(0o600)
+    // an answer (refusal or none) logs nothing
+    stub('none')
+    run(editLog(LINE))
+    expect(fs.readFileSync(log, 'utf8')).toBe(body)
+  })
+
+  test('T-1862: the judge-fail log is bounded, refuses a symlink, and never breaks the fail-open', () => {
+    const run_ = path.join(home, 'run')
+    fs.mkdirSync(run_, { recursive: true })
+    const log = path.join(run_, 'pending-choice-judge.log')
+    fs.writeFileSync(log, 'x'.repeat(64 * 1024), { mode: 0o644 })
+    stub('error')
+    expect(run(editLog(LINE)).out).toBe('')
+    expect(fs.readFileSync(log, 'utf8')).toMatch(/^\S+ judge-fail error\n$/)
+    expect(fs.statSync(log).mode & 0o777).toBe(0o600)
+    fs.rmSync(log)
+    const target = path.join(sb, 'elsewhere.txt')
+    fs.writeFileSync(target, 'keep\n')
+    fs.symlinkSync(target, log)
+    const r = run(editLog(LINE))
+    expect([r.out, r.err]).toEqual(['', ''])
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep\n')
+  })
+
   test.skipIf(ROOT_USER)('fails open with no output: unreadable or non-UTF-8 ticket · unlistable version folder', () => {
     fs.chmodSync(T12(), 0o000)
     expect(run(editLog(LINE)).out).toBe('')

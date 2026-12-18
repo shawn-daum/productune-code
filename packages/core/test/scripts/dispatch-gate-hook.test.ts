@@ -1813,10 +1813,16 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
         expect(prose.deny).toBeTruthy()
         expect(judgeKeyed(NO_QUOTE, ['started_by: user'], type)).toEqual(prose)
       })
-      test(`${type}: problem_confirmed passes like the prose twin with 목적 + 확인`, () => {
+      test(`${type}: problem_confirmed passes beside one user quote under 목적 or 확인 (T-1862)`, () => {
         expect(judge(withBoth, type)).toEqual({})
-        expect(judgeKeyed(NO_QUOTE, ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual({})
-        expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: 2026-12-16'], type)).toEqual({})
+        expect(judgeKeyed(inProblem(NO_QUOTE, CONF_H, '', CONF_Q), ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual({})
+        expect(judgeKeyed(withWhy, ['problem_confirmed: 2026-12-16'], type)).toEqual({})
+      })
+      test(`${type}: problem_confirmed alone, or with a future date, denies like the prose twin (T-1862, QA d-v119-t1860-qa1 S1)`, () => {
+        expect(judgeKeyed(NO_QUOTE, ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual(judge(T1179_AT_DISPATCH, type))
+        expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: 2026-12-16'], type)).toEqual(judge(T1179_AT_DISPATCH, type))
+        expect(judgeKeyed(withWhy, ['problem_confirmed: 2099-01-01'], type)).toEqual(judge(withWhy, type))
+        expect(judge(withWhy, type).deny).toBeTruthy()
       })
       test(`${type}: started_by alone keeps reading the headings for what is missing`, () => {
         expect(judgeKeyed(inProblem(NO_QUOTE, WHY_H, '', WHY_Q), ['started_by: user'], type)).toEqual(judge(withWhy, type))

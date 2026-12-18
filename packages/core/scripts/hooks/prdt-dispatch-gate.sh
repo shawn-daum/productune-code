@@ -877,7 +877,8 @@ fi
 # Verdict: purpose (목적 missing) · confirm (확인 missing) · both. Fenced code and
 # inline `code` are never read.
 # KEYS FIRST (T-1832): frontmatter `started_by: user` marks a user-started ticket and
-# `problem_confirmed: <YYYY-MM-DD>` its confirmed problem definition; a key absent →
+# `problem_confirmed: <YYYY-MM-DD>` its confirmed problem definition — T-1862: only beside a user
+# quote under `### 목적` / `### 확인` and on a day not after today; a key absent or not counted →
 # the headings above (prdt_lanes.dispatch_frame_verdict, one judgement with the read-back wait).
 # FAIL OPEN on every unreadable case: no ticket resolved (the lookup above
 # failed open), unreadable file, awk failure. No python3 / prdt_lanes.py or a crash in it is NOT
@@ -1181,7 +1182,8 @@ sys.stdout.write(text)
         END { print rule " " cq }
       ' "$M5_TICKET" 2>/dev/null)"
       case "$M5_TV" in "1 "*) M5_RULE=1 ;; esac
-      # T-1832: `problem_confirmed: <date>` confirms without the 확인 quote (prdt_lanes.problem_frame, keys first).
+      # T-1832: `problem_confirmed: <date>` confirms without the 확인 quote — T-1862: only beside a user quote
+      # under `### 목적` and on a day not after today (prdt_lanes.gate_keyed_confirmed).
       if [ "$M5_TV" = "1 0" ]; then
         M5_LANES=""
         if [ -f "$M5_HD/../bin/prdt_lanes.py" ]; then M5_LANES="$M5_HD/../bin"; elif [ -f "$M5_HD/../prdt_lanes.py" ]; then M5_LANES="$M5_HD/.."; fi
@@ -1189,8 +1191,7 @@ sys.stdout.write(text)
 import sys
 sys.path.insert(0, sys.argv[1])
 import prdt_lanes
-fr = prdt_lanes.problem_frame(prdt_lanes.read_ticket_text(sys.argv[2]), lambda t: False, lambda t: False)
-sys.stdout.write("1" if fr["keyed_confirmed"] is True else "0")
+sys.stdout.write("1" if prdt_lanes.gate_keyed_confirmed(prdt_lanes.read_ticket_text(sys.argv[2])) is True else "0")
 ' "$M5_LANES" "$M5_TICKET" 2>/dev/null)" = "1" ] && M5_TV="1 1"
       fi
     fi

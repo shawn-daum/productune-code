@@ -23,7 +23,9 @@
 # ticket: no deny.
 # FAILS OPEN, no output: prdt_lanes import or any error · ticket or version folder unreadable · no `claude` ·
 # judge error, error result (no credentials), unreadable answer · marker unwritable. At the cap, chunks
-# not answered pass; lines an answered chunk judged pending are still refused.
+# not answered pass; lines an answered chunk judged pending are still refused. A judge that could not
+# answer (no claude · timeout · error · unreadable) appends one line — UTC time + that reason class, no
+# ticket text — to $PRDT_HOME/run/pending-choice-judge.log (T-1862, prdt_lanes.pc_judge_fail_log).
 #
 # LATENCY: every PreToolUse Write/Edit/MultiEdit/Bash of every session. Bash builtins only, no fork, until a
 # call is the PO's and mentions `tickets/` (Bash: with a write shape); then python3 (~50 ms); the judge
@@ -142,15 +144,18 @@ def main():
     marker = os.path.join(mdir, "%s.%s" % (key, hashlib.sha256("\n".join(flat).encode("utf-8")).hexdigest()[:16]))
     if os.path.lexists(marker):
         return   # this write was refused once already: it goes through
-    pending = []
+    pending, why = [], []
     for p, fm, cands, decs in judged:   # one cap for the whole call, counted from the hook's start
         left = t0 + L.PC_JUDGE_TIMEOUT_S - time.monotonic()
         if left <= 0:
+            why.append("timeout")
             break
         base = os.path.basename(p)
-        got = L.pc_judge(cands, decs, str(fm.get("id") or base[:-3]), timeout=left)
+        got = L.pc_judge(cands, decs, str(fm.get("id") or base[:-3]), timeout=left, why=why)
         if got is not None:   # None: this ticket's lines pass (fail open)
             pending += [cands[i]["line"] for i in got[0]]
+    if why:   # T-1862: the fail-open leaves one line (time + reason class, no ticket text)
+        L.pc_judge_fail_log(why[0])
     if not pending:
         return
     os.makedirs(mdir, mode=0o700, exist_ok=True)
