@@ -52,7 +52,7 @@ def cmd_doctor(_args):
         # away, not a discipline↔execution mismatch); silent on any ticket
         # created before the frame's landing date.
         ("ticket frame", FAMILY_PROJECT, lambda: ticket_frame_warnings(root, trows)),
-        # T-1258: advisory — a decision closed after landing without outcome ### why/how/module/what.
+        # T-1258: advisory — a decision closed after landing without outcome ### why (T-1831: why only).
         ("decision outcome keys", FAMILY_PROJECT, lambda: decision_outcome_key_warnings(root, trows)),
         ("decision place (T-1497)", FAMILY_PROJECT, lambda: decision_place_warnings(root, trows)),
         # T-1424 K3: same `ticket_context_report` `tickets fmt --check` prints — advisory.

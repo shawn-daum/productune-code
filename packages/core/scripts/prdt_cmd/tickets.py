@@ -591,7 +591,7 @@ def fmt_ticket_body(body, ttype, status):
             violations.append("type: decision requires `options` with a `recommend` cell")
         elif "recommend" not in opts.lower():
             violations.append("`options` is missing a `recommend` cell (required for type: decision)")
-    # T-1258: a `decision` scaffold's bare `### why|how|module|what` lines are
+    # T-1258: a `decision` scaffold's bare `### why` (and legacy `### how|module|what`) lines are
     # structure, not content — they never satisfy "done requires outcome".
     outcome_text = _DECISION_OUTCOME_HEADING_RE.sub("", "".join(key_content.get("outcome", [])))
     if status == "done" and not outcome_text.strip():
@@ -944,6 +944,178 @@ def cmd_tickets_carry(args, root):
     reindex_tickets(root, open_db(root))
 
 
+# ── T-1831: `prdt tickets answer` — the write that records a decision's answer ─────────────
+# contracts/tickets.md §type: decision: the closing write adds `answer: [<id>…]` · `answered: <date>` ·
+# `answer_quote: "<reply verbatim>"` and quotes the reply into `## outcome`. One command does that write so
+# every reader (`prdt_lanes.decision_answer`) gets the same keys. `answer_quote` is written with
+# `json.dumps` (double-quoted, escapes kept): the frontmatter parser strips quote characters, so readers take
+# the raw line (`prdt_lanes._fm_quote_value`). Status is left as it is — closing stays the PO's write.
+_OPTION_ID_RE = re.compile(r"^([A-Z][0-9]?|[0-9]+)(?![A-Za-z0-9])")
+_ANSWER_ID_RE = re.compile(r"^(?:[A-Z][0-9]?|[0-9]+)$")
+
+
+def decision_option_ids(body):
+    """The option ids of a decision body's `## options` table: each data row's first cell (`A`, or the older
+    `A 이름` form), `*` · backtick marks dropped, in table order. [] when there is no table."""
+    spans = [(m.start(), m.end(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    at = next(((st, en) for st, en, k in spans if k == "options"), None)
+    if at is None:
+        return []
+    end = next((st for st, _en, _k in spans if st > at[0]), len(body))
+    ids, seen_sep = [], False
+    for ln in body[at[1]:end].splitlines():
+        s = ln.strip()
+        if not s.startswith("|"):
+            if seen_sep and s:
+                seen_sep = False   # the table ended; a second table starts over at its separator
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c) and any(cells):
+            seen_sep = True
+            continue
+        if not seen_sep:
+            continue
+        m = _OPTION_ID_RE.match(re.sub(r"[*`]", "", cells[0]).strip())
+        if m and m.group(1) not in ids:
+            ids.append(m.group(1))
+    return ids
+
+
+def _fm_set_scalar(header, key, rendered, before="created"):
+    """`header` with `key: <rendered>` as one line — replacing the key's line (and a block list under it), or
+    inserted before the `before:` line, else before the closing `---`. Every other line stays byte-equal."""
+    lines = header.split("\n")
+    close = next((i for i in range(1, len(lines)) if lines[i].startswith("---")), len(lines))
+    new = f"{key}: {rendered}"
+    key_re = re.compile(rf"^{re.escape(key)}:(.*)$")
+    for i in range(1, close):
+        m = key_re.match(lines[i])
+        if m:
+            j = i + 1
+            if m.group(1).strip() == "":
+                while j < close and re.match(r"^\s+-\s+", lines[j]):
+                    j += 1
+            return "\n".join(lines[:i] + [new] + lines[j:])
+    at = next((i for i in range(1, close) if re.match(rf"^{re.escape(before)}:", lines[i])), close)
+    return "\n".join(lines[:at] + [new] + lines[at:])
+
+
+_LINE_BREAKS_RE = re.compile(r"\s*[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]\s*")
+
+
+def _body_outcome_quote(body, line, own_re=None):
+    """`body` with `line` as the first line of `## outcome` (before `### why`); the section is made before
+    `## log` when absent. A body already holding that exact line is returned unchanged; an earlier quote
+    line of this command's own shape (`own_re`, matched against a whole line inside `## outcome`) is
+    replaced in place, so a re-answer leaves one quote line. Lines are split on `\\n` only."""
+    spans = [(m.start(), m.end(), resolve_frame_heading(m.group(1))[0]) for m in H2_RE.finditer(body)]
+    at = next(((st, en) for st, en, k in spans if k == "outcome"), None)
+    if at is not None and own_re is not None:
+        end = next((st for st, _en, _k in spans if st > at[0]), len(body))
+        sect = body[at[1]:end].split("\n")
+        hit = [i for i, ln in enumerate(sect) if own_re.fullmatch(ln.rstrip())]
+        if hit:
+            sect[hit[0]] = line
+            for i in reversed(hit[1:]):
+                del sect[i]
+            return body[:at[1]] + "\n".join(sect) + body[end:]
+    if any(ln.rstrip() == line for ln in body.split("\n")):
+        return body
+    if at is None:
+        frame = f"## outcome\n\n{line}\n\n"
+        lg = next((st for st, _en, k in spans if k == "log"), None)
+        if lg is None:
+            return body.rstrip("\n") + "\n\n" + frame.rstrip("\n") + "\n"
+        return body[:lg] + frame + body[lg:]
+    end = next((st for st, _en, _k in spans if st > at[0]), len(body))
+    rest = body[at[1]:end].lstrip("\n")
+    return body[:at[1]] + "\n\n" + line + "\n" + ("\n" + rest if rest else "\n") + body[end:]
+
+
+def cmd_tickets_answer(args, root):
+    """`prdt tickets answer T-NNN [<pick>…] --quote "<reply>"` (T-1831) — write a decision's answer keys
+    (`answer` · `answered` = today, local time · `answer_quote` = json.dumps) and the verbatim quote line
+    into `## outcome`. Refused: not a `type: decision` ticket · a pick not among its `## options` ids ·
+    no quote. No pick = `answer: []` (no option fits, contracts/tickets.md)."""
+    mt = load_messages()
+    if not args.ids or getattr(args, "quote", None) is None:
+        sys.exit(msg(mt, "tickets.answer.usage"))
+    tid, picks = args.ids[0], args.ids[1:]
+    quote = args.quote
+    if not quote.strip():
+        sys.exit(msg(mt, "tickets.answer.error.empty_quote", id=tid))
+    con = open_db(root)
+    reindex_tickets(root, con)
+    row = con.execute("SELECT path, type FROM tickets WHERE id = ?", (tid,)).fetchone()
+    if not row:
+        sys.exit(msg(mt, "tickets.not_found", id=tid))
+    if row[1] != "decision":
+        sys.exit(msg(mt, "tickets.answer.error.not_decision", id=tid, type=row[1] or "-"))
+    path = root / row[0]
+    text = path.read_text(encoding="utf-8")
+    header, body = split_ticket_header_body(text)
+    if not header:
+        sys.exit(msg(mt, "tickets.answer.error.no_frontmatter", id=tid))
+    ids = decision_option_ids(body)
+    norm = []
+    for p in picks:
+        k = p.strip().upper() if re.fullmatch(r"[A-Za-z][0-9]?", p.strip()) else p.strip()
+        if k not in ids:
+            sys.exit(msg(mt, "tickets.answer.error.pick", id=tid, pick=p, ids=" · ".join(ids) or "-"))
+        if k not in norm:
+            norm.append(k)
+    date_arg = getattr(args, "date", None)
+    if date_arg is not None:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_arg):
+                raise ValueError(date_arg)
+            datetime.strptime(date_arg, "%Y-%m-%d")
+        except ValueError:
+            sys.exit(msg(mt, "tickets.answer.error.date", id=tid, date=date_arg))
+    today = date_arg or datetime.now().strftime("%Y-%m-%d")
+    header = _fm_set_list(header, "answer", norm)
+    header = _fm_set_scalar(header, "answered", today)
+    header = _fm_set_scalar(header, "answer_quote", json.dumps(quote, ensure_ascii=False))
+    one_line = _LINE_BREAKS_RE.sub(" ", quote.strip())
+    tmpl = msg(mt, "tickets.answer.outcome_line", date="\x00D", quote="\x00Q")
+    own_re = re.compile(re.escape(tmpl).replace("\x00D", r"\d{4}-\d{2}-\d{2}").replace("\x00Q", r".*"))
+    body = _body_outcome_quote(body, msg(mt, "tickets.answer.outcome_line", date=today, quote=one_line), own_re)
+    if header + body != text:
+        state_write(root, path, header + body, create_dirs=False)
+        reindex_tickets(root, open_db(root))
+    print(msg(mt, "tickets.answer.done", id=tid, picks=", ".join(norm), date=today))
+
+
+def ticket_answer_key_problems(fm, text):
+    """fmt --check value checks (T-1831, contracts/tickets.md §The ticket rules) → findings: `answer` an id
+    list · `answered` · `problem_confirmed` a date · `answer_quote` non-empty · `recommend` an id ·
+    `reversed_by` a ticket id · `started_by` user · `stage` a stage; the answer keys on `type: decision` only."""
+    out = []
+    if fm.get("type") != "decision":
+        out += [f"{k}: is for `type: decision` only" for k in DECISION_ANSWER_KEYS if k in fm]
+    if "answer" in fm:
+        v = fm["answer"]
+        vals = v if isinstance(v, list) else [v] if str(v).strip() else []
+        bad = [x for x in vals if not _ANSWER_ID_RE.match(str(x).strip())]
+        if bad:
+            out.append(f"answer: {v!r} is not a list of option ids ([A, B] · [] when none fits)")
+    for k in ("answered", "problem_confirmed"):
+        if k in fm and not (isinstance(fm[k], str) and is_calendar_date(fm[k].strip())):
+            out.append(f"{k}: {fm[k]!r} is not a date (YYYY-MM-DD)")
+    if "answer_quote" in fm and not (_fm_quote_value(text, "answer_quote") or "").strip():
+        out.append("answer_quote: is empty (the user's reply verbatim)")
+    if "recommend" in fm and not (isinstance(fm["recommend"], str) and _ANSWER_ID_RE.match(fm["recommend"].strip())):
+        out.append(f"recommend: {fm['recommend']!r} is not an option id")
+    if "reversed_by" in fm and not (isinstance(fm["reversed_by"], str)
+                                    and re.fullmatch(r"T-(?:[A-Z][A-Z0-9]*-)?\d+", fm["reversed_by"].strip())):
+        out.append(f"reversed_by: {fm['reversed_by']!r} is not a ticket id (T-NNN)")
+    if "started_by" in fm and fm["started_by"] != "user":
+        out.append(f"started_by: {fm['started_by']!r} is not `user`")
+    if "stage" in fm and fm["stage"] not in STAGES:
+        out.append(f"stage: {fm['stage']!r} is not one of {' · '.join(STAGES)}")
+    return out
+
+
 def cmd_tickets_fmt(args, root):
     """`prdt tickets fmt <id…>` — normalize H2 headings to the frame (plain),
     report violations without writing (`--check`, non-zero exit on any), or
@@ -1009,6 +1181,7 @@ def cmd_tickets_fmt(args, root):
             check_violations += ticket_target_problems(fm, _dec_section(new_body, "options"))  # T-1562
             check_violations += ticket_vercel_deployment_problems(fm)  # T-1581
             check_violations += ticket_try_problems(fm)  # T-1720
+            check_violations += ticket_answer_key_problems(fm, text)  # T-1831
             effect_probs, effect_notes = effect_report(root, fm, body, fm.get("id") or tid, effect_scope_map)  # T-1440
             check_violations += effect_probs
             for v in effect_notes:

@@ -143,6 +143,8 @@ function cliHooksBlock(home: string): any {
       { matcher: '^prdt-', hooks: [h('prdt-post-dispatch.sh')] },
       // T-1196: non-prdt subagents / forks get the in-flight marker too.
       { matcher: '^(?!prdt-)', hooks: [h('prdt-post-dispatch.sh')] },
+      // T-1769: prdt-wiki-notice.sh's own `^prdt-` entry, last — derived from the manifest.
+      ...REGISTRATIONS.filter(r => r.event === 'SubagentStart' && r.hooks.includes('prdt-wiki-notice.sh')).map(fromManifest),
     ],
     SubagentStop: [
       { matcher: '^prdt-', hooks: [h('prdt-post-dispatch.sh'), h('prdt-return-check.sh')] },

@@ -8,6 +8,9 @@
 # The lookup the PO runs before asking the user anything: closed decision
 # tickets · wiki `decision--*` pages · user-quoted `log.md` lines, one line each.
 # Read-only; a candidate list, never a verdict (the PO judges the match).
+# T-1831: a decision written now carries a quote line + `### why` only; `how` ·
+# `module` · `what` are read when an older ticket has them, never expected —
+# each is printed only when present (`what:` falls back to the answer ids, then the slug).
 DECISION_KEYS = ("why", "how", "module", "what")
 _DEC_KEY_HEAD_RE = re.compile(r"^###\s+(?:(\S+)\s+)?(why|how|module|what)\s*$", re.I)
 _DEC_INLINE_RE = re.compile(r"(?<![\w#`])(why|how|module|what)\s*[:：]\s*(.+?)(?=\s+(?:why|how|module|what)\s*[:：]|$)", re.I)
@@ -57,8 +60,8 @@ def _dec_section(body, name):
 
 def _dec_items(text):
     """Outcome-shaped text → list of {label, why, how, module, what, quote, text}.
-    `### why|how|module|what` headings (optional leading item label such as `①`)
-    are the design-D6 keys; any other `###` heading starts a labelled item whose
+    `### why` (and, on older tickets, `### how|module|what`) headings, optional
+    leading item label such as `①`, are keys; any other `###` heading starts a labelled item whose
     bullets may carry inline `what: … how: …`. Text with no `###` is one item."""
     blocks, cur = [], {"label": "", "head": None, "lines": []}
     for ln in text.splitlines():
@@ -95,6 +98,30 @@ def _dec_items(text):
             for k, v in _DEC_INLINE_RE.findall(ln):
                 it.setdefault(k.lower(), _dec_clip(v))
     return [i for i in items if i["text"].strip()]
+
+
+def _dec_prose_quote(body):
+    """A decision body's prose user quote (no `answer_quote` key): `## outcome` first, else `## log`."""
+    return _dec_user_quote(_dec_section(body, "outcome")) or _dec_user_quote(_dec_section(body, "log"))
+
+
+def _dec_outcome_quote(body):
+    """The fixed-place gates' prose reading (no `answer_quote` key): a user quote line in `## outcome`."""
+    return _dec_user_quote(_dec_section(body, "outcome"))
+
+
+def _dec_prose_reversed(tid):
+    """D4 prose reading (no `reversed_by` key): the last `## log` line naming 뒤집 · overturn ·
+    supersede, its first ticket id other than `tid`."""
+    def read(body):
+        rev = ""
+        for ln in _dec_section(body, "log").splitlines():
+            if _DEC_REVERSED_RE.search(ln):
+                ids = [i for i in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", ln) if i != tid]
+                if ids:
+                    rev = ids[0]
+        return rev
+    return read
 
 
 def _dec_user_quote(text):
@@ -181,22 +208,20 @@ def decisions_collect(root, words, feature=None):
             continue
         fm, body = parse_frontmatter_text(text)
         outcome, log = _dec_section(body, "outcome"), _dec_section(body, "log")
-        is_dec = row["type"] == "decision" or bool(_dec_user_quote(outcome + "\n" + log))
+        # D6 (T-1831, contracts/tickets.md): only `type: decision` is a decision — a quoted question
+        # and reply in a work ticket's `log` or `outcome` never counts as one
+        is_dec = row["type"] == "decision"
         if not is_dec or (pats and not _dec_hits(pats, text)):
             continue
         items = _dec_items(outcome)
-        quote = _dec_user_quote(outcome) or _dec_user_quote(log)
-        rev = ""
-        for ln in log.splitlines():
-            if _DEC_REVERSED_RE.search(ln):
-                ids = [i for i in re.findall(r"T-(?:[BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?\d+", ln) if i != row["id"]]
-                if ids:
-                    rev = ids[0]
+        # T-1831: the one answer judgement — keys first, this command's prose reading when a key is absent
+        ans = decision_answer(text, prose_quote=_dec_prose_quote, prose_reversed=_dec_prose_reversed(row["id"]))
+        if ans["picks"] and items and not items[0].get("what"):
+            items[0]["what"] = _dec_clip(" · ".join(ans["picks"]))
         recs.append({"id": row["id"], "date": row["closed"] or row["created"] or "",
                      "status": row["status"] or "-", "kind": "ticket", "items": items,
-                     "quote": quote, "slug": row["slug"], "reversed_by": rev, "text": text,
-                     # an answer = outcome text beyond empty key headings (T-1285)
-                     "answered": any(ln.strip() and not ln.lstrip().startswith("#") for ln in outcome.splitlines())})
+                     "quote": ans["quote"], "slug": row["slug"], "reversed_by": ans["reversed_by"], "text": text,
+                     "answered": ans["answered"]})
     wdirs = [shared_docs_dir(root) / "wiki"] + [d for _, d in product_docs_dirs(root, "wiki")]
     seen = set()
     for wd in wdirs:

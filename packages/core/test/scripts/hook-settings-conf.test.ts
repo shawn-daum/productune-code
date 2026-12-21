@@ -31,8 +31,8 @@ import { subprocessTimeout } from '../helpers/subprocess-timeout'
 const SCRIPTS = path.resolve(__dirname, '..', '..', 'scripts')
 const HOOKS = path.join(SCRIPTS, 'hooks')
 const read = (...p: string[]) => fs.readFileSync(path.join(SCRIPTS, ...p), 'utf8')
-const PY_FILES = ['hooks/prdt-lane-check.sh', 'hooks/prdt-question-check.sh', 'hooks/prdt-auto-open.sh', 'prdt_cmd/settings.py']
-const SH_FILES = ['hooks/prdt-session-start.sh', 'hooks/prdt-auto-open.sh']
+const PY_FILES = ['hooks/prdt-lane-check.sh', 'hooks/prdt-question-check.sh', 'hooks/prdt-auto-open.sh', 'hooks/prdt-user-prompt.sh', 'prdt_cmd/settings.py']
+const SH_FILES = ['hooks/prdt-session-start.sh', 'hooks/prdt-auto-open.sh', 'hooks/prdt-call-governor.sh', 'hooks/prdt-dispatch-gate.sh']
 const FLOOR = ['prdt-secret-guard.sh', 'prdt-identity-guard.sh', 'prdt-worktree-guard.sh', 'prdt-tool-notes.sh',
   'prdt-return-check.sh', 'prdt-call-governor.sh', 'prdt-dispatch-gate.sh']
 const INJECT = ['prdt-overrides-inject.sh', 'prdt-project-overrides-inject.sh', 'prdt-user-prompt.sh']
@@ -209,19 +209,26 @@ function hookCopies(sb: Sb) {
 }
 
 describe('copies', () => {
-  test('the python reader is byte-identical in its 4 copies', () => {
+  test('the python reader is byte-identical in its 5 copies', () => {
     const canon = block(read(PY_FILES[0]), 'py')
     for (const f of PY_FILES) expect(block(read(f), 'py'), f).toBe(canon)
   })
-  test('the bash reader is byte-identical in its 2 copies', () => {
+  test('the bash reader is byte-identical in its 4 copies', () => {
     const canon = block(read(SH_FILES[0]), 'sh')
     for (const f of SH_FILES) expect(block(read(f), 'sh'), f).toBe(canon)
   })
-  test('floor hooks and the injecting hooks hold no reader; session-start reads only its 3 keys', () => {
+  test('floor hooks and the injecting hooks hold no reader, but T-1822 thresholds; session-start reads only its 3 keys', () => {
+    // T-1822: the threshold keys a floor / injecting hook reads (never an on/off switch, never its floor line)
+    const READS: Record<string, string[]> = {
+      'prdt-call-governor.sh': ['hook.governor-warn-at'],
+      'prdt-dispatch-gate.sh': ['hook.dispatch-idle-mins', 'hook.dispatch-stale-hours'],
+      'prdt-user-prompt.sh': ['hook.batch-ask-min', 'hook.hot-lines-every', 'hook.lang-min-share'],
+    }
     for (const f of [...FLOOR, ...INJECT]) {
       const s = fs.readFileSync(path.join(HOOKS, f), 'utf8')
-      expect(s, f).not.toContain('hook_setting')
-      expect(s, f).not.toContain('HOOK_SETTINGS')
+      const keys = [...s.matchAll(/^\s*(?:[A-Z_]+ = \w+\()?hook_setting[ (]"?(hook\.[a-z-]+)/gm)].map((m) => m[1]).sort()
+      expect(keys, f).toEqual(READS[f] ?? [])
+      if (!READS[f]) expect(s, f).not.toContain('HOOK_SETTINGS')
     }
     const ss = fs.readFileSync(path.join(HOOKS, 'prdt-session-start.sh'), 'utf8')
     const keys = [...ss.matchAll(/^\s*hook_setting (hook\.[a-z-]+)/gm)].map((m) => m[1]).sort()
@@ -938,5 +945,150 @@ describe('readers: a FIFO or a /dev/zero link at a hooks.conf path counts as abs
     const sb = sandbox('hook.lane-check = off\n' + '#'.repeat(70000) + '\nhook.question-check = off\n')
     expect(pyRead('hook.lane-check', sb)).toBe('off machine')
     expect(pyRead('hook.question-check', sb)).toBe('on default')
+  })
+})
+
+describe('T-1822: hook thresholds as hooks.conf keys (default = the old constant)', () => {
+  const COUNT: Array<[string, string]> = [['hook.governor-warn-at', '40'], ['hook.batch-ask-min', '4'],
+    ['hook.hot-lines-every', '3'], ['hook.dispatch-stale-hours', '4'], ['hook.dispatch-idle-mins', '30']]
+  const shCount = (key: string, dflt: string, sb: Sb) => shRead([key, '-', '+', dflt, sb.proj], sb)
+  test('precedence project > machine > default, python and bash readers agree; env is no layer', () => {
+    for (const [key, dflt] of COUNT) {
+      expect(pyRead(key, sandbox()), key).toBe(`${dflt} default`)
+      expect(shCount(key, dflt, sandbox()), key).toBe(`${dflt} default`)
+      const sb = sandbox(`${key} = 7\n`, `${key} = 9\n`)
+      expect(pyRead(key, sb), key).toBe('9 project')
+      expect(shCount(key, dflt, sb), key).toBe('9 project')
+      expect(pyRead(key, sb, {}, null), key).toBe('7 machine')
+      expect(pyRead(key, sandbox(`${key} = 7\n`), { [key]: '1', PRDT_WARN_AT: '1' }), key).toBe('7 machine')
+    }
+    expect(pyRead('hook.lang-min-share', sandbox())).toBe('0.2 default')
+    expect(pyRead('hook.lang-min-share', sandbox('hook.lang-min-share = .5\n', 'hook.lang-min-share = 0.35\n'))).toBe('0.35 project')
+  })
+  test('a malformed value (non-number, negative, empty, out of range) falls back to the default', () => {
+    for (const [key, dflt] of COUNT) {
+      for (const v of ['abc', '-3', '', '0', '1.5', '10000', '4x']) {
+        const sb = sandbox(`${key} = ${v}\n`)
+        expect(pyRead(key, sb), `${key}=${v}`).toBe(`${dflt} default`)
+        expect(shCount(key, dflt, sb), `${key}=${v}`).toBe(`${dflt} default`)
+      }
+    }
+    for (const v of ['abc', '-0.1', '', '1.5', '2', '0.2.1', '.']) {
+      expect(pyRead('hook.lang-min-share', sandbox(`hook.lang-min-share = ${v}\n`)), v).toBe('0.2 default')
+    }
+  })
+
+  /** One hook from the sandbox copies (pin constants repointed), `ev` on stdin. */
+  function hookRun(sb: Sb, name: string, ev: Record<string, unknown> | null, env: NodeJS.ProcessEnv = {}) {
+    const dir = hookCopies(sb)
+    fs.writeFileSync(path.join(dir, 'prdt-audience-inject.sh'), '#!/usr/bin/env bash\nexit 0\n')
+    const r = spawnSync('bash', [path.join(dir, name)], {
+      input: ev ? JSON.stringify(ev) : '', encoding: 'utf8', timeout: subprocessTimeout('hook'),
+      env: envFor(sb, { LC_ALL: '', LC_MESSAGES: '', LANG: 'C', ...env }),
+    })
+    expect(r.status, r.stderr).toBe(0)
+    return r.stdout
+  }
+  const ctx = (out: string) => (out.trim() ? JSON.parse(out).hookSpecificOutput.additionalContext as string : '')
+
+  test('hook.governor-warn-at: a developer worker at 5 turns is warned only when the key says 5', () => {
+    const turns = (sb: Sb) => {
+      const run = path.join(sb.home, 'run', 'call-governor')
+      fs.mkdirSync(run, { recursive: true })
+      fs.writeFileSync(path.join(run, 'sess-t1822-ab.agent1822'), '.....')
+      fs.writeFileSync(path.join(run, '.hw-sess-t1822-ab.agent1822'), '.....')
+      return hookRun(sb, 'prdt-call-governor.sh', { hook_event_name: 'PreToolUse', session_id: 'sess-t1822-ab',
+        agent_id: 'agent1822', agent_type: 'prdt-developer', cwd: sb.proj, tool_name: 'Read', tool_input: {} })
+    }
+    expect(turns(sandbox())).toBe('')
+    expect(turns(sandbox('hook.governor-warn-at = 9\n', 'hook.governor-warn-at = 5\n'))).toContain('accumulated 5 API turns')
+    expect(turns(sandbox('hook.governor-warn-at = -5\n'))).toBe('')
+  })
+
+  test('hook.governor-warn-at (T-1860 F3): a key at or past the deny line still warns an enforced worker before the stop', () => {
+    const at = (sb: Sb, n: number) => {
+      const run = path.join(sb.home, 'run', 'call-governor')
+      fs.mkdirSync(run, { recursive: true })
+      fs.writeFileSync(path.join(run, 'sess-t1860.agent1860'), '.'.repeat(n))
+      fs.writeFileSync(path.join(run, '.hw-sess-t1860.agent1860'), '.'.repeat(n))
+      return hookRun(sb, 'prdt-call-governor.sh', { hook_event_name: 'PreToolUse', session_id: 'sess-t1860',
+        agent_id: 'agent1860', agent_type: 'prdt-developer', cwd: sb.proj, tool_name: 'Read', tool_input: {} })
+    }
+    expect(at(sandbox('hook.governor-warn-at = 80\n'), 59)).toContain('accumulated 59 API turns')
+    expect(at(sandbox('hook.governor-warn-at = 60\n'), 59)).toContain('accumulated 59 API turns')
+  })
+
+  const MANY3 = '메모 앱 첫 화면 만들기 전에 정해야 할 걸 정리해줘. 내가 떠올린 건: 메모 삭제 동작(휴지통 vs 즉시 삭제), 목록 정렬 기준(최신순 vs 수정순), 빈 화면 안내 문구 톤. 이것들 포함해서 물어볼 건 물어봐줘.'
+  test('hook.batch-ask-min: a request listing 3 decisions gets the many-decisions line only when the key says 3', () => {
+    const ask = (sb: Sb) => ctx(hookRun(sb, 'prdt-user-prompt.sh',
+      { session_id: 'sess-t1822', cwd: sb.proj, hook_event_name: 'UserPromptSubmit', prompt: MANY3 }))
+    expect(ask(sandbox())).not.toContain('[prdt many decisions]')
+    expect(ask(sandbox(undefined, 'hook.batch-ask-min = 3\n'))).toContain('[prdt many decisions] this request lists 3 items')
+  })
+
+  function transcript(sb: Sb, text: string) {
+    const t = path.join(sb.base, 'transcript.jsonl')
+    fs.writeFileSync(t, [
+      { type: 'user', isSidechain: false, message: { role: 'user', content: '진행해줘' } },
+      { type: 'assistant', isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text }] } },
+      { type: 'assistant', isSidechain: false, message: { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] } },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n')
+    fs.writeFileSync(path.join(sb.home, 'user-lang'), 'ko\n')
+    return t
+  }
+  const post = (sb: Sb, t: string, id = 't1') => ctx(hookRun(sb, 'prdt-user-prompt.sh', { session_id: 's1', cwd: sb.proj,
+    transcript_path: t, hook_event_name: 'PostToolUse', agent_type: 'prdt-po', tool_name: 'Bash', tool_use_id: id }))
+  test('hook.lang-min-share: prose one third Korean drifts only when the key asks a higher share', () => {
+    const MIXED = '확인 완료 Verify and commit the change.'
+    let sb = sandbox()
+    expect(post(sb, transcript(sb, MIXED))).not.toContain('[prdt lang check]')
+    sb = sandbox('hook.lang-min-share = 0.5\n')
+    expect(post(sb, transcript(sb, MIXED))).toContain('[prdt lang check]')
+  })
+  test('hook.hot-lines-every: the reply hot line repeats every 3rd call by default, every call at 1', () => {
+    const hits = (sb: Sb) => {
+      const t = transcript(sb, '진행할게요.')
+      return [1, 2, 3, 4, 5, 6].map((i) => post(sb, t, `t${i}`).includes('[prdt reply]') ? 1 : 0).join('')
+    }
+    expect(hits(sandbox())).toBe('100100')
+    expect(hits(sandbox('hook.hot-lines-every = 1\n'))).toBe('111111')
+    expect(hits(sandbox('hook.hot-lines-every = x\n'))).toBe('100100')
+  })
+  test('hook.dispatch-stale-hours · hook.dispatch-idle-mins: the gate counts under them; the report states them', () => {
+    const report = (sb: Sb) => {
+      const dm = path.join(sb.home, 'run', 'dispatches')
+      fs.mkdirSync(dm, { recursive: true })
+      const t = path.join(sb.base, 'agent-a1822.jsonl')
+      fs.writeFileSync(t, '{"type":"assistant","message":{"model":"claude"}}\n')
+      const tm = new Date(Date.now() - 20 * 60 * 1000)
+      fs.utimesSync(t, tm, tm)   // the worker last wrote 20 min ago
+      fs.writeFileSync(path.join(dm, 'a1822.json'), JSON.stringify({ agent_id: 'a1822', transcript: t, persona: 'developer',
+        project_root: fs.realpathSync(sb.proj), since: new Date(Date.now() - 2 * 3600 * 1000).toISOString().replace(/\.\d+Z$/, 'Z') }))
+      return hookRun(sb, 'prdt-dispatch-gate.sh', null,
+        { PRDT_GATE_CAPS_REPORT: '1', PRDT_GATE_PERSONA: 'developer', PRDT_GATE_PROJECT_ROOT: sb.proj })
+    }
+    const base = report(sandbox())
+    expect(base).toContain('since < 4 h')
+    expect(base).toContain('within 30 min')
+    const set = report(sandbox('hook.dispatch-idle-mins = 10\n', 'hook.dispatch-stale-hours = 1\n'))
+    expect(set).toContain('since < 1 h')
+    expect(set).toContain('within 10 min')
+    const n = (out: string) => (out.match(/in-flight dispatches: (\d+)/) || [])[1]
+    expect([n(base), n(set)]).toEqual(['1', '0'])
+  })
+  test('`prdt settings list` shows the 6 keys with value and layer', () => {
+    const sb = sandbox('hook.governor-warn-at = 30\n', 'hook.lang-min-share = 0.5\n')
+    const rows = JSON.parse(prdt(sb, 'settings', '--json').out)
+    const row = (k: string) => rows.find((e: any) => e.key === k)
+    expect([row('hook.governor-warn-at').value, row('hook.governor-warn-at').layer]).toEqual(['30', 'machine'])
+    expect([row('hook.lang-min-share').value, row('hook.lang-min-share').layer]).toEqual(['0.5', 'project'])
+    for (const [k, v] of [['hook.batch-ask-min', '4'], ['hook.hot-lines-every', '3'], ['hook.dispatch-stale-hours', '4'], ['hook.dispatch-idle-mins', '30']]) {
+      expect([row(k).value, row(k).layer], k).toEqual([v, 'default'])
+    }
+    const list = prdt(sb, 'settings').out
+    expect(list).toMatch(/hook\.governor-warn-at\s+30\s+machine/)
+    expect(list).toMatch(/hook\.dispatch-idle-mins\s+30\s+default/)
+    expect(prdt(sb, 'settings', 'set', 'hook.hot-lines-every', '0').status).not.toBe(0)
+    expect(prdt(sb, 'settings', 'set', 'hook.lang-min-share', '1.5').status).not.toBe(0)
   })
 })

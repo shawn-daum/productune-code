@@ -242,6 +242,116 @@ describe.skipIf(!PY)('T-1564 deploy shape — only a standalone `prdt deploy …
     expect(bash('prdt deploy run T-9')).toBe('')   // not a CLI action (argparse refuses it): nothing ships
   }, T)
 
+  // T-1844: `--hotfix` (T-1720) is taken on merge|push by the CLI's DEPLOY_ACTION_FLAGS — the guard reads that table
+  test('standalone `prdt deploy merge|push` with one `--hotfix` before or after <T-NNN> passes after ship entry', () => {
+    decision('v1.16.4', 'deploy', { id: 'T-9' })
+    setState({ stage: 'build', version: 'v1.17' })
+    expect(reason(bash('prdt deploy push --hotfix T-9'))).toBe(reason(bash('prdt deploy push T-9')))   // same ship-entry check, same text
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-12-17 v1.16.4 readiness N/A-skip (hotfix)\n')
+    for (const c of ['prdt deploy push --hotfix T-9', 'prdt deploy push T-9 --hotfix', 'prdt deploy merge --hotfix T-9', 'prdt deploy merge T-9 --hotfix',
+      'prdt\tdeploy\tpush\t--hotfix\tT-9', '  prdt deploy push  T-9   --hotfix\n'])
+      expect(bash(c), c).toBe('')
+  }, T)
+
+  test('`--hotfix` still denied on promote, twice, beside another flag, as `=` form, quoted, with a prefix, a second command, a redirect or a wrapper', () => {
+    decision('v1.16.4', 'deploy', { id: 'T-9' })
+    setState({ stage: 'build', version: 'v1.17' })
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-12-17 v1.16.4 readiness N/A-skip (hotfix)\n')
+    for (const c of ['prdt deploy promote --hotfix T-9', 'prdt deploy promote T-9 --hotfix', 'prdt deploy push --hotfix --hotfix T-9',
+      'prdt deploy push --hotfix T-9 --hotfix', 'prdt deploy push --hotfix T-9 --ref v1', 'prdt deploy push --hotfix --dry-run T-9',
+      'prdt deploy push --hotfix=1 T-9', 'prdt deploy push --hotfix= T-9', 'prdt deploy push "--hotfix" T-9', "prdt deploy push '--hotfix' T-9",
+      'prdt deploy push --hot T-9', 'prdt deploy push --hotfix', 'prdt deploy push --hotfix T-9 T-10', 'HOME=/x prdt deploy push --hotfix T-9',
+      'ALLOW_MAIN_PUSH=1 prdt deploy push --hotfix T-9', 'prdt deploy push --hotfix T-9; true', 'prdt deploy push --hotfix T-9 && echo',
+      'prdt deploy push --hotfix T-9 > /tmp/o', 'prdt deploy push --hotfix T-9 | tee x', 'env prdt deploy push --hotfix T-9',
+      'npx prdt deploy push --hotfix T-9', 'bash -c "prdt deploy push --hotfix T-9"', 'prdt deploy push --hotfix\nT-9'])
+      expect(reason(bash(c)), c).toContain('[prdt deploy guard] denied Bash prdt deploy ')
+    // no CLI (or one without the table): the flag is no standalone shape — the guard keeps no copy of its own
+    expect(reason(bash('prdt deploy push --hotfix T-9', 'main', { PRDT_BIN: '/nonexistent/prdt' }))).toContain('inside a longer input')
+    expect(bash('prdt deploy push T-9', 'main', { PRDT_BIN: '/nonexistent/prdt' })).toBe('')
+  }, T)
+
+  // T-1844 replay (ntf-pm T-RCH-113): an added product builds its next version while a patch of it ships as a hotfix
+  test('ntf-pm shape: added product at build of v2.0, patch decision in v1.10.5 with its N/A-skip line → `--hotfix` passes', () => {
+    mk({ stage: 'idle', version: 'v3.0', products: { arc: { stage: 'build', version: 'v2.0' } } }, { slug: 'p', products: [{ name: 'arc' }] })
+    put('docs/arc/prd/PRD.md', '# PRD\n')
+    decision('v1.10.5', 'deploy', { id: 'T-RCH-113', product: 'arc' })
+    expect(reason(bash('prdt deploy push --hotfix T-RCH-113'))).toContain('arc/v1.10.5 (the folder of T-RCH-113) has not entered ship')
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-12-17 arc/v1.10.5 readiness N/A-skip: emergency hotfix while v2.0 is in build\n')
+    expect(bash('prdt deploy push --hotfix T-RCH-113')).toBe('')
+    expect(bash('prdt deploy merge T-RCH-113 --hotfix')).toBe('')
+    expect(reason(bash('prdt deploy promote --hotfix T-RCH-113'))).toContain('inside a longer input')
+  }, T)
+
+  // T-1844 QA d-v119-t1844-qa1: a table entry alone never widens the guard — a flag passes only when the CLI's parser
+  // declares it store_true (a value flag would read <T-NNN> as its value). The stub CLI is the real one with one override.
+  function stubCli(override: string): string {
+    const dir = path.join(sb, `stub-cli-${Math.random().toString(36).slice(2)}`)
+    fs.mkdirSync(dir, { recursive: true })
+    const real = path.join(path.dirname(CLI), 'prdt_cli.py')
+    fs.writeFileSync(path.join(dir, 'prdt_cli.py'), ['import sys', 'from importlib.machinery import SourceFileLoader',
+      `sys.path.insert(0, ${JSON.stringify(path.dirname(CLI))})`,
+      `_m = SourceFileLoader("prdt_cli_real", ${JSON.stringify(real)}).load_module()`,
+      'globals().update({k: v for k, v in vars(_m).items() if not k.startswith("__")})', override, ''].join('\n'))
+    fs.writeFileSync(path.join(dir, 'prdt'), `#!/bin/sh\nexec ${JSON.stringify(CLI)} "$@"\n`, { mode: 0o755 })
+    return path.join(dir, 'prdt')
+  }
+
+  test('a value flag put in DEPLOY_ACTION_FLAGS (push=(--hotfix, --ref)) is still denied; an unreadable parser admits no flag', () => {
+    decision('v1.16.4', 'deploy', { id: 'T-9' })
+    setState({ stage: 'build', version: 'v1.17' })
+    put('docs/_shared/wiki/log.md', '# Log\n- 2026-12-17 v1.16.4 readiness N/A-skip (hotfix)\n')
+    const today = reason(bash('prdt deploy push --ref T-9'))   // the real CLI: --ref is in no table entry
+    expect(today).toContain('denied Bash prdt deploy push inside a longer input')
+    const valueFlag = { PRDT_BIN: stubCli('DEPLOY_ACTION_FLAGS = {"merge": ("--hotfix",), "push": ("--hotfix", "--ref"), "promote": ()}') }
+    for (const c of ['prdt deploy push --ref T-9', 'prdt deploy push T-9 --ref', 'prdt deploy push --hotfix --ref T-9'])
+      expect(reason(bash(c, 'main', valueFlag)), c).toBe(today)
+    expect(bash('prdt deploy push --hotfix T-9', 'main', valueFlag)).toBe('')   // the store_true entry still passes
+    for (const override of ['def deploy_store_true(add_arguments=None):\n    raise RuntimeError("x")', 'del deploy_store_true']) {
+      const env = { PRDT_BIN: stubCli(override) }
+      expect(reason(bash('prdt deploy push --hotfix T-9', 'main', env)), override).toContain('inside a longer input')
+      expect(bash('prdt deploy push T-9', 'main', env), override).toBe('')   // plain <T-NNN> unchanged
+    }
+  }, T)
+
+  test('drift, read from the parser actions both ways: every store_true option of `prdt deploy` is in DEPLOY_ACTION_FLAGS (or excluded), every table flag is store_true', () => {
+    const py = [
+      'import json, sys',
+      'from importlib.machinery import SourceFileLoader',
+      `sys.path.insert(0, ${JSON.stringify(path.dirname(CLI))})`,
+      `m = SourceFileLoader("prdt_cli", ${JSON.stringify(path.join(path.dirname(CLI), 'prdt_cli.py'))}).load_module()`,
+      'def alias(p):',
+      '    m.deploy_add_arguments(p); p.add_argument("-n", "--dry-run", action="store_true")',
+      'def mutex(p):',
+      '    m.deploy_add_arguments(p); g = p.add_mutually_exclusive_group(); g.add_argument("--force", action="store_true"); g.add_argument("--quiet", action="store_true")',
+      'T = m.DEPLOY_ACTION_FLAGS',
+      'print(json.dumps({',
+      '  "real": m.deploy_flag_drift(),',
+      '  "bools": m.deploy_store_true(),',
+      '  "alias": m.deploy_flag_drift(alias),',
+      '  "alias_listed": m.deploy_flag_drift(alias, {**T, "push": T["push"] + ("--dry-run",)}),',
+      '  "alias_excluded": m.deploy_flag_drift(alias, excluded=("--dry-run",)),',
+      '  "mutex": m.deploy_flag_drift(mutex),',
+      '  "mutex_listed": m.deploy_flag_drift(mutex, {**T, "merge": T["merge"] + ("--force", "--quiet")}),',
+      '  "value": m.deploy_flag_drift(table={**T, "push": T["push"] + ("--ref",)}),',
+      '  "short": m.deploy_flag_drift(alias, {**T, "push": T["push"] + ("-n",)}),',
+      '}))',
+    ].join('\n')
+    const e = { ...process.env, HOME: home, PRDT_LANG: 'en' }
+    delete e.PRDT_HOME
+    const r = spawnSync('python3', ['-c', py], { encoding: 'utf8', env: e })
+    expect(r.status, r.stderr).toBe(0)
+    const d = JSON.parse(r.stdout.trim().split('\n').pop() as string)
+    expect(d.real).toEqual([])   // the shipping CLI: parser and table agree
+    expect(d.bools.length).toBeGreaterThan(0)   // the reader sees the parser's store_true options (not an empty pass)
+    expect(d.alias).toEqual(['unlisted -n, --dry-run'])   // a short alias, shown `[-n]` in usage, is still seen
+    expect(d.alias_listed).toEqual([])
+    expect(d.alias_excluded).toEqual([])
+    expect(d.mutex).toEqual(['unlisted --force', 'unlisted --quiet'])   // a mutually exclusive group's options are seen
+    expect(d.mutex_listed).toEqual([])
+    expect(d.value).toEqual(['not store_true --ref'])   // a value flag in the table is caught without a hard-coded literal
+    expect(d.short).toEqual([])   // `-n` is a store_true string of that option — the guard still admits only `--name` words
+  }, T)
+
   test('a caller-supplied ALLOW_MAIN_PUSH never rides a deploy: prefix, env, export — denied at stage ship', () => {
     decision('v1.2', 'deploy', { id: 'T-9' })
     for (const c of ['ALLOW_MAIN_PUSH=1 git push origin main', 'ALLOW_MAIN_PUSH=1 prdt deploy push T-9', 'ALLOW_MAIN_PUSH=1 prdt deploy promote T-9',

@@ -338,7 +338,7 @@ def place_target_check(root, sha, only=None, shipped=False, only_ticket=None):
                     continue
                 if status != "done":
                     consider(("not-closed",) + ctx + (None,))
-                elif not _dec_user_quote(_dec_section(body, "outcome")):
+                elif not decision_answer(text, prose_quote=_dec_outcome_quote)["quote"]:
                     consider(("no-quote",) + ctx + (None,))
                 elif not options_have_target(_dec_section(body, "options") or _dec_section(body, "대안"), tgt.strip()):
                     consider(("no-options",) + ctx + (None,))

@@ -152,7 +152,11 @@
 #   deploy-shaped Bash command (see deploy_shape: push to main · tag push · --all/--mirror · gh pr merge ·
 #   vercel/netlify prod · a merge into a checked-out main · `prdt deploy merge|push|promote`) is denied at any
 #   stage, except ONE shape: the whole input is `prdt deploy merge|push|promote <T-NNN>` alone — no env prefix,
-#   no other command, no redirect, no wrapper (STANDALONE_DEPLOY_RE). The guard never computes what a
+#   no other command, no redirect, no wrapper (standalone_deploy); beside <T-NNN>, in any position and each once,
+#   only the flags the CLI's DEPLOY_ACTION_FLAGS lists for that action and its parser declares store_true
+#   (`--hotfix` on merge|push, T-1844 — table and parser actions read from the CLI, never copied here; a
+#   parser that cannot be read admits no flag; a hotfix's ship entry is the same `_ship_entered` check the
+#   command runs, hotfix or not). The guard never computes what a
 #   command ships; `prdt deploy` sends the `target:` commit of that closed `place: deploy` decision and
 #   checks the decision itself. For that one shape the guard checks ship entry of the DECISION FOLDER's
 #   version (not po-state's): po-state stage `ship` at that version, or a `<version> readiness N/A-skip`
@@ -572,33 +576,63 @@ prdt_home_abs = os.path.realpath(prdt_home)
 guard_co = is_worker and atype in ("prdt-developer", "prdt-qa") and not CW_SNAP   # the close watch needs no worktree
 
 
-def ctx_line(prompt):
-    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line."""
-    if not isinstance(prompt, str):
-        return False, None
-    for line in prompt.split("\n"):
-        if line.startswith("[ctx] {"):
-            try:
-                obj = json.loads(line[len("[ctx] "):])
-            except Exception:
-                return False, None
-            return (True, obj) if isinstance(obj, dict) else (False, None)
-    return True, {}  # a prompt with no [ctx]: known, and no worktree
+# ---- shared ctx_reader.py (generated from scripts/hooks/shared/ctx_reader.py: edit there, then run splice.py) ----
+import json, os
 
 
-def first_prompt(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            rec = json.loads(f.readline())
-    except Exception:
+def agent_transcript(tp, aid, sid):
+    """This subagent's own transcript: `tp` when it is already `agent-<aid>.jsonl`, else
+    `<dir of tp>/<sid>/subagents/agent-<aid>.jsonl`; None on a missing or `/`-bearing id."""
+    if not (isinstance(aid, str) and aid and "/" not in aid and isinstance(tp, str) and tp):
         return None
-    if not (isinstance(rec, dict) and rec.get("type") == "user"):
+    if os.path.basename(tp) == f"agent-{aid}.jsonl":
+        return tp
+    if isinstance(sid, str) and sid and "/" not in sid:
+        return os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl")
+    return None
+
+
+def record_text(rec, require_user=True):
+    """A transcript record's prompt text (a string content, or the first text block of a list), or None.
+    require_user: only a `type: user` record counts (tool-notes passes False: it reads any first record)."""
+    if not isinstance(rec, dict) or (require_user and rec.get("type") != "user"):
         return None
     content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
     if isinstance(content, list):
         texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
         content = texts[0] if texts else None
     return content if isinstance(content, str) else None
+
+
+def first_prompt(path, require_user=True):
+    """The first record of the transcript at `path`, as record_text reads it; None when unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.loads(f.readline())
+    except Exception:
+        return None
+    return record_text(rec, require_user)
+
+
+def ctx_line(prompt, loose=False):
+    """(found_ctx, ctx-dict) from a dispatch prompt's `[ctx]` line: (False, None) unreadable, (True, {}) no line.
+    Strict (default, T-789 parity): the first line starting `[ctx] {`, the rest of it one JSON object.
+    loose (playbook-notice): the first line starting `[ctx]` holding a `{`, raw_decode from that `{` — a request
+    may carry prose after the JSON on the same line (C-048 · C-057)."""
+    if not isinstance(prompt, str):
+        return False, None
+    for line in prompt.split("\n"):
+        if (line.startswith("[ctx]") and "{" in line) if loose else line.startswith("[ctx] {"):
+            try:
+                if loose:
+                    obj, _ = json.JSONDecoder().raw_decode(line, line.index("{"))
+                else:
+                    obj = json.loads(line[len("[ctx] "):])
+            except Exception:
+                return False, None
+            return (True, obj) if isinstance(obj, dict) else (False, None)
+    return True, {}  # a prompt with no [ctx]: known, and no worktree
+# ---- end shared ctx_reader.py ----
 
 
 def find_root(start):
@@ -633,12 +667,9 @@ def own_dispatch():
     except Exception:
         pass
     cands = []
-    tp, sid = ev.get("transcript_path"), ev.get("session_id")
-    if isinstance(tp, str) and tp:
-        if os.path.basename(tp) == f"agent-{aid}.jsonl":
-            cands.append(tp)
-        elif isinstance(sid, str) and sid and "/" not in sid:
-            cands.append(os.path.join(os.path.dirname(tp), sid, "subagents", f"agent-{aid}.jsonl"))
+    own = agent_transcript(ev.get("transcript_path"), aid, ev.get("session_id"))
+    if own is not None:
+        cands.append(own)
     if marker and isinstance(marker.get("transcript"), str):
         cands.append(marker["transcript"])
     known, obj = False, None
@@ -1444,7 +1475,13 @@ def place_check(proot, place, version_id):
 # T-1564 (deploy design §2.2 · I3): the one deploy shape that passes — the whole Bash input, nothing around it.
 # The ticket id is the CLI's TICKET_ID_RE. Separators are spaces/tabs only: a newline would be a second command.
 DEPLOY_ACTIONS = ("merge", "push", "promote")   # the CLI's `prdt deploy` actions that ship or change production
-STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|promote)[ \t]+(T-(?:[A-Z][A-Z0-9]*-)?[0-9]+)")
+# T-1844: the words after the action are exactly one <T-NNN> plus, each at most once and in any position, the
+# flags the CLI's own DEPLOY_ACTION_FLAGS lists for that action (`--hotfix` on merge|push) — read from the CLI
+# module, so a flag the CLI adds there is deployable here with no second copy. Any other word (a value, a
+# `--flag=x`, a quote, a redirect) or a CLI without that table → not the standalone shape.
+STANDALONE_DEPLOY_RE = re.compile(r"prdt[ \t]+deploy[ \t]+(merge|push|promote)((?:[ \t]+[A-Za-z0-9-]+)+)")
+DEPLOY_TICKET_RE = re.compile(r"T-(?:[A-Z][A-Z0-9]*-)?[0-9]+")
+DEPLOY_FLAG_RE = re.compile(r"--[a-z][a-z0-9-]*")
 PRDT_DEPLOY_HOW = "Bash prdt deploy"   # deploy_shape's description prefix for a `prdt deploy merge|push|promote`
 _CLI_MOD = []   # [module or None] once loaded
 
@@ -1473,6 +1510,40 @@ def _cli_module():
             mod = None
         _CLI_MOD.append(mod)
     return _CLI_MOD[0]
+
+
+def deploy_action_flags(act):
+    """T-1844: the flags the CLI's `DEPLOY_ACTION_FLAGS` lists for `act` (a tuple of `--name`) that the CLI's own
+    deploy parser declares store_true — read from the parser's actions (`deploy_store_true`), never the usage
+    text; a flag that takes a value would read <T-NNN> as its value. () when there is no CLI, an older CLI
+    without the table or the parser reader, a parser that cannot be built, or a malformed entry."""
+    mod = _cli_module()
+    table = getattr(mod, "DEPLOY_ACTION_FLAGS", None) if mod is not None else None
+    flags = table.get(act) if isinstance(table, dict) else None
+    reader = getattr(mod, "deploy_store_true", None) if mod is not None else None
+    if not isinstance(flags, (tuple, list)) or not callable(reader):
+        return ()
+    try:
+        bools = {s for opt in reader() for s in opt}
+    except BaseException:
+        return ()
+    return tuple(f for f in flags if isinstance(f, str) and DEPLOY_FLAG_RE.fullmatch(f) and f in bools)
+
+
+def standalone_deploy(text):
+    """T-1564 · T-1844: (action, T-NNN) when the whole input is `prdt deploy merge|push|promote` + one <T-NNN> +
+    only flags the CLI takes on that action, each once; else None. The CLI is loaded only when a flag is there."""
+    m = STANDALONE_DEPLOY_RE.fullmatch(text)
+    if not m:
+        return None
+    act, words = m.group(1), m.group(2).split()
+    ids = [w for w in words if DEPLOY_TICKET_RE.fullmatch(w)]
+    flags = [w for w in words if not DEPLOY_TICKET_RE.fullmatch(w)]
+    if len(ids) != 1 or len(set(flags)) != len(flags):
+        return None
+    if flags and not set(flags) <= set(deploy_action_flags(act)):
+        return None
+    return act, ids[0]
 
 
 def ship_entry_gate(proot, tid):
@@ -2354,8 +2425,7 @@ if not isinstance(cmd, str) or not cmd.strip():
     out_open()
 if "overrides" in cmd:
     override_record(False)   # T-1527: the overrides before this call, compared at its PostToolUse
-_sd = STANDALONE_DEPLOY_RE.fullmatch(cmd.strip(" \t\n"))
-STANDALONE = (_sd.group(1), _sd.group(2)) if _sd else None   # T-1564: (action, T-NNN) or None
+STANDALONE = standalone_deploy(cmd.strip(" \t\n"))   # T-1564 · T-1844: (action, T-NNN) or None
 
 SEPS = {";", "&&", "||", "|", "&", "|&", "\n", "{", "}"}
 # T-910: a wrapper → (short flags that take a value, long flags that take a

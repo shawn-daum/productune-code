@@ -876,50 +876,82 @@ fi
 # user quote anywhere (symptom or request; a PO label in 「…」 alone is not one).
 # Verdict: purpose (목적 missing) · confirm (확인 missing) · both. Fenced code and
 # inline `code` are never read.
+# KEYS FIRST (T-1832): frontmatter `started_by: user` marks a user-started ticket and
+# `problem_confirmed: <YYYY-MM-DD>` its confirmed problem definition — T-1862: only beside a user
+# quote under `### 목적` / `### 확인` and on a day not after today; a key absent or not counted →
+# the headings above (prdt_lanes.dispatch_frame_verdict, one judgement with the read-back wait).
 # FAIL OPEN on every unreadable case: no ticket resolved (the lookup above
-# failed open), unreadable file, awk failure. The deny echoes only the
+# failed open), unreadable file, awk failure. No python3 / prdt_lanes.py or a crash in it is NOT
+# one: that falls back to the awk prose reading (T-1832), never to an allow. The deny echoes only the
 # ticket id (validated `T-<digits>` from the filename) and fixed text.
 if [ "$T_PERS" = "designer" ] || [ "$T_PERS" = "developer" ]; then
   if :; then
     case "$T_HITS" in
       ''|*$'\n'*) ;;   # no ticket resolved (fail open above)
       *)
-        T_VERDICT="$(awk '
-          BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
-          NR == 1 && /^---[ \t]*$/ { fm = 1; next }
-          fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
-                    if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/[ \t]+$/, "", typ) }
-                    next }
-          /^[ \t]*(```|~~~)/ { fence = !fence; next }
-          fence { next }
-          {
-            l = $0
-            if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
-            # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
-            # user-started (sym) is still read in `## problem` only.
-            if (l ~ /^###[ \t]/) {
-              h = tolower(l); kind = ""
-              if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
-              else if (h ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) {
-                kind = "confirm"; gok = (h ~ /바로[ \t]*진행|go-?ahead|just[ \t]*go/)
+        # T-1832: the judgement is prdt_lanes.dispatch_frame_verdict — frontmatter `started_by: user` ·
+        # `problem_confirmed: <date>` first, else the prose reading above (the awk below, line for line).
+        # A judgement prdt_lanes did not finish — no python3, no prdt_lanes.py, an import error, a crash —
+        # prints no `ok:` and falls back to that awk (the prose reading alone), never to an allow. So does a
+        # finished judgement that is not exactly one known verdict ('' · purpose · confirm · both): None,
+        # 'PURPOSE', 'purpose\n', a list, a number → no `ok:`, the awk decides.
+        T_LANES=""
+        T_HD="${BASH_SOURCE[0]%/*}"; [ "$T_HD" = "${BASH_SOURCE[0]}" ] && T_HD="."
+        if [ -f "$T_HD/../bin/prdt_lanes.py" ]; then T_LANES="$T_HD/../bin"; elif [ -f "$T_HD/../prdt_lanes.py" ]; then T_LANES="$T_HD/.."; fi
+        T_PY=""
+        [ -n "$T_LANES" ] && T_PY="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+v = prdt_lanes.dispatch_frame_verdict(prdt_lanes.read_ticket_text(sys.argv[2]))
+if type(v) is str and v in ("", "purpose", "confirm", "both"):
+    sys.stdout.write("ok:" + v)
+' "$T_LANES" "$T_HITS" 2>/dev/null)"
+        case "$T_PY" in
+          ok:*) T_VERDICT="${T_PY#ok:}" ;;
+          *)
+            T_VERDICT="$(awk '
+              BEGIN { fm = 0; fence = 0; inprob = 0; kind = ""; typ = ""; sym = 0; wq = 0; cq = 0; go = 0 }
+              { sub(/\r$/, "") }   # T-1862: a CRLF ticket reads as LF
+              NR == 1 && /^---[ \t]*$/ { fm = 1; next }
+              fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
+                        # T-1862: `type: "impl"` · `type: impl # c` read as `type: impl` (prdt_lanes._gate_type_value)
+                        if ($0 ~ /^type:/) { typ = $0; sub(/^type:[ \t]*/, "", typ); sub(/(^|[ \t])#.*$/, "", typ)
+                                             sub(/^[ \t]+/, "", typ); sub(/[ \t]+$/, "", typ)
+                                             if (typ ~ /^".*"$/ || typ ~ /^\047.*\047$/) { typ = substr(typ, 2, length(typ) - 2); sub(/^[ \t]+/, "", typ); sub(/[ \t]+$/, "", typ) } }
+                        next }
+              /^[ \t]*(```|~~~)/ { fence = !fence; next }
+              fence { next }
+              {
+                l = $0
+                if (l ~ /^##[ \t]/) { inprob = (tolower(l) ~ /^##[ \t]+(problem|문제)/); kind = ""; next }
+                # T-1734 (T-1460): a 목적 / 확인 slice under ANY H2 counts (ticket_body_waits_on_readback twin);
+                # user-started (sym) is still read in `## problem` only.
+                if (l ~ /^###[ \t]/) {
+                  h = tolower(l); kind = ""
+                  if (h ~ /^###[ \t]+(목적|why)([ \t(:,.\/?-]|$)/) kind = "why"
+                  else if (h ~ /^###[ \t]+(확인|confirm)([ \t(:,.\/?-]|$)/) {
+                    kind = "confirm"; gok = (h ~ /바로[ \t]*진행|go-?ahead|just[ \t]*go/)
+                  }
+                  next
+                }
+                if (l ~ /^#/) next
+                gsub(/`[^`]*`/, " ", l)
+                gsub(/\*"/, "\001", l); gsub(/"\*/, "\002", l)
+                gsub(/“/, "\001", l);  gsub(/”/, "\002", l)
+                gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
+                u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
+                w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
+                if (u && inprob) sym = 1
+                if (u || w) {
+                  if (kind == "why") wq = 1
+                  else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
+                }
               }
-              next
-            }
-            if (l ~ /^#/) next
-            gsub(/`[^`]*`/, " ", l)
-            gsub(/\*"/, "\001", l); gsub(/"\*/, "\002", l)
-            gsub(/“/, "\001", l);  gsub(/”/, "\002", l)
-            gsub(/「/, "\003", l);  gsub(/」/, "\004", l)
-            u = (l ~ /\001[^\001\002]*[^ \t\001\002][^\001\002]*\002/)
-            w = (l ~ /\003[^\003\004]*[^ \t\003\004][^\003\004]*\004/)
-            if (u && inprob) sym = 1
-            if (u || w) {
-              if (kind == "why") wq = 1
-              else if (kind == "confirm") { cq = 1; if (gok) go = 1 }
-            }
-          }
-          END { if ((typ == "design" || typ == "impl") && sym && !go && !(wq && cq)) print (wq ? "confirm" : (cq ? "purpose" : "both")) }
-        ' "$T_HITS" 2>/dev/null)"
+              END { if ((typ == "design" || typ == "impl") && sym && !go && !(wq && cq)) print (wq ? "confirm" : (cq ? "purpose" : "both")) }
+            ' "$T_HITS" 2>/dev/null)"
+            ;;
+        esac
         if [ -n "$T_VERDICT" ]; then
           T_ID="${T_HITS##*/}"; T_ID="${T_ID%.md}"
           [[ "$T_ID" =~ ^T-([BCDFGHJKLMNPQRSTVWXYZ]{1,8}-)?[0-9]+$ ]] || T_ID="this ticket"   # T-1298: T-NNN or T-<PREFIX>-<n>
@@ -1132,6 +1164,7 @@ sys.stdout.write(text)
       # "<rule 0|1> <confirm-quote 0|1>"
       M5_TV="$(awk '
         BEGIN { fm = 0; inprob = 0; kind = ""; rule = 0; cq = 0; fence = 0 }
+        { sub(/\r$/, "") }   # T-1862: a CRLF ticket reads as LF
         NR == 1 && /^---[ \t]*$/ { fm = 1; next }
         fm == 1 { if ($0 ~ /^---[ \t]*$/) { fm = 2; next }
                   if ($0 ~ /^feature:/ && $0 ~ /[:, \t\["\047]discipline([, \t\]"\047]|$)/) rule = 1
@@ -1154,6 +1187,18 @@ sys.stdout.write(text)
         END { print rule " " cq }
       ' "$M5_TICKET" 2>/dev/null)"
       case "$M5_TV" in "1 "*) M5_RULE=1 ;; esac
+      # T-1832: `problem_confirmed: <date>` confirms without the 확인 quote — T-1862: only beside a user quote
+      # under `### 목적` and on a day not after today (prdt_lanes.gate_keyed_confirmed).
+      if [ "$M5_TV" = "1 0" ]; then
+        M5_LANES=""
+        if [ -f "$M5_HD/../bin/prdt_lanes.py" ]; then M5_LANES="$M5_HD/../bin"; elif [ -f "$M5_HD/../prdt_lanes.py" ]; then M5_LANES="$M5_HD/.."; fi
+        [ -n "$M5_LANES" ] && [ "$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+sys.stdout.write("1" if prdt_lanes.gate_keyed_confirmed(prdt_lanes.read_ticket_text(sys.argv[2])) is True else "0")
+' "$M5_LANES" "$M5_TICKET" 2>/dev/null)" = "1" ] && M5_TV="1 1"
+      fi
     fi
 
     # B — a rule-text designer dispatch needs the user's `### 확인`.
@@ -1172,7 +1217,7 @@ sys.stdout.write(text)
       M5_TD="0 0 0"
       if [ -n "$M5_TICKET" ]; then
         M5_TD="$(awk '
-          BEGIN { fm = 0; fence = 0; inacc = 0; inprob = 0; feat = 0; src = 0; cs = 0
+          BEGIN { fm = 0; fence = 0; inacc = 0; old = 0; inprob = 0; feat = 0; src = 0; cs = 0
                   SRC = "(discipline|overrides|override-defaults)\\/|(^|[^A-Za-z0-9_-])(po|designer|developer|qa)\\.md:[0-9]" }
           { sub(/\r$/, "") }
           NR == 1 && /^---[ \t]*$/ { fm = 1; next }
@@ -1182,11 +1227,12 @@ sys.stdout.write(text)
                     next }
           /^[ \t]*(```|~~~)/ { fence = !fence; next }
           fence { next }
-          /^##[ \t]/ { h = tolower($0)
+          /^##[ \t]/ { h = tolower($0); old = 0
                        inacc = (h ~ /^##[ \t]+acceptance([^a-z0-9_]|$)/)
                        inprob = (h ~ /^##[ \t]+(problem([^a-z0-9_]|$)|문제)/); next }
+          inacc && /^###[ \t]/ { old = (tolower($0) ~ /^###[ \t]+(이전|superseded)([ \t(:,.\/?-]|$)/) }
           (inacc || inprob) && $0 ~ SRC { src = 1 }
-          inacc && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
+          inacc && !old && $0 ~ /(^|[^A-Za-z0-9_-])C-[0-9][0-9][0-9]+($|[^A-Za-z0-9_])/ { cs = 1 }
           END { print feat " " src " " cs }
         ' "$M5_TICKET" 2>/dev/null)"
       fi
@@ -1194,6 +1240,26 @@ sys.stdout.write(text)
         [01]" "[01]" "[01]) ;;
         *) M5_TD="" ;;   # unreadable ticket → fail open
       esac
+      # T-1832: the case id must sit in a current acceptance item too (prdt_lanes.acceptance_names_case:
+      # `- ` lines, `### 이전` / `### superseded` skipped). A finished `ok:0` clears the awk's field (python
+      # only ever narrows it: `## acceptances` · a fenced id stay unread); no python3 / prdt_lanes or a
+      # crash keeps the awk's, which skips those slices too.
+      if [ -n "$M5_TD" ]; then
+        M5_DL=""
+        if [ -f "$M5_HD/../bin/prdt_lanes.py" ]; then M5_DL="$M5_HD/../bin"; elif [ -f "$M5_HD/../prdt_lanes.py" ]; then M5_DL="$M5_HD/.."; fi
+        M5_DPY=""
+        [ -n "$M5_DL" ] && M5_DPY="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import prdt_lanes
+v = prdt_lanes.acceptance_names_case(prdt_lanes.read_ticket_text(sys.argv[2]))
+if v is True or v is False:
+    sys.stdout.write("ok:" + ("1" if v else "0"))
+' "$M5_DL" "$M5_TICKET" 2>/dev/null)"
+        case "$M5_DPY" in
+          ok:0) M5_TD="${M5_TD% *} 0" ;;
+        esac
+      fi
       if [ -n "$M5_TD" ] && [ "${M5_TD##* }" = "0" ]; then
         M5_TSRC="${M5_TD#* }"; M5_TSRC="${M5_TSRC%% *}"
         if [ -n "$M5_FINJ" ] || [ "${M5_TD%% *}" = "1" ] || { [ -n "$M5_FHOOK" ] && [ "$M5_TSRC" = "1" ]; }; then
@@ -1374,6 +1440,164 @@ SUITE_START=""
 
 PRDT_ROOT="${PRDT_HOME:-$HOME/.prdt}"
 STALE_H=4
+# ---- shared hook_settings.sh (generated from scripts/hooks/shared/hook_settings.sh: edit there, then run splice.py) ----
+# ---- hook settings (T-1439): KEEP byte-identical in prdt-session-start.sh · prdt-auto-open.sh · prdt-call-governor.sh · prdt-dispatch-gate.sh ----
+# hook_setting <key> <env var, or - for none> <env value that turns it off, or - for seconds, or + for a whole
+# number 1..9999 (T-1822)> <default> <projectRoot or "">
+# sets HOOK_VAL · HOOK_LAYER — call it bare, never inside $(...) (a subshell would lose them).
+# Files: $PRDT_HOME/overrides/hooks.conf (machine), <projectRoot>/.prdt/overrides/hooks.conf (project), `key = value`.
+# Order: env > project > machine > default; a project line only turns hook.meta-backup off, never on.
+# The PO's own checks (HS_PO_CHECKS) take no `off` from env (T-1785 A): that env value counts as unset.
+# A file applies only while its bytes match the sha256 `prdt settings set|unset hook.*` recorded for its key
+# in $PRDT_HOME/run/hooks-conf.sha256: `<sha256>  <key>` lines, then one last line `sig <hex>`, an ECDSA P-256 /
+# SHA-256 signature (DER) over every byte before it (T-1774 A). It must verify under the public key pinned in
+# HS_PIN (T-1785 A: one base64 SPKI DER line, written by install through an admin dialog). The pin counts
+# only while it is a regular file (not a link) and it and every directory above it are owned by root and writable
+# by no group or other; the keychain item's comment is never read here. The private key is the secret of the
+# login-keychain item prdt-hooks-conf / signing-key, which macOS hands out only through an allow dialog.
+# No pin, or a pin that fails those checks → every file counts as absent; no record, a signature that fails, or
+# another sha256 → that file counts as absent. The pin and the record are read and verified once per process;
+# no hooks.conf present → no pin read and no openssl call at all.
+# Key = realpath($PRDT_HOME)/overrides/hooks.conf · realpath(<projectRoot>)/.prdt/overrides/hooks.conf; a link
+# below that anchor (another project's overrides dir) → absent. A record that is a link → absent.
+# Only public data passes here (the public key, the signature): `bash -x` shows no secret.
+HS_PO_CHECKS=" hook.lane-check hook.question-check "   # T-1774 · T-1775: the PO cannot switch these off
+HS_PIN="/Library/Application Support/prdt/hooks-conf.pub"   # root:wheel 0644 (T-1785 A)
+HS_PIN_UID=0   # owner of the pin and of every directory above it (root)
+HS_STAT=/usr/bin/stat   # absolute: no PATH entry stands in for the pin check or the verifier
+HS_OPENSSL=/usr/bin/openssl
+HS_REC_DONE=""
+HS_REC=""
+hs_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum
+  elif [ -x /sbin/sha256sum ]; then /sbin/sha256sum
+  else shasum -a 256 2>/dev/null
+  fi
+}
+# hook_conf_record: HS_REC = the record's `<sha256>  <key>` lines when its signature verifies under the pinned
+# public key, else empty. Runs once per process (HS_REC_DONE).
+hook_conf_record() {
+  local hs_rf hs_all hs_sig hs_body hs_out hs_pub="" hs_d hs_u hs_m hs_n=0 hs_esc="" hs_i hs_pem=() hs_ps=()
+  [ -n "$HS_REC_DONE" ] && return 0
+  HS_REC_DONE=1; HS_REC=""
+  hs_rf="${PRDT_HOME:-$HOME/.prdt}/run/hooks-conf.sha256"
+  [ -f "$hs_rf" ] && [ ! -L "$hs_rf" ] || return 0
+  hs_all="$(head -c 1048576 -- "$hs_rf" 2>/dev/null; printf x)"; hs_all="${hs_all%x}"
+  [ "${hs_all: -1}" = $'\n' ] || return 0
+  hs_all="${hs_all%$'\n'}"
+  hs_sig="${hs_all##*$'\n'}"
+  hs_body="${hs_all%"$hs_sig"}"
+  case "$hs_sig" in "sig "*) hs_sig="${hs_sig#sig }" ;; *) return 0 ;; esac
+  case "$hs_sig" in ''|*[!0-9a-f]*) return 0 ;; esac
+  [ $((${#hs_sig} % 2)) -eq 0 ] && [ "${#hs_sig}" -ge 16 ] && [ "${#hs_sig}" -le 320 ] || return 0
+  [ -f "$HS_PIN" ] && [ ! -L "$HS_PIN" ] && [ -x "$HS_STAT" ] && [ -x "$HS_OPENSSL" ] || return 0
+  hs_d="$(cd -P -- "${HS_PIN%/*}/" 2>/dev/null && pwd -P)" || return 0
+  hs_ps=("$HS_PIN")
+  while :; do hs_ps+=("${hs_d:-/}"); [ -n "$hs_d" ] && [ "$hs_d" != / ] || break; hs_d="${hs_d%/*}"; done
+  hs_out="$("$HS_STAT" -f '%u %Lp' -- "${hs_ps[@]}" 2>/dev/null)" || return 0
+  while IFS=' ' read -r hs_u hs_m; do
+    [ "$hs_u" = 0 ] || [ "$hs_u" = "$HS_PIN_UID" ] || return 0
+    case "$hs_m" in ''|*[!0-7]*) return 0 ;; esac
+    [ $((8#$hs_m & 18)) -eq 0 ] || return 0
+    hs_n=$((hs_n + 1))
+  done <<HS_EOF
+$hs_out
+HS_EOF
+  [ "$hs_n" -eq "${#hs_ps[@]}" ] || return 0
+  IFS= read -r -d '' hs_pub <"$HS_PIN" || :
+  hs_pub="${hs_pub%$'\n'}"
+  case "$hs_pub" in ''|*[!A-Za-z0-9+/=]*) return 0 ;; esac
+  [ "${#hs_pub}" -ge 40 ] && [ "${#hs_pub}" -le 400 ] || return 0
+  hs_pem=('-----BEGIN PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_pub}; hs_i += 64)); do hs_pem+=("${hs_pub:hs_i:64}"); done
+  hs_pem+=('-----END PUBLIC KEY-----')
+  for ((hs_i = 0; hs_i < ${#hs_sig}; hs_i += 2)); do hs_esc="$hs_esc\\x${hs_sig:hs_i:2}"; done
+  hs_out="$(printf '%s' "$hs_body" | "$HS_OPENSSL" dgst -sha256 -verify <(printf '%s\n' "${hs_pem[@]}") \
+    -signature <(printf "$hs_esc") 2>/dev/null)"
+  [ "$hs_out" = "Verified OK" ] && HS_REC="$hs_body"
+  return 0
+}
+# hook_conf_body <file>: HS_BODY = the file's first 65536 bytes when it is a regular file (not a link) at its own
+# real path (<file> is built on the real anchor) whose sha256 is the one the verified record carries for it (the
+# last line for it counts); else returns 1, HS_BODY empty.
+hook_conf_body() {
+  local hs_key hs_r hs_want="" hs_got
+  HS_BODY=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  hs_key="$(cd -P -- "${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  hs_key="$hs_key/${1##*/}"
+  [ "$hs_key" = "$1" ] || return 1
+  hook_conf_record
+  [ -n "$HS_REC" ] || return 1
+  while IFS= read -r hs_r; do
+    case "$hs_r" in *"  "*) ;; *) continue ;; esac
+    [ "${hs_r#*  }" = "$hs_key" ] && hs_want="${hs_r%%  *}"
+  done <<HS_EOF
+$HS_REC
+HS_EOF
+  [ -n "$hs_want" ] || return 1
+  HS_BODY="$(head -c 65536 -- "$1" 2>/dev/null; printf x)"; HS_BODY="${HS_BODY%x}"
+  hs_got="$(printf '%s' "$HS_BODY" | hs_sha256)"
+  [ "${hs_got%% *}" = "$hs_want" ] && return 0
+  HS_BODY=""
+  return 1
+}
+hook_setting() {
+  local hs_lay hs_f hs_line hs_k hs_v
+  HOOK_VAL="$4"; HOOK_LAYER=default
+  if [ "$2" != - ] && [ -n "${!2+x}" ] && ! { [ "${!2}" = "$3" ] && case "$HS_PO_CHECKS" in *" $1 "*) true ;; *) false ;; esac; }; then
+    HOOK_LAYER=env
+    if [ "$3" = - ]; then HOOK_VAL="${!2:-$4}"
+    elif [ "${!2}" = "$3" ]; then HOOK_VAL=off
+    else HOOK_VAL=on
+    fi
+    return 0
+  fi
+  for hs_lay in machine project; do
+    if [ "$hs_lay" = machine ]; then
+      hs_f="$(cd -P -- "${PRDT_HOME:-$HOME/.prdt}" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/overrides/hooks.conf"
+    else
+      [ -n "$5" ] || continue
+      hs_f="$(cd -P -- "$5" 2>/dev/null && pwd -P)" || continue
+      hs_f="$hs_f/.prdt/overrides/hooks.conf"
+    fi
+    hook_conf_body "$hs_f" || continue
+    while IFS= read -r hs_line || [ -n "$hs_line" ]; do
+      hs_line="${hs_line%%#*}"
+      case "$hs_line" in *=*) ;; *) continue ;; esac
+      hs_k="${hs_line%%=*}"; hs_v="${hs_line#*=}"
+      hs_k="${hs_k#"${hs_k%%[![:space:]]*}"}"; hs_k="${hs_k%"${hs_k##*[![:space:]]}"}"
+      hs_v="${hs_v#"${hs_v%%[![:space:]]*}"}"; hs_v="${hs_v%"${hs_v##*[![:space:]]}"}"
+      [ "$hs_k" = "$1" ] || continue
+      if [ "$3" = - ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 5 ] && [ "$hs_v" -le 86400 ] || continue
+      elif [ "$3" = + ]; then
+        case "$hs_v" in ''|*[!0-9]*) continue ;; esac
+        [ "${#hs_v}" -le 4 ] && [ "$((10#$hs_v))" -ge 1 ] || continue
+        hs_v="$((10#$hs_v))"
+      else
+        case "$hs_v" in on|off) ;; *) continue ;; esac
+        [ "$hs_lay" = project ] && [ "$1" = hook.meta-backup ] && [ "$hs_v" != off ] && continue
+      fi
+      HOOK_VAL="$hs_v"; HOOK_LAYER="$hs_lay"
+    done <<HS_EOF
+$HS_BODY
+HS_EOF
+  done
+  return 0
+}
+# ---- end hook settings ----
+# ---- end shared hook_settings.sh ----
+# T-1822: STALE_H · IDLE_MIN may come from hooks.conf (hook.dispatch-stale-hours · hook.dispatch-idle-mins:
+# project > machine > default) for the COUNT axes (dispatches · model tier) only. The checkout rule is the floor:
+# it keeps the fixed STALE_H_CO · IDLE_MIN_CO. Markers are read over the longer of the two windows (STALE_WIN).
+STALE_H_CO=4
+IDLE_MIN_CO=30
+hook_setting hook.dispatch-stale-hours - + "$STALE_H" "$DIR"
+STALE_H="$HOOK_VAL"
+STALE_WIN=$(( STALE_H > STALE_H_CO ? STALE_H : STALE_H_CO ))
 
 # One sysctl fork for all three keys (its output is one value per line, in
 # argument order); a missing key leaves its line empty rather than shifting
@@ -1440,6 +1664,8 @@ fi
 # marker's state — it is the command the deny text points at.
 GRACE_S=300
 IDLE_MIN=30
+hook_setting hook.dispatch-idle-mins - + "$IDLE_MIN" "$DIR"   # T-1822 (see STALE_H above)
+IDLE_MIN="$HOOK_VAL"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 MARK_BAD=""          # non-empty = the dispatches axis is unmeasured
 MARK_SKIP=""         # T-1613: non-empty = a marker FILE was skipped (count axes unmeasured, checkout rule still runs)
@@ -1496,7 +1722,7 @@ if [ ${#MARK_FILES[@]} -gt 0 ]; then
   ($c[] | [.id, .t, (.age | tostring), .model, .persona, (.root | tojson), .co, .ticket, .did, .pc]
     | map(gsub("[\u0000-\u001f]"; "")) | join("\u001f"))
 JQ
-  MOUT="$(printf '%s' "$MARK_RAW" | jq -r -R -s --argjson stale_h "$STALE_H" "$MPROG" 2>/dev/null)"
+  MOUT="$(printf '%s' "$MARK_RAW" | jq -r -R -s --argjson stale_h "$STALE_WIN" "$MPROG" 2>/dev/null)"
   if [ -z "$MOUT" ]; then
     MARK_BAD=1
   else
@@ -1977,10 +2203,14 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
                     | strings | split("\n") | map(select(startswith("[ctx] {"))) | first
                     | .[6:] | fromjson | .change_meta.files) catch null) // null | meta_only($proj_root; $code_rel; $allow))
              then . + {co: ""} else . end)
-       | map(. + {live: (if .t == "" or ($mt[.t] // null) == null then (.age < $grace)
+       # T-1822: `live` (the count axes) under the hooks.conf STALE_H · IDLE_MIN; `live_co` (the checkout
+       # rule, floor) under the fixed ones. Unset keys → both equal today's `live`.
+       | def alive($idle): if .t == "" or ($mt[.t] // null) == null then (.age < $grace)
              elif (($last[.t] // "") | contains("\"model\":\"<synthetic>\"")) then false
-             elif (now - $mt[.t]) > ($idle_min * 60) then false
-             else true end)})
+             elif (now - $mt[.t]) > ($idle * 60) then false
+             else true end;
+         map(. + {live: (.age < ($stale_h * 3600) and alive($idle_min)),
+                  live_co: (.age < ($stale_co * 3600) and alive($idle_co))})
      ) catch null end) as $live_cands
 # T-1613: a skipped marker FILE (`$mark_skip`) cannot be counted, so the count
 # axes (dispatches · model_tier) stay unmeasured as before; the checkout rule
@@ -2075,7 +2305,7 @@ def deny($why): {hookSpecificOutput: {hookEventName: "PreToolUse",
 # T-1589: a checkout that has no key (`$keys_bad`, `$mine`, a live marker's) is bad input: null → deny.
 | (if $want_persona == "" or $self_meta or $live_cands == null or $inputs_bad then [] else
      co_of(if $want_co == "" then "code" else $want_co end; $want_prod) as $mine
-     | ($live_cands | map(select(.live and (.persona == "developer" or .persona == "qa")
+     | ($live_cands | map(select(.live_co and (.persona == "developer" or .persona == "qa")
          and same_root(.root) and .co != "") | . + {k: co_of(.co; $mark_prod[.id] // "*")})) as $lc
      | if $keys_bad or $mine == null or any($lc[]; .k == null) then null
        else $lc | map(select(clash(.k; $mine))) end
@@ -2125,6 +2355,7 @@ RES="$(jq -rn \
   --arg ps "$PSOUT" --argjson caps "$CAPS" --arg caps_bad "$CAPS_BAD" \
   --arg mark_bad "$MARK_BAD" --arg mark_skip "$MARK_SKIP" --arg cands "$MARK_CANDS" --arg mtimes "$MTIMES" --arg tails "$TAILS" --arg heads "$HEADS" \
   --argjson stale_h "$STALE_H" --argjson idle_min "$IDLE_MIN" --argjson grace "$GRACE_S" \
+  --argjson stale_co "$STALE_H_CO" --argjson idle_co "$IDLE_MIN_CO" \
   --arg want_model "$WANT_MODEL" --arg report "$CAPS_REPORT" --arg suite_start "$SUITE_START" \
   --arg want_persona "$WANT_PERSONA" --arg want_co "$WANT_CO" --arg proj_root "$PROJ_ROOT" --arg code_abs "$CODE_ABS" \
   --arg want_files "$WANT_FILES" --arg code_rel "$CODE_REL" --arg allow_j "$META_ALLOW" \

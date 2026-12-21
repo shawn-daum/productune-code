@@ -398,7 +398,32 @@ def _prior_hook():
             lines += _prior_moment_text(ev, written)
         except Exception:
             pass
+        try:
+            lines += _prior_wiki_notice(ev, root, files)
+        except Exception:
+            pass
     _prior_emit(lines, ev.get("hook_event_name") if isinstance(ev, dict) else None)
+
+
+def _prior_wiki_notice(ev, root, files):
+    """T-1769: the PO's ticket-write moment of the wiki title notice — the `feature:` values of the tickets
+    this call wrote select feature rows of docs/_shared/wiki-notice.md; ≤3 addresses not yet shown to this
+    session, one `[prdt wiki]` line, or [] (no table, no match, all shown). Reader: prdt_cmd/wiki.py's
+    spliced wiki_notice.py."""
+    feats = []
+    for f in files:
+        f = f[0] if isinstance(f, tuple) else f
+        try:
+            fm, _ = parse_frontmatter_text(f.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        v = fm.get("feature")
+        feats += [x for x in (v if isinstance(v, list) else [v]) if isinstance(x, str) and x]
+    if not feats:
+        return []
+    rows = wn_rows(str(root))
+    line = wn_notice(str(root), wn_session_key(ev), wn_select(str(root), rows, features=feats)) if rows else ""
+    return [line] if line else []
 
 
 def _prior_emit(lines, event=None):

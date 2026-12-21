@@ -1589,6 +1589,8 @@ def close_outcome_missing(fm, body):
     created = fm.get("created")
     if isinstance(created, str) and TICKET_CREATED_DATE_RE.match(created) and created < TICKET_FRAME_LANDING_DATE:
         return False
+    if fm.get("type") == "decision" and decision_answer_fm(fm, body, prose_answered=lambda _b: False)["answered"]:
+        return False  # T-1831: the answer keys hold the user's answer
     return not _DECISION_OUTCOME_HEADING_RE.sub("", _ticket_frame_sections(body).get("outcome", "")).strip()
 
 

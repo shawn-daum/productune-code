@@ -35,6 +35,9 @@ def cmd_tickets(args):
     if getattr(args, "action", None) == "carry":
         cmd_tickets_carry(args, root)
         return
+    if getattr(args, "action", None) == "answer":
+        cmd_tickets_answer(args, root)
+        return
     # Refresh THIS command's slice, in place. Not a rebuild: the wiki slice shares
     # the file and nothing here re-fills it (T-480).
     con = open_db(root)

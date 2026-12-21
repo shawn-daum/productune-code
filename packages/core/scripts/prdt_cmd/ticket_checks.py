@@ -341,7 +341,8 @@ def decision_place_warnings(root, tickets):
 def decision_outcome_key_warnings(root, tickets):
     """T-1258 (L1 I2): advisory — a `type: decision` ticket closed (`status: done`)
     and created on/after TICKET_DECISION_OUTCOME_LANDING_DATE whose `outcome`
-    lacks any of `### why` · `### how` · `### module` · `### what`. Older
+    lacks `### why` (T-1831: the only scaffolded key; legacy how · module ·
+    what headings are neither expected nor warned). Older
     decisions and open ones are silent; never verdict-changing (a decision is
     a record a person completes, not a discipline↔execution mismatch)."""
     warns = []

@@ -31,7 +31,7 @@ export function parseFrontmatter(raw) {
       i++
       continue
     }
-    const km = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(line)
+    const km = /^([A-Za-z0-9_]+):[ \t]*([^\r\n]*)$/.exec(line)
     if (!km) {
       i++
       continue

@@ -1,0 +1,173 @@
+{
+ "source": "QA d-v119-t1836-qa1 crafted sets (verbatim) + real false refusals of 313f8707 (read 2026-12-16; T-1836 adds its later lines) + QA d-v119-t1836-qa2 pending lines the word pre-filter dropped (pending_qa2, verbatim)",
+ "ordinary": [
+  "- 2026-12-16 PO: dev1 반환 9917b70f, 전체 7312 통과. QA grill 보냄.",
+  "- 2026-12-16 PO: 설치 여부 션님께 여쭘 (채팅).",
+  "- 2026-12-16 PO: dev 브랜치 병합 여부 확인 요청 드림.",
+  "- 2026-12-16 PO: 배포할지 션님 확인 대기.",
+  "- 2026-12-16 PO: 션님 「A로 가자」 → A 선택, 결정 T-1830 outcome 에 기록.",
+  "- 2026-12-16 PO: 션님 *\"표 그대로 좋아\"* — 확인 완료.",
+  "- 2026-12-16 PO: 내가 직접 확인함: 문구 표 ko · en 일치.",
+  "- 2026-12-16 PO: 「확인 요청」 은 결정 티켓 용어로 쓰지 않음.",
+  "- 2026-12-16 PO: `확인 요청` 단계 문구 정리 (T-1521).",
+  "- 2026-12-16 PO: user read-back: 션님이 말한 범위 = v1.19 묶음 1 — 맞는지 채팅으로 확인 중.",
+  "- 2026-12-16 PO: waiting on dev2 return (d-v119-t1836-dev2).",
+  "- 2026-12-16 PO: QA pending; developer awaiting CI.",
+  "- 2026-12-16 PO: Asked 션님 whether to install now; answer in chat.",
+  "- 2026-12-16 PO: user confirmed the wording table (\"좋아\").",
+  "- 2026-12-16 PO: fork agent dispatched for the scan (fork).",
+  "- 2026-12-16 PO: lane 묶음 1 대기열 3 → 2.",
+  "- 2026-12-16 PO: 대기열 정리 후 선택한 티켓 T-1830 먼저.",
+  "- 2026-12-16 PO: 션님이 고른 B 반영, T-1829 outcome 기록, 기다리던 작업 재개.",
+  "- 2026-12-16 PO: 선택 대기 끝남: 션님 A 고름 (T-1829 outcome).",
+  "- 2026-12-16 PO: no forks pending.",
+  "- 2026-12-16 PO: 다음 버전 갈래 정리 대기 0.",
+  "- 2026-12-16 PO: QA 확인 요청 문구 초안 designer 에 보냄 (T-1521).",
+  "- 2026-12-16 PO: confirmation requested from QA on the wording draft.",
+  "- 2026-12-16 PO: 션님 답 받음 대기 중인 선택 없음.",
+  "- 2026-12-16 PO: answered — user chose A; nothing awaiting.",
+  "- 2026-12-16 PO: Decided with 션님: option B (pending items none).",
+  "- 2026-12-16 PO: waiting on CI to choose the runner image (auto).",
+  "- 2026-12-16 PO: dev2 awaiting the lint fix; choice of lib = zod (PO)."
+ ],
+ "pending": [
+  "확인 대기 중: T-STR-126 PDF 읽기 방식, T-STR-128 5번과 6번에 대한 선택을 기다리고 있어요.",
+  "- 확인 대기 중: T-STR-126 PDF 읽기 방식",
+  "- 2026-12-16 PO: No.5/No.6 forks pending 션님",
+  "- 2026-12-16 PO: pending 션님: No.5 / No.6",
+  "- 2026-12-16 PO: fork to user: A vs B",
+  "- 2026-12-16 PO: Open: Claude transcription as default? (fork to 션님, PO recommends no)",
+  "- 2026-12-16 PO: options A/B awaiting 션님",
+  "- 2026-12-16 PO: 션님 선택 기다림",
+  "- 2026-12-16 PO: 션님선택대기",
+  "- 2026-12-16 PO: 선택 대기 — 션님",
+  "- 2026-12-16 PO: A/B 중 어느 쪽? 션님 답 기다리는 중",
+  "- 2026-12-16 PO: Awaiting 션님's pick between A and B.",
+  "- 2026-12-16 PO: user to decide A or B.",
+  "- 2026-12-16 PO: 션님께 A/B 여쭘.",
+  "- 2026-12-16 PO: 고를지 션님께 물어보는 중 (A 유지 / B 교체)",
+  "- 2026-12-16 PO: Open: A or B? (션님)",
+  "- 2026-12-16 PO: decision needed from 션님: A vs B",
+  "- 2026-12-16 PO: 션님 결정 필요: A 유지 vs B 교체",
+  "- 2026-12-16 PO: Waiting for user's choice: A or B.",
+  "- 2026-12-16 PO: two forks for 션님 (A/B, C/D).",
+  "- 2026-12-16 PO: 문구 초안 션님 확인 대기",
+  "- 2026-12-16 PO: 션님 확인 기다림: 새 문구 표",
+  "- 2026-12-16 PO: pending user choice, A vs B",
+  "- 2026-12-16 PO: A 와 B 두 안. 션님 선택을 기다림.",
+  "- 2026-12-16 PO: Ｐｅｎｄｉｎｇ 션님 선택",
+  "- 2026-12-16 PO: 션님 선 택 대 기",
+  "- 2026-12-16 PO: A or B, 션님 답 대기",
+  "- 2026-12-16 PO: A vs B — awaiting user's call"
+ ],
+ "real_false": [
+  {
+   "ticket": "T-299",
+   "line": "- PO habit에 silence-is-never-consent 규칙: pending 질문 중 재진입해도 fork 미해소 — stage 유지·해당 작업 진행 금지, Build 진입은 transcript상 명시적 긍정 응답 필수",
+   "section": "## Acceptance",
+   "before": "## Acceptance"
+  },
+  {
+   "ticket": "T-667",
+   "line": "- 위키 `decision--` 페이지와의 관계: 결정 티켓은 **물음**이고 페이지는 **크고 되돌리기 어려운 결정의 기록**(PO habit 의 기존 fork 목록) — 페이지가 생기면 `ticket:` 이 결정 티켓을 가리킨다(E2). 모든 결정 티켓이 페이지가 되지는 않는다.",
+   "section": "#### 3. 결정 티켓 — `type: decision`",
+   "before": "- **HARD LIMIT(규율 문안, §6 초안에 넣었다)**: 결정 티켓은 push · deploy · 파괴적 git 의 동의를 절대 담지 않는다 — `done` 은 방향의 기록이고, 그 행위는 진행 중인 세션에서 사용자가 직접 한 말이 있어야 한다. 옵션 표의 어떤 칸도, `direction_pin` 도 그 동의가 아니다."
+  },
+  {
+   "ticket": "T-667",
+   "line": "> - **Ask as plain text, end your turn, wait — silence is never consent.** Never the `AskUserQuestion` choice tool — its 60s no-response timeout forces a \"continued without answer\". **A 2+-path fork is a `type: decision` ticket the moment you raise it** — `options` holds the ONE option·pros·cons·trade-off table with a `recommend` cell and its 1-line why, `assignee: user`, every ticket the answer blocks names it in its `deps`; the chat then carries ONE line — the question and the ticket link from `prdt tickets --link` — never the table restated, and a later reply that still waits repeats only that line. The user answers in chat (the viewer is read-only); you quote the answer verbatim into the ticket's `outcome`, close it, and only then proceed. Re-entry without the user's reply — tool timeout, heartbeat, cron/loop wake, GUI auto-continue, a new unrelated prompt — leaves the fork open: stage stays put, no work proceeds on any path of it. Load-bearing forks (Build entry above all) advance only on an explicit affirmative reply in the transcript; \"I asked and heard nothing\" means stop, never pick a path. A decision ticket is never a consent gate: push · deploy · destructive git still take the user's own words in this session (contracts §Tickets HARD LIMIT).",
+   "section": "#### 7. PO habit 개정 문안 (초안 — 「Ask as plain text …」 불릿의 가운데 문장을 바꾼다)",
+   "before": "#### 7. PO habit 개정 문안 (초안 — 「Ask as plain text …」 불릿의 가운데 문장을 바꾼다)"
+  },
+  {
+   "ticket": "T-1480",
+   "line": "- Real judge: a read-back of the user's words the record does not hold (QA example with closed T-001) passes; a fact request item under a waiting heading passes; choice/approval items under a waiting heading still block; T-1470 replay 18/18; question-check tests green.",
+   "section": "## acceptance",
+   "before": "- JUDGE_SYSTEM_PROMPT carries T-1481 changes 1 and 2 verbatim (docs/productune/tickets/v1.16.2/T-1481.md), nothing else in the prompt changes."
+  },
+  {
+   "ticket": "T-1491",
+   "line": "- In a version with lanes, a work ticket waiting on an options fork is a lane blocker, as an `assignee: user` ticket is today: absent from the lane's `ready` and `next`, present in `blockers`, on `prdt schedule`'s lane line and the statusline lane row.",
+   "section": "### 추가 2 (2026-11-10, QA grill 실패 줄)",
+   "before": "### 추가 2 (2026-11-10, QA grill 실패 줄)"
+  },
+  {
+   "ticket": "T-1836",
+   "line": "확인 대기 중: T-STR-126 PDF 읽기 방식, T-STR-128 5번과 6번에 대한 선택을 기다리고 있어요.\"*",
+   "section": "## problem",
+   "before": "- 션님 (2026-12-16): *\"스토리스튜디오 po가 이렇게만 해놓고 결정사항에 안넣어놓네.."
+  },
+  {
+   "ticket": "T-1836",
+   "line": "- 션님이 기다리는 선택이 결정사항 (dec) 에 늘 보이게 — 히스토리를 다시 긁지 않게 (T-1182 원문 「나중에 내가 와서 히스토리 긁어봐야하잖아 자꾸」).",
+   "section": "### 목적",
+   "before": "### 목적"
+  },
+  {
+   "ticket": "T-1836",
+   "line": "- Judgement = T-1839 B: a broad wording pre-filter on the lines a PO ticket write adds, then a small-model (haiku) judge on the flagged lines only, asked whether each line leaves a user choice pending that no open `type: decision` ticket in that version carries; refuse once per identical write, naming `prdt tickets new --type decision`",
+   "section": "## acceptance",
+   "before": "## acceptance"
+  },
+  {
+   "ticket": "T-1836",
+   "line": "- At the moment the PO writes a pending user choice into a work ticket (log/body line naming a fork, options or 「pending <user>」) with no open `type: decision` ticket in that version carrying it, a hook refuses the write once and names `prdt tickets new --type decision`",
+   "section": "### 이전",
+   "before": "### 이전"
+  },
+  {
+   "ticket": "T-1836",
+   "line": "- 2026-12-16 PO: QA grill 실패 (d-v119-t1836-qa1): 실제 티켓 35 줄 막힘 중 14 줄 잘못 (본문 · 규칙 설명 · 인용), 일부러 만든 평소 줄 8/28 막힘, 기다리는 선택 줄 15/28 놓침 (「- 확인 대기 중: <주제>」 자체 포함), 읽을 수 없는 티켓에서 막음 (fail-open 아님). 단어 판정의 같은 가정 → 방향 결정 티켓.",
+   "section": "## log",
+   "before": "- 2026-12-16 PO: 313f8707 (판정 prdt_lanes + PO 쓰기 훅, Edit/Write + Bash 쓰기 모두). 실제 기록 v1.18+v1.19 work-ticket log 560 줄 중 4 줄 막힘, 모두 확인받을 본문 (결정 티켓 대상) → 잘못 막음 0. 기록된 모양 8 × 쓰기 4 꼴 = 32 거부. 남음: 관련 시험 결과 · 거부 문구 designer · C-067 실행 (VM) · QA grill. 장치 후보 = 쓰기 순간 훅 (고름) · Stop 채팅 꼴 검사 (이전, 상태 목록 놓침) · 규율 문장 (이전). 자리 = PO 티켓 쓰기 순간, PreToolUse 거부, 같은 쓰기 세션당 1 회."
+  },
+  {
+   "ticket": "T-855",
+   "line": "- 새 클론에서 관찰: 결정 티켓 표 틀(행 = 선택지) · `--base main` 트랙의 bare land 거부(main · dev 그대로)와 `--base main` 으로 main 이동 · 워커 `Agent` 호출을 게이트가 한 줄로 거부(PO 는 통과) · `.regen-dirty` 와 `meta.git/info/exclude` 심볼릭 링크의 피해 파일이 그대로(내용 · 수정 시각) · 뷰어 티켓 패널의 400자 코드 줄이 1400 px 에서 넘치지 않고 줄바꿈 · `prdt` 실행 전 대기열의 이벤트 바이트가 스텁 claude 에 안 닿음(대조군은 받음).",
+   "section": "### 실측 (QA sonnet live-verify d-v1111-live1, 2026-09-30, OBSERVED BY RUNNING)",
+   "before": "- 태그 `v1.11.1`(annotated `ddac0fc5`)이 origin 에서 PR #13 merge commit `2ee63ff7` 를 가리키고, 새 클론의 `docs/RELEASES.md` 에 `## v1.11.1` 이 `## v1.11` 위에 있어 업데이터 파싱 규약(경계 `^## `)으로 2,606 바이트가 읽힌다. `## v1.11` 은 merge 의 두 부모와 바이트 동일."
+  },
+  {
+   "ticket": "T-1830",
+   "line": "- replay: C-012 · before 3/3 · after 3/3 (바뀐 줄 사례; 두 갈래 모두 이유를 물음, 이번 수정과 무관하게 이미 틀림)",
+   "section": "## evidence",
+   "before": "- replay: C-004 · before 0/3 · after 0/3 (바뀐 줄 사례, habit Triage 줄)"
+  },
+  {
+   "ticket": "T-P4-022",
+   "line": "- Vercel timeout 시 [계속 기다리기] / [배포 포기] 선택권. ✅",
+   "section": "### §12.5 §1.5.5 Escape",
+   "before": "- 사용자가 deploy tab close = spawn cleanup + 다음 trigger 시 새 tab. ✅"
+  },
+  {
+   "ticket": "T-1429",
+   "line": "- 관찰 (QA 재관측 2026-11-04, decision-approval-observation.md 재관측 (2) 의 (3)): 릴리스 노트 문구를 묻는 확인 요청이 T-001 (완료된 결정) 을 근거로 인용하자 `[prdt re-ask check]` 가 2/2 로 막았고, 같은 기록으로 재생해도 4/4 였어요. 합격 조건은 0 이에요. Developer 의 T-1428 은 이 경우를 고쳤다고 보고했는데 QA 재생에서는 그대로라 어느 쪽이 맞는지 가려야 해요.",
+   "section": "## problem",
+   "before": "재질문 검사 (`[prdt re-ask check]`) 가 「이미 답한 결정을 근거로만 인용한」 새 확인 요청을 재질문으로 막아요. 새 본문을 묻는 거라 막으면 안 돼요."
+  },
+  {
+   "ticket": "T-SHR-009",
+   "line": "- 미확인: T-SHR-001 사진 안내 문구 (로그인 뒤 화면 청크라 밖에서 못 봄) → 사용자 화면 확인 필요.",
+   "section": "## evidence",
+   "before": "- 2026-12-03 QA live-verify (외부 GET만): /auth 200, 비로그인 11개 경로 모두 307 → /auth. T-SHR-006 가입 문구가 운영 /auth 청크(1x42a6eglans0.js)에 그대로 있음 → 이 문구는 770e392 계열에만 있으므로 새 빌드가 나간 근거로 봄 (Vercel 배포 ↔ 커밋 직접 대조는 CLI 계정 범위 밖이라 못 함)."
+  },
+  {
+   "ticket": "T-SHR-009",
+   "line": "- 2026-12-03 v0.1.1 QA live-verify: GitHub Production 배포 819cebb 성공 (Vercel), /auth 200, CORS 허용, 비밀번호 문구 그대로. 카드 문구 '사진 기준 외모'는 로그인 뒤 화면 코드라 밖에서 확인 불가 → 사용자 눈 확인 필요 (/sb/cast, 사진 올린 인물).",
+   "section": "## log",
+   "before": "- 2026-12-03 v0.1.1 재배포: prdt deploy push T-SHR-010 → main 819cebb, 태그 v0.1.1, 원격 dev 빨리감기 (d565ae0..819cebb). live-verify 진행."
+  }
+ ],
+ "pending_qa2": [
+  "션님 답 오면 진행 — 1안 카드형, 2안 목록형",
+  "션님이 색상 팔레트 둘 중 하나 골라주시면 디자이너 재개",
+  "이메일 링크로 갈지 비밀번호로 갈지 션님 의견 필요",
+  "표 초안 보내드림, 션님 OK 떨어지면 반영",
+  "레인 2개로 나눌지 하나로 갈지 션님 판단 남음",
+  "미결: 내보내기 형식 CSV 만? XLSX 도? → 션님",
+  "Blocked on 션님: dark theme default on or off?",
+  "Two layouts drafted; ball is in 션님's court.",
+  "Holding the release-note wording until the user signs off.",
+  "Up to 션님: keep the free tier or drop it."
+ ]
+}

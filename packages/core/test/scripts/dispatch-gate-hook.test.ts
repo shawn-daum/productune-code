@@ -1799,6 +1799,146 @@ describe('T-1151: a user-started ticket needs the user\'s purpose and confirmati
     expect(judge(withBoth)).toEqual({})
   })
 
+  // T-1832: frontmatter `started_by: user` · `problem_confirmed: <date>` are read first; a key absent → the headings.
+  describe('T-1832: started_by · problem_confirmed keys give the verdict of their prose twin', () => {
+    /** `body` judged with extra frontmatter lines after `type:`. */
+    function judgeKeyed(body: string, keys: string[], type = 'design') {
+      const text = ticket({ id: 'T-1179', slug: SLUG, type }, body).replace(`type: ${type}\n`, `type: ${type}\n${keys.join('\n')}\n`)
+      return dispatchOn(projWith({ [REL]: text }), SLUG)
+    }
+    const NO_QUOTE = T1179_AT_DISPATCH.replace(/\*"[^\n]*"\*/, '어지러움 (사용자 말)')
+    for (const type of ['design', 'impl']) {
+      test(`${type}: started_by: user with no quote denies with the prose twin's exact text (both missing)`, () => {
+        const prose = judge(T1179_AT_DISPATCH, type)
+        expect(prose.deny).toBeTruthy()
+        expect(judgeKeyed(NO_QUOTE, ['started_by: user'], type)).toEqual(prose)
+      })
+      test(`${type}: problem_confirmed passes beside one user quote under 목적 or 확인 (T-1862)`, () => {
+        expect(judge(withBoth, type)).toEqual({})
+        expect(judgeKeyed(inProblem(NO_QUOTE, CONF_H, '', CONF_Q), ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual({})
+        expect(judgeKeyed(withWhy, ['problem_confirmed: 2026-12-16'], type)).toEqual({})
+      })
+      test(`${type}: problem_confirmed alone, or with a future date, denies like the prose twin (T-1862, QA d-v119-t1860-qa1 S1)`, () => {
+        expect(judgeKeyed(NO_QUOTE, ['started_by: user', 'problem_confirmed: 2026-12-16'], type)).toEqual(judge(T1179_AT_DISPATCH, type))
+        expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: 2026-12-16'], type)).toEqual(judge(T1179_AT_DISPATCH, type))
+        expect(judgeKeyed(withWhy, ['problem_confirmed: 2099-01-01'], type)).toEqual(judge(withWhy, type))
+        expect(judge(withWhy, type).deny).toBeTruthy()
+      })
+      test(`${type}: started_by alone keeps reading the headings for what is missing`, () => {
+        expect(judgeKeyed(inProblem(NO_QUOTE, WHY_H, '', WHY_Q), ['started_by: user'], type)).toEqual(judge(withWhy, type))
+        expect(judgeKeyed(inProblem(NO_QUOTE, CONF_H, '', CONF_Q), ['started_by: user'], type)).toEqual(judge(withConf, type))
+        expect(judgeKeyed(inProblem(NO_QUOTE, WHY_H, '', WHY_Q, '', CONF_H, '', CONF_Q), ['started_by: user'], type)).toEqual({})
+      })
+    }
+    test('a key not of its shape falls back to the prose (no started_by: user → not user-started; a non-date problem_confirmed → unconfirmed)', () => {
+      expect(judgeKeyed(NO_QUOTE, ['started_by: po'])).toEqual({})
+      expect(judgeKeyed(T1179_AT_DISPATCH, ['problem_confirmed: pending'])).toEqual(judge(T1179_AT_DISPATCH))
+    })
+    test('qa / ops tickets stay out of scope with the keys too', () => {
+      expect(judgeKeyed(NO_QUOTE, ['started_by: user'], 'qa')).toEqual({})
+    })
+  })
+
+  // T-1832: the gate is a safety gate and the awk it replaced needed neither python3 nor
+  // prdt_lanes — a judgement prdt_lanes cannot finish falls back to that awk, never to an allow.
+  describe('T-1832: no python3 / prdt_lanes → the prose (awk) verdict, never an allow', () => {
+    /** The hook copied into `<root>/hooks/`; `lanes` = the prdt_lanes.py placed at `<root>/` (none when undefined). */
+    function hookCopy(lanes?: string): string {
+      const root = tmp('prdt-t1832-hook-')
+      fs.mkdirSync(path.join(root, 'hooks'))
+      fs.copyFileSync(HOOK, path.join(root, 'hooks', 'prdt-dispatch-gate.sh'))
+      if (lanes !== undefined) fs.writeFileSync(path.join(root, 'prdt_lanes.py'), lanes)
+      return path.join(root, 'hooks', 'prdt-dispatch-gate.sh')
+    }
+    /** PATH with every command of the test PATH but `python3*` (first hit per name, as the shell resolves it). */
+    function pathWithoutPython(): string {
+      const bin = tmp('prdt-t1832-nopy-')
+      for (const dir of envFor().env.PATH!.split(':')) {
+        let names: string[]
+        try { names = fs.readdirSync(dir) } catch { continue }
+        for (const n of names) {
+          if (n.startsWith('python3') || fs.existsSync(path.join(bin, n))) continue
+          try { fs.symlinkSync(path.join(dir, n), path.join(bin, n)) } catch { /* name already taken */ }
+        }
+      }
+      return bin
+    }
+    function judgeWith(hook: string, body: string, env: NodeJS.ProcessEnv = {}) {
+      const proj = projWith({ [REL]: ticket({ id: 'T-1179', slug: SLUG, type: 'design' }, body) })
+      const ev = eventJson({ cwd: proj, subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14 }) })
+      const res = spawnSync('bash', [hook], { input: ev, encoding: 'utf8', env: { ...envFor().env, ...env } })
+      expect(res.stderr).toBe('')
+      expect(res.status).toBe(0)
+      return res.stdout === '' ? {} : JSON.parse(res.stdout).hookSpecificOutput
+    }
+    const base = () => {
+      const d = judge(T1179_AT_DISPATCH)
+      expect(d.deny).toBeTruthy()
+      return d.deny
+    }
+    test('prdt_lanes.py absent → the same deny', () => {
+      const h = judgeWith(hookCopy(), T1179_AT_DISPATCH)
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+    })
+    test('prdt_lanes import error → the same deny', () => {
+      const h = judgeWith(hookCopy('raise ImportError("broken install")\n'), T1179_AT_DISPATCH)
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+    })
+    test('dispatch_frame_verdict missing or raising → the same deny', () => {
+      for (const lanes of ['def read_ticket_text(p):\n    return ""\n',
+        'def read_ticket_text(p):\n    return ""\ndef dispatch_frame_verdict(t):\n    raise RuntimeError("x")\n']) {
+        const h = judgeWith(hookCopy(lanes), T1179_AT_DISPATCH)
+        expect(h.permissionDecision).toBe('deny')
+        expect(h.permissionDecisionReason).toBe(base())
+      }
+    })
+    test('a finished verdict that is not exactly \'\' · purpose · confirm · both → the same deny', () => {
+      const real = fs.readFileSync(path.join(CORE_ROOT, 'scripts', 'prdt_lanes.py'), 'utf8')
+      for (const ret of ['None', '"PURPOSE"', '"purpose\\n"', '" purpose"', '["purpose"]', '0', '1', 'True', 'b"purpose"',
+        'type("S", (str,), {})("purpose")']) {
+        const h = judgeWith(hookCopy(real + `\ndef dispatch_frame_verdict(t):\n    return ${ret}\n`), T1179_AT_DISPATCH)
+        expect(h.permissionDecision, ret).toBe('deny')
+        expect(h.permissionDecisionReason, ret).toBe(base())
+      }
+      // each known verdict is taken as finished: '' → allow, a known word → that deny
+      expect(judgeWith(hookCopy(real + '\ndef dispatch_frame_verdict(t):\n    return ""\n'), T1179_AT_DISPATCH)).toEqual({})
+      const conf = judgeWith(hookCopy(real + '\ndef dispatch_frame_verdict(t):\n    return "confirm"\n'), T1179_AT_DISPATCH)
+      expect(conf.permissionDecisionReason).toBe(judge(withWhy).deny)
+    })
+    test('python3 missing on PATH → the same deny; a covered ticket still passes', () => {
+      const nopy = pathWithoutPython()
+      expect(spawnSync('bash', ['-c', 'command -v python3'], { env: { PATH: nopy } }).status).not.toBe(0)
+      const h = judgeWith(HOOK, T1179_AT_DISPATCH, { PATH: nopy })
+      expect(h.permissionDecision).toBe('deny')
+      expect(h.permissionDecisionReason).toBe(base())
+      expect(judgeWith(HOOK, withBoth, { PATH: nopy })).toEqual({})
+    })
+    // T-1862 (QA d-v119-t1862-qa1): `type: impl\r` (CRLF) · `type: "impl"` · `type: impl # c` read as no
+    // design|impl type and passed. The python verdict and the awk fallback both read them as plain.
+    test('T-1862: CRLF and quoted / commented `type:` are judged, python and awk fallback alike', () => {
+      const nopy = pathWithoutPython()
+      const variants = (t: string) => [
+        t.replace(/\n/g, '\r\n'), t.replace('type: design', 'type: "design"'),
+        t.replace('type: design', 'type: design # c'), t.replace('type: design', "type: 'design' # c"),
+      ]
+      const proj = (text: string) => projWith({ [REL]: text })
+      const run = (text: string, env: NodeJS.ProcessEnv = {}) => {
+        const ev = eventJson({ cwd: proj(text), subagentType: 'prdt-designer', prompt: promptWith({ ...VALID_CTX, slug: SLUG, prd_path: PRD14 }) })
+        const res = spawnSync('bash', [HOOK], { input: ev, encoding: 'utf8', env: { ...envFor().env, ...env } })
+        expect(res.status).toBe(0)
+        return res.stdout === '' ? {} : JSON.parse(res.stdout).hookSpecificOutput
+      }
+      const denied = variants(ticket({ id: 'T-1179', slug: SLUG }, T1179_AT_DISPATCH))
+      const covered = variants(ticket({ id: 'T-1179', slug: SLUG }, withBoth))
+      for (const env of [{}, { PATH: nopy }]) {
+        denied.forEach((t, i) => expect(run(t, env).permissionDecisionReason, `${i} ${env.PATH ? 'awk' : 'py'}`).toBe(base()))
+        covered.forEach((t, i) => expect(run(t, env), `${i} ${env.PATH ? 'awk' : 'py'}`).toEqual({}))
+      }
+    })
+  })
+
   test('either heading alone is denied, naming what is missing', () => {
     const noConfirm = judge(withWhy).deny!
     expect(noConfirm).toContain('confirmation')

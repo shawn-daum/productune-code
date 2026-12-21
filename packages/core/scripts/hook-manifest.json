@@ -37,7 +37,9 @@
     "prdt-tool-notes.sh",
     "prdt-artifact-sync.sh",
     "prdt-playbook-notice.sh",
-    "prdt-moment-overrides-gate.sh"
+    "prdt-moment-overrides-gate.sh",
+    "prdt-pending-choice-gate.sh",
+    "prdt-wiki-notice.sh"
   ],
   "retired": ["prdt-link-check.sh"],
   "registrations": [
@@ -175,6 +177,11 @@
     },
     {
       "event": "PreToolUse",
+      "matcher": "Write|Edit|MultiEdit|Bash",
+      "hooks": ["prdt-pending-choice-gate.sh"]
+    },
+    {
+      "event": "PreToolUse",
       "matcher": "Bash|WebFetch|WebSearch|Write|Edit|MultiEdit|NotebookEdit",
       "hooks": ["prdt-identity-guard.sh"]
     },
@@ -239,6 +246,16 @@
       "event": "PostToolUseFailure",
       "matcher": "Bash",
       "hooks": ["prdt-prior-tickets.sh"]
+    },
+    {
+      "event": "SubagentStart",
+      "matcher": "^prdt-",
+      "hooks": ["prdt-wiki-notice.sh"]
+    },
+    {
+      "event": "PreToolUse",
+      "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+      "hooks": ["prdt-wiki-notice.sh"]
     }
   ]
 }

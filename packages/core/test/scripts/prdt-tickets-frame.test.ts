@@ -191,13 +191,13 @@ describe.skipIf(!PYTHON3)('prdt tickets new', () => {
     expect(checkOut).not.toMatch(/options/)
   })
 
-  // T-1258 (L1 I2): decision outcome scaffolds the four `###` keys.
-  test('type: decision scaffolds ### why/how/module/what under outcome; fmt --check accepts them; non-decision has none', () => {
+  // T-1258 → T-1831 (contracts/tickets.md §type: decision): outcome = quote line + `### why` only.
+  test('type: decision scaffolds ### why only under outcome; fmt --check accepts it; non-decision has none', () => {
     runInit()
     const out = runPrdt(['tickets', 'new', '--type', 'decision', '--slug', 'keyed-fork']).trim()
     const text = fs.readFileSync(out.match(/\(file:\/\/(.+)\)$/)![1], 'utf-8')
     const outcome = text.split(/^## outcome$/m)[1].split(/^## /m)[0]
-    expect([...outcome.matchAll(/^### (.+)$/gm)].map((m) => m[1])).toEqual(['why', 'how', 'module', 'what'])
+    expect([...outcome.matchAll(/^### (.+)$/gm)].map((m) => m[1])).toEqual(['why'])
     const id = out.match(/^\[(T-\d+)\]/)![1]
     expect(runPrdtAllowFail(['tickets', 'fmt', id, '--check']).out).not.toMatch(/outcome|stray heading/)
     const impl = runPrdt(['tickets', 'new', '--type', 'impl', '--slug', 'plain-one']).trim()
@@ -211,6 +211,12 @@ describe.skipIf(!PYTHON3)('prdt tickets new', () => {
       body: '## problem\nfork\n\n## options\n| 선택지 | recommend |\n|---|---|\n| A | x |\n\n## acceptance\nok\n\n## outcome\n### why\n\n### how\n\n### module\n\n### what\n',
     })
     expect(runPrdtAllowFail(['tickets', 'fmt', 'T-792', '--check']).out).toMatch(/done requires `outcome`/)
+    // T-1831: the new bare scaffold (`### why` alone) is no outcome either
+    writeTicket(res.version, 'T-793', {
+      type: 'decision', assignee: 'user', status: 'done', created: '2026-12-16',
+      body: '## problem\nfork\n\n## options\n| 선택지 | recommend |\n|---|---|\n| A | x |\n\n## acceptance\nok\n\n## outcome\n### why\n',
+    })
+    expect(runPrdtAllowFail(['tickets', 'fmt', 'T-793', '--check']).out).toMatch(/done requires `outcome`/)
   })
 
   test('rejects a missing/invalid type or slug', () => {

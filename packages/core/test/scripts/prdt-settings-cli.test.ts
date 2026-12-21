@@ -55,7 +55,7 @@ const file = (name: string) => path.join(prdtHome, name)
 const read = (name: string) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8') : null)
 const CAP_KEYS = ['load_ratio', 'mem_free_pct_min', 'inflight_max', 'suites_max', 'vms_max', 'inflight_sonnet_max', 'inflight_opus_max', 'inflight_haiku_max', 'inflight_fable_max', 'inflight_default_max'].map((k) => `dispatch.${k}`)
 // T-1439: hook settings (hooks.conf), listed before the dispatch caps
-const HOOK_KEYS = ['lane-check', 'question-check', 'meta-backup', 'viewer-ensure', 'layout-proposal', 'auto-open-debounce-secs', 'viewer-regen-backoff-secs'].map((k) => `hook.${k}`)
+const HOOK_KEYS = ['lane-check', 'question-check', 'meta-backup', 'viewer-ensure', 'layout-proposal', 'auto-open-debounce-secs', 'viewer-regen-backoff-secs', 'governor-warn-at', 'batch-ask-min', 'lang-min-share', 'hot-lines-every', 'dispatch-stale-hours', 'dispatch-idle-mins'].map((k) => `hook.${k}`)
 const KEYS = ['register.audience', 'register.form', 'register.structure', 'register.visual', 'register.address', 'viewer.auto-open', 'plan.tier', 'cli.lang', 'user.lang', 'priority.projects', 'rider.stages', ...HOOK_KEYS, ...CAP_KEYS]
 
 describe('message catalog', () => {
